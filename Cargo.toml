@@ -1,0 +1,13 @@
+[package]
+name = "open-essential"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Open Essential — minimal Phase 1 desktop shell (Iced 0.14)"
+
+[dependencies]
+iced = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

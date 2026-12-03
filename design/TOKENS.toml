@@ -1,0 +1,32 @@
+# Open Essential — initial design tokens (Phase 1).
+# Source of truth for color, spacing, and radius values.
+# Mirrored in src/ui/theme/mod.rs; keep both in sync.
+
+[colors.light]
+background = "#F4F4F4"
+surface = "#FFFFFF"
+text_primary = "#111111"
+text_secondary = "#737373"
+divider = "#E2E2E2"
+accent = "#D71920"
+
+[colors.dark]
+background = "#101010"
+surface = "#1C1C1C"
+text_primary = "#FFFFFF"
+text_secondary = "#A0A0A0"
+divider = "#303030"
+accent = "#E02D35"
+
+[spacing]
+xs = 4
+sm = 8
+md = 16
+lg = 24
+xl = 32
+xxl = 48
+
+[radius]
+small = 6
+medium = 10
+large = 16

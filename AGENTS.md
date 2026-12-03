@@ -1,0 +1,71 @@
+# AGENTS.md — Open Essential
+
+Always-loaded rules for any agent (human or AI) working in this repo.
+Read `docs/ARCHITECTURE.md`, `docs/PRODUCT.md`, `TASKS.md`, and
+`docs/decisions/` before larger changes; nothing here overrides them.
+
+## Project identity
+
+Open Essential is an **independent** open-source desktop client inspired by
+the design language of Nothing OS. It is not affiliated with, endorsed by,
+or sponsored by Nothing Technology Ltd. Never claim affiliation, use
+Nothing trademarks as ours, or imply an official product.
+
+Never invent or assume undocumented Nothing MCP capabilities. Only implement
+integration behavior that is documented in `docs/` or an accepted ADR;
+otherwise record it as unknown and stop.
+
+## 10 always-loaded rules
+
+1. Rust edition 2024, `rust-version = 1.88`. Keep `Cargo.toml` metadata
+   (GPL-3.0-or-later, publish = false) intact.
+2. Strict layer boundaries (see below) are binding. A cross-layer import is
+   a defect, not a shortcut.
+3. `src/app` is pure Rust: std + `tracing` only. No `iced`, no Iced types.
+4. `src/ui` imports only `iced` and `app`. Never `database`, never
+   `integrations`, never `platform`.
+5. Design tokens come from `design/TOKENS.toml` — the single source of
+   truth for colors, spacing, radius. Mirror changes in
+   `src/ui/theme/mod.rs`; never hardcode hex/px values in widgets.
+6. Adding any dependency requires an ADR in `docs/decisions/` first.
+7. New behavior ships with tests; keep `tests/boundaries.rs` green and
+   extend it when structure changes.
+8. Run all 5 validation commands below before declaring work done. Warnings
+   are failures (`clippy -D warnings`).
+9. No secrets, credentials, or telemetry in the repo or logs. Keyring
+   access (later phases) must stay in `src/integrations`.
+10. Keep changes focused and minimal ("remaster", not overhaul). Do not
+    broaden scope beyond the task; do not commit unless asked.
+
+## 5-layer dependency graph (one direction only)
+
+```
+ui ──▶ app ──▶ services ──▶ database
+                └────────▶ integrations
+platform (cross-cutting; imported by services only)
+```
+
+- `src/app` (L1): state, messages, transitions. std + `tracing` only.
+- `src/ui` (L2): Iced shell; `iced` + `app` only. UI never touches
+  database/integrations — UI != DB/MCP is the core rule.
+- `src/database` (L3): persistence (SQLite planned, Phase 3). No UI imports.
+- `src/integrations` (L4): MCP/HTTP/keyring (planned). No UI imports.
+- `src/services` (L5): coordinates database + integrations. Never imports
+  `ui`. `platform` is for services only.
+
+Data flow: UI emits `AppMessage` → `app::update` → services do DB/MCP work
+asynchronously → result messages update state → UI re-renders. The UI never
+learns how data was fetched.
+
+## Validation (all must pass, 0 errors/warnings)
+
+```sh
+cargo fmt --check
+cargo check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo build --release
+```
+
+Run from the repo root. Do not run `git init`/`add`/`commit` unless the
+task explicitly authorizes it.
