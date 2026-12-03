@@ -1,32 +1,131 @@
-# Open Essential — initial design tokens (Phase 1).
-# Source of truth for color, spacing, and radius values.
-# Mirrored in src/ui/theme/mod.rs; keep both in sync.
+# Open Essential — design tokens (Phase 2, finalized).
+# Source of truth for color, typography, spacing, radius, motion, and the
+# dot-matrix rules. Mirrored in src/ui/theme/mod.rs; keep both in sync.
+# Architectural decisions resolved in Task 2A/2B (Neon).
+
+# ---------------------------------------------------------------------------
+# Colors — two full palettes, light and dark, with identical token names.
+# Red is a SIGNAL color only: status/error/focus of consequence. Active
+# controls use monochrome inversion, never decorative red.
+# ---------------------------------------------------------------------------
 
 [colors.light]
-background = "#F4F4F4"
+background = "#F2F2F2"
 surface = "#FFFFFF"
-text_primary = "#111111"
-text_secondary = "#737373"
-divider = "#E2E2E2"
-accent = "#D71920"
+surface_raised = "#EAEAEA"
+text_display = "#111111"
+text_primary = "#1C1C1C"
+text_secondary = "#666666"
+text_muted = "#8C8C8C"
+divider_subtle = "#E2E2E2"
+divider_strong = "#CCCCCC"
+accent = "#D71921"
+accent_text = "#C2141C"
+accent_ink = "#FFFFFF"
+focus_ring = "#2563EB"
+success = "#15803D"
+warning = "#B45309"
+error = "#C2141C"
 
 [colors.dark]
-background = "#101010"
-surface = "#1C1C1C"
-text_primary = "#FFFFFF"
-text_secondary = "#A0A0A0"
-divider = "#303030"
-accent = "#E02D35"
+background = "#000000"
+surface = "#0E0E0E"
+surface_raised = "#171717"
+text_display = "#FFFFFF"
+text_primary = "#EDEDED"
+text_secondary = "#8C8C8C"
+text_muted = "#5A5A5A"
+divider_subtle = "#222222"
+divider_strong = "#333333"
+accent = "#D71921"
+accent_text = "#FF4438"
+accent_ink = "#FFFFFF"
+focus_ring = "#3B82F6"
+success = "#22C55E"
+warning = "#F59E0B"
+error = "#FF4438"
+
+# ---------------------------------------------------------------------------
+# Typography — role-based families + desktop scale.
+# Budget per screen: max 2 families (3 only if Doto display metric is used),
+# max 3 sizes, max 2 weights. Doto: weight 400-500, only at >=28px.
+# ---------------------------------------------------------------------------
+
+[typography.families]
+ui = "Geist"          # body, labels, controls
+mono = "Geist Mono"   # data, IDs, metrics, dot-matrix-style output
+display = "Doto"      # display headlines only, >=28px, weight 400-500
+editorial = "Newsreader"  # long-form reading, onboarding prose
+
+[typography.desktop]
+display = 36
+xl = 28
+lg = 22
+md = 18
+body = 14
+small = 13
+caption = 11
+
+[typography.line_height]
+heading = 1.2
+body = 1.5
+
+[typography.budget]
+max_families_per_screen = 2      # 3 allowed only when Doto display metric applies
+max_sizes_per_screen = 3
+max_weights_per_screen = 2
+doto_min_px = 28
+doto_weights = [400, 500]
+
+# ---------------------------------------------------------------------------
+# Spacing — 4px-based scale.
+# ---------------------------------------------------------------------------
 
 [spacing]
 xs = 4
 sm = 8
+smd = 12
 md = 16
+mlg = 20
 lg = 24
 xl = 32
 xxl = 48
+xxxl = 64
+
+# ---------------------------------------------------------------------------
+# Radius — controls 6px, cards max 8px (no 16px cards), full-round for
+# switches/chips/pills.
+# ---------------------------------------------------------------------------
 
 [radius]
-small = 6
-medium = 10
-large = 16
+none = 0
+small = 6      # controls: buttons, inputs
+medium = 8     # surfaces: cards/panels (maximum)
+pill = 9999    # switches, chips, filter tags, pills
+
+# ---------------------------------------------------------------------------
+# Motion — fast, linear/ease-out, no springs.
+# Hover feedback: opacity 0.8 or switch to surface_raised. Zero drop
+# shadows, zero glassmorphism, zero gradients anywhere.
+# ---------------------------------------------------------------------------
+
+[motion]
+micro_ms = 150
+transition_ms = 250
+spring = false
+hover = "opacity_0.8_or_surface_raised"
+shadows = false
+glassmorphism = false
+gradients = false
+
+# ---------------------------------------------------------------------------
+# Dot-matrix discipline — the signature aesthetic, used sparingly.
+# ---------------------------------------------------------------------------
+
+[dot_matrix]
+usage = "decorative headers and empty-state glyphs only, never body text"
+dot_px = 2
+grid_gap_px = 4
+min_contrast_ratio = 3.0
+allowed_colors = ["text_muted", "divider_strong", "accent"]
+never_for = ["body copy", "controls", "data rows"]

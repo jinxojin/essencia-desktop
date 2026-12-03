@@ -1,0 +1,106 @@
+# DESIGN_SYSTEM.md — Open Essential visual language
+
+Native visual system for Open Essential, built directly in Iced 0.14 widgets.
+Not a web port: no HTML/CSS/JS anywhere. The inspiration is Nothing's
+design language (monochrome depth, restrained red signal, dot-matrix
+texture); it is referenced as concepts only — zero code or assets from
+NThing-UI, vibe-nothing-ui-design, or any Nothing product are reused, and no
+proprietary NDot/NType/Lettera typefaces are bundled (see
+THIRD_PARTY_NOTICES.md).
+
+Source of truth: `design/TOKENS.toml`, mirrored in `src/ui/theme/mod.rs`.
+Both must stay in sync.
+
+## 1. Color — solid surface tiers, hairlines, no effects
+
+Two full palettes (light/dark) share token names; every screen must work in
+both. Depth comes from **solid tiers**, never elevation effects:
+
+| Tier | Light | Dark | Use |
+|---|---|---|---|
+| background | #F2F2F2 | #000000 | window fill |
+| surface | #FFFFFF | #0E0E0E | panels, cards |
+| surface_raised | #EAEAEA | #171717 | hover, insets, selected-row backing |
+
+Separation is 1px hairlines (`divider_subtle` for routine rules,
+`divider_strong` for emphasis). **Zero drop shadows, zero glassmorphism,
+zero gradients** — any widget needing a shadow to read as raised is a bug in
+its tier assignment. Text tiers: `text_display` (headlines), `text_primary`
+(default), `text_secondary` (supporting), `text_muted` (metadata, captions).
+
+## 2. Red as a signal, not decoration
+
+`accent` (#D71921) and its mode-local text variants (`accent_text`:
+#C2141C light / #FF4438 dark) carry meaning only: destructive actions,
+errors, running-status emphasis. **Active/selected controls use monochrome
+inversion** — text/background swap (e.g. `text_primary` fill with
+`background` or `accent_ink` label) — never a decorative red fill. Semantic
+colors (`success`, `warning`, `error`) and `focus_ring` (#2563EB light /
+#3B82F6 dark) are fixed tokens; contrast pairings must meet WCAG AA per
+docs/ACCESSIBILITY.md.
+
+## 3. Typography — roles and per-screen budget
+
+Role-based families (SIL OFL-1.1; bundled in Phase 3):
+
+- `ui` = Geist — body, labels, controls
+- `mono` = Geist Mono — data, IDs, metrics, dot-matrix output
+- `display` = Doto — headline metric only, weight 400–500, **>=28px only**
+- `editorial` = Newsreader — long-form reading, onboarding prose
+
+Desktop scale: display=36, xl=28, lg=22, md=18, body=14, small=13,
+caption=11. Line heights: heading 1.2, body 1.5.
+
+**Budget per screen: max 2 families (3 only when the Doto display metric is
+used), max 3 sizes, max 2 weights.** Screens that exceed the budget must be
+split or demoted to the ui family.
+
+## 4. Spacing & radius
+
+4px-based scale: xs=4, sm=8, smd=12, md=16, mlg=20, lg=24, xl=32, xxl=48,
+xxxl=64. Radius: `none`=0, `small`=6 (controls), `medium`=8 (cards/panels —
+**the maximum; no 16px cards**), `pill`=9999 (switches, chips, filter tags,
+pills). Dense desktop layouts favor sm/md gutters over generous padding.
+
+## 5. Motion
+
+micro_ms=150 (state flips, hover), transition_ms=250 (panel/modal changes).
+No springs; linear or ease-out. Hover feedback is **opacity 0.8 or a switch
+to surface_raised** — nothing more. Respect reduced-motion preferences by
+collapsing durations to 0.
+
+## 6. Dot-matrix discipline
+
+The signature texture: 2px dots on a 4px grid, rendered only in
+`text_muted`, `divider_strong`, or `accent` at >=3:1 contrast. Allowed in
+decorative headers and empty-state glyphs. **Never** for body copy,
+controls, or data rows. It is an accent, not a theme: at most one matrix per
+screen.
+
+## 7. Shared component state machine
+
+Every actionable/async component uses the same five states, communicated
+**shape + label first, color second** (color-blind-safe):
+
+| State | Shape/label cue | Color cue |
+|---|---|---|
+| idle | default label, enabled | surface/background tiers |
+| running | spinner glyph + "Working…" label | text_secondary |
+| needs_input | prompt label + inverted control | focus_ring on the input |
+| done | check glyph + result label | success |
+| error | icon + explicit message | error / warning |
+
+Transitions: idle → running → done | error; running → needs_input when a
+decision is required; error retries return to running. Status indicators
+never rely on hue alone.
+
+## 8. Desktop adaptations
+
+- Solid surface tiers + 1px hairlines replace mobile elevation.
+- Pointer targets >=32px tall; keyboard focus always visible via
+  `focus_ring`, 2px outset.
+- Density: body 14px, rows 32–40px; sidebar navigation uses `md` indent.
+- Red signals are rare on purpose: a screen with more than one simultaneous
+  red element should consolidate them.
+
+Component specs live in docs/COMPONENTS.md.

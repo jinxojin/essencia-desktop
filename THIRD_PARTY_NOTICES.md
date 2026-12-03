@@ -29,9 +29,19 @@ this combined work.
 
 ## Fonts & reference material
 
+Fonts are licensed and recorded here now; the binary files are bundled in
+Phase 3 (nothing is shipped yet).
+
 | Item | Status | License / note |
 |---|---|---|
-| UI font | Not yet chosen | Must be OFL- or MIT-licensed; record here when added |
+| Geist (ui family) | Planned, Phase 3 bundle | SIL Open Font License 1.1 (OFL-1.1) |
+| Geist Mono (mono family) | Planned, Phase 3 bundle | SIL OFL-1.1 |
+| Doto (display family) | Planned, Phase 3 bundle | SIL OFL-1.1 |
+| Newsreader (editorial family) | Planned, Phase 3 bundle | SIL OFL-1.1 |
+| NDot / NType / Lettera | **Never bundled** | Proprietary Nothing typefaces; not redistributed, not referenced as shippable assets |
+| vibe-nothing-ui-design | Referenced — concepts only | MIT license + trademark/proprietary-typeface carve-out: we take design concepts only, copy zero code, and ship no Nothing trademarks or proprietary typefaces |
+| nothing-design-skill | Referenced — skill-pattern inspiration | MIT; methodology inspiration only, no code or assets reused |
+| NThing-UI | Visual inspiration only | **No license / all rights reserved.** Zero code or asset reuse; nothing from it is copied, ported, or bundled |
 | `design/references/` | Currently empty | References are inspiration only; no bundled Nothing assets, trademarks, or proprietary artwork |
 | Nothing OS / Nothing marks | Referenced in docs as inspiration only | Not affiliated with Nothing; no Nothing code, assets, or trademarks are shipped |
 
