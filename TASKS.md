@@ -25,13 +25,19 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   `docs/DESIGN_SYSTEM.md` + `docs/COMPONENTS.md`.
 - [x] Task 2C — design-skill capture under `.agents/skills/essential-design/`
   (SKILL.md + 5 references, synchronized with TOKENS.toml/theme/docs).
-- [ ] Component library (buttons, cards, lists) implemented in `src/ui/components`
-  (Phase 3 build, specs in `docs/COMPONENTS.md`).
+- [x] Component library (buttons, cards, lists) implemented in `src/ui/components`
+  (`controls/surfaces/feedback/state.rs`, specs from `docs/COMPONENTS.md`; 45/45 tests).
 - [ ] Light/Dark parity audit against WCAG contrast (see ACCESSIBILITY.md).
 
-## Phase 3 — Local persistence — ☐
-- [ ] Bundle OFL-1.1 fonts (Geist, Geist Mono, Doto, Newsreader) in `assets/`;
-  build the component library from `docs/COMPONENTS.md`.
+## Phase 3 — Design build-out — ✅ design items done (2026-12-04); persistence pending
+- [x] Bundle OFL-1.1 fonts (Geist, Geist Mono, Doto, Newsreader) in `assets/`,
+  embedded via `include_bytes!` in `src/ui/theme/fonts.rs` and registered in
+  `src/ui/mod.rs` (`app.font(*bytes)` + `default_font(UI_FONT)`).
+- [x] Component library from `docs/COMPONENTS.md` in `src/ui/components/`.
+- [x] Task 3C — standalone interactive showcase `examples/design_showcase.rs`
+  (fonts, live Light/Dark toggle, UI scale presets 0.9/1.0/1.25/1.5, 5-state
+  machine, full Controls/Surfaces/Feedback kit, zero hardcoded hex; unit tests
+  under `--all-targets`); `iced-implementation.md` synced to verified 0.14 APIs.
 - [ ] Adopt sqlx 0.9.1 + tokio 1.54.1 (MSRV 1.94 impact — needs ADR + MSRV decision).
 - [ ] SQLite migrations in `migrations/`; `src/database` implementation.
 

@@ -1,0 +1,359 @@
+//! Feedback widgets: status indicators, badges, segmented bars, metrics,
+//! empty/loading states, and error banners.
+//!
+//! Red appears **only** in [`SegmentState::OverLimit`],
+//! [`ComponentState::Error`], and [`error_banner`] — everywhere else the
+//! palette stays monochrome (docs/DESIGN_SYSTEM.md).
+
+use crate::app::ThemeMode;
+use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::styles::no_shadow;
+use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
+
+use iced::widget::{column, container, row, text};
+use iced::{Background, Border, Color, Element, Pixels, Theme};
+
+use super::state::{ComponentState, state_badge};
+
+/// One segment of a [`segmented_bar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentState {
+    /// Segment consumed by the metric — solid monochrome ink.
+    Filled,
+    /// Remaining capacity — quiet hairline fill.
+    Empty,
+    /// The last consumed segment when the limit is exceeded — the only red.
+    OverLimit,
+}
+
+/// Pure segment decomposition: splits `filled` of `total` into painted
+/// segments. When `over_limit`, the last filled segment (or the first, if
+/// nothing is filled) flips to [`SegmentState::OverLimit`].
+pub fn segment_states(total: usize, filled: usize, over_limit: bool) -> Vec<SegmentState> {
+    let filled = filled.min(total);
+    let mut segments = vec![SegmentState::Empty; total];
+    for segment in segments.iter_mut().take(filled) {
+        *segment = SegmentState::Filled;
+    }
+    if over_limit && total > 0 {
+        let marker = filled.saturating_sub(1);
+        segments[marker] = SegmentState::OverLimit;
+    }
+    segments
+}
+
+/// Token color for a segment; red appears only on `OverLimit`.
+pub fn segment_color(mode: ThemeMode, segment: SegmentState) -> Color {
+    let tokens = tokens_for(mode);
+    match segment {
+        SegmentState::Filled => parse_hex(tokens.text_primary),
+        SegmentState::Empty => parse_hex(tokens.divider_strong),
+        SegmentState::OverLimit => parse_hex(tokens.error),
+    }
+}
+
+/// Meter built from discrete flat segments — no gradients, no fills beyond
+/// tokens. Build `segments` with [`segment_states`].
+pub fn segmented_bar<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    segments: &[SegmentState],
+) -> Element<'a, Message> {
+    iced::widget::Row::with_children(
+        segments
+            .iter()
+            .copied()
+            .map(|segment| {
+                let color = segment_color(mode, segment);
+                container(iced::widget::Space::new())
+                    .width(Pixels(12.0))
+                    .height(Pixels(24.0))
+                    .style(move |_| container::Style {
+                        text_color: None,
+                        background: Some(Background::Color(color)),
+                        border: Border {
+                            color,
+                            width: 0.0,
+                            radius: radius::NONE.into(),
+                        },
+                        shadow: no_shadow(),
+                        snap: false,
+                    })
+                    .into()
+            })
+            .collect::<Vec<Element<'a, Message>>>(),
+    )
+    .spacing(spacing::XS)
+    .into()
+}
+
+/// Small glyph indicator for a [`ComponentState`] in its semantic color.
+/// Purely presentational — it produces no messages of its own.
+pub fn status_indicator<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    state: ComponentState,
+) -> Element<'a, Message> {
+    row![
+        text(state.shape_glyph())
+            .font(UI_FONT)
+            .size(typography::MD)
+            .color(state.indicator_color(mode)),
+        text(state.label())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::CAPTION)
+            .color(state.indicator_color(mode)),
+    ]
+    .spacing(spacing::SM)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+/// Inline pill badge for a [`ComponentState`] — glyph + uppercase label.
+pub fn inline_status_badge<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    state: ComponentState,
+) -> Element<'a, Message> {
+    state_badge(mode, state)
+}
+
+/// Metric value size — Doto display face, at least 28px per the spec.
+pub const METRIC_SIZE: f32 = typography::XL;
+
+/// Large numeric metric in the Doto display face with an optional caption.
+pub fn metric_display<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    value: &'a str,
+    caption: Option<&'a str>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let mut stack = column![
+        text(value)
+            .font(DISPLAY_FONT)
+            .size(METRIC_SIZE)
+            .color(parse_hex(tokens.text_display))
+    ]
+    .spacing(spacing::XS);
+    if let Some(caption) = caption {
+        stack = stack.push(
+            text(caption)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_secondary)),
+        );
+    }
+    stack.into()
+}
+
+/// Calm empty placeholder: geometric glyph, title, editorial hint line.
+pub fn empty_state<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    title: &'a str,
+    hint: &'a str,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    column![
+        text(ComponentState::NeedsInput.shape_glyph())
+            .font(UI_FONT)
+            .size(typography::LG)
+            .color(parse_hex(tokens.text_muted)),
+        text(title)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::MD)
+            .color(parse_hex(tokens.text_secondary)),
+        text(hint)
+            .font(EDITORIAL_FONT)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_muted)),
+    ]
+    .spacing(spacing::SM)
+    .align_x(iced::Alignment::Center)
+    .into()
+}
+
+/// Busy placeholder: the `Running` glyph and an uppercase LOADING label.
+pub fn loading_state<'a, Message: Clone + 'a>(mode: ThemeMode) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    row![
+        text(ComponentState::Running.shape_glyph())
+            .font(UI_FONT)
+            .size(typography::MD)
+            .color(ComponentState::Running.indicator_color(mode)),
+        text("LOADING")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_secondary)),
+    ]
+    .spacing(spacing::SM)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+/// Banner style for [`error_banner`]: `error` fill, `accent_ink` text.
+pub fn error_banner_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| {
+        let fill = parse_hex(tokens.error);
+        container::Style {
+            text_color: Some(parse_hex(tokens.accent_ink)),
+            background: Some(Background::Color(fill)),
+            border: Border {
+                color: fill,
+                width: 1.0,
+                radius: radius::MEDIUM.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Full-width red banner for failures the user must acknowledge.
+pub fn error_banner<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    message: &'a str,
+) -> Element<'a, Message> {
+    container(
+        row![
+            text(ComponentState::Error.shape_glyph())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::MD),
+            text(message).font(UI_FONT_SEMIBOLD).size(typography::BODY),
+        ]
+        .spacing(spacing::SM)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([spacing::SMD, spacing::MD])
+    .style(error_banner_style(mode))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::AppMessage;
+    use crate::ui::theme::theme_for;
+
+    const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+
+    #[test]
+    fn segment_states_partitions_correctly() {
+        assert_eq!(
+            segment_states(5, 3, false),
+            vec![
+                SegmentState::Filled,
+                SegmentState::Filled,
+                SegmentState::Filled,
+                SegmentState::Empty,
+                SegmentState::Empty,
+            ]
+        );
+        assert_eq!(segment_states(4, 0, false), vec![SegmentState::Empty; 4]);
+        assert_eq!(segment_states(3, 9, false), vec![SegmentState::Filled; 3]);
+        assert_eq!(
+            segment_states(4, 2, true),
+            vec![
+                SegmentState::Filled,
+                SegmentState::OverLimit,
+                SegmentState::Empty,
+                SegmentState::Empty,
+            ]
+        );
+        assert_eq!(
+            segment_states(3, 0, true),
+            vec![
+                SegmentState::OverLimit,
+                SegmentState::Empty,
+                SegmentState::Empty,
+            ]
+        );
+        assert_eq!(segment_states(0, 0, true), Vec::<SegmentState>::new());
+    }
+
+    #[test]
+    fn red_only_appears_for_over_limit_segments() {
+        for mode in MODES {
+            let red = parse_hex(tokens_for(mode).error);
+            assert_eq!(segment_color(mode, SegmentState::OverLimit), red);
+            assert_ne!(segment_color(mode, SegmentState::Filled), red);
+            assert_ne!(segment_color(mode, SegmentState::Empty), red);
+
+            for segment in segment_states(6, 4, false) {
+                assert_ne!(segment_color(mode, segment), red);
+            }
+            let _bar: Element<'static, AppMessage> =
+                segmented_bar(mode, &segment_states(6, 4, true));
+        }
+    }
+
+    #[test]
+    fn metric_display_uses_doto_at_28px_or_more() {
+        const { assert!(METRIC_SIZE >= 28.0) };
+        for mode in MODES {
+            let _metric: Element<'static, AppMessage> =
+                metric_display(mode, "1,024", Some("TASKS"));
+            let _bare: Element<'static, AppMessage> = metric_display(mode, "42", None);
+        }
+    }
+
+    #[test]
+    fn error_banner_is_the_red_signal_with_ink_text() {
+        for mode in MODES {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let style = error_banner_style(mode)(&theme);
+            assert_eq!(
+                style.background,
+                Some(Background::Color(parse_hex(tokens.error)))
+            );
+            assert_eq!(style.text_color, Some(parse_hex(tokens.accent_ink)));
+            let _banner: Element<'static, AppMessage> = error_banner(mode, "Sync failed");
+        }
+    }
+
+    #[test]
+    fn feedback_states_construct_in_both_modes() {
+        for mode in MODES {
+            for state in [
+                ComponentState::Idle,
+                ComponentState::Running,
+                ComponentState::NeedsInput,
+                ComponentState::Done,
+                ComponentState::Error,
+            ] {
+                let _badge: Element<'static, AppMessage> = inline_status_badge(mode, state);
+                let _indicator: Element<'static, AppMessage> = status_indicator(mode, state);
+            }
+            let _empty: Element<'static, AppMessage> =
+                empty_state(mode, "Nothing here", "Add the first item to begin.");
+            let _loading: Element<'static, AppMessage> = loading_state(mode);
+        }
+    }
+
+    #[test]
+    fn backgroundless_indicators_use_indicator_color_in_both_modes() {
+        for mode in MODES {
+            let tokens = tokens_for(mode);
+            // Running/Error must never reuse the pill-foreground colours that
+            // are invisible without a fill (background / accent_ink).
+            assert_eq!(
+                ComponentState::Running.indicator_color(mode),
+                parse_hex(tokens.text_primary)
+            );
+            assert_ne!(
+                ComponentState::Running.indicator_color(mode),
+                parse_hex(tokens.background)
+            );
+            assert_eq!(
+                ComponentState::Error.indicator_color(mode),
+                parse_hex(tokens.accent_text)
+            );
+            assert_ne!(
+                ComponentState::Error.indicator_color(mode),
+                parse_hex(tokens.accent_ink)
+            );
+            assert_ne!(
+                ComponentState::Error.indicator_color(mode),
+                parse_hex(tokens.background)
+            );
+        }
+    }
+}

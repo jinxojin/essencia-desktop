@@ -3,6 +3,9 @@
 //! Values mirror `design/TOKENS.toml` (the source of truth). Keep the two in
 //! sync when tokens change.
 
+pub mod fonts;
+pub mod styles;
+
 use crate::app::ThemeMode;
 use iced::theme::Palette;
 use iced::{Color, Theme};

@@ -1,82 +1,107 @@
-# Iced 0.14 implementation patterns
+# Iced 0.14 implementation patterns (verified against iced 0.14.2 + this codebase)
 
-All styling flows through `src/ui/theme/mod.rs`; never inline raw hex values.
+All styling flows through `src/ui/theme/`; never inline raw hex values.
 
-## Theme plumbing
+## App entry & font registration (verified in src/ui/mod.rs)
 ```rust
-use crate::app::ThemeMode;
-use crate::ui::theme::{motion, radius, spacing, theme_for, tokens_for, typography};
-// App entry: theme is a closure over app state —
-// iced::Application / Program builds Theme via theme_for(mode).
-let theme = theme_for(mode); // Theme::custom("Open Essential Light|Dark", palette)
+let mut app = iced::application(boot, update, view)
+    .theme(|state: &AppState| theme::theme_for(state.theme)) // Theme::custom(name, palette_for(mode))
+    .title(crate::app::APP_TITLE)
+    .scale_factor(|state: &AppState| f32);                    // f32, not f64
+for font_bytes in theme::fonts::ALL_FONTS {
+    app = app.font(*font_bytes);                              // FontBytes per font
+}
+app.default_font(theme::fonts::UI_FONT).run()                 // -> iced::Result
 ```
-`palette_for` maps: background ← background, text ← text_primary, primary ←
-accent (signal), success/warning/danger ← semantic tokens. Read non-palette
-tokens via `tokens_for(mode)`: `parse_hex(tokens.surface_raised)` etc.
-`parse_hex` panics on malformed hex — tokens are compile-time constants.
+No `load_fonts` (Phase 2 shorthand). Fonts are `include_bytes!`-embedded
+consts in `theme/fonts.rs`: `UI_FONT`, `UI_FONT_SEMIBOLD`, `MONO_FONT`,
+`MONO_FONT_MEDIUM`, `DISPLAY_FONT`, `EDITORIAL_FONT`, `ALL_FONTS: [&[u8]; 6]`.
 
-## Colors & tiers
+## No widget-level `.map()` in 0.14
+`button/container.map()` do not exist in iced_widget 0.14.2. Components are
+generic over `Message` and take the concrete message directly:
 ```rust
-let t = tokens_for(mode);
-let c = |hex: &'static str| parse_hex(hex); // returns iced::Color
-container().background(c(t.surface));           // panels/cards
-container().background(c(t.surface_raised));    // hover, insets, selection backing
-Rule::width(1).color(c(t.divider_subtle));      // hairlines (never 2px, never colored)
+components::action_button(mode, ButtonVariant::Primary, "Save", Some(MyMessage::Save))
+components::toggle_switch(mode, "Wifi", on, MyMessage::WifiToggled)   // FnOnce(bool) -> Message
+components::labeled_input(mode, "Name", value, MyMessage::NameChanged, hint, mono)
 ```
-Depth = tiers + 1px `Rule`/container borders. NEVER a shadow, gradient, or
-translucent-blend "glass" — Iced has no shadows, so any request for one is a
-tier-assignment bug; fix the tier instead.
+`components::theme_toggle(mode)` hardcodes `AppMessage::ToggleTheme` — usable
+only where the view's `Message` is `AppMessage`; standalone examples build
+their own toggle via `action_button(..., Some(ShowcaseMessage::ToggleTheme))`.
 
-## Active state = monochrome inversion
+## Widgets: macros vs builders (verified)
+- `row![..]` / `column![..]` macros for static children.
+- Dynamic children: `Row::with_children(vec).spacing(spacing::MD)`,
+  `Column::with_children(vec)` (import `iced::widget::{Row, Column}`).
+- `.wrap()` on Rows, `.align_y(Alignment::Center)`, `Space::new()` spacer in a
+  `container(...).width(Length::Fill)`, `scrollable(child).height(Length::Fill)`.
+- `text("…").font(fonts::UI_FONT).size(typography::BODY).color(parse_hex(...))`
+  — no size positional arg (Phase 2 shorthand `text("…", 14)` is wrong).
+
+## Colors & tiers (src/ui/theme/mod.rs)
+`theme_for(mode)` -> `Theme::custom("Open Essential Light|Dark", palette_for(mode))`.
+`palette_for` maps background ← background, text ← text_primary, primary ←
+accent (signal only), success/warning/danger ← semantic tokens. Non-palette
+tokens via `tokens_for(mode)` + `parse_hex(tokens.surface_raised)` etc.
+Depth = tiers (`surface`, `surface_raised`) + 1px hairlines. NEVER a shadow,
+gradient, or glass: every style in `theme/styles.rs` sets
+`shadow: no_shadow()` (`Shadow { offset: Vector::new(0,0), blur_radius: 0,
+color: Color::TRANSPARENT }`) and `snap: false`.
+
+## Styles = style fns, emphasis via alpha (not Element::opacity)
 ```rust
-button(label).style(
-    Theme::custom("", Palette { background: c(t.text_primary), text: c(t.accent_ink),
-        ..palette_for(mode) }),  // or a per-widget style fn
-)
+button(label).style(theme::styles::primary_button(mode))  // impl Fn(&Theme, ButtonStatus) -> button::Style
 ```
-Selected chips/nav items/switch "on": fill `text_primary`, label
-`background`/`accent_ink`. Reserve red for destructive/error only
-(palette `danger` = error token; `error` label on outlined destructive button).
+`styles::status_emphasis(status)`: Active 1.0, Hovered|Pressed
+`motion::HOVER_OPACITY` (0.8), Disabled 0.5 — applied with
+`styles::with_alpha(color, emphasis)` inside the closure, so hover/disabled
+never touch widget opacity. All button styles set `border_radius:
+radius::SMALL` (6); containers `radius::MEDIUM` (8) max, `radius::PILL` for
+chips/toggles; `border_width: 1.0` hairline borders in `divider_subtle`.
+Active state = monochrome inversion: primary fills `with_alpha(text_primary,
+emphasis)`, label `background`. Red is reserved: `ComponentState::Error`,
+`SegmentState::OverLimit`, `ButtonVariant::Destructive`, `error_banner`.
+Keep iced's built-in focus states visible (custom focus = 2px outset
+`focus_ring` ring; ACCESSIBILITY.md: never suppress).
 
-## Hover & focus
-Hover = `Element::opacity(motion::HOVER_OPACITY)` (0.8) or swap background to
-`surface_raised`; disabled = opacity 0.5. Keep iced's built-in focus states
-visible (ACCESSIBILITY.md: never suppress); custom focus = 2px outset ring in
-`focus_ring`.
+## Five-state machine (components/state.rs)
+`ComponentState::{Idle, Running, NeedsInput, Done, Error}` with `shape_glyph()`,
+`label()`, `is_busy()`, `foreground()`, `background()`; `state_badge`/
+`status_indicator`/`inline_status_badge` derive all colors from tokens.
+State lives in enums, never ad-hoc bools; `is_busy()` blocks repeat-trigger.
 
-## Typography
-```rust
-text("…", 14 /* typography::BODY */).size(typography::BODY) // 36/28/22/18/14/13/11 only
-```
-Geist for UI, Geist Mono for data/IDs/metrics/dot output, Newsreader for
-onboarding prose, Doto only ≥28px weight 400–500 (Phase 3 bundles fonts via
-`application::load_fonts`). Respect per-screen budgets (≤2 families, ≤3 sizes,
-≤2 weights); split or demote to Geist when exceeded.
+## Segmented bar & metrics
+`segment_states(total, filled, over_limit)` clamps `filled.min(total)`; on
+over-limit exactly one filled segment flips to `OverLimit` (the only red).
+`metric_display` renders Doto at `typography::XL` (28) minimum — Doto only
+≥28px weight 400–500; Newsreader only for editorial prose; per-screen budgets
+≤2 families, ≤3 sizes, ≤2 weights.
 
-## Spacing / radius / motion
-```rust
-column().spacing(spacing::MD)                 // 4..64 scale only
-container().padding([spacing::SM, spacing::MD]).border_radius(radius::SMALL) // controls 6
-container().border_radius(radius::MEDIUM)     // cards 8 — maximum
-pill widgets: border_radius(radius::PILL)
-```
-Motion durations 150/250ms, linear/ease-out; collapse to 0 for reduced motion.
-Control heights ≥32px (`container().height(32)` minimum on interactive rows).
+## Spacing / motion
+`spacing::{XS,SM,SMD,MD,MLG,LG,XL,XXL,XXXL}` = 4..64 scale only; control
+heights ≥32px (`icon_button` pads to ≥32); motion MICRO_MS 150 / TRANSITION_MS
+250, collapse to 0 for reduced motion.
 
 ## Dot matrix
-Render as tiny 2px dots spaced 4px (a grid of small `Rule`s/circles or a
-Canvas) in `text_muted`/`divider_strong`/`accent` at ≥3:1. Decorative headers
-and empty-state glyphs ONLY; max one per screen; never body/controls/data.
+Decorative headers and empty-state glyphs ONLY; max one per screen
+(`empty_state` glyph); `text_muted`/`divider_strong`/`accent` at ≥3:1; never
+body/controls/data.
 
 ## Layer rule — UI != DB/MCP (binding, tests/boundaries.rs)
 `src/ui` imports ONLY `iced` + `app`. UI never touches database/integrations.
 Pattern: UI emits `AppMessage` → `app::update` → `src/services` performs
 DB/MCP work asynchronously → result messages update state → UI re-renders.
-The UI never learns how data was fetched. Do not add `sqlx`/`rmcp`/`keyring`
-types to UI signatures or component props.
+Do not add `sqlx`/`rmcp`/`keyring` types to UI signatures or component props.
+
+## Showcase example
+`examples/design_showcase.rs` is the standalone interactive demo (registering
+`ALL_FONTS` + `default_font(UI_FONT)`, `.theme(...)`, `.scale_factor(f32)`
+presets 0.9/1.0/1.25/1.5, Light/Dark toggle, 5-state switcher, Typography,
+Surface tiers & hairlines, all Controls/Surfaces/Feedback components, plus
+pure-transition unit tests that run under `cargo test --all-targets`). Run:
+`cargo run --example design_showcase`. Zero hardcoded hex literals — every
+color resolves through `theme::parse_hex(tokens_for(mode).*)`.
 
 ## New components
-Follow docs/COMPONENTS.md specs exactly; the five-state machine lives in
-state enums, not ad-hoc bools (`running` blocks repeat-trigger). Ship with
-accessible names; test via `tests/boundaries.rs` staying green. No one-off
-colors: extend `design/TOKENS.toml` + `src/ui/theme/mod.rs` together first.
+Follow docs/COMPONENTS.md specs exactly; ship with accessible names; extend
+`design/TOKENS.toml` + `src/ui/theme/mod.rs` together first — no one-off colors.
