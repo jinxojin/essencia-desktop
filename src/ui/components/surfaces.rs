@@ -3,14 +3,14 @@
 //! Flat surfaces only: hairline borders, token backgrounds, zero shadows,
 //! zero gradients (design/TOKENS.toml `motion`).
 
-use crate::app::ThemeMode;
-use crate::ui::theme::fonts::UI_FONT_SEMIBOLD;
+use crate::app::{AppMessage, ThemeMode};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{self, no_shadow, status_emphasis};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
 use iced::widget::button::Status as ButtonStatus;
-use iced::widget::{button, container, rule, text};
-use iced::{Background, Border, Color, Element, Theme};
+use iced::widget::{Space, button, column, container, mouse_area, opaque, pin, rule, stack, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use std::borrow::Cow;
 
@@ -55,18 +55,15 @@ pub fn nav_item_appearance(
     move |_, status| {
         if active {
             let emphasis = status_emphasis(status);
-            let ink = Color {
-                a: parse_hex(tokens.text_primary).a * emphasis,
-                ..parse_hex(tokens.text_primary)
-            };
+            let text_base = parse_hex(tokens.text_primary);
             iced::widget::button::Style {
-                background: Some(Background::Color(ink)),
+                background: Some(Background::Color(parse_hex(tokens.surface_raised))),
                 text_color: Color {
-                    a: parse_hex(tokens.background).a * emphasis,
-                    ..parse_hex(tokens.background)
+                    a: text_base.a * emphasis,
+                    ..text_base
                 },
                 border: Border {
-                    color: ink,
+                    color: parse_hex(tokens.text_muted),
                     width: 1.0,
                     radius: radius::SMALL.into(),
                 },
@@ -103,7 +100,9 @@ pub fn nav_item_appearance(
     }
 }
 
-/// A sidebar navigation entry; the active item uses monochrome inversion.
+/// A sidebar navigation entry; the active item uses a calm raised fill with
+/// a 1px neutral border (slightly darker in Light, slightly brighter in
+/// Dark) instead of harsh monochrome inversion.
 pub fn sidebar_nav_item<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     label: impl Into<Cow<'a, str>>,
@@ -138,6 +137,226 @@ pub fn data_row<'a, Message: Clone + 'a>(
     .padding([spacing::SMD, spacing::MLG])
     .style(styles::surface_panel(mode))
     .into()
+}
+
+/// Keyboard keycap badge (`ESC`, `⌘K`…): mono caption on a `surface` fill
+/// with a `divider_strong` hairline, radius `SMALL`, no shadow.
+pub fn keycap(mode: ThemeMode, label: &'static str) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    container(
+        text(label)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted)),
+    )
+    .padding([2.0, spacing::SM])
+    .style(styles::keycap_style(mode))
+    .into()
+}
+
+/// Wide selectable card (`width: Fill`, `LG` padding) driven by
+/// [`styles::card_button_style`]; disabled (inert) when `on_press` is `None`.
+pub fn card_button(
+    mode: ThemeMode,
+    selected: bool,
+    content: impl Into<Element<'static, AppMessage>>,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let btn = button(content)
+        .width(Length::Fill)
+        .padding(spacing::LG)
+        .style(styles::card_button_style(mode, selected));
+    match on_press {
+        Some(message) => btn.on_press(message).into(),
+        None => btn.into(),
+    }
+}
+
+/// Narrow list row (owned quick-access list) driven by
+/// [`styles::list_row_button_style`]; disabled (inert) when `on_press` is
+/// `None`.
+pub fn list_row_button(
+    mode: ThemeMode,
+    selected: bool,
+    content: impl Into<Element<'static, AppMessage>>,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let btn = button(content)
+        .width(Length::Fill)
+        .padding([spacing::SMD, spacing::MD])
+        .style(styles::list_row_button_style(mode, selected));
+    match on_press {
+        Some(message) => btn.on_press(message).into(),
+        None => btn.into(),
+    }
+}
+
+/// Media preview/thumbnail frame: `surface` fill, `divider_strong` hairline,
+/// radius `MEDIUM`, no shadow — content sizing stays with the caller.
+pub fn media_frame<'a, Message>(
+    mode: ThemeMode,
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Container<'a, Message> {
+    container(content).style(styles::media_frame_style(mode))
+}
+
+/// Vertical anchoring strategy for [`modal_overlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalAnchor {
+    /// Classic centered dialog: the card sits in the middle of the viewport
+    /// on both axes and grows symmetrically when its content changes.
+    Center,
+    /// Spotlight-style dead-middle anchor: the card's **top edge** is pinned
+    /// exactly at the viewport mid-line (top scrim `FillPortion(9)`, bottom
+    /// scrim `FillPortion(11)` with `Alignment::Start`), so the card expands
+    /// strictly downward as content grows and the frame never jumps while
+    /// typing.
+    SpotlightMiddle,
+}
+
+/// Spotlight-style modal overlay: dims the base view with a scrim
+/// ([`styles::modal_scrim_style`]) while a [`styles::modal_card_style`] card
+/// hosts `dialog_content`, anchored per `anchor`. `opaque()` wraps only the
+/// card, so clicking the scrim anywhere outside or below the card —
+/// including the full-height backdrop column — dispatches
+/// [`AppMessage::CloseOverlay`] (keyboard `Esc` is handled at the app layer).
+/// This is the settled-form delegation of [`modal_overlay_animated`] at
+/// spring progress `1.0`.
+pub fn modal_overlay<'a>(
+    mode: ThemeMode,
+    base: Element<'a, AppMessage>,
+    dialog_content: Element<'a, AppMessage>,
+    anchor: ModalAnchor,
+    max_width: f32,
+    card_padding: Padding,
+) -> Element<'a, AppMessage> {
+    modal_overlay_animated(
+        mode,
+        base,
+        dialog_content,
+        anchor,
+        max_width,
+        card_padding,
+        1.0,
+    )
+}
+
+/// Spring-progress-aware modal overlay: identical structure to
+/// [`modal_overlay`], but the scrim dims proportionally to `progress` via
+/// [`styles::modal_scrim_alpha_style`] (clamped, so overshoot above `1.0` or
+/// undershoot below `0.0` never yields alpha outside `0.0..=1.0`). At
+/// `progress = 1.0` it is visually identical to [`modal_overlay`].
+pub fn modal_overlay_animated<'a>(
+    mode: ThemeMode,
+    base: Element<'a, AppMessage>,
+    dialog_content: Element<'a, AppMessage>,
+    anchor: ModalAnchor,
+    max_width: f32,
+    card_padding: Padding,
+    progress: f32,
+) -> Element<'a, AppMessage> {
+    let dialog_card = container(dialog_content)
+        .max_width(max_width)
+        .width(Length::Fill)
+        .padding(card_padding)
+        .style(styles::modal_card_style(mode));
+
+    let drop_offset = ((1.0 - progress) * 14.0).max(0.0);
+    let scrim = match anchor {
+        ModalAnchor::Center => container(opaque(dialog_card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: spacing::LG + drop_offset,
+                right: spacing::LG,
+                bottom: spacing::LG,
+                left: spacing::LG,
+            })
+            .style(styles::modal_scrim_alpha_style(mode, progress)),
+        ModalAnchor::SpotlightMiddle => {
+            // Top spacer takes exactly 9/20 of the viewport height (both
+            // children are Fill), pinning the card's top edge at the dead
+            // middle; the card is `Start`-aligned inside the bottom 11/20
+            // region, so growth extends strictly downward.
+            let bottom_region = container(opaque(dialog_card))
+                .width(Length::Fill)
+                .height(Length::FillPortion(11))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Start)
+                .padding(Padding {
+                    top: drop_offset,
+                    right: spacing::LG,
+                    bottom: spacing::LG,
+                    left: spacing::LG,
+                });
+            container(
+                column![Space::new().height(Length::FillPortion(9)), bottom_region,]
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::modal_scrim_alpha_style(mode, progress))
+        }
+    };
+    let scrim = mouse_area(scrim).on_press(AppMessage::CloseOverlay);
+    stack![base, scrim].into()
+}
+
+/// Width of the floating sidebar overlay drawer ([`sidebar_overlay_drawer`])
+/// — matches the docked sidebar width (`views::SIDEBAR_WIDTH = 260.0`).
+pub const SIDEBAR_DRAWER_WIDTH: f32 = 260.0;
+
+/// Spring-progress-aware floating sidebar drawer used by left-edge cursor
+/// hover-reveal: NO dark scrim is layered, so the canvas stays bright and
+/// fully interactive while the drawer peeks. The drawer is a left-pinned
+/// [`styles::overlay_drawer_style`] panel — a clean floating 260px panel with
+/// a crisp 1px border — that PHYSICALLY slides in from off-screen left: the
+/// outer slot is `container(...).width(Fixed(visible_width)).clip(true)` and
+/// the panel rides inside [`pin`] at `x = (visible_width - full_width).min(0)`.
+/// `pin` lays its child out with loose constraints over exactly `full_width`
+/// of available space (available = slot width − negative offset = full width),
+/// so the drawer lays out at its exact fixed 260px on every frame and zero
+/// inner text ever reflows or squishes while sliding. `visible_width` is
+/// clamped into `0.0..=full_width`, so entrance overshoot never widens the
+/// slot past the panel. The `opaque()` drawer blocks clicks landing on itself
+/// while every click outside it still reaches the canvas. The shell's hover
+/// logic slides the drawer away when the cursor leaves it, so no click-to-hide
+/// scrim is needed. At `progress <= 0.0` the drawer is not built at all and
+/// the base receives every click.
+pub fn sidebar_overlay_drawer<'a>(
+    mode: ThemeMode,
+    base: Element<'a, AppMessage>,
+    drawer_content: Element<'a, AppMessage>,
+    progress: f32,
+) -> Element<'a, AppMessage> {
+    let drawer_width = (SIDEBAR_DRAWER_WIDTH * styles::progress_non_negative(progress))
+        .clamp(0.0, SIDEBAR_DRAWER_WIDTH);
+    if drawer_width <= 0.5 {
+        return stack![base].into();
+    }
+    let drawer_inner = container(drawer_content)
+        .width(Length::Fixed(SIDEBAR_DRAWER_WIDTH))
+        .height(Length::Fill)
+        .padding(spacing::MD)
+        .style(styles::overlay_drawer_style(mode));
+    let slide_x = (drawer_width - SIDEBAR_DRAWER_WIDTH).min(0.0);
+    let drawer = container(
+        pin(opaque(drawer_inner))
+            .width(Length::Fixed(drawer_width))
+            .height(Length::Fill)
+            .x(slide_x),
+    )
+    .width(Length::Fixed(drawer_width))
+    .height(Length::Fill)
+    .clip(true);
+    let drawer_layer = container(drawer)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start);
+    stack![base, drawer_layer].into()
 }
 
 #[cfg(test)]
@@ -191,27 +410,37 @@ mod tests {
     }
 
     #[test]
-    fn active_nav_item_inverts_to_monochrome_never_red() {
+    fn active_nav_item_uses_calm_raised_fill_with_neutral_border() {
         for mode in MODES {
             let theme = theme_for(mode);
             let tokens = tokens_for(mode);
             let active = nav_item_appearance(mode, true)(&theme, ButtonStatus::Active);
             assert_eq!(
                 active.background,
+                Some(Background::Color(parse_hex(tokens.surface_raised)))
+            );
+            assert_eq!(active.text_color, parse_hex(tokens.text_primary));
+            assert_eq!(active.border.color, parse_hex(tokens.text_muted));
+            assert_eq!(active.border.width, 1.0);
+            assert_eq!(active.shadow.color, Color::TRANSPARENT);
+            assert_ne!(
+                active.background,
                 Some(Background::Color(parse_hex(tokens.text_primary)))
             );
-            assert_eq!(active.text_color, parse_hex(tokens.background));
             assert_ne!(
                 active.background,
                 Some(Background::Color(parse_hex(tokens.error)))
             );
 
+            let hovered = nav_item_appearance(mode, true)(&theme, ButtonStatus::Hovered);
+            assert_eq!(hovered.text_color.a, active.text_color.a * 0.8);
+
             let inactive = nav_item_appearance(mode, false)(&theme, ButtonStatus::Active);
             assert_eq!(inactive.background, None);
             assert_eq!(inactive.border.width, 0.0);
-            let hovered = nav_item_appearance(mode, false)(&theme, ButtonStatus::Hovered);
+            let hovered_inactive = nav_item_appearance(mode, false)(&theme, ButtonStatus::Hovered);
             assert_eq!(
-                hovered.background,
+                hovered_inactive.background,
                 Some(Background::Color(parse_hex(tokens.surface_raised)))
             );
         }
@@ -232,6 +461,153 @@ mod tests {
                     divider_subtle(mode).into(),
                 ],
             );
+        }
+    }
+
+    #[test]
+    fn modal_and_card_primitives_construct_in_both_modes() {
+        for mode in MODES {
+            let base: Element<'static, AppMessage> = text("shell").into();
+            let dialog: Element<'static, AppMessage> = text("dialog").into();
+            let content: Element<'static, AppMessage> = text("card").into();
+            let content_off: Element<'static, AppMessage> = text("card").into();
+            let row_content: Element<'static, AppMessage> = text("row").into();
+            let media: Element<'static, AppMessage> = text("media").into();
+            let _overlay: Element<'static, AppMessage> = modal_overlay(
+                mode,
+                base,
+                dialog,
+                ModalAnchor::Center,
+                560.0,
+                Padding::from(spacing::LG),
+            );
+            let _cap: Element<'static, AppMessage> = keycap(mode, "ESC");
+            let _card: Element<'static, AppMessage> =
+                card_button(mode, true, content, Some(AppMessage::ToggleTheme));
+            let _card_off: Element<'static, AppMessage> =
+                card_button(mode, false, content_off, None);
+            let _row: Element<'static, AppMessage> =
+                list_row_button(mode, false, row_content, Some(AppMessage::ToggleTheme));
+            let _frame: iced::widget::Container<'static, AppMessage> = media_frame(mode, media);
+        }
+    }
+
+    #[test]
+    fn modal_overlay_supports_both_anchor_variants_in_both_modes() {
+        for mode in MODES {
+            // Center: classic symmetric dialog (Quick Capture).
+            let base_center: Element<'static, AppMessage> = text("shell").into();
+            let dialog_center: Element<'static, AppMessage> = text("capture").into();
+            let _centered: Element<'static, AppMessage> = modal_overlay(
+                mode,
+                base_center,
+                dialog_center,
+                ModalAnchor::Center,
+                560.0,
+                Padding::from(spacing::LG),
+            );
+            // SpotlightMiddle: dead-middle frame with a constant Search
+            // geometry (580.0 / [SMD, MD]) whether idle or typing.
+            let base_idle: Element<'static, AppMessage> = text("shell").into();
+            let base_typing: Element<'static, AppMessage> = text("shell").into();
+            let dialog_idle: Element<'static, AppMessage> = text("idle bar").into();
+            let dialog_typing: Element<'static, AppMessage> = text("results").into();
+            let _idle: Element<'static, AppMessage> = modal_overlay(
+                mode,
+                base_idle,
+                dialog_idle,
+                ModalAnchor::SpotlightMiddle,
+                580.0,
+                Padding::from([spacing::SMD, spacing::MD]),
+            );
+            let _typing: Element<'static, AppMessage> = modal_overlay(
+                mode,
+                base_typing,
+                dialog_typing,
+                ModalAnchor::SpotlightMiddle,
+                580.0,
+                Padding::from([spacing::SMD, spacing::MD]),
+            );
+            // Variants are distinct and usable as values.
+            assert_ne!(ModalAnchor::Center, ModalAnchor::SpotlightMiddle);
+            assert_eq!(ModalAnchor::SpotlightMiddle, ModalAnchor::SpotlightMiddle);
+        }
+    }
+
+    #[test]
+    fn keycap_is_token_derived_and_shadowless() {
+        for mode in MODES {
+            let tokens = tokens_for(mode);
+            let theme = crate::ui::theme::theme_for(mode);
+            let cap = styles::keycap_style(mode)(&theme);
+            assert_eq!(
+                cap.background,
+                Some(Background::Color(parse_hex(tokens.surface)))
+            );
+            assert_eq!(cap.border.color, parse_hex(tokens.divider_strong));
+            assert_eq!(cap.border.radius, radius::SMALL.into());
+            assert_eq!(cap.shadow, no_shadow());
+        }
+    }
+
+    #[test]
+    fn animated_modal_overlay_covers_both_anchors_and_all_progress() {
+        for mode in MODES {
+            for progress in [0.0, 0.5, 1.0, 1.05, -0.05] {
+                let base: Element<'static, AppMessage> = text("shell").into();
+                let dialog: Element<'static, AppMessage> = text("dialog").into();
+                let _centered: Element<'static, AppMessage> = modal_overlay_animated(
+                    mode,
+                    base,
+                    dialog,
+                    ModalAnchor::Center,
+                    560.0,
+                    Padding::from(spacing::LG),
+                    progress,
+                );
+                let base_mid: Element<'static, AppMessage> = text("shell").into();
+                let dialog_mid: Element<'static, AppMessage> = text("results").into();
+                let _middle: Element<'static, AppMessage> = modal_overlay_animated(
+                    mode,
+                    base_mid,
+                    dialog_mid,
+                    ModalAnchor::SpotlightMiddle,
+                    580.0,
+                    Padding::from([spacing::SMD, spacing::MD]),
+                    progress,
+                );
+            }
+            // The delegating static form still constructs for every caller.
+            let base: Element<'static, AppMessage> = text("shell").into();
+            let dialog: Element<'static, AppMessage> = text("dialog").into();
+            let _settled: Element<'static, AppMessage> = modal_overlay(
+                mode,
+                base,
+                dialog,
+                ModalAnchor::Center,
+                560.0,
+                Padding::from(spacing::LG),
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_overlay_drawer_constructs_for_all_progress_in_both_modes() {
+        for mode in MODES {
+            for progress in [0.0, 0.5, 1.0, 1.05, -0.05] {
+                let base: Element<'static, AppMessage> = text("shell").into();
+                let drawer_content: Element<'static, AppMessage> = text("nav").into();
+                let _drawer: Element<'static, AppMessage> =
+                    sidebar_overlay_drawer(mode, base, drawer_content, progress);
+            }
+            // Drawer width stays inside valid range even when the spring
+            // overshoots: 1.05 * 260 is still a positive layout length, and
+            // the scrim-free drawer keeps the canvas bright and interactive.
+            assert_eq!(SIDEBAR_DRAWER_WIDTH, 260.0);
+            let theme = theme_for(mode);
+            let drawer_style = styles::overlay_drawer_style(mode)(&theme);
+            assert_eq!(drawer_style.shadow, no_shadow());
+            assert_eq!(drawer_style.border.width, 1.0);
         }
     }
 }

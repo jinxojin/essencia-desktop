@@ -34,8 +34,24 @@ and `mod.rs` first (both stay in sync; tests assert it).
   (background → surface → surface_raised) + 1px hairlines.
 - No decorative red. Red (`accent`/`accent_text`/`error`) is a signal only:
   destructive actions, errors, running-status emphasis.
-- No red for active/selected controls — active state is monochrome inversion
-  (fill `text_primary`, label `background`/`accent_ink`).
+- No red for active/selected controls — active primary buttons use monochrome
+  inversion (fill `text_primary`, label `background`/`accent_ink`), while active
+  sidebar navigation uses the calmer `surface_raised` fill + `1px` `text_muted`
+  border + `text_primary` ink (`surfaces::nav_item_appearance`).
+- No inline `Style { ... }` closures inside `src/ui/views/`. All widget styles
+  belong in `src/ui/theme/styles.rs`, and all reusable UI primitives (checkbox,
+  list row, card button, keycap, geometric icons, modal overlay) belong in
+  `src/ui/components/`.
+- One view per file under `src/ui/views/`. Never pile multiple unrelated views
+  and modals into a catch-all file; split modules once a view grows past ~250–300
+  lines.
+- No hardcoded sync/status/sample copy in views. Always bind labels to
+  `AppState` (`state.sync_status.mode_label`, `state.sync_status.note`, etc.).
+- No raw numeric radius or spacing literals (`999.0`, `0.0`, etc.); always use
+  `radius::{NONE, SMALL, MEDIUM, PILL}` and `spacing::*` tokens.
+- Never use unverified Unicode symbols (`✓`, `✔`, `⌕`, `🔍` are absent from
+  bundled `Geist-SemiBold.ttf`); build geometric UI icons/checkboxes from pure
+  Iced containers or verified glyphs (`×` is present).
 - No radius >8px on cards/panels (medium=8 is the max; no 16px cards). Controls=6, chips/switches=pill.
 - No status conveyed by color alone — always shape glyph + label first.
 - No toasts. Transient notices are inline badges or the footer status line.

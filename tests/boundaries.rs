@@ -1,11 +1,19 @@
 //! Integration tests across the 5-layer boundaries: pure app state drives
-//! theme selection, and boundary stub types stay inert.
+//! theme selection, boundary stub types stay inert, layer isolation is
+//! enforced by source inspection, MCP sync stays honestly offline, and the
+//! Essential Space mock flows work end-to-end.
 
-use open_essential::app::{AppMessage, ThemeMode, boot, update};
+use open_essential::app::{
+    self, AppMessage, AppState, CaptureKind, ThemeMode, ViewLoadState, WorkspaceView, boot,
+    boot_with_theme, captures_in_collection, library_filtered_captures, open_task_count,
+    search_captures, search_tasks, selected_capture, update,
+};
 use open_essential::database::DatabaseConfig;
-use open_essential::integrations::IntegrationRegistry;
+use open_essential::integrations::{IntegrationRegistry, sample_captures, sync_info};
 use open_essential::platform::PlatformTarget;
-use open_essential::services::ServiceRegistry;
+use open_essential::services::{
+    OfflineMcpAdapter, ServiceRegistry, ServiceTaskStatus, SpaceService, SyncAdapter,
+};
 use open_essential::ui::theme::{DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for};
 
 #[test]
@@ -34,9 +42,358 @@ fn app_state_transitions_drive_theme_selection() {
 }
 
 #[test]
-fn boundary_stubs_are_inert_in_phase_1() {
+fn boundary_stubs_are_inert() {
     assert_eq!(DatabaseConfig::PLACEHOLDER.filename, "open-essential.db");
     assert_eq!(IntegrationRegistry::new(), IntegrationRegistry::default());
+    assert!(IntegrationRegistry::new().enabled.is_empty());
     assert_eq!(ServiceRegistry::new(), ServiceRegistry);
     assert!(!PlatformTarget::detect().os.is_empty());
+}
+
+fn read_source(rel: &str) -> String {
+    std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), rel))
+        .unwrap_or_else(|err| panic!("cannot read {rel}: {err}"))
+}
+
+/// Remove `//` and `//!` doc/comment lines so isolation checks inspect real
+/// code only.
+fn strip_comment_lines(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn app_layer_stays_pure_rust() {
+    for rel in ["src/app/mod.rs", "src/app/domain.rs"] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(
+            !source.contains("use iced") && !source.contains("iced::"),
+            "{rel} must not import iced"
+        );
+        assert!(
+            !source.contains("crate::integrations"),
+            "{rel} must not import the integrations layer"
+        );
+        assert!(
+            !source.contains("crate::database"),
+            "{rel} must not import the database layer"
+        );
+        assert!(
+            !source.contains("crate::ui"),
+            "{rel} must not import the UI layer"
+        );
+    }
+}
+
+#[test]
+fn services_and_integrations_layers_stay_one_way() {
+    let services = strip_comment_lines(&read_source("src/services/mod.rs"));
+    assert!(!services.contains("use iced") && !services.contains("iced::"));
+    assert!(!services.contains("crate::ui"));
+    assert!(!services.contains("crate::app"));
+    assert!(!services.contains("crate::database"));
+    assert!(
+        services.contains("crate::integrations"),
+        "services may delegate downward to integrations"
+    );
+
+    for rel in ["src/integrations/mod.rs", "src/integrations/mock.rs"] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(!source.contains("use iced") && !source.contains("iced::"));
+        assert!(!source.contains("crate::ui"));
+        assert!(!source.contains("crate::app"));
+        assert!(!source.contains("crate::services"));
+        assert!(!source.contains("crate::database"));
+    }
+}
+
+#[test]
+fn ui_layer_touches_only_app_and_iced() {
+    for rel in [
+        "src/ui/mod.rs",
+        "src/ui/views/mod.rs",
+        "src/ui/views/sidebar.rs",
+        "src/ui/views/for_you.rs",
+        "src/ui/views/library.rs",
+        "src/ui/views/inspector.rs",
+        "src/ui/views/collections.rs",
+        "src/ui/views/modals.rs",
+        "src/ui/views/settings.rs",
+        "src/ui/components/surfaces.rs",
+        "src/ui/components/mod.rs",
+        "src/ui/motion/mod.rs",
+    ] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(
+            !source.contains("crate::integrations"),
+            "{rel} must not import the integrations layer"
+        );
+        assert!(
+            !source.contains("crate::database"),
+            "{rel} must not import the database layer"
+        );
+        assert!(
+            !source.contains("crate::services"),
+            "{rel} must not import the services layer"
+        );
+    }
+}
+
+#[test]
+fn offline_sync_metadata_is_honest() {
+    let info = sync_info();
+    assert!(!info.connected);
+    assert_eq!(info.mode_label, "LOCAL · MCP OFFLINE");
+    assert!(info.note.contains("No Essential Space MCP server"));
+    assert!(info.note.contains("synthetic"));
+}
+
+#[test]
+fn mock_sample_data_is_synthetic_and_covers_all_kinds() {
+    let captures = sample_captures();
+    assert_eq!(captures.len(), 28);
+    for (kind, expected) in [("note", 8), ("voice", 6), ("screenshot", 7), ("web", 7)] {
+        assert_eq!(
+            captures.iter().filter(|c| c.kind == kind).count(),
+            expected,
+            "sample {kind} count"
+        );
+    }
+    assert_eq!(
+        captures
+            .iter()
+            .filter(|c| c.audio_duration.is_some())
+            .count(),
+        6
+    );
+    assert!(captures.iter().any(|c| c.image_caption.is_some()));
+    assert!(captures.iter().any(|c| !c.links.is_empty()));
+    assert!(
+        captures
+            .iter()
+            .filter(|c| c.kind == "web")
+            .all(|c| c.links.iter().any(|l| l.domain == "example.com"))
+    );
+    assert!(captures.iter().any(|c| !c.collection_ids.is_empty()));
+    assert!(captures.iter().any(|c| !c.related_ids.is_empty()));
+    let image_keys: Vec<&str> = captures
+        .iter()
+        .filter_map(|c| c.image_asset.as_deref())
+        .collect();
+    assert_eq!(image_keys.len(), 9, "captures carrying sample images");
+    for key in [
+        "calendar_invite",
+        "code_snippet",
+        "espresso_recipe",
+        "benchmark_chart",
+        "desk_blueprint",
+    ] {
+        assert!(image_keys.contains(&key), "missing sample image key: {key}");
+    }
+    assert!(
+        captures
+            .iter()
+            .all(|c| c.title.contains("Sample") || c.title.contains("sample"))
+    );
+
+    assert_eq!(open_essential::integrations::sample_tasks().len(), 12);
+    assert_eq!(open_essential::integrations::sample_events().len(), 6);
+    let collections = open_essential::integrations::sample_collections();
+    assert_eq!(collections.len(), 5);
+    assert_eq!(collections.iter().filter(|c| c.kind == "manual").count(), 3);
+    assert_eq!(collections.iter().filter(|c| c.kind == "smart").count(), 2);
+    assert!(collections.iter().all(|c| c.name.contains("Sample")));
+    assert!(
+        collections
+            .iter()
+            .all(|c| (c.kind == "smart") == c.rule.is_some())
+    );
+}
+
+#[test]
+fn space_service_delegates_sample_data_to_app_state() {
+    let service = SpaceService::new();
+    let state = boot();
+    assert_eq!(state.captures.len(), service.captures().len());
+    assert_eq!(state.tasks.len(), service.tasks().len());
+    assert_eq!(state.events.len(), service.events().len());
+    assert_eq!(state.collections.len(), service.collections().len());
+    assert_eq!(
+        open_task_count(&state),
+        service
+            .tasks()
+            .iter()
+            .filter(|t| t.status != ServiceTaskStatus::Completed)
+            .count()
+    );
+}
+
+#[test]
+fn sync_adapter_boundary_is_pluggable_and_sequenced() {
+    let mut service = SpaceService::new();
+    let a = service.record_change("quick-capture", "Added sample note".to_owned());
+    let b = service.record_change("task-toggle", "Completed sample task".to_owned());
+    assert_eq!(a.seq, 1);
+    assert_eq!(b.seq, 2);
+    assert_eq!(service.pending_changes().len(), 2);
+    assert!(!service.sync_status().connected);
+
+    let mut adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter::default());
+    let record = adapter.record_change("search", "Query recorded".to_owned());
+    assert_eq!(record.seq, 1);
+    assert!(!adapter.status().connected);
+    adapter.reset();
+    assert!(adapter.pending_changes().is_empty());
+}
+
+#[test]
+fn end_to_end_essential_space_flow() {
+    let mut state = boot();
+
+    // Quick capture.
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::ForYou));
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Sample idea".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureBodyChanged("Generic synthetic body".to_owned()),
+    );
+    update(&mut state, AppMessage::QuickCaptureSave);
+    assert_eq!(state.captures.len(), 29);
+    assert_eq!(state.captures.last().unwrap().kind, CaptureKind::Note);
+
+    // Clipboard capture.
+    update(&mut state, AppMessage::CaptureClipboard);
+    assert_eq!(state.captures.len(), 30);
+    assert!(state.clipboard_preview.is_none());
+
+    // Task toggle.
+    update(
+        &mut state,
+        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+    );
+    assert_eq!(open_task_count(&state), 7);
+
+    // Collection create + membership toggle.
+    update(
+        &mut state,
+        AppMessage::CreateCollection("Sample pile".to_owned()),
+    );
+    let collection_id = state.collections.last().unwrap().id.clone();
+    update(
+        &mut state,
+        AppMessage::ToggleCollectionMembership {
+            capture_id: "cap-note-1".to_owned(),
+            collection_id: collection_id.clone(),
+        },
+    );
+    assert!(
+        captures_in_collection(&state, &collection_id)
+            .iter()
+            .any(|c| c.id == "cap-note-1")
+    );
+
+    // Search + inspector selection.
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("voice".to_owned()),
+    );
+    assert!(!search_captures(&state, "voice").is_empty());
+    assert!(!search_tasks(&state, "sample").is_empty());
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-web-1".to_owned()),
+    );
+    assert_eq!(
+        selected_capture(&state).map(|c| c.id.as_str()),
+        Some("cap-web-1")
+    );
+
+    // Delete a capture.
+    update(
+        &mut state,
+        AppMessage::DeleteCapture("cap-shot-1".to_owned()),
+    );
+    assert_eq!(state.captures.len(), 29);
+
+    // Every mutating action recorded a pending change; sync stays offline.
+    assert!(!state.pending_changes.is_empty());
+    assert!(!state.sync_status.connected);
+    assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(
+        state.pending_changes.len(),
+        state.service.pending_changes().len()
+    );
+
+    // Reset restores pristine sample data and empties the pending queue.
+    let pristine: AppState = boot();
+    update(&mut state, AppMessage::ResetMockData);
+    assert_eq!(state.captures, pristine.captures);
+    assert_eq!(state.tasks, pristine.tasks);
+    assert_eq!(state.collections, pristine.collections);
+    assert!(state.pending_changes.is_empty());
+    assert_eq!(state.service, SpaceService::new());
+    assert_eq!(state, pristine);
+}
+
+#[test]
+fn view_load_state_simulations_round_trip() {
+    let mut state = boot_with_theme(ThemeMode::Dark);
+    update(&mut state, AppMessage::SimulateLoading);
+    assert_eq!(state.load_state, ViewLoadState::Loading);
+    update(
+        &mut state,
+        AppMessage::SimulateError("mock failure".to_owned()),
+    );
+    assert_eq!(
+        state.load_state,
+        ViewLoadState::Error("mock failure".to_owned())
+    );
+    update(&mut state, AppMessage::DismissError);
+    assert_eq!(state.load_state, ViewLoadState::Ready);
+    update(&mut state, AppMessage::SimulateEmpty);
+    assert_eq!(state.load_state, ViewLoadState::Empty);
+    assert_eq!(state.theme, ThemeMode::Dark);
+}
+
+#[test]
+fn initial_status_is_honest_about_local_offline_space() {
+    let state = boot();
+    assert_eq!(state.status, app::INITIAL_STATUS);
+    assert!(state.status.contains("MCP offline"));
+    assert!(state.status.contains("synthetic"));
+}
+
+#[test]
+fn search_typing_never_pollutes_pending_sync_mutations() {
+    let mut state = boot();
+    for query in ["voice", "sample", ""] {
+        update(&mut state, AppMessage::SearchQueryChanged(query.to_owned()));
+    }
+    assert!(state.pending_changes.is_empty());
+    assert_eq!(
+        state.pending_changes.len(),
+        state.service.pending_changes().len()
+    );
+}
+
+#[test]
+fn library_filter_helper_narrows_grid_from_pure_state() {
+    let mut state = boot();
+    assert_eq!(
+        library_filtered_captures(&state).len(),
+        state.captures.len()
+    );
+    update(
+        &mut state,
+        AppMessage::SelectLibraryFilter(Some(CaptureKind::Screenshot)),
+    );
+    let shots = library_filtered_captures(&state);
+    assert_eq!(shots.len(), 7);
+    assert_eq!(shots[0].kind, CaptureKind::Screenshot);
 }

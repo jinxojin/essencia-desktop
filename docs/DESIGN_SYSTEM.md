@@ -65,9 +65,25 @@ pills). Dense desktop layouts favor sm/md gutters over generous padding.
 ## 5. Motion
 
 micro_ms=150 (state flips, hover), transition_ms=250 (panel/modal changes).
-No springs; linear or ease-out. Hover feedback is **opacity 0.8 or a switch
-to surface_raised** — nothing more. Respect reduced-motion preferences by
-collapsing durations to 0.
+Hover feedback is **opacity 0.8 or a switch to surface_raised** — nothing
+more. Motion is **spring-driven** (`spring = true`): drawers, the detail
+inspector, modals, and micro-controls animate with damped-spring presets,
+each underdamped (damping ratio ζ = damping / (2·√(stiffness·mass)) < 1) for
+a playful overshoot-and-settle feel:
+
+| Preset | stiffness | damping | mass | settle_epsilon | velocity_epsilon | ζ |
+|---|---|---|---|---|---|---|
+| snappy | 520 | 28 | 1.0 | 0.001 | 0.005 | ≈0.61 |
+| drawer | 380 | 30 | 1.0 | 0.001 | 0.005 | ≈0.77 |
+| modal | 440 | 29 | 1.0 | 0.001 | 0.005 | ≈0.69 |
+
+`snappy` drives micro-controls (chips, switches, buttons), `drawer` drives
+sidebar/drawer slides, `modal` drives Quick Capture/Search dialogs and the
+detail inspector. A spring settles once its distance to target falls under
+`settle_epsilon` and its velocity under `velocity_epsilon`. When the user's
+reduced-motion preference is on (AppState `reduced_motion`), every spring
+collapses to an instant 0ms snap — no overshoot, no easing. Shadows,
+glassmorphism, and gradients remain false everywhere.
 
 ## 6. Dot-matrix discipline
 

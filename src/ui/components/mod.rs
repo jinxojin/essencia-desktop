@@ -19,8 +19,13 @@ use crate::app::{AppMessage, ThemeMode};
 use iced::widget::Button;
 
 pub use controls::{
-    ButtonVariant, ICON_BUTTON_SIZE, InputHint, action_button, chip, chip_appearance, icon_button,
-    label_for_input, labeled_input, toggle_appearance, toggle_switch,
+    ANIMATED_TOGGLE_KNOB_SIZE, ANIMATED_TOGGLE_TRACK_HEIGHT, ANIMATED_TOGGLE_TRACK_WIDTH,
+    ButtonVariant, COMPACT_CLOSE_SIZE, ICON_BUTTON_SIZE, InputExtras, InputHint,
+    SEARCH_ACTION_SIZE, SIDEBAR_ICON_BUTTON_SIZE, SIDEBAR_ICON_SIZE, action_button,
+    animated_toggle_switch, checkbox_glyph, checkbox_glyph_animated, chip, chip_appearance,
+    clickable_chip, icon_button, label_for_input, labeled_input, labeled_input_advanced,
+    modal_close_control, quiet_text_button, search_icon, search_icon_button, sidebar_dock_button,
+    sidebar_dock_icon, sidebar_icon_button, sidebar_panel_icon, toggle_appearance, toggle_switch,
 };
 pub use feedback::{
     METRIC_SIZE, SegmentState, empty_state, error_banner, error_banner_style, inline_status_badge,
@@ -28,8 +33,10 @@ pub use feedback::{
 };
 pub use state::{ComponentState, state_badge};
 pub use surfaces::{
-    data_row, divider_strong, divider_subtle, nav_item_appearance, sidebar_nav_item,
-    surface_panel as panel, surface_raised_panel as raised_panel,
+    ModalAnchor, SIDEBAR_DRAWER_WIDTH, card_button, data_row, divider_strong, divider_subtle,
+    keycap, list_row_button, media_frame, modal_overlay, modal_overlay_animated,
+    nav_item_appearance, sidebar_nav_item, sidebar_overlay_drawer, surface_panel as panel,
+    surface_raised_panel as raised_panel,
 };
 
 /// The Light/Dark theme toggle button.

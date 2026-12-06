@@ -1,5 +1,7 @@
-//! Entry point: installs tracing (env-filter) and runs the Iced shell.
+//! Entry point: parses launch flags (`--dark`, `--view <dest>`), installs
+//! tracing (env-filter), and runs the Iced shell.
 
+use open_essential::ui::LaunchOptions;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> iced::Result {
@@ -11,7 +13,8 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
-    tracing::info!("Open Essential starting");
+    let options = LaunchOptions::parse(std::env::args().skip(1));
+    tracing::info!(dark = options.dark, view = ?options.view, "Open Essential starting");
 
-    open_essential::ui::run()
+    open_essential::ui::run_with_options(options)
 }

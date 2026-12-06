@@ -1,13 +1,456 @@
-//! Layer 5 (boundary stub) — business services above persistence and
-//! integrations. `app` coordinates through this layer in later phases.
+//! Layer 5 — business services above persistence and integrations.
+//!
+//! [`SpaceService`] is the Phase 4 Essential Space facade the app core
+//! coordinates through. It delegates sample data to [`crate::integrations::mock`]
+//! and hides sync behind a pluggable [`SyncAdapter`] boundary. No `iced`,
+//! `ui`, or `database` imports in this layer.
+
+use crate::integrations::mock;
 
 /// Placeholder registry for application services.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServiceRegistry;
 
 impl ServiceRegistry {
-    /// An empty registry — no services registered in Phase 1.
+    /// An empty registry — no services registered yet.
     pub fn new() -> Self {
         Self
+    }
+}
+
+/// Service-level capture kind (mirrors the mock kind labels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceCaptureKind {
+    /// Text note.
+    Note,
+    /// Voice memo with a transcript placeholder.
+    Voice,
+    /// Screenshot with a caption placeholder.
+    Screenshot,
+    /// Saved web page with extracted links.
+    Web,
+}
+
+/// Service-level extracted link record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLinkRecord {
+    /// Generic sample URL.
+    pub url: String,
+    /// Link title.
+    pub title: String,
+    /// Host domain.
+    pub domain: String,
+}
+
+/// Service-level capture record handed to the app layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRecord {
+    /// Stable sample identifier.
+    pub id: String,
+    /// Capture kind.
+    pub kind: ServiceCaptureKind,
+    /// Display title.
+    pub title: String,
+    /// Short summary line.
+    pub summary: String,
+    /// Full body text (may be empty).
+    pub body: String,
+    /// Duration label for voice captures.
+    pub audio_duration: Option<String>,
+    /// Caption for screenshot captures.
+    pub image_caption: Option<String>,
+    /// Key of a synthetic sample image asset, if any.
+    pub image_asset: Option<String>,
+    /// Links extracted from the capture.
+    pub links: Vec<ExtractedLinkRecord>,
+    /// Assigned collection identifiers.
+    pub collection_ids: Vec<String>,
+    /// Related capture identifiers.
+    pub related_ids: Vec<String>,
+    /// Human-readable creation time.
+    pub created_label: String,
+}
+
+/// Service-level task status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTaskStatus {
+    /// Ahead of the due time.
+    Upcoming,
+    /// Past the due time.
+    Overdue,
+    /// Finished.
+    Completed,
+}
+
+/// Service-level task record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRecord {
+    /// Stable sample identifier.
+    pub id: String,
+    /// Task title.
+    pub title: String,
+    /// Due label.
+    pub due_label: String,
+    /// Status.
+    pub status: ServiceTaskStatus,
+    /// Capture identifier tied to the task, if any.
+    pub capture_id: Option<String>,
+}
+
+/// Service-level event record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRecord {
+    /// Stable sample identifier.
+    pub id: String,
+    /// Event title.
+    pub title: String,
+    /// Time label.
+    pub time_label: String,
+    /// Generic location label.
+    pub location: String,
+}
+
+/// Service-level collection record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRecord {
+    /// Stable sample identifier.
+    pub id: String,
+    /// Collection name.
+    pub name: String,
+    /// `true` for smart (rule-driven) collections.
+    pub smart: bool,
+    /// Rule label for smart collections.
+    pub rule: Option<String>,
+    /// Assigned capture identifiers.
+    pub capture_ids: Vec<String>,
+}
+
+/// Service-level clipboard preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardRecord {
+    /// Placeholder clipboard text.
+    pub text: String,
+    /// Source label.
+    pub source_label: String,
+}
+
+/// Honest sync status handed to the app layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncInfo {
+    /// `false` while no Essential Space MCP server is connected.
+    pub connected: bool,
+    /// Mode label, e.g. `"LOCAL · MCP OFFLINE"`.
+    pub mode_label: &'static str,
+    /// Honest explanation note.
+    pub note: &'static str,
+}
+
+/// A single change recorded locally, waiting to sync once MCP exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChangeRecord {
+    /// Monotonic sequence number within the adapter.
+    pub seq: u32,
+    /// Change kind label such as `"quick-capture"`.
+    pub kind: &'static str,
+    /// Human-readable summary.
+    pub summary: String,
+}
+
+/// Pluggable sync boundary: a future Essential Space MCP server adapter
+/// implements this trait; [`OfflineMcpAdapter`] is the honest offline stub.
+pub trait SyncAdapter {
+    /// Current honest connection status.
+    fn status(&self) -> SyncInfo;
+    /// Locally recorded changes waiting to sync.
+    fn pending_changes(&self) -> Vec<PendingChangeRecord>;
+    /// Record a local change (never claims a remote write).
+    fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord;
+    /// Drop all pending changes and restore pristine status.
+    fn reset(&mut self);
+}
+
+/// The honest offline adapter: never connected, changes stay local only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineMcpAdapter {
+    next_seq: u32,
+    changes: Vec<PendingChangeRecord>,
+}
+
+impl SyncAdapter for OfflineMcpAdapter {
+    fn status(&self) -> SyncInfo {
+        SyncInfo {
+            connected: false,
+            mode_label: mock::MOCK_SYNC_MODE_LABEL,
+            note: mock::MOCK_SYNC_NOTE,
+        }
+    }
+
+    fn pending_changes(&self) -> Vec<PendingChangeRecord> {
+        self.changes.clone()
+    }
+
+    fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord {
+        self.next_seq += 1;
+        let record = PendingChangeRecord {
+            seq: self.next_seq,
+            kind,
+            summary,
+        };
+        self.changes.push(record.clone());
+        record
+    }
+
+    fn reset(&mut self) {
+        self.next_seq = 0;
+        self.changes.clear();
+    }
+}
+
+/// Essential Space facade: seeds synthetic captures, events, tasks,
+/// collections, and the clipboard preview from the honest mock layer, and
+/// routes every sync interaction through the [`SyncAdapter`] boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceService {
+    adapter: OfflineMcpAdapter,
+    captures: Vec<CaptureRecord>,
+    events: Vec<EventRecord>,
+    tasks: Vec<TaskRecord>,
+    collections: Vec<CollectionRecord>,
+    clipboard: ClipboardRecord,
+}
+
+impl SpaceService {
+    /// A fresh facade seeded from the honest mock sample data.
+    pub fn new() -> Self {
+        Self {
+            adapter: OfflineMcpAdapter::default(),
+            captures: mock::sample_captures()
+                .into_iter()
+                .map(Self::to_capture_record)
+                .collect(),
+            events: mock::sample_events()
+                .into_iter()
+                .map(|e| EventRecord {
+                    id: e.id,
+                    title: e.title,
+                    time_label: e.time_label,
+                    location: e.location,
+                })
+                .collect(),
+            tasks: mock::sample_tasks()
+                .into_iter()
+                .map(Self::to_task_record)
+                .collect(),
+            collections: mock::sample_collections()
+                .into_iter()
+                .map(|c| CollectionRecord {
+                    id: c.id,
+                    name: c.name,
+                    smart: c.kind == "smart",
+                    rule: c.rule,
+                    capture_ids: c.capture_ids,
+                })
+                .collect(),
+            clipboard: ClipboardRecord {
+                text: mock::clipboard_preview().text,
+                source_label: mock::clipboard_preview().source_label,
+            },
+        }
+    }
+
+    /// Clone of the seeded synthetic captures.
+    pub fn captures(&self) -> Vec<CaptureRecord> {
+        self.captures.clone()
+    }
+
+    /// Clone of the seeded synthetic events.
+    pub fn events(&self) -> Vec<EventRecord> {
+        self.events.clone()
+    }
+
+    /// Clone of the seeded synthetic tasks.
+    pub fn tasks(&self) -> Vec<TaskRecord> {
+        self.tasks.clone()
+    }
+
+    /// Clone of the seeded synthetic collections.
+    pub fn collections(&self) -> Vec<CollectionRecord> {
+        self.collections.clone()
+    }
+
+    /// Clone of the synthetic clipboard preview.
+    pub fn clipboard_preview(&self) -> ClipboardRecord {
+        self.clipboard.clone()
+    }
+
+    /// Honest sync status from the adapter.
+    pub fn sync_status(&self) -> SyncInfo {
+        self.adapter.status()
+    }
+
+    /// Locally recorded changes waiting to sync.
+    pub fn pending_changes(&self) -> Vec<PendingChangeRecord> {
+        self.adapter.pending_changes()
+    }
+
+    /// Record a local change through the adapter boundary.
+    pub fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord {
+        self.adapter.record_change(kind, summary)
+    }
+
+    /// Drop locally recorded changes (data itself re-reads from the mock).
+    pub fn reset_sync(&mut self) {
+        self.adapter.reset();
+    }
+
+    /// Restore the pristine mock sample data and empty the pending queue.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn to_capture_record(capture: mock::MockCapture) -> CaptureRecord {
+        CaptureRecord {
+            id: capture.id,
+            kind: match capture.kind {
+                mock::KIND_NOTE => ServiceCaptureKind::Note,
+                mock::KIND_VOICE => ServiceCaptureKind::Voice,
+                mock::KIND_SCREENSHOT => ServiceCaptureKind::Screenshot,
+                _ => ServiceCaptureKind::Web,
+            },
+            title: capture.title,
+            summary: capture.summary,
+            body: capture.body,
+            audio_duration: capture.audio_duration.clone(),
+            image_caption: capture.image_caption.clone(),
+            image_asset: capture.image_asset.clone(),
+            links: capture
+                .links
+                .into_iter()
+                .map(|l| ExtractedLinkRecord {
+                    url: l.url,
+                    title: l.title,
+                    domain: l.domain,
+                })
+                .collect(),
+            collection_ids: capture.collection_ids,
+            related_ids: capture.related_ids,
+            created_label: capture.created_label,
+        }
+    }
+
+    fn to_task_record(task: mock::MockSpaceTask) -> TaskRecord {
+        TaskRecord {
+            id: task.id,
+            title: task.title,
+            due_label: task.due_label,
+            status: match task.status {
+                mock::TASK_STATUS_UPCOMING => ServiceTaskStatus::Upcoming,
+                mock::TASK_STATUS_OVERDUE => ServiceTaskStatus::Overdue,
+                _ => ServiceTaskStatus::Completed,
+            },
+            capture_id: task.capture_id,
+        }
+    }
+}
+
+impl Default for SpaceService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_seeds_all_record_types() {
+        let service = SpaceService::new();
+        assert_eq!(service.captures().len(), 28);
+        assert_eq!(service.events().len(), 6);
+        assert_eq!(service.tasks().len(), 12);
+        assert_eq!(service.collections().len(), 5);
+        assert_eq!(service.collections().iter().filter(|c| c.smart).count(), 2);
+        assert!(service.clipboard_preview().text.contains("Synthetic"));
+    }
+
+    #[test]
+    fn capture_kind_mapping_covers_all_kinds() {
+        let kinds: Vec<ServiceCaptureKind> = service_kinds(&SpaceService::new().captures());
+        assert!(kinds.contains(&ServiceCaptureKind::Note));
+        assert!(kinds.contains(&ServiceCaptureKind::Voice));
+        assert!(kinds.contains(&ServiceCaptureKind::Screenshot));
+        assert!(kinds.contains(&ServiceCaptureKind::Web));
+    }
+
+    fn service_kinds(records: &[CaptureRecord]) -> Vec<ServiceCaptureKind> {
+        records.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn offline_adapter_status_is_honest() {
+        let service = SpaceService::new();
+        let status = service.sync_status();
+        assert!(!status.connected);
+        assert_eq!(status.mode_label, "LOCAL · MCP OFFLINE");
+        assert!(status.note.contains("MCP"));
+        assert!(service.pending_changes().is_empty());
+    }
+
+    #[test]
+    fn adapter_records_sequenced_local_changes() {
+        let mut service = SpaceService::new();
+        let a = service.record_change("quick-capture", "Added sample note".to_owned());
+        let b = service.record_change("task-toggle", "Completed sample task".to_owned());
+        assert_eq!(a.seq, 1);
+        assert_eq!(b.seq, 2);
+        assert_eq!(service.pending_changes().len(), 2);
+        assert!(!service.sync_status().connected);
+    }
+
+    #[test]
+    fn adapter_reset_empties_pending_queue() {
+        let mut service = SpaceService::new();
+        service.record_change("search", "Search query recorded".to_owned());
+        service.reset_sync();
+        assert!(service.pending_changes().is_empty());
+    }
+
+    #[test]
+    fn full_reset_restores_pristine_facade() {
+        let mut service = SpaceService::new();
+        let pristine = SpaceService::new();
+        service.record_change("collection-create", "Made a collection".to_owned());
+        service.reset();
+        assert_eq!(service, pristine);
+        assert!(service.pending_changes().is_empty());
+    }
+
+    #[test]
+    fn sync_adapter_trait_is_object_safe_and_pluggable() {
+        let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter::default());
+        assert!(!adapter.status().connected);
+    }
+
+    #[test]
+    fn service_registry_stays_inert() {
+        assert_eq!(ServiceRegistry::new(), ServiceRegistry);
+    }
+
+    #[test]
+    fn records_carry_sample_image_assets() {
+        let service = SpaceService::new();
+        let captures = service.captures();
+        let shot = captures
+            .iter()
+            .find(|c| c.kind == ServiceCaptureKind::Screenshot)
+            .expect("sample screenshot");
+        assert_eq!(shot.image_asset.as_deref(), Some("desk_blueprint"));
+        let with_image = service
+            .captures()
+            .iter()
+            .filter(|c| c.image_asset.is_some())
+            .count();
+        assert_eq!(with_image, 9);
     }
 }

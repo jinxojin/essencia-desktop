@@ -8,6 +8,12 @@ publish = false
 description = "Open Essential — minimal Phase 1 desktop shell (Iced 0.14)"
 
 [dependencies]
-iced = "0.14"
+iced = { version = "0.14", features = ["image"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Keep third-party GUI/rendering/image/text-shaping crates optimized in dev
+# builds for smooth 120fps animations while keeping open-essential's own
+# incremental rebuilds fast.
+[profile.dev.package."*"]
+opt-level = 2

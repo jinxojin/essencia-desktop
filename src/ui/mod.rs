@@ -1,20 +1,500 @@
 //! Layer 2 — Iced 0.14 UI shell.
 //!
 //! Depends on [`crate::app`] and `iced` only. This layer must never import
-//! `crate::database` or `crate::integrations`.
+//! `crate::database`, `crate::integrations`, or `crate::services`.
 
 pub mod components;
+pub mod motion;
 pub mod theme;
 pub mod views;
 
-use crate::app::{APP_TITLE, AppMessage, AppState};
+use crate::app::{
+    self, APP_TITLE, AppMessage, AppState, QuickCaptureField, SidebarMode, ThemeMode, WorkspaceView,
+};
+use crate::ui::motion::MotionState;
+use iced::Element;
+use iced::Task;
+use iced::keyboard::{Key, Modifiers};
+use std::time::Instant;
 
-/// Runs the Iced application with the bundled OFL fonts registered, the
-/// token-derived theme, and Geist as the default family.
+/// Parsed command-line launch options for the desktop shell.
+///
+/// Supported flags (mirroring `examples/design_showcase.rs` conventions):
+/// * `--dark` — boot in Dark mode.
+/// * `--view <for-you|library|collections|search|settings>` — boot
+///   on an Essential Space navigation view.
+/// * `--overlay <quick-capture|search>` — open a modal dialog on launch.
+/// * `--query <text>` — prefill the Search dialog input (visual verification
+///   of the expanded Spotlight state when combined with `--overlay search`).
+/// * `--select <capture-id>` — select a capture on boot so the Detail
+///   Inspector is visible immediately (live inspector screenshots).
+/// * `--no-motion` — boot with `reduced_motion` enabled so every damped
+///   spring collapses to instant 0ms snaps and no frame subscription runs.
+///
+/// Unknown arguments are reported on stderr and ignored, so the parse is
+/// total and unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchOverlay {
+    /// No modal dialog open on boot.
+    None,
+    /// Open the Quick Capture modal dialog on boot.
+    QuickCapture,
+    /// Open the centered Search dialog on boot.
+    Search,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Boot in Dark mode instead of Light.
+    pub dark: bool,
+    /// Initial navigation view.
+    pub view: WorkspaceView,
+    /// Optional modal dialog open on boot.
+    pub overlay: LaunchOverlay,
+    /// Initial Search dialog query (empty string = idle Spotlight bar).
+    pub query: String,
+    /// Capture id selected on boot (`None` = no Detail Inspector open).
+    pub selected_capture: Option<String>,
+    /// Disable spring animation on boot (`--no-motion` → reduced motion).
+    pub no_motion: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        LaunchOptions {
+            dark: false,
+            view: WorkspaceView::ForYou,
+            overlay: LaunchOverlay::None,
+            query: String::new(),
+            selected_capture: None,
+            no_motion: false,
+        }
+    }
+}
+
+impl LaunchOptions {
+    /// Parse launch flags from an argument iterator (args after the binary).
+    pub fn parse<I: Iterator<Item = String>>(args: I) -> Self {
+        let mut options = Self::default();
+        let mut args = args;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--dark" => options.dark = true,
+                "--view" => match args.next().as_deref().and_then(Self::parse_view) {
+                    Some(view) => options.view = view,
+                    None => {
+                        eprintln!(
+                            "open-essential: --view expects \
+                             for-you|library|collections|search|settings"
+                        )
+                    }
+                },
+                "--overlay" => match args.next().as_deref().and_then(Self::parse_overlay) {
+                    Some(overlay) => options.overlay = overlay,
+                    None => {
+                        eprintln!("open-essential: --overlay expects quick-capture|search")
+                    }
+                },
+                "--query" => match args.next() {
+                    Some(value) => options.query = value,
+                    None => eprintln!("open-essential: --query expects a search text value"),
+                },
+                "--select" => match args.next().filter(|value| !value.trim().is_empty()) {
+                    Some(value) => options.selected_capture = Some(value),
+                    None => eprintln!("open-essential: --select expects a capture id"),
+                },
+                "--no-motion" => options.no_motion = true,
+                other => eprintln!("open-essential: ignoring unknown argument '{other}'"),
+            }
+        }
+        options
+    }
+
+    /// Parse a single `--overlay` value; `None` for unknown values.
+    pub fn parse_overlay(value: &str) -> Option<LaunchOverlay> {
+        match value {
+            "quick-capture" => Some(LaunchOverlay::QuickCapture),
+            "search" => Some(LaunchOverlay::Search),
+            _ => None,
+        }
+    }
+
+    /// Parse a single `--view` value; `None` for unknown values.
+    pub fn parse_view(value: &str) -> Option<WorkspaceView> {
+        match value {
+            "for-you" => Some(WorkspaceView::ForYou),
+            "library" => Some(WorkspaceView::Library),
+            "collections" => Some(WorkspaceView::Collections),
+            "search" => Some(WorkspaceView::Search),
+            "settings" => Some(WorkspaceView::Settings),
+            _ => None,
+        }
+    }
+
+    /// Build the initial application state with these options applied.
+    pub fn boot(&self) -> AppState {
+        let theme = if self.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let mut state = app::boot_with_theme(theme);
+        state.view = self.view;
+        state.reduced_motion = self.no_motion;
+        match self.overlay {
+            LaunchOverlay::None => {}
+            LaunchOverlay::QuickCapture => state.quick_capture_open = true,
+            LaunchOverlay::Search => state.search_open = true,
+        }
+        if !self.query.is_empty() {
+            state.search_query = self.query.clone();
+        }
+        if let Some(capture_id) = &self.selected_capture {
+            app::update(&mut state, AppMessage::SelectCapture(capture_id.clone()));
+        }
+        state
+    }
+
+    /// True when boot opens the Search dialog, which then needs an immediate
+    /// keyboard focus task so the first keystroke types into the input.
+    pub fn boots_search_focused(&self) -> bool {
+        matches!(self.overlay, LaunchOverlay::Search)
+    }
+
+    /// Initial [`Task`] paired with [`LaunchOptions::boot`]: focuses the
+    /// Spotlight input when Search boots open (e.g. `--overlay search`) and
+    /// the Quick Capture TITLE when that drawer boots open.
+    pub fn boot_task(&self) -> Task<AppMessage> {
+        match self.overlay {
+            LaunchOverlay::Search => focus_search_task(),
+            LaunchOverlay::QuickCapture => focus_quick_capture_task(),
+            LaunchOverlay::None => Task::none(),
+        }
+    }
+}
+
+/// Dispatches keyboard focus to the Spotlight search input
+/// ([`views::search_input_id`]).
+pub fn focus_search_task() -> Task<AppMessage> {
+    iced::widget::operation::focus(views::search_input_id())
+}
+
+/// Dispatches keyboard focus to the Quick Capture TITLE field
+/// ([`views::quick_capture_title_id`]) so the first keystroke writes the title.
+pub fn focus_quick_capture_task() -> Task<AppMessage> {
+    iced::widget::operation::focus(views::quick_capture_title_id())
+}
+
+/// Stable focus [`iced::widget::Id`] for a [`QuickCaptureField`] — TITLE,
+/// DETAILS, or TASK DUE — the three fields `Tab`/`Shift+Tab` cycles through
+/// while Quick Capture is open (`Task 4L-2`).
+pub fn quick_capture_field_id(field: QuickCaptureField) -> iced::widget::Id {
+    match field {
+        QuickCaptureField::Title => views::quick_capture_title_id(),
+        QuickCaptureField::Details => views::quick_capture_details_id(),
+        QuickCaptureField::Due => views::quick_capture_due_id(),
+    }
+}
+
+/// Dispatches keyboard focus to whichever [`QuickCaptureField`] app-core
+/// currently tracks after a `QuickCaptureCycleField` transition.
+pub fn quick_capture_field_focus_task(field: QuickCaptureField) -> Task<AppMessage> {
+    iced::widget::operation::focus(quick_capture_field_id(field))
+}
+
+/// Proportional vertical scroll offset (`0.0` = first row at the top, `1.0` =
+/// last row at the bottom) for the highlighted Spotlight result. Pure and
+/// total-guarded: `total == 0` (no results) or a single row yields `0.0`, and
+/// an out-of-range selection clamps into `[0.0, 1.0]`.
+pub fn search_scroll_ratio(selected: usize, total: usize) -> f32 {
+    if total <= 1 {
+        return 0.0;
+    }
+    let last = total - 1;
+    selected.min(last) as f32 / last as f32
+}
+
+/// Snaps the Spotlight results scrollable ([`views::search_results_scroll_id`])
+/// to a proportional [`iced::widget::scrollable::RelativeOffset`], keeping the
+/// highlighted row inside the viewport while `↑↓` walks the list.
+pub fn search_scroll_snap_task(ratio: f32) -> Task<AppMessage> {
+    iced::widget::operation::snap_to(
+        views::search_results_scroll_id(),
+        iced::widget::scrollable::RelativeOffset {
+            x: 0.0,
+            y: ratio.clamp(0.0, 1.0),
+        },
+    )
+}
+
+/// Whether a transition must snap the Spotlight results viewport: Search is
+/// still open after the transition and either the highlighted index moved
+/// (`SearchMoveSelection`) or the query changed and reset it
+/// (`SearchQueryChanged`). Pure predicate so tests can gate the routing.
+pub fn search_scroll_follow_needed(
+    index_before: usize,
+    query_changed: bool,
+    state_after: &AppState,
+) -> bool {
+    state_after.search_open && (query_changed || index_before != state_after.search_selected_index)
+}
+
+/// Whether a transition must (re-)dispatch focus to the Spotlight input:
+/// Search just opened (closed → open) or the query was cleared to empty
+/// while open. Ordinary non-empty typing keystrokes never refocus, so the
+/// caret position and selection stay untouched while typing.
+pub fn search_should_refocus(
+    open_before: bool,
+    query_before: &str,
+    state_after: &AppState,
+) -> bool {
+    if !state_after.search_open {
+        return false;
+    }
+    let opened = !open_before;
+    let cleared_to_empty =
+        !query_before.trim().is_empty() && state_after.search_query.trim().is_empty();
+    opened || cleared_to_empty
+}
+
+/// Whether a transition must dispatch focus to the Quick Capture TITLE:
+/// only the closed → open transition (Ctrl+N, the sidebar button, or the
+/// `--overlay quick-capture` boot path). Typing inside the drawer never
+/// refocuses, so the caret in TITLE/DETAILS/TASK DUE stays put.
+pub fn quick_capture_should_focus(open_before: bool, state_after: &AppState) -> bool {
+    !open_before && state_after.quick_capture_open
+}
+
+/// Maps Search-overlay navigation keys (state-independent — Iced 0.14
+/// requires subscription closures to be non-capturing): `↓` →
+/// `SearchMoveSelection(1)`, `↑` → `SearchMoveSelection(-1)`, and `Enter` →
+/// `SearchActivateSelected`. Every other key maps to `None` so the keystroke
+/// keeps flowing to the focused widget. The overlay gate lives in [`update`]:
+/// while Search is closed both cursor messages are dropped there, so the
+/// routing only ever touches state when `state.search_open` is true.
+fn search_nav_message(key: Key<&str>) -> Option<AppMessage> {
+    match key {
+        Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+            Some(AppMessage::SearchMoveSelection(1))
+        }
+        Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+            Some(AppMessage::SearchMoveSelection(-1))
+        }
+        Key::Named(iced::keyboard::key::Named::Enter) => Some(AppMessage::SearchActivateSelected),
+        _ => None,
+    }
+}
+
+/// Maps the `Tab` key to the Quick Capture field cycle (state-independent —
+/// Iced 0.14 requires subscription closures to be non-capturing): `Tab` →
+/// `QuickCaptureCycleField { reverse: false }`, `Shift+Tab` →
+/// `QuickCaptureCycleField { reverse: true }`. Command-modified `Tab` and every
+/// other key map to `None` so the keystroke keeps flowing to the focused
+/// widget. The gate lives in [`update`]: while Quick Capture is CLOSED the
+/// message is dropped there, so plain `Tab` keeps Iced's native focus
+/// traversal everywhere else.
+fn quick_capture_tab_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
+    match key {
+        Key::Named(iced::keyboard::key::Named::Tab) if !modifiers.command() => {
+            Some(AppMessage::QuickCaptureCycleField {
+                reverse: modifiers.shift(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Global shell shortcuts under the platform command modifier
+/// (`Ctrl` on Linux/Windows, `Cmd` on macOS): `K` toggles Search, `N`
+/// toggles Quick Capture, `B` cycles the sidebar layout, and `1`/`2`/`3`
+/// navigate the Essential Space destinations while `,` opens Settings.
+/// Non-command keys return `None`.
+fn workspace_shortcut_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
+    if !modifiers.command() {
+        return None;
+    }
+    match key {
+        Key::Character("k") => Some(AppMessage::ToggleSearch),
+        Key::Character("n") => Some(AppMessage::ToggleQuickCapture),
+        Key::Character("b") => Some(AppMessage::ToggleSidebar),
+        Key::Character("1") => Some(AppMessage::SelectNav(WorkspaceView::ForYou)),
+        Key::Character("2") => Some(AppMessage::SelectNav(WorkspaceView::Library)),
+        Key::Character("3") => Some(AppMessage::SelectNav(WorkspaceView::Collections)),
+        Key::Character(",") => Some(AppMessage::SelectNav(WorkspaceView::Settings)),
+        _ => None,
+    }
+}
+
+/// Which overlay input a shell transition must dispatch focus to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    /// The Spotlight search input ([`views::search_input_id`]).
+    Search,
+    /// The Quick Capture TITLE field ([`views::quick_capture_title_id`]).
+    QuickCapture,
+}
+
+/// Resolve the [`FocusTarget`] (if any) a transition dispatches: the Spotlight
+/// input when Search opens or its query clears to empty while open, and the
+/// Quick Capture TITLE when that drawer opens. Ordinary typing yields `None`,
+/// so caret positions are never disturbed.
+pub fn focus_target(
+    search_open_before: bool,
+    capture_open_before: bool,
+    query_before: &str,
+    state_after: &AppState,
+) -> Option<FocusTarget> {
+    if search_should_refocus(search_open_before, query_before, state_after) {
+        Some(FocusTarget::Search)
+    } else if quick_capture_should_focus(capture_open_before, state_after) {
+        Some(FocusTarget::QuickCapture)
+    } else {
+        None
+    }
+}
+
+/// Dispatch the focus [`Task`] paired with a [`FocusTarget`].
+pub fn focus_task_for(target: FocusTarget) -> Task<AppMessage> {
+    match target {
+        FocusTarget::Search => focus_search_task(),
+        FocusTarget::QuickCapture => focus_quick_capture_task(),
+    }
+}
+
+/// The Iced shell state: the pure [`AppState`] core plus the [`MotionState`]
+/// spring set mirroring it. Views read both; every spring target is synced
+/// from app state inside [`update_shell`], so app-core stays animation-free.
+#[derive(Debug, Clone)]
+pub struct ShellState {
+    /// The pure app-core state.
+    pub app: AppState,
+    /// Per-widget damped springs synced from `app` every transition.
+    pub motion: MotionState,
+}
+
+impl ShellState {
+    /// Wrap `app` with every spring already settled at its current target,
+    /// so boot renders the final layout with no intro animation.
+    pub fn new(app: AppState) -> Self {
+        let motion = MotionState::from_state(&app);
+        ShellState { app, motion }
+    }
+}
+
+/// Shell-level message: app-core transitions, per-frame spring ticks, and
+/// mouse pointer events forwarded ONLY while the sidebar is undocked.
+/// `PartialEq` only — `PointerMoved` carries an `f32`, which is not `Eq`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiMessage {
+    /// Forwarded app-core transition.
+    App(AppMessage),
+    /// A window frame arrived: advance every spring by the frame delta.
+    Frame(Instant),
+    /// The cursor moved to `x` inside the window while undocked; feeds
+    /// [`sidebar_hover_transition`].
+    PointerMoved(f32),
+    /// The cursor left the window while undocked; hides a peeking drawer.
+    PointerLeft,
+}
+
+/// True exactly while the shell must subscribe to `iced::event::listen()`
+/// mouse events: the sidebar is NOT Docked. While Docked the layout is
+/// static, so the shell subscribes to nothing mouse-related and pays zero
+/// mouse-move overhead.
+pub fn should_track_sidebar_hover(shell: &ShellState) -> bool {
+    shell.app.sidebar_mode != SidebarMode::Docked
+}
+
+/// Width of the left-edge hot zone that reveals the undocked sidebar.
+pub const SIDEBAR_HOVER_TRIGGER_X: f32 = 14.0;
+
+/// Hysteresis band past the drawer's right edge: the peeking drawer only
+/// slides away once the cursor crosses `SIDEBAR_WIDTH + MARGIN`, so moving
+/// within the drawer never dismisses it.
+pub const SIDEBAR_HOVER_DISMISS_MARGIN: f32 = 12.0;
+
+/// Pure left-edge hover rule under test — no iced, no state mutation:
+/// * `cursor_x <= SIDEBAR_HOVER_TRIGGER_X` reveals the sidebar as a
+///   floating Overlay, but only while Hidden (undocked) AND no modal is
+///   open — a Search/Quick Capture dialog keeps the drawer suppressed.
+/// * `cursor_x > views::SIDEBAR_WIDTH + SIDEBAR_HOVER_DISMISS_MARGIN` (or
+///   `f32::INFINITY` for CursorLeft) slides a peeking Overlay back to
+///   Hidden.
+/// * Every other cursor position — and every move while Docked — returns
+///   `None`, so unrelated cursor moves cause zero state updates.
+pub fn sidebar_hover_transition(state: &AppState, cursor_x: f32) -> Option<AppMessage> {
+    if state.sidebar_mode == SidebarMode::Docked {
+        return None;
+    }
+    if cursor_x <= SIDEBAR_HOVER_TRIGGER_X {
+        if state.sidebar_mode == SidebarMode::Hidden
+            && !state.search_open
+            && !state.quick_capture_open
+        {
+            Some(AppMessage::OpenSidebarOverlay)
+        } else {
+            None
+        }
+    } else if cursor_x > views::SIDEBAR_WIDTH + SIDEBAR_HOVER_DISMISS_MARGIN {
+        if state.sidebar_mode == SidebarMode::Overlay {
+            Some(AppMessage::HideSidebar)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Dispatch the [`AppMessage`] produced by a pointer hover transition: the
+/// spring targets are resynced only when the transition actually changed
+/// app state, so `None` returns instantly with zero updates.
+fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<UiMessage> {
+    let Some(message) = target else {
+        return Task::none();
+    };
+    let task = update(&mut shell.app, message).map(UiMessage::App);
+    shell.motion.sync_targets(&shell.app);
+    task
+}
+
+/// True exactly while the shell must subscribe to `iced::window::frames()`:
+/// a spring is still converging AND reduced motion is off. Settled or
+/// reduced-motion shells subscribe to nothing but the keyboard (0% idle CPU).
+pub fn should_request_frames(shell: &ShellState) -> bool {
+    shell.motion.is_animating() && !shell.app.reduced_motion
+}
+
+/// Runs the Iced application with default launch options (Light theme,
+/// For-you view). Kept for compatibility with the Phase 1 entry point.
 pub fn run() -> iced::Result {
-    let mut app = iced::application(crate::app::boot, update, views::root)
-        .theme(|state: &AppState| theme::theme_for(state.theme))
-        .title(APP_TITLE);
+    run_with_options(LaunchOptions::default())
+}
+
+/// Root view mapped into shell messages: the `fn` item (rather than a
+/// closure) keeps the output lifetime general over every `&ShellState`
+/// borrow, which `iced::application`'s `ViewFn` requires.
+fn root_mapped(shell: &ShellState) -> Element<'_, UiMessage> {
+    views::root_with_motion(&shell.app, &shell.motion).map(UiMessage::App)
+}
+
+/// Runs the Iced application with explicit launch options: the bundled OFL
+/// fonts are registered, the token-derived theme is wired to state, keyboard
+/// shortcuts (`Esc`, `Ctrl/Cmd+K`, `Ctrl/Cmd+N`, `Ctrl/Cmd+B`) drive overlays
+/// and the sidebar layout, spring frames are subscribed only while
+/// [`should_request_frames`] holds, and Geist stays the default family.
+pub fn run_with_options(options: LaunchOptions) -> iced::Result {
+    let mut app = iced::application(
+        move || {
+            let shell = ShellState::new(options.boot());
+            (shell, options.boot_task().map(UiMessage::App))
+        },
+        update_shell,
+        root_mapped,
+    )
+    .subscription(subscription)
+    .theme(|shell: &ShellState| theme::theme_for(shell.app.theme))
+    .title(APP_TITLE);
 
     for font_bytes in theme::fonts::ALL_FONTS {
         app = app.font(*font_bytes);
@@ -23,7 +503,945 @@ pub fn run() -> iced::Result {
     app.default_font(theme::fonts::UI_FONT).run()
 }
 
-/// Bridges UI messages into the pure app-core transition.
-fn update(state: &mut AppState, message: AppMessage) {
+/// Translates window keyboard events into shell messages.
+///
+/// `Esc` is handled regardless of [`iced::event::Status`] so pressing it once
+/// closes an open Search or Quick Capture modal immediately even while a
+/// `text_input` holds focus (Iced's `text_input` captures `Esc` to unfocus
+/// itself, which would otherwise swallow the first press under
+/// `iced::keyboard::listen()`). All other shortcuts still require
+/// [`iced::event::Status::Ignored`] so focused inputs keep normal editing.
+fn keyboard_event_to_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<UiMessage> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+    else {
+        return None;
+    };
+    if matches!(key.as_ref(), Key::Named(iced::keyboard::key::Named::Escape)) {
+        return Some(UiMessage::App(AppMessage::CloseOverlay));
+    }
+    if status != iced::event::Status::Ignored {
+        return None;
+    }
+    let key = key.as_ref();
+    search_nav_message(key.clone())
+        .or_else(|| workspace_shortcut_message(key.clone(), modifiers))
+        .or_else(|| quick_capture_tab_message(key.clone(), modifiers))
+        .map(UiMessage::App)
+}
+
+/// Global keyboard shortcuts, conditional spring frames, and conditional
+/// mouse tracking: `Esc` closes active overlays (including on the first press
+/// while a modal `text_input` is focused), `Ctrl/Cmd+K` toggles Search,
+/// `Ctrl/Cmd+N` toggles Quick Capture, `Ctrl/Cmd+B` flips the sidebar
+/// Dock/Undock state, `Ctrl/Cmd+1/2/3` navigate For you/Library/Collections,
+/// and `Ctrl/Cmd+,` opens Settings. While Search is open, `↑`/`↓`/`Enter`
+/// drive the result cursor ([`search_nav_message`]); while it is closed those
+/// keys flow through untouched. `Tab`/`Shift+Tab` map to the Quick Capture
+/// field cycle ([`quick_capture_tab_message`]) — dropped in [`update`] unless
+/// Quick Capture is open, so native focus traversal is never hijacked
+/// elsewhere. `iced::window::frames()` is batched in ONLY while
+/// [`should_request_frames`] holds, and `iced::event::listen()` mouse
+/// CursorMoved/CursorLeft events are batched in ONLY while
+/// [`should_track_sidebar_hover`] holds, so a settled Docked shell draws no
+/// frame stream and no mouse stream at all.
+fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
+    let keyboard = iced::event::listen_with(keyboard_event_to_message);
+    let mut subscriptions = vec![keyboard];
+    if should_track_sidebar_hover(shell) {
+        subscriptions.push(iced::event::listen().filter_map(|event| match event {
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                Some(UiMessage::PointerMoved(position.x))
+            }
+            iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(UiMessage::PointerLeft),
+            _ => None,
+        }));
+    }
+    if should_request_frames(shell) {
+        subscriptions.push(iced::window::frames().map(UiMessage::Frame));
+    }
+    iced::Subscription::batch(subscriptions)
+}
+
+/// Bridges UI messages into the pure app-core transition and dispatches the
+/// matching tasks: the Spotlight input focus whenever Search opens (sidebar
+/// button, `Ctrl+K`) or the query is cleared to empty while open, the Quick
+/// Capture field focus whenever the drawer opens (`Ctrl+N`, sidebar button,
+/// `--overlay quick-capture`) or `Tab`/`Shift+Tab` cycles it, and a
+/// [`iced::widget::operation::snap_to`] on the Spotlight results scrollable
+/// whenever the highlighted row moves or resets, so the viewport always
+/// follows the cursor. Ordinary typing never refocuses.
+///
+/// The Search result cursor and the Quick Capture `Tab` cycle are gated here:
+/// while the matching overlay is closed the mapped messages are dropped before
+/// touching app state — the focused widget still receives its own key event
+/// normally, so nothing is ever swallowed.
+fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
+    if !state.search_open
+        && matches!(
+            message,
+            AppMessage::SearchMoveSelection(_) | AppMessage::SearchActivateSelected
+        )
+    {
+        return Task::none();
+    }
+    if !state.quick_capture_open && matches!(message, AppMessage::QuickCaptureCycleField { .. }) {
+        return Task::none();
+    }
+    let open_before = state.search_open;
+    let capture_before = state.quick_capture_open;
+    let query_before = state.search_query.clone();
+    let index_before = state.search_selected_index;
+    let query_changed = matches!(message, AppMessage::SearchQueryChanged(_));
+    let field_cycled = matches!(message, AppMessage::QuickCaptureCycleField { .. });
     crate::app::update(state, message);
+
+    let mut tasks: Vec<Task<AppMessage>> = Vec::new();
+    if let Some(target) = focus_target(open_before, capture_before, &query_before, state) {
+        tasks.push(focus_task_for(target));
+    }
+    if field_cycled && state.quick_capture_open {
+        tasks.push(quick_capture_field_focus_task(state.quick_capture_field));
+    }
+    if search_scroll_follow_needed(index_before, query_changed, state) {
+        let query = state.search_query.trim();
+        let total =
+            app::search_captures(state, query).len() + app::search_tasks(state, query).len();
+        tasks.push(search_scroll_snap_task(search_scroll_ratio(
+            state.search_selected_index,
+            total,
+        )));
+    }
+    Task::batch(tasks)
+}
+
+/// Shell transition: [`UiMessage::App`] forwards through [`update`] and then
+/// syncs every spring target from the evolved app state (interruptible —
+/// running springs redirect without losing momentum), [`UiMessage::Frame`]
+/// advances the solver by the frame delta and touches no app state, and
+/// [`UiMessage::PointerMoved`] / [`UiMessage::PointerLeft`] feed the pure
+/// [`sidebar_hover_transition`] — leaving app state untouched (`None`) unless
+/// the left-edge hover rule actually fires. Reduced motion snaps instead of
+/// animating inside [`MotionState`].
+pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessage> {
+    match message {
+        UiMessage::Frame(now) => {
+            shell.motion.tick(now);
+            Task::none()
+        }
+        UiMessage::PointerMoved(x) => {
+            let target = sidebar_hover_transition(&shell.app, x);
+            dispatch_hover(shell, target)
+        }
+        UiMessage::PointerLeft => {
+            let target = sidebar_hover_transition(&shell.app, f32::INFINITY);
+            dispatch_hover(shell, target)
+        }
+        UiMessage::App(message) => {
+            let task = update(&mut shell.app, message).map(UiMessage::App);
+            shell.motion.sync_targets(&shell.app);
+            task
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> impl Iterator<Item = String> {
+        values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<String>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn defaults_are_light_and_for_you() {
+        let options = LaunchOptions::default();
+        assert!(!options.dark);
+        assert_eq!(options.view, WorkspaceView::ForYou);
+        assert_eq!(LaunchOptions::parse(std::iter::empty()), options);
+    }
+
+    #[test]
+    fn dark_flag_sets_dark_theme() {
+        let options = LaunchOptions::parse(args(&["--dark"]));
+        assert!(options.dark);
+        assert_eq!(options.view, WorkspaceView::ForYou);
+        assert_eq!(options.boot().theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn view_flag_parses_every_destination() {
+        for (flag, view) in [
+            ("for-you", WorkspaceView::ForYou),
+            ("library", WorkspaceView::Library),
+            ("collections", WorkspaceView::Collections),
+            ("search", WorkspaceView::Search),
+            ("settings", WorkspaceView::Settings),
+        ] {
+            assert_eq!(LaunchOptions::parse(args(&["--view", flag])).view, view);
+            assert_eq!(LaunchOptions::parse_view(flag), Some(view));
+        }
+    }
+
+    #[test]
+    fn combined_flags_apply_theme_and_view_to_boot() {
+        let options = LaunchOptions::parse(args(&["--dark", "--view", "settings"]));
+        assert!(options.dark);
+        assert_eq!(options.view, WorkspaceView::Settings);
+        let state = options.boot();
+        assert_eq!(state.theme, ThemeMode::Dark);
+        assert_eq!(state.view, WorkspaceView::Settings);
+        assert_eq!(state.status, app::INITIAL_STATUS);
+        assert!(!state.sync_status.connected);
+    }
+
+    #[test]
+    fn unknown_view_value_and_unknown_args_fall_back_to_defaults() {
+        let options = LaunchOptions::parse(args(&["--view", "bogus", "--wat"]));
+        assert_eq!(options, LaunchOptions::default());
+        assert!(LaunchOptions::parse_view("bogus").is_none());
+        assert!(LaunchOptions::parse_view("Settings").is_none());
+        assert!(LaunchOptions::parse_view("conversations").is_none());
+    }
+
+    #[test]
+    fn missing_view_value_keeps_default_view() {
+        let options = LaunchOptions::parse(args(&["--dark", "--view"]));
+        assert!(options.dark);
+        assert_eq!(options.view, WorkspaceView::ForYou);
+    }
+
+    #[test]
+    fn overlay_flag_opens_quick_capture_or_search_on_boot() {
+        let qc = LaunchOptions::parse(args(&["--overlay", "quick-capture"]));
+        assert_eq!(qc.overlay, LaunchOverlay::QuickCapture);
+        assert!(qc.boot().quick_capture_open);
+        assert!(!qc.boot().search_open);
+
+        let search = LaunchOptions::parse(args(&["--dark", "--overlay", "search"]));
+        assert_eq!(search.overlay, LaunchOverlay::Search);
+        assert!(search.boot().search_open);
+        assert!(!search.boot().quick_capture_open);
+        assert!(search.boot().search_query.is_empty());
+    }
+
+    #[test]
+    fn query_flag_prefills_the_search_dialog_on_boot() {
+        let expanded = LaunchOptions::parse(args(&["--overlay", "search", "--query", "launch"]));
+        assert_eq!(expanded.query, "launch");
+        let state = expanded.boot();
+        assert!(state.search_open);
+        assert_eq!(state.search_query, "launch");
+    }
+
+    #[test]
+    fn query_flag_without_value_or_unknown_args_keep_defaults() {
+        let missing = LaunchOptions::parse(args(&["--query"]));
+        assert_eq!(missing, LaunchOptions::default());
+        assert!(missing.boot().search_query.is_empty());
+
+        let combined = LaunchOptions::parse(args(&["--dark", "--query", "voice", "--wat"]));
+        assert!(combined.dark);
+        assert_eq!(combined.query, "voice");
+        assert_eq!(combined.overlay, LaunchOverlay::None);
+    }
+
+    #[test]
+    fn select_flag_defaults_none_and_opens_the_inspector_on_boot() {
+        assert_eq!(LaunchOptions::default().selected_capture, None);
+
+        let options = LaunchOptions::parse(args(&["--dark", "--select", "cap-shot-1"]));
+        assert_eq!(options.selected_capture.as_deref(), Some("cap-shot-1"));
+        let state = options.boot();
+        assert_eq!(state.selected_capture.as_deref(), Some("cap-shot-1"));
+        assert_eq!(state.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn select_flag_missing_or_blank_value_keeps_default_and_combines_with_view() {
+        let missing = LaunchOptions::parse(args(&["--select"]));
+        assert_eq!(missing, LaunchOptions::default());
+        assert!(missing.boot().selected_capture.is_none());
+
+        let blank = LaunchOptions::parse(args(&["--select", "   "]));
+        assert_eq!(blank.selected_capture, None);
+
+        let combined = LaunchOptions::parse(args(&["--view", "library", "--select", "cap-web-1"]));
+        assert_eq!(combined.view, WorkspaceView::Library);
+        assert_eq!(combined.selected_capture.as_deref(), Some("cap-web-1"));
+        let state = combined.boot();
+        assert_eq!(state.view, WorkspaceView::Library);
+        assert_eq!(state.selected_capture.as_deref(), Some("cap-web-1"));
+    }
+
+    #[test]
+    fn search_input_id_is_stable_and_shared_across_modules() {
+        assert_eq!(views::search_input_id(), views::search_input_id());
+        assert_eq!(
+            views::search_input_id(),
+            iced::widget::Id::new(views::SEARCH_INPUT_ID)
+        );
+        assert_eq!(views::search_input_id(), views::modals::search_input_id());
+        assert_eq!(views::SEARCH_INPUT_ID, "spotlight-search-input");
+    }
+
+    #[test]
+    fn search_dialog_constructs_one_tree_for_idle_and_active_states() {
+        // Idle: unified tree with zero-height result and footer slots.
+        let idle = LaunchOptions::default().boot();
+        let _ = views::modals::search_dialog(&idle);
+        // Active (typing): the SAME tree expands downward with results.
+        let mut typing = LaunchOptions::default().boot();
+        let _ = update(&mut typing, AppMessage::ToggleSearch);
+        let _ = update(
+            &mut typing,
+            AppMessage::SearchQueryChanged("launch".to_owned()),
+        );
+        let _ = views::modals::search_dialog(&typing);
+        // Whitespace-only query renders the idle collapse again.
+        let blank = LaunchOptions::parse(args(&["--overlay", "search", "--query", "   "]));
+        let blank_state = blank.boot();
+        let _ = views::modals::search_dialog(&blank_state);
+        // Non-matching query renders the empty-match state inside the tree.
+        let _ = update(
+            &mut typing,
+            AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
+        );
+        let _ = views::modals::search_dialog(&typing);
+    }
+
+    #[test]
+    fn refocus_dispatches_on_open_and_clear_but_never_on_typing() {
+        // Sidebar Search button / Ctrl+K: closed → open refocuses.
+        let mut state = LaunchOptions::default().boot();
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        assert!(state.search_open);
+        assert!(search_should_refocus(open_before, &query_before, &state));
+
+        // Ordinary typing while open never refocuses (caret stays put).
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("launch".to_owned()),
+        );
+        assert!(state.search_open);
+        assert!(!search_should_refocus(open_before, &query_before, &state));
+
+        // More typing ("launch" → "launch pad") also never refocuses.
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("launch pad".to_owned()),
+        );
+        assert!(!search_should_refocus(open_before, &query_before, &state));
+
+        // Clear inside Search (query → empty while open) refocuses.
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(&mut state, AppMessage::SearchQueryChanged(String::new()));
+        assert!(state.search_open);
+        assert!(search_should_refocus(open_before, &query_before, &state));
+
+        // Closing paths never refocus: ToggleSearch close, ESC, result open.
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        assert!(!state.search_open);
+        assert!(!search_should_refocus(open_before, &query_before, &state));
+
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("note".to_owned()),
+        );
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let _ = update(&mut state, AppMessage::CloseOverlay);
+        assert!(!search_should_refocus(open_before, &query_before, &state));
+
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("note".to_owned()),
+        );
+        let open_before = state.search_open;
+        let query_before = state.search_query.clone();
+        let first_capture = state.captures[0].id.clone();
+        let _ = update(&mut state, AppMessage::OpenSearchResult(first_capture));
+        assert!(!search_should_refocus(open_before, &query_before, &state));
+    }
+
+    #[test]
+    fn boot_focus_task_only_for_search_overlay() {
+        assert!(!LaunchOptions::default().boots_search_focused());
+        assert!(
+            !LaunchOptions::parse(args(&["--overlay", "quick-capture"])).boots_search_focused()
+        );
+        let search = LaunchOptions::parse(args(&["--overlay", "search"]));
+        assert!(search.boots_search_focused());
+        // The paired boot task builds without panicking for every overlay.
+        let _none_task = LaunchOptions::default().boot_task();
+        let _search_task = search.boot_task();
+        let _focus_task = focus_search_task();
+    }
+
+    #[test]
+    fn boot_task_focuses_quick_capture_title_only_for_its_overlay() {
+        // Boot tasks build without panicking for every overlay; the Quick
+        // Capture overlay boot pairs with the TITLE focus task.
+        let qc = LaunchOptions::parse(args(&["--overlay", "quick-capture"]));
+        assert!(qc.boot().quick_capture_open);
+        let _qc_task = qc.boot_task();
+        let _search_task = LaunchOptions::parse(args(&["--overlay", "search"])).boot_task();
+        let _none_task = LaunchOptions::default().boot_task();
+        let _qc_focus = focus_task_for(FocusTarget::QuickCapture);
+        let _search_focus = focus_task_for(FocusTarget::Search);
+    }
+
+    #[test]
+    fn search_nav_maps_arrows_and_enter_and_the_update_gate_drops_them_when_closed() {
+        assert_eq!(
+            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown)),
+            Some(AppMessage::SearchMoveSelection(1))
+        );
+        assert_eq!(
+            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowUp)),
+            Some(AppMessage::SearchMoveSelection(-1))
+        );
+        assert_eq!(
+            search_nav_message(Key::Named(iced::keyboard::key::Named::Enter)),
+            Some(AppMessage::SearchActivateSelected)
+        );
+        // Ordinary typing keys are never mapped — they keep flowing to the
+        // focused widget untouched.
+        assert_eq!(search_nav_message(Key::Character("x")), None);
+
+        // Search closed: the update gate drops both cursor messages, so state
+        // is untouched — nothing is swallowed.
+        let mut state = LaunchOptions::default().boot();
+        let _ = update(&mut state, AppMessage::SearchMoveSelection(1));
+        let _ = update(&mut state, AppMessage::SearchActivateSelected);
+        assert!(!state.search_open);
+        assert_eq!(state.search_selected_index, 0);
+        assert!(state.selected_capture.is_none());
+
+        // Search open: the same messages route through to app-core.
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
+        );
+        let _ = update(&mut state, AppMessage::SearchMoveSelection(3));
+        assert_eq!(state.search_selected_index, 0, "no results → cursor resets");
+    }
+
+    #[test]
+    fn workspace_shortcuts_map_command_keys_to_destinations() {
+        let command = Modifiers::COMMAND;
+        let plain = Modifiers::NONE;
+        for (key, view) in [
+            ("1", WorkspaceView::ForYou),
+            ("2", WorkspaceView::Library),
+            ("3", WorkspaceView::Collections),
+            (",", WorkspaceView::Settings),
+        ] {
+            assert_eq!(
+                workspace_shortcut_message(Key::Character(key), command),
+                Some(AppMessage::SelectNav(view)),
+                "Ctrl/Cmd+{key} must navigate to {view:?}"
+            );
+            // Without the command modifier the keystroke belongs to the input.
+            assert_eq!(workspace_shortcut_message(Key::Character(key), plain), None);
+        }
+        // The pre-existing shell keys keep working under the command modifier.
+        assert_eq!(
+            workspace_shortcut_message(Key::Character("k"), command),
+            Some(AppMessage::ToggleSearch)
+        );
+        assert_eq!(
+            workspace_shortcut_message(Key::Character("n"), command),
+            Some(AppMessage::ToggleQuickCapture)
+        );
+        assert_eq!(
+            workspace_shortcut_message(Key::Character("9"), command),
+            None
+        );
+    }
+
+    #[test]
+    fn keyboard_routing_end_to_end_moves_and_activates_the_search_cursor() {
+        // Open via Ctrl+K mapping, type, then ↓ twice and Enter through the
+        // same mapping/gating the subscription + update use.
+        let mut state = LaunchOptions::default().boot();
+        let command = Modifiers::COMMAND;
+        let open = workspace_shortcut_message(Key::Character("k"), command);
+        let _ = update(&mut state, open.expect("Ctrl+K toggles Search"));
+        assert!(state.search_open);
+
+        let _ = update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        let _ = update(
+            &mut state,
+            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown))
+                .expect("↓ maps to move-down"),
+        );
+        let _ = update(
+            &mut state,
+            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown))
+                .expect("second ↓ maps to move-down"),
+        );
+        assert_eq!(state.search_selected_index, 2);
+
+        let enter = Key::Named(iced::keyboard::key::Named::Enter);
+        let _ = update(
+            &mut state,
+            search_nav_message(enter).expect("Enter maps to activate"),
+        );
+        // Activation opened the highlighted capture and closed Search.
+        assert!(!state.search_open);
+        assert!(state.selected_capture.is_some());
+        assert_eq!(state.search_selected_index, 0);
+    }
+
+    #[test]
+    fn quick_capture_open_focuses_title_but_typing_never_refocuses() {
+        // Idle: nothing to focus.
+        let mut state = LaunchOptions::default().boot();
+        assert_eq!(focus_target(false, false, "", &state), None);
+
+        // Ctrl+N / sidebar button: closed → open dispatches the TITLE focus.
+        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        assert!(state.quick_capture_open);
+        assert_eq!(
+            focus_target(false, false, "", &state),
+            Some(FocusTarget::QuickCapture),
+            "opening Quick Capture must focus TITLE"
+        );
+
+        // Typing inside the drawer never refocuses (caret stays put).
+        let _ = update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Idea".to_owned()),
+        );
+        assert_eq!(
+            focus_target(false, true, "", &state),
+            None,
+            "typing must never steal focus back to TITLE"
+        );
+
+        // Closing dispatches nothing.
+        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        assert!(!state.quick_capture_open);
+        assert_eq!(focus_target(false, true, "", &state), None);
+
+        // Switching from Search to Quick Capture refocuses onto TITLE.
+        let mut state = LaunchOptions::default().boot();
+        let _ = update(&mut state, AppMessage::ToggleSearch);
+        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        assert!(state.quick_capture_open && !state.search_open);
+        assert_eq!(
+            focus_target(true, false, "", &state),
+            Some(FocusTarget::QuickCapture)
+        );
+    }
+
+    #[test]
+    fn quick_capture_title_id_is_stable_and_shared_across_modules() {
+        assert_eq!(
+            views::quick_capture_title_id(),
+            iced::widget::Id::new(views::QUICK_CAPTURE_TITLE_ID)
+        );
+        assert_eq!(
+            views::quick_capture_title_id(),
+            views::modals::quick_capture_title_id()
+        );
+        assert_eq!(views::QUICK_CAPTURE_TITLE_ID, "quick-capture-title-input");
+        // The id differs from the Spotlight input so focus targets are distinct.
+        assert_ne!(views::quick_capture_title_id(), views::search_input_id());
+    }
+
+    #[test]
+    fn quiet_clear_button_is_muted_and_constructs_in_both_modes() {
+        use iced::widget::button::Status as ButtonStatus;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = theme::theme_for(mode);
+            let tokens = theme::tokens_for(mode);
+            let idle = theme::styles::quiet_button(mode)(&theme, ButtonStatus::Active);
+            assert_eq!(idle.background, None);
+            assert_eq!(idle.text_color, theme::parse_hex(tokens.text_muted));
+            let hovered = theme::styles::quiet_button(mode)(&theme, ButtonStatus::Hovered);
+            assert_eq!(
+                hovered.background,
+                Some(iced::Background::Color(theme::parse_hex(
+                    tokens.surface_raised
+                )))
+            );
+            let _enabled: iced::widget::Button<'static, AppMessage> =
+                components::controls::quiet_text_button(
+                    mode,
+                    "Clear",
+                    Some(AppMessage::CloseOverlay),
+                );
+            let _disabled: iced::widget::Button<'static, AppMessage> =
+                components::controls::quiet_text_button(mode, "Clear", None);
+        }
+    }
+
+    #[test]
+    fn search_scroll_ratio_clamps_proportionally_across_bounds() {
+        assert_eq!(search_scroll_ratio(0, 0), 0.0);
+        assert_eq!(search_scroll_ratio(0, 1), 0.0);
+        assert_eq!(search_scroll_ratio(0, 5), 0.0);
+        assert_eq!(search_scroll_ratio(2, 5), 0.5);
+        assert_eq!(search_scroll_ratio(4, 5), 1.0);
+        assert_eq!(search_scroll_ratio(99, 5), 1.0);
+        assert_eq!(
+            views::search_results_scroll_id(),
+            iced::widget::Id::new(views::SEARCH_RESULTS_SCROLL_ID)
+        );
+    }
+
+    #[test]
+    fn quick_capture_tab_cycles_distinct_modal_field_ids() {
+        let tab = Key::Named(iced::keyboard::key::Named::Tab);
+        assert_eq!(
+            quick_capture_tab_message(tab.clone(), Modifiers::empty()),
+            Some(AppMessage::QuickCaptureCycleField { reverse: false })
+        );
+        assert_eq!(
+            quick_capture_tab_message(tab.clone(), Modifiers::SHIFT),
+            Some(AppMessage::QuickCaptureCycleField { reverse: true })
+        );
+        assert_eq!(
+            quick_capture_tab_message(tab, Modifiers::COMMAND),
+            None,
+            "Cmd/Ctrl+Tab must never be captured"
+        );
+        let title_id = quick_capture_field_id(QuickCaptureField::Title);
+        let details_id = quick_capture_field_id(QuickCaptureField::Details);
+        let due_id = quick_capture_field_id(QuickCaptureField::Due);
+        assert_ne!(title_id, details_id);
+        assert_ne!(details_id, due_id);
+        assert_ne!(title_id, due_id);
+    }
+
+    #[test]
+    fn responsive_max_width_caps_keep_reading_narrower_than_library() {
+        assert_eq!(views::CONTENT_MAX_WIDTH, 900.0);
+        assert_eq!(views::LIBRARY_MAX_WIDTH, 1160.0);
+        const {
+            assert!(views::CONTENT_MAX_WIDTH < views::LIBRARY_MAX_WIDTH);
+        }
+    }
+
+    #[test]
+    fn no_motion_flag_enables_reduced_motion_on_boot() {
+        assert!(!LaunchOptions::default().no_motion);
+        assert!(!LaunchOptions::default().boot().reduced_motion);
+
+        let options = LaunchOptions::parse(args(&["--no-motion"]));
+        assert!(options.no_motion);
+        assert!(options.boot().reduced_motion);
+
+        // Combines with every other flag and never records pending changes.
+        let combined = LaunchOptions::parse(args(&[
+            "--dark",
+            "--no-motion",
+            "--overlay",
+            "search",
+            "--query",
+            "voice",
+        ]));
+        let state = combined.boot();
+        assert!(state.reduced_motion);
+        assert_eq!(state.theme, ThemeMode::Dark);
+        assert!(state.search_open);
+        assert_eq!(state.search_query, "voice");
+        assert!(state.pending_changes.is_empty());
+    }
+
+    #[test]
+    fn ctrl_b_maps_to_sidebar_cycle_under_the_command_modifier() {
+        assert_eq!(
+            workspace_shortcut_message(Key::Character("b"), Modifiers::COMMAND),
+            Some(AppMessage::ToggleSidebar),
+            "Ctrl/Cmd+B must cycle the sidebar layout"
+        );
+        // Without the command modifier the keystroke belongs to the input.
+        assert_eq!(
+            workspace_shortcut_message(Key::Character("b"), Modifiers::NONE),
+            None
+        );
+
+        // End-to-end through the same mapping the subscription uses.
+        let mut state = LaunchOptions::default().boot();
+        let _ = update(
+            &mut state,
+            workspace_shortcut_message(Key::Character("b"), Modifiers::COMMAND)
+                .expect("Ctrl+B flips the sidebar to Undocked"),
+        );
+        assert_eq!(state.sidebar_mode, app::SidebarMode::Hidden);
+        let _ = update(&mut state, AppMessage::ToggleSidebar);
+        assert_eq!(state.sidebar_mode, app::SidebarMode::Docked);
+    }
+
+    #[test]
+    fn shell_state_boots_settled_and_requests_no_frames() {
+        let shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(!shell.motion.is_animating(), "boot must render settled");
+        assert!(
+            !should_request_frames(&shell),
+            "settled shell must idle at 0%"
+        );
+        assert_eq!(shell.motion.sidebar_docked.value(), 1.0);
+    }
+
+    #[test]
+    fn animating_shell_subscribes_frames_until_settled() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleSidebar));
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Hidden);
+        assert!(
+            shell.motion.is_animating(),
+            "retargeted sidebar spring must animate"
+        );
+        assert!(should_request_frames(&shell));
+
+        // Frame ticks advance the solver without touching app state.
+        let app_before = shell.app.clone();
+        let now = Instant::now();
+        let _ = update_shell(&mut shell, UiMessage::Frame(now));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::Frame(now + std::time::Duration::from_millis(16)),
+        );
+        assert_eq!(shell.app, app_before, "frames must never touch app-core");
+        assert!(
+            shell.motion.sidebar_docked.value() < 1.0,
+            "sidebar spring must have advanced toward hidden"
+        );
+
+        // Long frame streams converge: eventually settled → frames off.
+        let mut t = now + std::time::Duration::from_millis(32);
+        for _ in 0..600 {
+            t += std::time::Duration::from_millis(16);
+            let _ = update_shell(&mut shell, UiMessage::Frame(t));
+        }
+        assert!(!shell.motion.is_animating());
+        assert!(
+            !should_request_frames(&shell),
+            "settled shell re-leases frames"
+        );
+        assert_eq!(shell.motion.sidebar_docked.value(), 0.0);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_instantly_and_never_subscribes_frames() {
+        let mut shell = ShellState::new(LaunchOptions::parse(args(&["--no-motion"])).boot());
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleSidebar));
+        assert!(
+            !shell.motion.is_animating(),
+            "reduced motion must snap instantly"
+        );
+        assert_eq!(shell.motion.sidebar_docked.value(), 0.0);
+        assert!(!should_request_frames(&shell));
+
+        // Even mid-session toggling of Reduce motion snaps and idles.
+        let mut live = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut live, UiMessage::App(AppMessage::ToggleSidebar));
+        assert!(should_request_frames(&live));
+        let _ = update_shell(&mut live, UiMessage::App(AppMessage::ToggleReducedMotion));
+        assert!(!live.motion.is_animating());
+        assert!(!should_request_frames(&live));
+    }
+
+    #[test]
+    fn update_shell_forwards_app_messages_and_syncs_every_spring() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleSearch));
+        assert!(shell.app.search_open);
+        assert!(
+            shell.motion.search_modal.is_animating(),
+            "opening Search retargets the modal spring"
+        );
+        assert_eq!(shell.motion.search_modal.target(), 1.0);
+
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SearchQueryChanged("launch".to_owned())),
+        );
+        assert_eq!(shell.motion.search_results.target(), 1.0);
+
+        let task_id = shell.app.tasks[0].id.clone();
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::ToggleTaskComplete(task_id.clone())),
+        );
+        assert_eq!(shell.app.tasks[0].status, app::TaskStatus::Completed);
+        assert_eq!(
+            shell.motion.task_checks[&task_id].target(),
+            1.0,
+            "task completion retargets the check spring"
+        );
+    }
+
+    #[test]
+    fn sidebar_hover_transition_triggers_only_in_the_left_edge_hot_zone() {
+        let mut state = LaunchOptions::default().boot();
+        // Docked: every cursor position yields None — zero mouse-move work.
+        assert_eq!(sidebar_hover_transition(&state, 0.0), None);
+        assert_eq!(sidebar_hover_transition(&state, f32::INFINITY), None);
+        let _ = update(&mut state, AppMessage::ToggleSidebar);
+        assert_eq!(state.sidebar_mode, app::SidebarMode::Hidden);
+        // Hot zone edge: x <= 14 reveals; x = 14.1 does not.
+        assert_eq!(
+            sidebar_hover_transition(&state, SIDEBAR_HOVER_TRIGGER_X),
+            Some(AppMessage::OpenSidebarOverlay)
+        );
+        assert_eq!(sidebar_hover_transition(&state, 14.1), None);
+        // Middle band on a Hidden sidebar: nothing to reveal or hide.
+        assert_eq!(sidebar_hover_transition(&state, 200.0), None);
+        assert_eq!(sidebar_hover_transition(&state, 1000.0), None);
+    }
+
+    #[test]
+    fn sidebar_hover_transition_hysteresis_and_modal_suppression() {
+        let mut state = LaunchOptions::default().boot();
+        let _ = update(&mut state, AppMessage::ToggleSidebar);
+        let _ = update(&mut state, AppMessage::OpenSidebarOverlay);
+        assert_eq!(state.sidebar_mode, app::SidebarMode::Overlay);
+        // Inside the revealed drawer and up to right edge + 12px: keep it.
+        assert_eq!(sidebar_hover_transition(&state, 5.0), None);
+        assert_eq!(sidebar_hover_transition(&state, 260.0), None);
+        assert_eq!(
+            sidebar_hover_transition(&state, views::SIDEBAR_WIDTH + SIDEBAR_HOVER_DISMISS_MARGIN),
+            None
+        );
+        // Crossing the boundary slides it away.
+        assert_eq!(
+            sidebar_hover_transition(&state, 272.1),
+            Some(AppMessage::HideSidebar)
+        );
+        // An open Search dialog suppresses the reveal of a Hidden sidebar.
+        let mut searching = LaunchOptions::default().boot();
+        let _ = update(&mut searching, AppMessage::ToggleSidebar);
+        let _ = update(&mut searching, AppMessage::ToggleSearch);
+        assert_eq!(searching.sidebar_mode, app::SidebarMode::Hidden);
+        assert_eq!(sidebar_hover_transition(&searching, 0.0), None);
+        // So does an open Quick Capture drawer.
+        let mut capturing = LaunchOptions::default().boot();
+        let _ = update(&mut capturing, AppMessage::ToggleSidebar);
+        let _ = update(&mut capturing, AppMessage::ToggleQuickCapture);
+        assert_eq!(sidebar_hover_transition(&capturing, 0.0), None);
+    }
+
+    #[test]
+    fn cursor_left_hides_a_peeking_drawer_and_nothing_else() {
+        let mut state = LaunchOptions::default().boot();
+        let _ = update(&mut state, AppMessage::ToggleSidebar);
+        let _ = update(&mut state, AppMessage::OpenSidebarOverlay);
+        assert_eq!(
+            sidebar_hover_transition(&state, f32::INFINITY),
+            Some(AppMessage::HideSidebar)
+        );
+        // CursorLeft on a settled Hidden sidebar is a no-op.
+        let mut hidden = LaunchOptions::default().boot();
+        let _ = update(&mut hidden, AppMessage::ToggleSidebar);
+        assert_eq!(sidebar_hover_transition(&hidden, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn pointer_messages_flow_only_while_undocked_with_zero_wasted_updates() {
+        // Docked: the hover subscription predicate is false and stray
+        // pointer messages never touch app state.
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(!should_track_sidebar_hover(&shell));
+        let app_before = shell.app.clone();
+        let _ = update_shell(&mut shell, UiMessage::PointerMoved(0.0));
+        let _ = update_shell(&mut shell, UiMessage::PointerLeft);
+        assert_eq!(shell.app, app_before, "Docked must ignore pointer events");
+        assert!(!shell.motion.is_animating());
+
+        // Undocked: predicate true; edge hover reveals Overlay with the
+        // drawer spring animating.
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleSidebar));
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Hidden);
+        assert!(should_track_sidebar_hover(&shell));
+        let _ = update_shell(&mut shell, UiMessage::PointerMoved(8.0));
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Overlay);
+        assert!(shell.motion.sidebar_overlay.is_animating());
+
+        // Moves inside the hysteresis band cause zero wasted state updates.
+        let app_mid = shell.app.clone();
+        let _ = update_shell(&mut shell, UiMessage::PointerMoved(150.0));
+        assert_eq!(shell.app, app_mid, "in-band moves must not update state");
+
+        // Leaving the drawer past its right edge slides it back to Hidden.
+        let _ = update_shell(&mut shell, UiMessage::PointerMoved(300.0));
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Hidden);
+        // And CursorLeft from a revealed drawer does the same.
+        let _ = update_shell(&mut shell, UiMessage::PointerMoved(8.0));
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Overlay);
+        let _ = update_shell(&mut shell, UiMessage::PointerLeft);
+        assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Hidden);
+    }
+
+    #[test]
+    fn escape_closes_overlay_even_when_captured_by_focused_input() {
+        let window = iced::window::Id::unique();
+        let make_key_press = |key: Key, modifiers: Modifiers| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+
+        let esc = make_key_press(
+            Key::Named(iced::keyboard::key::Named::Escape),
+            Modifiers::empty(),
+        );
+        // Must fire immediately on BOTH Captured (focused text_input) and Ignored.
+        assert_eq!(
+            keyboard_event_to_message(esc.clone(), iced::event::Status::Captured, window),
+            Some(UiMessage::App(AppMessage::CloseOverlay))
+        );
+        assert_eq!(
+            keyboard_event_to_message(esc, iced::event::Status::Ignored, window),
+            Some(UiMessage::App(AppMessage::CloseOverlay))
+        );
+
+        // Non-Escape captured keys (e.g. Enter/Tab consumed by a widget) stay gated.
+        let enter = make_key_press(
+            Key::Named(iced::keyboard::key::Named::Enter),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            keyboard_event_to_message(enter.clone(), iced::event::Status::Captured, window),
+            None
+        );
+        assert_eq!(
+            keyboard_event_to_message(enter, iced::event::Status::Ignored, window),
+            Some(UiMessage::App(AppMessage::SearchActivateSelected))
+        );
+    }
 }

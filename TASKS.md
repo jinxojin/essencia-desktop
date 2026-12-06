@@ -29,7 +29,7 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   (`controls/surfaces/feedback/state.rs`, specs from `docs/COMPONENTS.md`; 45/45 tests).
 - [ ] Light/Dark parity audit against WCAG contrast (see ACCESSIBILITY.md).
 
-## Phase 3 — Design build-out — ✅ design items done (2026-12-04); persistence pending
+## Phase 3 — Design build-out — ✅ done (2026-12-04)
 - [x] Bundle OFL-1.1 fonts (Geist, Geist Mono, Doto, Newsreader) in `assets/`,
   embedded via `include_bytes!` in `src/ui/theme/fonts.rs` and registered in
   `src/ui/mod.rs` (`app.font(*bytes)` + `default_font(UI_FONT)`).
@@ -38,19 +38,52 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   (fonts, live Light/Dark toggle, UI scale presets 0.9/1.0/1.25/1.5, 5-state
   machine, full Controls/Surfaces/Feedback kit, zero hardcoded hex; unit tests
   under `--all-targets`); `iced-implementation.md` synced to verified 0.14 APIs.
-- [ ] Adopt sqlx 0.9.1 + tokio 1.54.1 (MSRV 1.94 impact — needs ADR + MSRV decision).
-- [ ] SQLite migrations in `migrations/`; `src/database` implementation.
 
-## Phase 4 — Provider & chat core — ☐
-- [ ] Provider abstraction in `src/services`; message/thread domain in `src/app`.
-- [ ] serde/serde_json adoption.
+## Phase 4 — Essential Space core & desktop application shell — ✅ done (2026-12-05); persistence pending
+- [x] Essential Space domain in `src/app` (`src/app/domain.rs`, `src/app/mod.rs`:
+  `WorkspaceView::{ForYou, Library, Collections, Search, Settings}`,
+  `Capture` across `Note`/`Voice`/`Screenshot`/`Web`, `ExtractedLink`,
+  `SpaceEvent`, `SpaceTask` across `Upcoming`/`Overdue`/`Completed`,
+  `Collection` manual & smart, `ClipboardPreview`, `QuickCaptureDraft`,
+  `SyncStatus`, `PendingChange` — 100% synthetic local sample data).
+- [x] `SpaceService` facade + pluggable `SyncAdapter` trait (`OfflineMcpAdapter`)
+  in `src/services/mod.rs` delegating to honest offline mock data in
+  `src/integrations/mock.rs` (`LOCAL · MCP OFFLINE`).
+- [x] Desktop Essential Space UI shell in `src/ui/views/` (`sidebar.rs`,
+  `for_you.rs`, `library.rs`, `inspector.rs`, `collections.rs`, `settings.rs`,
+  `modals.rs`, `media.rs`, `mod.rs`): fixed 260px sidebar with top geometric
+  Search icon, 3 calm bordered nav items (`For you`, `Library`, `Collections`),
+  and a bottom utility footer (`Settings` + pending-change indicator),
+  `For you` overview, `Library` with `From clipboard` + clickable filter chips
+  + 2-column masonry grid (two independent-height columns via the pure
+  `masonry_columns` partition), 340px right Detail Inspector (uppercase Doto
+  summary, tasks, links, related captures, collections, delete), `Collections`,
+  and `Settings` (appearance + MCP connection & pending change queue).
+- [x] Centered modal overlays replace the old inline panels: playful centered
+  Quick Capture dialog and dead-middle Spotlight Search (`modals.rs`) —
+  Round 1: one unified widget tree with a stable input `Id` so focus, caret,
+  and selection survive idle → active rebuilds while typing; Round 2: a focus
+  task whenever Search opens (sidebar icon, `Ctrl+K`) or the query is cleared,
+  so the input is always auto-focused on open. `Ctrl/Cmd+K` toggles Search,
+  `Ctrl/Cmd+N` toggles Quick Capture, `Esc` dismisses either.
+- [x] Embedded synthetic sample imagery: 5 100%-synthetic PNGs under
+  `assets/samples/` rendered as Library thumbnails via `media.rs` and the
+  `iced` `image` feature (the only Cargo change; no new crates).
+- [x] CLI via `ui::LaunchOptions` + `ui::run_with_options`: `--dark`,
+  `--view <for-you|library|collections|search|settings>`,
+  `--overlay <quick-capture|search>`, `--query <text>` (prefills Spotlight),
+  `--select <capture-id>` (opens the inspector on boot).
+- [x] Updated `docs/PRODUCT.md` and `tests/boundaries.rs`.
+- [ ] serde/serde_json adoption — pending (paired with persistence in Phase 5).
 
-## Phase 5 — MCP integration — ☐
-- [ ] rmcp 3.12.1 client in `src/integrations`; tool registry UI.
+## Phase 5 — Persistence (SQLite + FTS5) — ☐ (pending MSRV/dependency approval)
+- [ ] Adopt `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` (MSRV 1.88 -> 1.94 impact — requires ADR-0002 + user approval).
+- [ ] SQLite migrations in `migrations/` + FTS5 full-text search in `src/database`.
+
+## Phase 6 — MCP sync & networking — ☐
+- [ ] `rmcp 3.12.1` client in `src/integrations` implementing `SyncAdapter` once an official/compatible Essential Space MCP server is available.
+- [ ] `keyring 4.2.0` (Secret Service on Linux) for secrets; `reqwest 0.13.5` HTTP client.
 - [ ] Document only capabilities the MCP spec actually defines.
-
-## Phase 6 — Secrets & networking — ☐
-- [ ] keyring 4.2.0 (Secret Service on Linux) for API keys; reqwest 0.13.5 HTTP client.
 
 ## Phase 7 — Accessibility & input polish — ☐
 - [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.

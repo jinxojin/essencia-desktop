@@ -26,7 +26,14 @@ otherwise record it as unknown and stop.
    `integrations`, never `platform`.
 5. Design tokens come from `design/TOKENS.toml` — the single source of
    truth for colors, spacing, radius. Mirror changes in
-   `src/ui/theme/mod.rs`; never hardcode hex/px values in widgets.
+   `src/ui/theme/mod.rs`; never hardcode hex/px/radius literals (`999.0`, `0.0`)
+   or inline `Style { ... }` closures inside `src/ui/views/`. Put all widget
+   styles in `src/ui/theme/styles.rs` and reusable primitives in
+   `src/ui/components/`. Keep one focused view per file under `src/ui/views/`
+   and bind status/sync copy to `AppState` (never hardcode offline/sample
+   strings in views). Verify glyph coverage in bundled OFL fonts before using
+   Unicode symbols (`✓`/`⌕`/`🔍` are absent from Geist; build geometric icons
+   from pure Iced containers).
 6. Adding any dependency requires an ADR in `docs/decisions/` first.
 7. New behavior ships with tests; keep `tests/boundaries.rs` green and
    extend it when structure changes.
@@ -48,7 +55,7 @@ platform (cross-cutting; imported by services only)
 - `src/app` (L1): state, messages, transitions. std + `tracing` only.
 - `src/ui` (L2): Iced shell; `iced` + `app` only. UI never touches
   database/integrations — UI != DB/MCP is the core rule.
-- `src/database` (L3): persistence (SQLite planned, Phase 3). No UI imports.
+- `src/database` (L3): persistence (SQLite planned, Phase 5). No UI imports.
 - `src/integrations` (L4): MCP/HTTP/keyring (planned). No UI imports.
 - `src/services` (L5): coordinates database + integrations. Never imports
   `ui`. `platform` is for services only.

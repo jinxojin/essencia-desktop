@@ -1,0 +1,189 @@
+//! Left sidebar: calm brand header with the single Dock/Undock layout
+//! control, `[ + Quick capture ] [ Search ]` action row, the three core
+//! Essential Space destinations (`For you`, `Library`, `Collections`), and
+//! an ultra-minimal bottom utility footer (`Settings` + pending-change
+//! count). The `Dark mode` switch lives solely in Settings → APPEARANCE —
+//! never duplicated here.
+//!
+//! Layout controls (Round 4N wiring): the header shows exactly ONE Dock/
+//! Undock button in every sidebar mode — filled left pane when Docked,
+//! outlined left hairline when Undocked — dispatching
+//! [`AppMessage::ToggleSidebar`]. While undocked the shell reveals the
+//! sidebar as a scrim-free floating drawer on left-edge cursor hover
+//! (see `crate::ui::sidebar_hover_transition`).
+
+use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::{Alignment, Element, Length};
+
+use crate::app::{AppMessage, AppState, SidebarMode, ThemeMode, WorkspaceView};
+use crate::ui::components::controls::{ButtonVariant, search_icon_button, sidebar_dock_button};
+use crate::ui::components::surfaces::{divider_subtle, sidebar_nav_item};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+
+use super::{SIDEBAR_VIEWS, view_label, wordmark};
+
+/// Shared height for the `+ Quick capture` button and companion Search icon.
+const ACTION_ROW_HEIGHT: f32 = 36.0;
+
+/// The single layout control shown in the brand header in every sidebar
+/// mode: the Dock/Undock toggle button (filled pane icon while Docked,
+/// outlined pane icon while Hidden or hover-revealed Overlay).
+fn sidebar_header_controls(
+    mode: ThemeMode,
+    sidebar_mode: SidebarMode,
+) -> Vec<Element<'static, AppMessage>> {
+    vec![sidebar_dock_button(mode, sidebar_mode)]
+}
+
+/// The sidebar column (root applies the animated width and vertical hairline).
+pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+
+    let mut header_children: Vec<Element<'static, AppMessage>> = vec![
+        wordmark(mode),
+        container(Space::new()).width(Length::Fill).into(),
+    ];
+    header_children.extend(sidebar_header_controls(mode, state.sidebar_mode));
+    let header = Row::with_children(header_children)
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
+
+    let brand = column![
+        header,
+        text(state.sync_status.mode_label.to_uppercase())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted)),
+    ]
+    .spacing(spacing::XS);
+
+    let capture_button = button(
+        container(
+            text("+ Quick capture")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(ACTION_ROW_HEIGHT)
+    .padding([0.0, spacing::MD])
+    .style(ButtonVariant::Primary.style_fn(mode))
+    .on_press(AppMessage::ToggleQuickCapture);
+
+    let action_row = row![
+        capture_button,
+        search_icon_button(
+            mode,
+            state.search_open || state.view == WorkspaceView::Search
+        ),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+
+    let nav = Column::with_children(
+        SIDEBAR_VIEWS
+            .iter()
+            .map(|view| {
+                sidebar_nav_item(
+                    mode,
+                    view_label(*view),
+                    state.view == *view,
+                    Some(AppMessage::SelectNav(*view)),
+                )
+                .width(Length::Fill)
+                .into()
+            })
+            .collect::<Vec<Element<AppMessage>>>(),
+    )
+    .spacing(spacing::XS);
+
+    let settings_item = sidebar_nav_item(
+        mode,
+        view_label(WorkspaceView::Settings),
+        state.view == WorkspaceView::Settings,
+        Some(AppMessage::SelectNav(WorkspaceView::Settings)),
+    )
+    .width(Length::Fill);
+
+    let pending = text(format!(
+        "{} pending local change{}",
+        state.pending_changes.len(),
+        if state.pending_changes.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    ))
+    .font(MONO_FONT)
+    .size(typography::CAPTION)
+    .color(parse_hex(tokens.text_muted));
+
+    let footer = column![settings_item, pending].spacing(spacing::SM);
+
+    column![
+        brand,
+        action_row,
+        divider_subtle(mode),
+        nav,
+        container(Space::new()).height(Length::Fill),
+        divider_subtle(mode),
+        footer,
+    ]
+    .spacing(spacing::MD)
+    .height(Length::Fill)
+    .align_x(Alignment::Start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ThemeMode, WorkspaceView, boot_with_theme, update};
+
+    #[test]
+    fn sidebar_constructs_for_both_themes_and_active_states() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let state = boot_with_theme(mode);
+            let _element: Element<'static, AppMessage> = sidebar(&state).into();
+            let mut switched = boot_with_theme(mode);
+            update(&mut switched, AppMessage::SelectNav(WorkspaceView::Search));
+            update(&mut switched, AppMessage::CaptureClipboard);
+            let _element: Element<'static, AppMessage> = sidebar(&switched).into();
+            update(
+                &mut switched,
+                AppMessage::SelectNav(WorkspaceView::Settings),
+            );
+            let _element: Element<'static, AppMessage> = sidebar(&switched).into();
+        }
+    }
+
+    #[test]
+    fn sidebar_header_shows_a_single_dock_undock_button_in_every_mode() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            // Docked: one filled-pane Dock/Undock button.
+            let docked = boot_with_theme(mode);
+            assert_eq!(docked.sidebar_mode, SidebarMode::Docked);
+            assert_eq!(sidebar_header_controls(mode, docked.sidebar_mode).len(), 1);
+            let _element: Element<'static, AppMessage> = sidebar(&docked).into();
+
+            // Hover-revealed Overlay: still exactly one outlined button.
+            let mut overlay = boot_with_theme(mode);
+            update(&mut overlay, AppMessage::OpenSidebarOverlay);
+            assert_eq!(sidebar_header_controls(mode, overlay.sidebar_mode).len(), 1);
+            let _element: Element<'static, AppMessage> = sidebar(&overlay).into();
+
+            // Hidden (undocked): the same single dock button keeps the
+            // header shape invariant across every layout mode.
+            let mut hidden = boot_with_theme(mode);
+            update(&mut hidden, AppMessage::HideSidebar);
+            assert_eq!(sidebar_header_controls(mode, hidden.sidebar_mode).len(), 1);
+            let _element: Element<'static, AppMessage> = sidebar(&hidden).into();
+        }
+    }
+}

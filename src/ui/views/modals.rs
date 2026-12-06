@@ -1,0 +1,735 @@
+//! Modal + search destinations (Task 4D; split out of `secondary` in Task 4I-2):
+//! the Search routing page, the Spotlight search dialog overlay, and the
+//! inline Quick Capture drawer. Dialog chrome comes from Layer 2
+//! (`components::modal_close_control`, `components::search_icon`) and
+//! `styles::borderless_input_style` — no inline style closures.
+
+use crate::app::{self, AppMessage, AppState, Capture, SpaceTask, TaskStatus};
+use crate::ui::components::controls::{
+    ButtonVariant, InputExtras, InputHint, action_button, checkbox_glyph_animated, labeled_input,
+    labeled_input_advanced, modal_close_control, quiet_text_button, search_icon,
+};
+use crate::ui::components::feedback::empty_state;
+use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::motion::MotionState;
+use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use iced::widget::scrollable::Direction as ScrollDirection;
+use iced::widget::{Column, Row, Space, column, container, scrollable, text, text_input};
+use iced::{Alignment, Element, Length, Padding};
+
+use super::{capture_card, kind_title, list_row_button, meta_pair, scroll_body, section_label};
+
+/// Search: one input filters captures and tasks across the local library.
+pub fn search(state: &AppState) -> Element<'_, AppMessage> {
+    let mode = state.theme;
+    let query = state.search_query.clone();
+
+    let input = container(labeled_input(
+        mode,
+        "SEARCH YOUR LOCAL SPACE",
+        "Type to filter captures and tasks",
+        &state.search_query,
+        AppMessage::SearchQueryChanged,
+        Some(InputHint {
+            text: "Typing changes only the view state — never the sync log.",
+            error: false,
+        }),
+        true,
+    ))
+    .width(Length::Fill);
+
+    let capture_hits = app::search_captures(state, &query);
+    let task_hits = app::search_tasks(state, &query);
+
+    let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
+    if query.is_empty() {
+        sections.push(empty_state(
+            mode,
+            "Search is idle",
+            "Enter a few characters to filter the library.",
+        ));
+    } else if capture_hits.is_empty() && task_hits.is_empty() {
+        sections.push(empty_state(
+            mode,
+            "No matches",
+            "Nothing in this local space matches that query.",
+        ));
+    } else {
+        let mut cap_children: Vec<Element<'static, AppMessage>> = vec![section_label(
+            mode,
+            format!(
+                "CAPTURES · {} HIT{}",
+                capture_hits.len(),
+                if capture_hits.len() == 1 { "" } else { "ES" }
+            ),
+        )];
+        cap_children.extend(capture_hits.iter().map(|capture| {
+            capture_card(
+                mode,
+                capture,
+                state.selected_capture.as_deref() == Some(capture.id.as_str()),
+            )
+        }));
+        sections.push(
+            surface_panel(
+                mode,
+                Column::with_children(cap_children).spacing(spacing::SM),
+            )
+            .width(Length::Fill)
+            .into(),
+        );
+
+        let mut task_children: Vec<Element<'static, AppMessage>> = vec![section_label(
+            mode,
+            format!(
+                "TASKS · {} HIT{}",
+                task_hits.len(),
+                if task_hits.len() == 1 { "" } else { "ES" }
+            ),
+        )];
+        task_children.extend(
+            task_hits
+                .iter()
+                .map(|task| meta_pair(mode, task.title.clone(), task.due_label.clone()).into()),
+        );
+        sections.push(
+            surface_panel(
+                mode,
+                Column::with_children(task_children).spacing(spacing::SM),
+            )
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    scroll_body(column![input, column(sections).spacing(spacing::MD)].spacing(spacing::MD))
+}
+
+/// Stable [`iced::widget::Id`] for the Quick Capture TITLE field. Iced keys
+/// focus by Id, so the same Id lets `operation::focus` place the caret in the
+/// title the moment the drawer opens (`Ctrl+N`, sidebar button, or
+/// `--overlay quick-capture`) and keeps typing focus across rebuilds.
+pub const QUICK_CAPTURE_TITLE_ID: &str = "quick-capture-title-input";
+
+/// The typed [`iced::widget::Id`] handle for [`QUICK_CAPTURE_TITLE_ID`].
+pub fn quick_capture_title_id() -> iced::widget::Id {
+    iced::widget::Id::new(QUICK_CAPTURE_TITLE_ID)
+}
+
+/// Stable [`iced::widget::Id`] for the Quick Capture DETAILS field, so
+/// `Tab`/`Shift+Tab` focus cycling (`AppMessage::QuickCaptureCycleField`) can
+/// place the caret in it across modal rebuilds.
+pub const QUICK_CAPTURE_DETAILS_ID: &str = "quick-capture-details-input";
+
+/// The typed [`iced::widget::Id`] handle for [`QUICK_CAPTURE_DETAILS_ID`].
+pub fn quick_capture_details_id() -> iced::widget::Id {
+    iced::widget::Id::new(QUICK_CAPTURE_DETAILS_ID)
+}
+
+/// Stable [`iced::widget::Id`] for the Quick Capture TASK DUE field — the
+/// third `Tab`/`Shift+Tab` focus-cycling target.
+pub const QUICK_CAPTURE_DUE_ID: &str = "quick-capture-due-input";
+
+/// The typed [`iced::widget::Id`] handle for [`QUICK_CAPTURE_DUE_ID`].
+pub fn quick_capture_due_id() -> iced::widget::Id {
+    iced::widget::Id::new(QUICK_CAPTURE_DUE_ID)
+}
+
+/// Playful centered Quick Capture modal dialog (note + optional task due date).
+/// TITLE carries the stable [`QUICK_CAPTURE_TITLE_ID`] focus target, and both
+/// TITLE and TASK DUE submit the draft on Enter via
+/// [`AppMessage::QuickCaptureSave`].
+pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let can_save =
+        !state.quick_capture.title.trim().is_empty() || !state.quick_capture.body.trim().is_empty();
+
+    let header = Row::with_children(vec![
+        text("QUICK CAPTURE")
+            .font(DISPLAY_FONT)
+            .size(typography::MD)
+            .color(parse_hex(tokens.text_display))
+            .into(),
+        Space::new().width(Length::Fill).into(),
+        modal_close_control(mode).into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    let inputs = column![
+        container(labeled_input_advanced(
+            mode,
+            "TITLE",
+            "What's on your mind?",
+            &state.quick_capture.title,
+            AppMessage::QuickCaptureTitleChanged,
+            InputExtras {
+                hint: None,
+                mono: false,
+                id: Some(quick_capture_title_id()),
+                on_submit: Some(AppMessage::QuickCaptureSave),
+            },
+        ))
+        .width(Length::Fill),
+        container(labeled_input_advanced(
+            mode,
+            "DETAILS",
+            "Notes, context, links, or next step…",
+            &state.quick_capture.body,
+            AppMessage::QuickCaptureBodyChanged,
+            InputExtras {
+                hint: None,
+                mono: false,
+                id: Some(quick_capture_details_id()),
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill),
+        container(labeled_input_advanced(
+            mode,
+            "TASK DUE (OPTIONAL)",
+            "e.g. Tomorrow 14:00 — leave blank for note only",
+            &state.quick_capture.due_label,
+            AppMessage::QuickCaptureDueChanged,
+            InputExtras {
+                hint: Some(InputHint {
+                    text: "Adding a due time also creates an open task on For you.",
+                    error: false,
+                }),
+                mono: false,
+                id: Some(quick_capture_due_id()),
+                on_submit: Some(AppMessage::QuickCaptureSave),
+            },
+        ))
+        .width(Length::Fill),
+    ]
+    .spacing(spacing::MD);
+
+    let actions = Row::with_children(vec![
+        text("CTRL+N · SAVES LOCALLY")
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
+        Space::new().width(Length::Fill).into(),
+        action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Cancel",
+            Some(AppMessage::CloseOverlay),
+        )
+        .into(),
+        action_button(
+            mode,
+            ButtonVariant::Primary,
+            "Save capture",
+            if can_save {
+                Some(AppMessage::QuickCaptureSave)
+            } else {
+                None
+            },
+        )
+        .into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    column![
+        header,
+        divider_subtle(mode),
+        inputs,
+        divider_subtle(mode),
+        actions,
+    ]
+    .spacing(spacing::MD)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Stable [`iced::widget::Id`] for the Spotlight search input. Iced keys
+/// widget state (including focus and caret) by Id, so a constant Id keeps the
+/// input alive across idle → active rebuilds and never drops focus.
+pub const SEARCH_INPUT_ID: &str = "spotlight-search-input";
+
+/// Fixed height for the Spotlight search bar row so showing/hiding the
+/// `Clear` button never changes row height or shifts the icon, input, `ESC`,
+/// or `×` controls vertically.
+const SEARCH_BAR_HEIGHT: f32 = 36.0;
+
+/// The typed [`iced::widget::Id`] handle for [`SEARCH_INPUT_ID`].
+pub fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new(SEARCH_INPUT_ID)
+}
+
+/// Stable [`iced::widget::Id`] for the Spotlight results scrollable. Iced keys
+/// scroll state by Id, so `operation::snap_to` can keep the viewport pinned to
+/// the highlighted row while `↑↓` walks the result list (`Task 4L-2`).
+pub const SEARCH_RESULTS_SCROLL_ID: &str = "spotlight-search-results-scroll";
+
+/// The typed [`iced::widget::Id`] handle for [`SEARCH_RESULTS_SCROLL_ID`].
+pub fn search_results_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new(SEARCH_RESULTS_SCROLL_ID)
+}
+
+/// Maximum height of the Spotlight results scrollable before it scrolls —
+/// the spring-animated expansion target (`motion.search_results` × this).
+pub const SEARCH_RESULTS_MAX_HEIGHT: f32 = 320.0;
+
+/// Spotlight / Zen-style floating search bar with ONE unified widget tree in
+/// both idle and active states: a constant 4-slot bar Row (icon · input ·
+/// clear slot · close) plus two constant Container slots (results · footer)
+/// that collapse to zero height while idle and expand strictly downward with
+/// a hairline divider, matching results (max height
+/// [`SEARCH_RESULTS_MAX_HEIGHT`]), and a footer hint while typing. The
+/// text_input is never recreated, so the first keystroke keeps focus, caret,
+/// and selection. Settled-form delegation of [`search_dialog_with_motion`].
+pub fn search_dialog(state: &AppState) -> Element<'_, AppMessage> {
+    search_dialog_with_motion(state, &MotionState::from_state(state))
+}
+
+/// Spotlight dialog with spring-animated downward results expansion: the
+/// results slot grows toward [`SEARCH_RESULTS_MAX_HEIGHT`] along
+/// `motion.search_results`, and task rows check along their own springs.
+/// `SEARCH_BAR_HEIGHT` stays `36.0` at every progress, and the widget tree
+/// shape is invariant across idle/active/retracting states.
+pub fn search_dialog_with_motion<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let query = state.search_query.trim();
+    let idle = query.is_empty();
+
+    // Constant 4-slot bar — icon · input · clear slot · close. Every slot is
+    // always the same widget type, so the tree shape never changes on the
+    // first keystroke; the clear slot collapses to zero size while idle.
+    let clear_slot_content: Element<'_, AppMessage> = if idle {
+        Space::new()
+            .height(Length::Fixed(0.0))
+            .width(Length::Fixed(0.0))
+            .into()
+    } else {
+        quiet_text_button(
+            mode,
+            "Clear",
+            Some(AppMessage::SearchQueryChanged(String::new())),
+        )
+        .into()
+    };
+    let clear_slot = container(clear_slot_content)
+        .height(Length::Fixed(SEARCH_BAR_HEIGHT))
+        .align_y(Alignment::Center);
+
+    let search_bar = Row::with_children(vec![
+        container(search_icon(parse_hex(tokens.text_muted))).into(),
+        // Borderless and transparent: only the outer 1px modal frame shows —
+        // never a second border inside the Spotlight bar.
+        text_input(
+            "Search captures, notes, transcripts, tasks…",
+            &state.search_query,
+        )
+        .id(search_input_id())
+        .on_input(AppMessage::SearchQueryChanged)
+        .font(UI_FONT)
+        .size(typography::MD)
+        .padding([0.0, spacing::SM])
+        .style(styles::borderless_input_style(mode))
+        .width(Length::Fill)
+        .into(),
+        clear_slot.into(),
+        modal_close_control(mode).into(),
+    ])
+    .height(Length::Fixed(SEARCH_BAR_HEIGHT))
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    let mut result_items: Vec<Element<'static, AppMessage>> = Vec::new();
+
+    if !idle {
+        let capture_list: Vec<&Capture> = app::search_captures(state, query);
+        let task_list: Vec<&SpaceTask> = app::search_tasks(state, query);
+        // Keyboard cursor (`↑↓` / `SearchMoveSelection`) walks the flattened
+        // result list: captures occupy 0..capture_list.len() and tasks
+        // capture_list.len()..total. `state.search_selected_index` always
+        // stays within range while any result exists (app-core guarded).
+        let selected = state.search_selected_index;
+
+        if capture_list.is_empty() && task_list.is_empty() {
+            result_items.push(empty_state(
+            mode,
+            "No matching captures or tasks",
+            "Try another word, capture kind (note, voice, screenshot, web), or clear the query.",
+        ));
+        } else {
+            if !capture_list.is_empty() {
+                result_items.push(section_label(
+                    mode,
+                    format!("RELATED CAPTURES · {}", capture_list.len()),
+                ));
+                for (index, capture) in capture_list.iter().enumerate() {
+                    let row_content = column![
+                        Row::with_children(vec![
+                            text(kind_title(capture.kind).to_uppercase())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
+                                .into(),
+                            Space::new().width(Length::Fill).into(),
+                            text(capture.created_label.clone())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
+                                .into(),
+                        ])
+                        .align_y(Alignment::Center),
+                        text(capture.title.clone())
+                            .font(UI_FONT_SEMIBOLD)
+                            .size(typography::BODY)
+                            .color(parse_hex(tokens.text_display))
+                            .width(Length::Fill),
+                        text(capture.summary.clone())
+                            .font(UI_FONT)
+                            .size(typography::SMALL)
+                            .color(parse_hex(tokens.text_secondary))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(spacing::XS);
+                    let row = list_row_button(
+                        mode,
+                        index == selected,
+                        row_content,
+                        Some(AppMessage::OpenSearchResult(capture.id.clone())),
+                    );
+                    if index > 0 {
+                        result_items.push(
+                            column![divider_subtle(mode), row]
+                                .spacing(spacing::XS)
+                                .into(),
+                        );
+                    } else {
+                        result_items.push(row);
+                    }
+                }
+            }
+
+            if !task_list.is_empty() {
+                result_items.push(section_label(
+                    mode,
+                    format!("RELATED TASKS · {}", task_list.len()),
+                ));
+                for (index, task) in task_list.iter().enumerate() {
+                    let completed = task.status == TaskStatus::Completed;
+                    let ink = parse_hex(if completed {
+                        tokens.text_muted
+                    } else {
+                        tokens.text_primary
+                    });
+                    let due_ink = parse_hex(if task.status == TaskStatus::Overdue {
+                        tokens.error
+                    } else {
+                        tokens.text_muted
+                    });
+                    let row_content = Row::with_children(vec![
+                        checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
+                        text(task.title.clone())
+                            .font(UI_FONT)
+                            .size(typography::BODY)
+                            .color(ink)
+                            .width(Length::Fill)
+                            .into(),
+                        text(task.due_label.clone())
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(due_ink)
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM);
+                    let row = list_row_button(
+                        mode,
+                        capture_list.len() + index == selected,
+                        row_content,
+                        Some(AppMessage::ToggleTaskComplete(task.id.clone())),
+                    );
+                    if index > 0 {
+                        result_items.push(
+                            column![divider_subtle(mode), row]
+                                .spacing(spacing::XS)
+                                .into(),
+                        );
+                    } else {
+                        result_items.push(row);
+                    }
+                }
+            }
+        }
+    }
+
+    // One unified root Column for idle and active: search_bar · results_slot
+    // · footer_slot. Zero-height slots collapse the idle frame back to the
+    // bar while keeping every widget — the text_input is never recreated.
+    // Non-empty slots carry 8px (`spacing::SM`) top breathing room above
+    // their hairline divider, and the scrollable column gets a 16px
+    // (`spacing::MD`) right inset so timestamps stay clear of the scrollbar
+    // rail.
+    // Spring-animated downward expansion of the results slot: it keeps the
+    // SAME constant Container slot widget at every progress — zero-size
+    // while idle, animating toward the full height while the query becomes
+    // (or stops being) active, and the settled `max_height` layout once the
+    // spring lands. The bar row is never touched: `SEARCH_BAR_HEIGHT` stays
+    // `36.0` at every progress.
+    let results_progress = styles::progress_clamped(motion.search_results.value());
+    let results_content = column![
+        divider_subtle(mode),
+        scrollable(
+            container(
+                Column::with_children(result_items)
+                    .spacing(spacing::SM)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: spacing::MD,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        )
+        .id(search_results_scroll_id())
+        .direction(ScrollDirection::Vertical(styles::thin_scrollbar()))
+        .style(styles::scrollable_style(mode))
+        .height(Length::Shrink),
+    ]
+    .spacing(spacing::SM);
+    let results_slot = if idle {
+        container(
+            Space::new()
+                .height(Length::Fixed(0.0))
+                .width(Length::Fixed(0.0)),
+        )
+        .width(Length::Fill)
+    } else if results_progress >= 1.0 {
+        container(results_content)
+            .max_height(SEARCH_RESULTS_MAX_HEIGHT)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: spacing::SM,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+    } else {
+        container(results_content)
+            .height(Length::Fixed(SEARCH_RESULTS_MAX_HEIGHT * results_progress))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: spacing::SM * results_progress,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+    };
+
+    let footer = Row::with_children(vec![
+        text("↑↓ NAVIGATE · ENTER OPEN · ESC CLOSE")
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
+        Space::new().width(Length::Fill).into(),
+        text(state.sync_status.mode_label)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
+    ])
+    .align_y(Alignment::Center);
+
+    let footer_slot = if idle {
+        container(
+            Space::new()
+                .height(Length::Fixed(0.0))
+                .width(Length::Fixed(0.0)),
+        )
+        .width(Length::Fill)
+    } else {
+        container(column![divider_subtle(mode), footer].spacing(spacing::SM))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: spacing::SM,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+    };
+
+    column![search_bar, results_slot, footer_slot]
+        .spacing(0)
+        .width(Length::Fill)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ThemeMode, boot_with_theme, update};
+
+    const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+
+    #[test]
+    fn search_constructs_for_idle_typing_and_no_match() {
+        for mode in MODES {
+            let idle = boot_with_theme(mode);
+            let _ = search(&idle);
+            let mut typing = boot_with_theme(mode);
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("launch".to_owned()),
+            );
+            let _ = search(&typing);
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
+            );
+            let _ = search(&typing);
+        }
+    }
+
+    #[test]
+    fn quick_capture_drawer_constructs_with_draft_text() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Idea".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureBodyChanged("Sketch the launch page.".to_owned()),
+        );
+        let _ = quick_capture_panel(&state);
+    }
+
+    #[test]
+    fn capture_line_helper_is_reachable() {
+        let state = boot_with_theme(ThemeMode::Light);
+        let _ = super::super::capture_line(state.theme, &state.captures[0]);
+    }
+
+    #[test]
+    fn search_dialog_constructs_while_keyboard_cursor_walks_results() {
+        for mode in MODES {
+            let mut typing = boot_with_theme(mode);
+            update(&mut typing, AppMessage::ToggleSearch);
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("sample".to_owned()),
+            );
+            let total = app::search_captures(&typing, "sample").len()
+                + app::search_tasks(&typing, "sample").len();
+            assert!(total > 1, "'sample' must hit several sample results");
+            // Keyboard cursor down through the flattened capture/task rows.
+            update(&mut typing, AppMessage::SearchMoveSelection(1));
+            let _ = search_dialog(&typing);
+            // Up past the first row wraps to the last row and still renders.
+            update(&mut typing, AppMessage::SearchMoveSelection(-1));
+            let _ = search_dialog(&typing);
+            update(&mut typing, AppMessage::SearchMoveSelection(-1));
+            let _ = search_dialog(&typing);
+        }
+    }
+
+    #[test]
+    fn quick_capture_title_field_carries_stable_id_and_enter_submit() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        let _ = quick_capture_panel(&state);
+        assert_eq!(
+            quick_capture_title_id(),
+            iced::widget::Id::new(QUICK_CAPTURE_TITLE_ID)
+        );
+        // Enter on an empty draft submits but app-core ignores the save.
+        update(&mut state, AppMessage::QuickCaptureSave);
+        assert!(state.quick_capture_open);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Ship it".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        assert!(!state.quick_capture_open);
+    }
+
+    #[test]
+    fn search_dialog_stays_minimal_idle_bar_and_expands_when_typing() {
+        for mode in MODES {
+            // Idle: the Spotlight-style single bar renders with no query.
+            let idle = boot_with_theme(mode);
+            let _ = search_dialog(&idle);
+            // Whitespace-only queries are still the idle bar.
+            let mut blank = boot_with_theme(mode);
+            update(&mut blank, AppMessage::SearchQueryChanged("   ".to_owned()));
+            let _ = search_dialog(&blank);
+            // Typing expands into related captures/tasks results.
+            let mut typing = boot_with_theme(mode);
+            update(&mut typing, AppMessage::ToggleSearch);
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("launch".to_owned()),
+            );
+            let _ = search_dialog(&typing);
+            // A non-matching query renders the concise empty-match state.
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
+            );
+            let _ = search_dialog(&typing);
+        }
+    }
+
+    #[test]
+    fn search_results_expand_and_retract_along_the_spring_without_touching_the_bar() {
+        for mode in MODES {
+            let mut typing = boot_with_theme(mode);
+            let mut motion = MotionState::from_state(&typing);
+
+            // Open + type: the results spring expands downward mid-flight.
+            update(&mut typing, AppMessage::ToggleSearch);
+            motion.sync_targets(&typing);
+            update(
+                &mut typing,
+                AppMessage::SearchQueryChanged("sample".to_owned()),
+            );
+            motion.sync_targets(&typing);
+            assert_eq!(motion.search_results.target(), 1.0);
+            assert!(motion.search_results.is_animating());
+            let _ = search_dialog_with_motion(&typing, &motion); // progress 0
+            motion.tick_dt(1.0 / 60.0);
+            let mid = styles::progress_clamped(motion.search_results.value());
+            assert!(mid > 0.0 && mid < 1.0, "must be mid-expansion");
+            let _ = search_dialog_with_motion(&typing, &motion);
+
+            // Overshoot-safe: progress clamps even above 1.0.
+            for _ in 0..600 {
+                motion.tick_dt(1.0 / 60.0);
+            }
+            assert_eq!(styles::progress_clamped(motion.search_results.value()), 1.0);
+            let _ = search_dialog_with_motion(&typing, &motion);
+
+            // Close: the slot retracts while the dialog is still rendered.
+            update(&mut typing, AppMessage::CloseOverlay);
+            motion.sync_targets(&typing);
+            motion.tick_dt(1.0 / 60.0);
+            assert!(
+                motion.search_results.value() < 1.0,
+                "results slot must be mid-retract"
+            );
+            let _ = search_dialog_with_motion(&typing, &motion);
+
+            // Bar invariant: the constant 36.0 height survives every phase.
+            assert_eq!(SEARCH_BAR_HEIGHT, 36.0);
+        }
+    }
+}

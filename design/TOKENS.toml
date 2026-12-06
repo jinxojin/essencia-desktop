@@ -104,7 +104,10 @@ medium = 8     # surfaces: cards/panels (maximum)
 pill = 9999    # switches, chips, filter tags, pills
 
 # ---------------------------------------------------------------------------
-# Motion — fast, linear/ease-out, no springs.
+# Motion — fast, spring-driven playful feel (Phase 4M).
+# Damped-spring presets drive drawers, the detail inspector, modals, and
+# micro-controls. Every preset is underdamped (damping ratio < 1) for a
+# playful settle; reduced-motion users snap instantly at 0ms instead.
 # Hover feedback: opacity 0.8 or switch to surface_raised. Zero drop
 # shadows, zero glassmorphism, zero gradients anywhere.
 # ---------------------------------------------------------------------------
@@ -112,11 +115,35 @@ pill = 9999    # switches, chips, filter tags, pills
 [motion]
 micro_ms = 150
 transition_ms = 250
-spring = false
+spring = true
 hover = "opacity_0.8_or_surface_raised"
 shadows = false
 glassmorphism = false
 gradients = false
+
+# Spring presets — stiffness/damping/mass with shared settle tolerances.
+# Damping ratio ζ = damping / (2 * sqrt(stiffness * mass)) < 1 (underdamped).
+
+[motion.springs.snappy]
+stiffness = 520.0
+damping = 28.0
+mass = 1.0
+settle_epsilon = 0.001
+velocity_epsilon = 0.005
+
+[motion.springs.drawer]
+stiffness = 380.0
+damping = 30.0
+mass = 1.0
+settle_epsilon = 0.001
+velocity_epsilon = 0.005
+
+[motion.springs.modal]
+stiffness = 440.0
+damping = 29.0
+mass = 1.0
+settle_epsilon = 0.001
+velocity_epsilon = 0.005
 
 # ---------------------------------------------------------------------------
 # Dot-matrix discipline — the signature aesthetic, used sparingly.

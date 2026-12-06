@@ -96,13 +96,72 @@ pub mod radius {
     pub const PILL: f32 = 9999.0;
 }
 
+/// A damped-spring motion preset — mirror of one `[motion.springs.*]` table
+/// in design/TOKENS.toml.
+///
+/// `stiffness`/`damping`/`mass` parameter the spring; the motion stops once
+/// the distance to target falls below `settle_epsilon` and the velocity
+/// falls below `velocity_epsilon`. Every preset is deliberately underdamped
+/// (damping ratio ζ = damping / (2·√(stiffness·mass)) < 1) for a playful
+/// overshoot-and-settle feel (see docs/DESIGN_SYSTEM.md §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringToken {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub mass: f32,
+    pub settle_epsilon: f32,
+    pub velocity_epsilon: f32,
+}
+
+impl SpringToken {
+    /// Damping ratio ζ = damping / (2·√(stiffness·mass)). Below 1 means the
+    /// spring overshoots and settles playfully instead of sliding in.
+    pub fn damping_ratio(&self) -> f32 {
+        self.damping / (2.0 * (self.stiffness * self.mass).sqrt())
+    }
+}
+
 /// Motion durations (ms) — mirror of `[motion]` in design/TOKENS.toml.
-/// No springs; hover feedback is opacity 0.8 or `surface_raised`.
+/// Springs are enabled; hover feedback is opacity 0.8 or `surface_raised`.
 pub mod motion {
+    use super::SpringToken;
+
     pub const MICRO_MS: u64 = 150;
     pub const TRANSITION_MS: u64 = 250;
+    /// Mirror of `spring` in `[motion]`: damped-spring feel is on.
+    pub const SPRING_ENABLED: bool = true;
     /// Opacity applied on hover states (0.8 of the base element).
     pub const HOVER_OPACITY: f32 = 0.8;
+
+    /// Damped-spring presets — mirror of `[motion.springs.*]`.
+    pub mod springs {
+        use super::SpringToken;
+
+        /// Micro-controls: chips, switches, buttons (snappy, playful).
+        pub const SNAPPY: SpringToken = SpringToken {
+            stiffness: 520.0,
+            damping: 28.0,
+            mass: 1.0,
+            settle_epsilon: 0.001,
+            velocity_epsilon: 0.005,
+        };
+        /// Sidebar/drawer slides.
+        pub const DRAWER: SpringToken = SpringToken {
+            stiffness: 380.0,
+            damping: 30.0,
+            mass: 1.0,
+            settle_epsilon: 0.001,
+            velocity_epsilon: 0.005,
+        };
+        /// Modals and the detail inspector.
+        pub const MODAL: SpringToken = SpringToken {
+            stiffness: 440.0,
+            damping: 29.0,
+            mass: 1.0,
+            settle_epsilon: 0.001,
+            velocity_epsilon: 0.005,
+        };
+    }
 }
 
 /// Typography scale (px) — mirror of `[typography.desktop]` in
@@ -239,6 +298,8 @@ mod tests {
     fn motion_and_typography_tokens_match_design_spec() {
         assert_eq!((motion::MICRO_MS, motion::TRANSITION_MS), (150, 250));
         assert_eq!(motion::HOVER_OPACITY, 0.8);
+        // `spring = true` is a compile-time mirror of the TOML token.
+        const { assert!(motion::SPRING_ENABLED) };
         assert_eq!(
             (typography::DISPLAY, typography::XL, typography::LG),
             (36.0, 28.0, 22.0)
@@ -252,6 +313,57 @@ mod tests {
             ),
             (1.2, 1.5)
         );
+    }
+
+    #[test]
+    fn spring_presets_match_design_tokens() {
+        assert_eq!(
+            (
+                motion::springs::SNAPPY.stiffness,
+                motion::springs::SNAPPY.damping,
+                motion::springs::SNAPPY.mass
+            ),
+            (520.0, 28.0, 1.0)
+        );
+        assert_eq!(
+            (
+                motion::springs::DRAWER.stiffness,
+                motion::springs::DRAWER.damping,
+                motion::springs::DRAWER.mass
+            ),
+            (380.0, 30.0, 1.0)
+        );
+        assert_eq!(
+            (
+                motion::springs::MODAL.stiffness,
+                motion::springs::MODAL.damping,
+                motion::springs::MODAL.mass
+            ),
+            (440.0, 29.0, 1.0)
+        );
+        for preset in [
+            motion::springs::SNAPPY,
+            motion::springs::DRAWER,
+            motion::springs::MODAL,
+        ] {
+            assert_eq!(preset.settle_epsilon, 0.001);
+            assert_eq!(preset.velocity_epsilon, 0.005);
+        }
+    }
+
+    #[test]
+    fn spring_presets_are_underdamped_playful() {
+        // ζ = damping / (2·√(stiffness·mass)) < 1 for every preset: all
+        // presets overshoot and settle playfully, none is critically damped.
+        let snappy = motion::springs::SNAPPY.damping_ratio();
+        let drawer = motion::springs::DRAWER.damping_ratio();
+        let modal = motion::springs::MODAL.damping_ratio();
+        for zeta in [snappy, drawer, modal] {
+            assert!(zeta > 0.0 && zeta < 1.0, "preset not underdamped: {zeta}");
+        }
+        // snappy is the springiest of the three.
+        assert!(snappy < modal && modal < drawer);
+        assert!((snappy - 28.0 / (2.0 * 520.0f32.sqrt())).abs() < 1e-5);
     }
 
     #[test]
