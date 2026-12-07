@@ -17,7 +17,7 @@ otherwise record it as unknown and stop.
 
 ## 10 always-loaded rules
 
-1. Rust edition 2024, `rust-version = 1.88`. Keep `Cargo.toml` metadata
+1. Rust edition 2024, `rust-version = 1.94` (per ADR-0002). Keep `Cargo.toml` metadata
    (GPL-3.0-or-later, publish = false) intact.
 2. Strict layer boundaries (see below) are binding. A cross-layer import is
    a defect, not a shortcut.

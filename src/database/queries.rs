@@ -1,0 +1,2218 @@
+//! Typed persistence records and source-scoped CRUD for every entity table.
+//!
+//! All operations take an explicit `source_id`, so a local workspace and any
+//! future MCP workspace (`mcp:<profile_id>`) never see each other's rows.
+//! Generic MCP metadata (`remote_id`, `sync_state`, `remote_updated_at`,
+//! `raw_payload_json`) is preserved verbatim on every entity. Queries are
+//! runtime `sqlx::query` / `sqlx::query_as`-free (manual row decoding) because
+//! there is no compile-time `DATABASE_URL`.
+//!
+//! No `iced`, `ui`, `app`, `services`, or `integrations` imports.
+
+use super::{Database, DbError, SYNC_STATE_LOCAL_ONLY};
+use sqlx::Row;
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+
+// ---------------------------------------------------------------------------
+// Workspace sources
+// ---------------------------------------------------------------------------
+
+/// A workspace source row (`workspace_sources`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSource {
+    /// Stable source identifier, e.g. `"local"` or `"mcp:profile-1"`.
+    pub source_id: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Source kind: `"local"` or `"mcp"`.
+    pub kind: String,
+    /// MCP profile identifier, if this is an MCP source.
+    pub profile_id: Option<String>,
+    /// `true` when this source is the active workspace source.
+    pub active: bool,
+    /// Creation timestamp (SQLite `datetime('now')`).
+    pub created_at: String,
+}
+
+impl WorkspaceSource {
+    /// The always-present local source descriptor.
+    pub fn for_local() -> Self {
+        Self {
+            source_id: super::LOCAL_SOURCE_ID.to_owned(),
+            label: "Local workspace".to_owned(),
+            kind: "local".to_owned(),
+            profile_id: None,
+            active: true,
+            created_at: String::new(),
+        }
+    }
+
+    /// Descriptor for a future MCP workspace source.
+    pub fn for_mcp(profile_id: &str, label: &str) -> Self {
+        Self {
+            source_id: format!("mcp:{profile_id}"),
+            label: label.to_owned(),
+            kind: "mcp".to_owned(),
+            profile_id: Some(profile_id.to_owned()),
+            active: false,
+            created_at: String::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Captures
+// ---------------------------------------------------------------------------
+
+/// A link extracted from a capture (`capture_links`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbLink {
+    /// Link URL.
+    pub url: String,
+    /// Link title.
+    pub title: String,
+    /// Host domain.
+    pub domain: String,
+}
+
+/// New link to attach to a capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLink {
+    /// Link URL.
+    pub url: String,
+    /// Link title.
+    pub title: String,
+    /// Host domain.
+    pub domain: String,
+}
+
+impl NewLink {
+    /// A link with empty title/domain placeholders.
+    pub fn new(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            title: String::new(),
+            domain: String::new(),
+        }
+    }
+}
+
+/// Fields for inserting a capture; defaults mirror local-first semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCapture {
+    /// Stable capture identifier.
+    pub capture_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Capture kind (`note`/`voice`/`screenshot`/`web`).
+    pub kind: String,
+    /// Display title.
+    pub title: String,
+    /// Short summary line.
+    pub summary: String,
+    /// Full body text.
+    pub body: String,
+    /// Voice duration label.
+    pub audio_duration: Option<String>,
+    /// Screenshot caption.
+    pub image_caption: Option<String>,
+    /// Image asset key.
+    pub image_asset: Option<String>,
+    /// Human-readable creation label.
+    pub created_label: String,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state (see `crate::database` constants).
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+    /// Extracted links.
+    pub links: Vec<NewLink>,
+    /// Related capture identifiers.
+    pub related_ids: Vec<String>,
+}
+
+impl NewCapture {
+    /// Minimal capture: local sync state, empty text fields.
+    pub fn new(capture_id: &str, source_id: &str, kind: &str, title: &str) -> Self {
+        Self {
+            capture_id: capture_id.to_owned(),
+            source_id: source_id.to_owned(),
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            summary: String::new(),
+            body: String::new(),
+            audio_duration: None,
+            image_caption: None,
+            image_asset: None,
+            created_label: String::new(),
+            remote_id: None,
+            sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+            remote_updated_at: None,
+            raw_payload_json: None,
+            links: Vec::new(),
+            related_ids: Vec::new(),
+        }
+    }
+}
+
+/// A capture read back from the database, links and relations included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbCapture {
+    /// Stable capture identifier.
+    pub capture_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Capture kind.
+    pub kind: String,
+    /// Display title.
+    pub title: String,
+    /// Short summary line.
+    pub summary: String,
+    /// Full body text.
+    pub body: String,
+    /// Voice duration label.
+    pub audio_duration: Option<String>,
+    /// Screenshot caption.
+    pub image_caption: Option<String>,
+    /// Image asset key.
+    pub image_asset: Option<String>,
+    /// Human-readable creation label.
+    pub created_label: String,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+    /// Extracted links, ordered by position.
+    pub links: Vec<DbLink>,
+    /// Related capture identifiers.
+    pub related_ids: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tasks / events / collections / pending changes
+// ---------------------------------------------------------------------------
+
+/// Fields for inserting a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    /// Stable task identifier.
+    pub task_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Task title.
+    pub title: String,
+    /// Due label.
+    pub due_label: String,
+    /// Status (`upcoming`/`overdue`/`completed`).
+    pub status: String,
+    /// Capture tied to the task.
+    pub capture_id: Option<String>,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+}
+
+impl NewTask {
+    /// Minimal upcoming task with local sync state.
+    pub fn new(task_id: &str, source_id: &str, title: &str) -> Self {
+        Self {
+            task_id: task_id.to_owned(),
+            source_id: source_id.to_owned(),
+            title: title.to_owned(),
+            due_label: String::new(),
+            status: "upcoming".to_owned(),
+            capture_id: None,
+            remote_id: None,
+            sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+            remote_updated_at: None,
+            raw_payload_json: None,
+        }
+    }
+}
+
+/// A task row read back from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbTask {
+    /// Stable task identifier.
+    pub task_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Task title.
+    pub title: String,
+    /// Due label.
+    pub due_label: String,
+    /// Status.
+    pub status: String,
+    /// Capture tied to the task.
+    pub capture_id: Option<String>,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+}
+
+/// Fields for inserting an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    /// Stable event identifier.
+    pub event_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Event title.
+    pub title: String,
+    /// Time label.
+    pub time_label: String,
+    /// Location label.
+    pub location: String,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+}
+
+impl NewEvent {
+    /// Minimal event with local sync state.
+    pub fn new(event_id: &str, source_id: &str, title: &str) -> Self {
+        Self {
+            event_id: event_id.to_owned(),
+            source_id: source_id.to_owned(),
+            title: title.to_owned(),
+            time_label: String::new(),
+            location: String::new(),
+            remote_id: None,
+            sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+            remote_updated_at: None,
+            raw_payload_json: None,
+        }
+    }
+}
+
+/// An event row read back from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbEvent {
+    /// Stable event identifier.
+    pub event_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Event title.
+    pub title: String,
+    /// Time label.
+    pub time_label: String,
+    /// Location label.
+    pub location: String,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+}
+
+/// Fields for inserting a collection (with initial memberships).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCollection {
+    /// Stable collection identifier.
+    pub collection_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Collection name.
+    pub name: String,
+    /// Kind (`manual`/`smart`).
+    pub kind: String,
+    /// Rule label for smart collections.
+    pub rule: Option<String>,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+    /// Initially assigned capture identifiers.
+    pub capture_ids: Vec<String>,
+}
+
+impl NewCollection {
+    /// Minimal manual collection with local sync state.
+    pub fn new(collection_id: &str, source_id: &str, name: &str) -> Self {
+        Self {
+            collection_id: collection_id.to_owned(),
+            source_id: source_id.to_owned(),
+            name: name.to_owned(),
+            kind: "manual".to_owned(),
+            rule: None,
+            remote_id: None,
+            sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+            remote_updated_at: None,
+            raw_payload_json: None,
+            capture_ids: Vec::new(),
+        }
+    }
+}
+
+/// A collection row read back from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbCollection {
+    /// Stable collection identifier.
+    pub collection_id: String,
+    /// Owning workspace source.
+    pub source_id: String,
+    /// Collection name.
+    pub name: String,
+    /// Kind (`manual`/`smart`).
+    pub kind: String,
+    /// Rule label for smart collections.
+    pub rule: Option<String>,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<String>,
+    /// Generic sync state.
+    pub sync_state: String,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<String>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<String>,
+    /// Assigned capture identifiers.
+    pub capture_ids: Vec<String>,
+}
+
+/// A queued mutation waiting for MCP sync (`pending_changes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbPendingChange {
+    /// Monotonic sequence number.
+    pub seq: i64,
+    /// Queued-for workspace source.
+    pub source_id: String,
+    /// Change kind label, e.g. `"quick-capture"`.
+    pub kind: String,
+    /// Human-readable summary.
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Row decoding helpers
+// ---------------------------------------------------------------------------
+
+const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
+     audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
+     remote_updated_at, raw_payload_json FROM captures WHERE source_id = ? AND capture_id = ?";
+const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
+     audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
+     remote_updated_at, raw_payload_json FROM captures WHERE source_id = ? ORDER BY rowid";
+const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
+     remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks WHERE source_id = ? \
+     AND task_id = ?";
+const TASK_SELECT_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label, status, \
+     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks \
+     WHERE source_id = ? ORDER BY rowid";
+const TASK_SELECT_BY_SOURCE_STATUS: &str = "SELECT task_id, source_id, title, due_label, status, \
+     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks \
+     WHERE source_id = ? AND status = ? ORDER BY rowid";
+const EVENT_SELECT_BY_SOURCE: &str = "SELECT event_id, source_id, title, time_label, location, \
+     remote_id, sync_state, remote_updated_at, raw_payload_json FROM events WHERE source_id = ? \
+     ORDER BY rowid";
+const COLLECTION_SELECT_BY_SOURCE: &str = "SELECT collection_id, source_id, name, kind, rule, \
+     remote_id, sync_state, remote_updated_at, raw_payload_json FROM collections \
+     WHERE source_id = ? ORDER BY rowid";
+
+fn get_str(row: &SqliteRow, col: &str) -> Result<String, DbError> {
+    Ok(row.try_get::<String, _>(col)?)
+}
+
+fn get_opt_str(row: &SqliteRow, col: &str) -> Result<Option<String>, DbError> {
+    Ok(row.try_get::<Option<String>, _>(col)?)
+}
+
+fn get_i64(row: &SqliteRow, col: &str) -> Result<i64, DbError> {
+    Ok(row.try_get::<i64, _>(col)?)
+}
+
+fn get_bool(row: &SqliteRow, col: &str) -> Result<bool, DbError> {
+    Ok(row.try_get::<bool, _>(col)?)
+}
+
+async fn links_for(pool: &SqlitePool, capture_id: &str) -> Result<Vec<DbLink>, DbError> {
+    let rows = sqlx::query(
+        "SELECT url, title, domain FROM capture_links WHERE capture_id = ? \
+         ORDER BY position, url",
+    )
+    .bind(capture_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(DbLink {
+                url: get_str(row, "url")?,
+                title: get_str(row, "title")?,
+                domain: get_str(row, "domain")?,
+            })
+        })
+        .collect()
+}
+
+async fn relations_for(pool: &SqlitePool, capture_id: &str) -> Result<Vec<String>, DbError> {
+    let rows = sqlx::query(
+        "SELECT related_capture_id FROM capture_relations WHERE capture_id = ? \
+         ORDER BY related_capture_id",
+    )
+    .bind(capture_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| get_str(row, "related_capture_id"))
+        .collect()
+}
+
+async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCapture, DbError> {
+    let capture_id = get_str(row, "capture_id")?;
+    Ok(DbCapture {
+        capture_id: capture_id.clone(),
+        source_id: get_str(row, "source_id")?,
+        kind: get_str(row, "kind")?,
+        title: get_str(row, "title")?,
+        summary: get_str(row, "summary")?,
+        body: get_str(row, "body")?,
+        audio_duration: get_opt_str(row, "audio_duration")?,
+        image_caption: get_opt_str(row, "image_caption")?,
+        image_asset: get_opt_str(row, "image_asset")?,
+        created_label: get_str(row, "created_label")?,
+        remote_id: get_opt_str(row, "remote_id")?,
+        sync_state: get_str(row, "sync_state")?,
+        remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+        raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+        links: links_for(pool, &capture_id).await?,
+        related_ids: relations_for(pool, &capture_id).await?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CRUD
+// ---------------------------------------------------------------------------
+
+impl Database {
+    // -- workspace sources ---------------------------------------------------
+
+    /// Insert (or replace) a workspace source descriptor.
+    pub async fn upsert_workspace_source(&self, source: &WorkspaceSource) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO workspace_sources (source_id, label, kind, profile_id, active) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(source_id) DO UPDATE SET label = excluded.label, \
+             kind = excluded.kind, profile_id = excluded.profile_id",
+        )
+        .bind(&source.source_id)
+        .bind(&source.label)
+        .bind(&source.kind)
+        .bind(source.profile_id.as_deref())
+        .bind(source.active)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// All workspace sources, newest first.
+    pub async fn list_workspace_sources(&self) -> Result<Vec<WorkspaceSource>, DbError> {
+        let rows = sqlx::query(
+            "SELECT source_id, label, kind, profile_id, active, created_at \
+             FROM workspace_sources ORDER BY created_at, source_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(WorkspaceSource {
+                    source_id: get_str(row, "source_id")?,
+                    label: get_str(row, "label")?,
+                    kind: get_str(row, "kind")?,
+                    profile_id: get_opt_str(row, "profile_id")?,
+                    active: get_bool(row, "active")?,
+                    created_at: get_str(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The active workspace source, if one is flagged.
+    pub async fn active_workspace_source(&self) -> Result<Option<WorkspaceSource>, DbError> {
+        let row = sqlx::query(
+            "SELECT source_id, label, kind, profile_id, active, created_at \
+             FROM workspace_sources WHERE active = 1 ORDER BY source_id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(WorkspaceSource {
+            source_id: get_str(&row, "source_id")?,
+            label: get_str(&row, "label")?,
+            kind: get_str(&row, "kind")?,
+            profile_id: get_opt_str(&row, "profile_id")?,
+            active: get_bool(&row, "active")?,
+            created_at: get_str(&row, "created_at")?,
+        }))
+    }
+
+    /// Make `source_id` the only active workspace source.
+    pub async fn set_active_workspace_source(&self, source_id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("UPDATE workspace_sources SET active = (source_id = ?)")
+            .bind(source_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- captures ------------------------------------------------------------
+
+    /// Insert a capture plus its links and relations in one transaction.
+    pub async fn insert_capture(&self, capture: &NewCapture) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
+             remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&capture.capture_id)
+        .bind(&capture.source_id)
+        .bind(&capture.kind)
+        .bind(&capture.title)
+        .bind(&capture.summary)
+        .bind(&capture.body)
+        .bind(capture.audio_duration.as_deref())
+        .bind(capture.image_caption.as_deref())
+        .bind(capture.image_asset.as_deref())
+        .bind(&capture.created_label)
+        .bind(capture.remote_id.as_deref())
+        .bind(&capture.sync_state)
+        .bind(capture.remote_updated_at.as_deref())
+        .bind(capture.raw_payload_json.as_deref())
+        .execute(&mut *tx)
+        .await?;
+        for (position, link) in capture.links.iter().enumerate() {
+            sqlx::query(
+                "INSERT OR IGNORE INTO capture_links (capture_id, url, title, domain, position) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&capture.capture_id)
+            .bind(&link.url)
+            .bind(&link.title)
+            .bind(&link.domain)
+            .bind(position as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for related in &capture.related_ids {
+            sqlx::query("INSERT OR IGNORE INTO capture_relations (capture_id, related_capture_id) VALUES (?, ?)")
+                .bind(&capture.capture_id)
+                .bind(related)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Read one capture within `source_id`; `None` when absent or foreign-sourced.
+    pub async fn get_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<Option<DbCapture>, DbError> {
+        let row = sqlx::query(CAPTURE_SELECT_ONE)
+            .bind(source_id)
+            .bind(capture_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(capture_from_row(&self.pool, &row).await?))
+    }
+
+    /// All captures in `source_id`, insertion-ordered.
+    pub async fn list_captures(&self, source_id: &str) -> Result<Vec<DbCapture>, DbError> {
+        let rows = sqlx::query(CAPTURE_SELECT_BY_SOURCE)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut captures = Vec::with_capacity(rows.len());
+        for row in &rows {
+            captures.push(capture_from_row(&self.pool, row).await?);
+        }
+        Ok(captures)
+    }
+
+    /// Update capture text; the FTS trigger rebuilds the search row.
+    pub async fn update_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        title: &str,
+        summary: &str,
+        body: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET title = ?, summary = ?, body = ? \
+             WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(title)
+        .bind(summary)
+        .bind(body)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Update generic MCP sync metadata for one capture.
+    pub async fn set_capture_sync_meta(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        sync_state: &str,
+        remote_id: Option<&str>,
+        remote_updated_at: Option<&str>,
+        raw_payload_json: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET sync_state = ?, remote_id = ?, remote_updated_at = ?, \
+             raw_payload_json = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(sync_state)
+        .bind(remote_id)
+        .bind(remote_updated_at)
+        .bind(raw_payload_json)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Link two captures inside the same `source_id` (`false` if either
+    /// capture is missing from `source_id`). Safe for 2-pass seeding and
+    /// bidirectional relations when `foreign_keys = ON`.
+    pub async fn add_capture_relation(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        related_capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO capture_relations (capture_id, related_capture_id) \
+             SELECT c1.capture_id, c2.capture_id \
+             FROM captures c1 \
+             JOIN captures c2 ON c2.source_id = c1.source_id \
+             WHERE c1.source_id = ? AND c1.capture_id = ? AND c2.capture_id = ?",
+        )
+        .bind(source_id)
+        .bind(capture_id)
+        .bind(related_capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Delete one capture within `source_id` (links/relations cascade; the FTS
+    /// trigger removes the search row).
+    pub async fn delete_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM captures WHERE source_id = ? AND capture_id = ?")
+            .bind(source_id)
+            .bind(capture_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- tasks ---------------------------------------------------------------
+
+    /// Insert a task.
+    pub async fn insert_task(&self, task: &NewTask) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO tasks (task_id, source_id, title, due_label, status, capture_id, \
+             remote_id, sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&task.task_id)
+        .bind(&task.source_id)
+        .bind(&task.title)
+        .bind(&task.due_label)
+        .bind(&task.status)
+        .bind(task.capture_id.as_deref())
+        .bind(task.remote_id.as_deref())
+        .bind(&task.sync_state)
+        .bind(task.remote_updated_at.as_deref())
+        .bind(task.raw_payload_json.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Read one task within `source_id`.
+    pub async fn get_task(
+        &self,
+        source_id: &str,
+        task_id: &str,
+    ) -> Result<Option<DbTask>, DbError> {
+        let row = sqlx::query(TASK_SELECT_ONE)
+            .bind(source_id)
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(DbTask {
+            task_id: get_str(&row, "task_id")?,
+            source_id: get_str(&row, "source_id")?,
+            title: get_str(&row, "title")?,
+            due_label: get_str(&row, "due_label")?,
+            status: get_str(&row, "status")?,
+            capture_id: get_opt_str(&row, "capture_id")?,
+            remote_id: get_opt_str(&row, "remote_id")?,
+            sync_state: get_str(&row, "sync_state")?,
+            remote_updated_at: get_opt_str(&row, "remote_updated_at")?,
+            raw_payload_json: get_opt_str(&row, "raw_payload_json")?,
+        }))
+    }
+
+    /// All tasks in `source_id`, optional status filter, insertion-ordered.
+    pub async fn list_tasks(
+        &self,
+        source_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<DbTask>, DbError> {
+        let sql = match status {
+            Some(_) => TASK_SELECT_BY_SOURCE_STATUS,
+            None => TASK_SELECT_BY_SOURCE,
+        };
+        let mut query = sqlx::query(sql).bind(source_id);
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DbTask {
+                    task_id: get_str(row, "task_id")?,
+                    source_id: get_str(row, "source_id")?,
+                    title: get_str(row, "title")?,
+                    due_label: get_str(row, "due_label")?,
+                    status: get_str(row, "status")?,
+                    capture_id: get_opt_str(row, "capture_id")?,
+                    remote_id: get_opt_str(row, "remote_id")?,
+                    sync_state: get_str(row, "sync_state")?,
+                    remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+                    raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Update task title/due/status; the FTS trigger rebuilds the search row.
+    pub async fn update_task(
+        &self,
+        source_id: &str,
+        task_id: &str,
+        title: &str,
+        due_label: &str,
+        status: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE tasks SET title = ?, due_label = ?, status = ? \
+             WHERE source_id = ? AND task_id = ?",
+        )
+        .bind(title)
+        .bind(due_label)
+        .bind(status)
+        .bind(source_id)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Change only the task status.
+    pub async fn set_task_status(
+        &self,
+        source_id: &str,
+        task_id: &str,
+        status: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query("UPDATE tasks SET status = ? WHERE source_id = ? AND task_id = ?")
+            .bind(status)
+            .bind(source_id)
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Delete one task within `source_id`.
+    pub async fn delete_task(&self, source_id: &str, task_id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM tasks WHERE source_id = ? AND task_id = ?")
+            .bind(source_id)
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- events --------------------------------------------------------------
+
+    /// Insert an event.
+    pub async fn insert_event(&self, event: &NewEvent) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO events (event_id, source_id, title, time_label, location, remote_id, \
+             sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&event.event_id)
+        .bind(&event.source_id)
+        .bind(&event.title)
+        .bind(&event.time_label)
+        .bind(&event.location)
+        .bind(event.remote_id.as_deref())
+        .bind(&event.sync_state)
+        .bind(event.remote_updated_at.as_deref())
+        .bind(event.raw_payload_json.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// All events in `source_id`, insertion-ordered.
+    pub async fn list_events(&self, source_id: &str) -> Result<Vec<DbEvent>, DbError> {
+        let rows = sqlx::query(EVENT_SELECT_BY_SOURCE)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DbEvent {
+                    event_id: get_str(row, "event_id")?,
+                    source_id: get_str(row, "source_id")?,
+                    title: get_str(row, "title")?,
+                    time_label: get_str(row, "time_label")?,
+                    location: get_str(row, "location")?,
+                    remote_id: get_opt_str(row, "remote_id")?,
+                    sync_state: get_str(row, "sync_state")?,
+                    remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+                    raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete one event within `source_id`.
+    pub async fn delete_event(&self, source_id: &str, event_id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM events WHERE source_id = ? AND event_id = ?")
+            .bind(source_id)
+            .bind(event_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- collections ---------------------------------------------------------
+
+    /// Insert a collection plus its initial memberships in one transaction.
+    pub async fn insert_collection(&self, collection: &NewCollection) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO collections (collection_id, source_id, name, kind, rule, remote_id, \
+             sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&collection.collection_id)
+        .bind(&collection.source_id)
+        .bind(&collection.name)
+        .bind(&collection.kind)
+        .bind(collection.rule.as_deref())
+        .bind(collection.remote_id.as_deref())
+        .bind(&collection.sync_state)
+        .bind(collection.remote_updated_at.as_deref())
+        .bind(collection.raw_payload_json.as_deref())
+        .execute(&mut *tx)
+        .await?;
+        for capture_id in &collection.capture_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO collection_captures (collection_id, capture_id) \
+                 SELECT ?, ? WHERE EXISTS (SELECT 1 FROM captures WHERE capture_id = ? \
+                 AND source_id = ?)",
+            )
+            .bind(&collection.collection_id)
+            .bind(capture_id)
+            .bind(capture_id)
+            .bind(&collection.source_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// All collections in `source_id`, insertion-ordered, memberships included.
+    pub async fn list_collections(&self, source_id: &str) -> Result<Vec<DbCollection>, DbError> {
+        let rows = sqlx::query(COLLECTION_SELECT_BY_SOURCE)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut collections = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let collection_id = get_str(row, "collection_id")?;
+            let member_rows = sqlx::query(
+                "SELECT capture_id FROM collection_captures WHERE collection_id = ? \
+                 ORDER BY rowid",
+            )
+            .bind(&collection_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let capture_ids = member_rows
+                .iter()
+                .map(|row| get_str(row, "capture_id"))
+                .collect::<Result<Vec<_>, DbError>>()?;
+            collections.push(DbCollection {
+                collection_id,
+                source_id: get_str(row, "source_id")?,
+                name: get_str(row, "name")?,
+                kind: get_str(row, "kind")?,
+                rule: get_opt_str(row, "rule")?,
+                remote_id: get_opt_str(row, "remote_id")?,
+                sync_state: get_str(row, "sync_state")?,
+                remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+                raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+                capture_ids,
+            });
+        }
+        Ok(collections)
+    }
+
+    /// Assign a capture to a collection; both must belong to `source_id`.
+    pub async fn add_collection_capture(
+        &self,
+        source_id: &str,
+        collection_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO collection_captures (collection_id, capture_id) \
+             SELECT ?, ? WHERE EXISTS (SELECT 1 FROM collections WHERE collection_id = ? \
+             AND source_id = ?) AND EXISTS (SELECT 1 FROM captures WHERE capture_id = ? \
+             AND source_id = ?)",
+        )
+        .bind(collection_id)
+        .bind(capture_id)
+        .bind(collection_id)
+        .bind(source_id)
+        .bind(capture_id)
+        .bind(source_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Unassign a capture from a collection (both scoped to `source_id`).
+    pub async fn remove_collection_capture(
+        &self,
+        source_id: &str,
+        collection_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "DELETE FROM collection_captures WHERE collection_id = ? AND capture_id = ? \
+             AND EXISTS (SELECT 1 FROM collections WHERE collection_id = ? AND source_id = ?) \
+             AND EXISTS (SELECT 1 FROM captures WHERE capture_id = ? AND source_id = ?)",
+        )
+        .bind(collection_id)
+        .bind(capture_id)
+        .bind(collection_id)
+        .bind(source_id)
+        .bind(capture_id)
+        .bind(source_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Update collection name/kind/rule within `source_id`.
+    pub async fn update_collection(
+        &self,
+        source_id: &str,
+        collection_id: &str,
+        name: &str,
+        kind: &str,
+        rule: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE collections SET name = ?, kind = ?, rule = ? \
+             WHERE source_id = ? AND collection_id = ?",
+        )
+        .bind(name)
+        .bind(kind)
+        .bind(rule)
+        .bind(source_id)
+        .bind(collection_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Delete a collection within `source_id` (memberships cascade).
+    pub async fn delete_collection(
+        &self,
+        source_id: &str,
+        collection_id: &str,
+    ) -> Result<bool, DbError> {
+        let result =
+            sqlx::query("DELETE FROM collections WHERE source_id = ? AND collection_id = ?")
+                .bind(source_id)
+                .bind(collection_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- pending changes -----------------------------------------------------
+
+    /// Queue a mutation for MCP sync; returns its monotonic sequence number.
+    pub async fn record_pending_change(
+        &self,
+        source_id: &str,
+        kind: &str,
+        summary: &str,
+    ) -> Result<i64, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO pending_changes (source_id, kind, summary) VALUES (?, ?, ?)")
+            .bind(source_id)
+            .bind(kind)
+            .bind(summary)
+            .execute(&mut *tx)
+            .await?;
+        let seq = sqlx::query_scalar::<_, i64>("SELECT last_insert_rowid()")
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// All queued changes for `source_id`, oldest first.
+    pub async fn list_pending_changes(
+        &self,
+        source_id: &str,
+    ) -> Result<Vec<DbPendingChange>, DbError> {
+        let rows = sqlx::query(
+            "SELECT seq, source_id, kind, summary FROM pending_changes \
+             WHERE source_id = ? ORDER BY seq",
+        )
+        .bind(source_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DbPendingChange {
+                    seq: get_i64(row, "seq")?,
+                    source_id: get_str(row, "source_id")?,
+                    kind: get_str(row, "kind")?,
+                    summary: get_str(row, "summary")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Drop one queued change by sequence number.
+    pub async fn delete_pending_change(&self, seq: i64) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM pending_changes WHERE seq = ?")
+            .bind(seq)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Drop all queued changes for `source_id`; returns how many were removed.
+    pub async fn clear_pending_changes(&self, source_id: &str) -> Result<u64, DbError> {
+        let result = sqlx::query("DELETE FROM pending_changes WHERE source_id = ?")
+            .bind(source_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    // -- settings ------------------------------------------------------------
+
+    /// Insert or replace a setting (settings are global, not per-source).
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Read a setting value.
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let value = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(value)
+    }
+
+    /// Delete a setting.
+    pub async fn delete_setting(&self, key: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// All settings, key-ordered.
+    pub async fn list_settings(&self) -> Result<Vec<(String, String)>, DbError> {
+        let rows = sqlx::query("SELECT key, value FROM settings ORDER BY key")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok((get_str(row, "key")?, get_str(row, "value")?)))
+            .collect()
+    }
+
+    // -- source cleanup --------------------------------------------------------
+
+    /// Delete every entity row and queued change belonging to `source_id`
+    /// (FTS rows go via triggers; settings and workspace sources stay).
+    pub async fn clear_source_data(&self, source_id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for sql in [
+            "DELETE FROM captures WHERE source_id = ?",
+            "DELETE FROM tasks WHERE source_id = ?",
+            "DELETE FROM events WHERE source_id = ?",
+            "DELETE FROM collections WHERE source_id = ?",
+            "DELETE FROM pending_changes WHERE source_id = ?",
+        ] {
+            sqlx::query(sql).bind(source_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{
+        LOCAL_SOURCE_ID, SYNC_STATE_DELETED, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_SYNCED,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    async fn mem_db() -> Database {
+        Database::connect_in_memory().await.expect("in-memory db")
+    }
+
+    fn unique_temp_db_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "open-essential-test-{label}-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            n
+        ))
+    }
+
+    fn cleanup_db_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+
+    async fn fts_row_count(db: &Database, table: &str, entity_id: &str) -> i64 {
+        let id_column = if table == "captures_fts" {
+            "capture_id"
+        } else {
+            "task_id"
+        };
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE {id_column} = ?"
+        )))
+        .bind(entity_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("fts row count")
+    }
+
+    #[tokio::test]
+    async fn migrations_create_expected_schema_and_seed_local_source() {
+        let db = mem_db().await;
+        let names = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("sqlite_master");
+        for required in [
+            "workspace_sources",
+            "captures",
+            "capture_links",
+            "capture_relations",
+            "tasks",
+            "events",
+            "collections",
+            "collection_captures",
+            "pending_changes",
+            "settings",
+            "captures_fts",
+            "tasks_fts",
+            "idx_captures_remote",
+            "idx_tasks_remote",
+            "idx_events_remote",
+            "idx_collections_remote",
+            "captures_fts_after_insert",
+            "captures_fts_after_update",
+            "captures_fts_after_delete",
+            "captures_fts_after_link_insert",
+            "captures_fts_after_link_delete",
+            "captures_fts_after_link_update",
+            "tasks_fts_after_insert",
+            "tasks_fts_after_update",
+            "tasks_fts_after_delete",
+        ] {
+            assert!(names.iter().any(|n| n == required), "missing: {required}");
+        }
+        let sources = db.list_workspace_sources().await.expect("sources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].source_id, LOCAL_SOURCE_ID);
+        assert_eq!(sources[0].kind, "local");
+        assert_eq!(
+            db.active_workspace_source()
+                .await
+                .expect("active")
+                .map(|s| s.source_id),
+            Some(LOCAL_SOURCE_ID.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_roundtrip_preserves_mcp_metadata_and_relations() {
+        let db = mem_db().await;
+        let mut other = NewCapture::new("cap-b", LOCAL_SOURCE_ID, "web", "Second");
+        other.body = "related body".to_owned();
+        db.insert_capture(&other).await.expect("insert cap-b");
+
+        let new = NewCapture {
+            summary: "a summary".to_owned(),
+            body: "a body".to_owned(),
+            audio_duration: Some("0:42".to_owned()),
+            image_caption: Some("caption".to_owned()),
+            image_asset: Some("asset-1".to_owned()),
+            created_label: "today".to_owned(),
+            remote_id: Some("remote-42".to_owned()),
+            sync_state: SYNC_STATE_SYNCED.to_owned(),
+            remote_updated_at: Some("2026-12-06 10:00:00".to_owned()),
+            raw_payload_json: Some(r#"{"remote":"payload"}"#.to_owned()),
+            links: vec![
+                NewLink {
+                    url: "https://example.com/a".to_owned(),
+                    title: "Alpha".to_owned(),
+                    domain: "example.com".to_owned(),
+                },
+                NewLink::new("https://example.com/b"),
+            ],
+            related_ids: vec!["cap-b".to_owned()],
+            ..NewCapture::new("cap-a", LOCAL_SOURCE_ID, "note", "First note")
+        };
+        db.insert_capture(&new).await.expect("insert cap-a");
+
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-a")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.title, "First note");
+        assert_eq!(got.sync_state, SYNC_STATE_SYNCED);
+        assert_eq!(got.remote_id.as_deref(), Some("remote-42"));
+        assert_eq!(
+            got.remote_updated_at.as_deref(),
+            Some("2026-12-06 10:00:00")
+        );
+        assert_eq!(
+            got.raw_payload_json.as_deref(),
+            Some(r#"{"remote":"payload"}"#)
+        );
+        assert_eq!(got.audio_duration.as_deref(), Some("0:42"));
+        assert_eq!(got.image_caption.as_deref(), Some("caption"));
+        assert_eq!(got.image_asset.as_deref(), Some("asset-1"));
+        assert_eq!(got.links.len(), 2);
+        assert_eq!(got.links[0].domain, "example.com");
+        assert_eq!(got.related_ids, vec!["cap-b".to_owned()]);
+
+        assert_eq!(
+            db.list_captures(LOCAL_SOURCE_ID).await.expect("list").len(),
+            2
+        );
+        assert_eq!(db.list_captures("mcp:ghost").await.expect("list").len(), 0);
+
+        db.set_capture_sync_meta(
+            LOCAL_SOURCE_ID,
+            "cap-a",
+            SYNC_STATE_DELETED,
+            None,
+            Some("2026-12-07 09:00:00"),
+            None,
+        )
+        .await
+        .expect("sync meta");
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-a")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.sync_state, SYNC_STATE_DELETED);
+        assert_eq!(got.remote_id, None);
+        assert_eq!(got.raw_payload_json, None);
+    }
+
+    #[tokio::test]
+    async fn capture_crud_is_strictly_scoped_by_source_id() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p1", "MCP one"))
+            .await
+            .expect("mcp source");
+        let mcp_source = "mcp:p1";
+
+        let mut local = NewCapture::new("cap-shared", LOCAL_SOURCE_ID, "note", "local twin");
+        local.remote_id = Some("r-1".to_owned());
+        db.insert_capture(&local).await.expect("local capture");
+        let mut remote = NewCapture::new("cap-mcp", mcp_source, "voice", "remote twin");
+        remote.remote_id = Some("r-1".to_owned());
+        db.insert_capture(&remote).await.expect("mcp capture");
+
+        assert!(
+            db.get_capture(LOCAL_SOURCE_ID, "cap-mcp")
+                .await
+                .expect("cross")
+                .is_none()
+        );
+        assert!(
+            db.get_capture(mcp_source, "cap-shared")
+                .await
+                .expect("cross")
+                .is_none()
+        );
+        assert_eq!(
+            db.list_captures(LOCAL_SOURCE_ID).await.expect("list").len(),
+            1
+        );
+        assert_eq!(db.list_captures(mcp_source).await.expect("list").len(), 1);
+
+        // Same remote_id in a different source is fine (partial unique index).
+        assert!(
+            db.list_captures(mcp_source).await.expect("list")[0]
+                .remote_id
+                .is_some()
+        );
+
+        // Updates/deletes do not touch other sources.
+        assert!(
+            !db.update_capture(mcp_source, "cap-shared", "x", "y", "z")
+                .await
+                .expect("upd")
+        );
+        assert!(
+            !db.delete_capture(mcp_source, "cap-shared")
+                .await
+                .expect("del")
+        );
+        assert!(
+            db.delete_capture(LOCAL_SOURCE_ID, "cap-shared")
+                .await
+                .expect("del")
+        );
+        assert_eq!(
+            db.list_captures(LOCAL_SOURCE_ID).await.expect("list").len(),
+            0
+        );
+        assert_eq!(db.list_captures(mcp_source).await.expect("list").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_remote_id_rejected_within_source_but_allowed_across() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p1", "MCP one"))
+            .await
+            .expect("mcp source");
+        let mut a = NewCapture::new("cap-a", LOCAL_SOURCE_ID, "note", "A");
+        a.remote_id = Some("dup-1".to_owned());
+        db.insert_capture(&a).await.expect("first");
+
+        let mut b = NewCapture::new("cap-b", LOCAL_SOURCE_ID, "note", "B");
+        b.remote_id = Some("dup-1".to_owned());
+        let err = db.insert_capture(&b).await.expect_err("dup remote_id");
+        assert!(
+            err.is_constraint_violation(),
+            "expected constraint error: {err}"
+        );
+
+        let mut c = NewCapture::new("cap-c", "mcp:p1", "note", "C");
+        c.remote_id = Some("dup-1".to_owned());
+        db.insert_capture(&c).await.expect("cross-source dup ok");
+    }
+
+    #[tokio::test]
+    async fn fts_triggers_keep_captures_fts_in_sync_throughout_lifecycle() {
+        let db = mem_db().await;
+        let mut capture =
+            NewCapture::new("cap-live", LOCAL_SOURCE_ID, "note", "kaleidoscope alpha");
+        capture.links = vec![NewLink {
+            url: "https://github.com/open-essential".to_owned(),
+            title: "repo".to_owned(),
+            domain: "github.com".to_owned(),
+        }];
+        db.insert_capture(&capture).await.expect("insert");
+
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "kaleidoscope", 10)
+                .await
+                .expect("search fts"),
+            vec!["cap-live"]
+        );
+        assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 1);
+
+        // Links feed links_text: searchable via sanitized words.
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "github", 10)
+                .await
+                .expect("links search")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "essential", 10)
+                .await
+                .expect("link title search")
+                .len(),
+            1
+        );
+
+        // Update re-indexes: old title word gone, new one found, no stale rows.
+        db.update_capture(
+            LOCAL_SOURCE_ID,
+            "cap-live",
+            "heliotrope beta",
+            "sum",
+            "body",
+        )
+        .await
+        .expect("update");
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "kaleidoscope", 10)
+                .await
+                .expect("old gone")
+                .is_empty()
+        );
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("new")
+                .len(),
+            1
+        );
+        assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 1);
+
+        // Direct link delete rebuilds links_text.
+        sqlx::query("DELETE FROM capture_links WHERE capture_id = ? AND url = ?")
+            .bind("cap-live")
+            .bind("https://github.com/open-essential")
+            .execute(db.pool())
+            .await
+            .expect("delete link");
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "github", 10)
+                .await
+                .expect("link gone")
+                .is_empty()
+        );
+        assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 1);
+
+        // Delete clears the FTS row entirely.
+        db.delete_capture(LOCAL_SOURCE_ID, "cap-live")
+            .await
+            .expect("delete");
+        assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 0);
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("gone")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_search_prefix_bm25_ranking_and_source_scope() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p9", "MCP nine"))
+            .await
+            .expect("mcp source");
+        let mut strong = NewCapture::new(
+            "cap-strong",
+            LOCAL_SOURCE_ID,
+            "note",
+            "zephyrine zephyrine zephyrine",
+        );
+        strong.body = "short".to_owned();
+        let mut weak = NewCapture::new(
+            "cap-weak",
+            LOCAL_SOURCE_ID,
+            "note",
+            "a long unrelated body here",
+        );
+        weak.body = "this document mentions zephyrine exactly once in prose".to_owned();
+        let mut mcp = NewCapture::new("cap-mcp", "mcp:p9", "note", "zephyrine from remote");
+        mcp.body = "remote".to_owned();
+        db.insert_capture(&strong).await.expect("strong");
+        db.insert_capture(&weak).await.expect("weak");
+        db.insert_capture(&mcp).await.expect("mcp");
+
+        // Prefix matching: one shared prefix matches all local captures.
+        let zeph = db
+            .search_capture_ids(LOCAL_SOURCE_ID, "zephyri", 10)
+            .await
+            .expect("prefix");
+        assert_eq!(zeph.len(), 2);
+        assert_eq!(zeph[0], "cap-strong", "bm25 ranks dense title first");
+
+        // Strict source scoping.
+        let remote_only = db
+            .search_capture_ids("mcp:p9", "zephyrine", 10)
+            .await
+            .expect("mcp scope");
+        assert_eq!(remote_only, vec!["cap-mcp"]);
+        assert!(
+            db.search_capture_ids("mcp:none", "zephyrine", 10)
+                .await
+                .expect("no source")
+                .is_empty()
+        );
+
+        // Empty / unsanitable queries return no ids without SQL errors.
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "", 10)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "\"\"!!", 10)
+                .await
+                .expect("punct")
+                .is_empty()
+        );
+        // Hostile operator-ish input executes cleanly.
+        db.search_capture_ids(LOCAL_SOURCE_ID, "NOT \"zephyrine\" NEAR (x, 2) OR *", 10)
+            .await
+            .expect("sanitized operators must not error");
+    }
+
+    #[tokio::test]
+    async fn task_roundtrip_update_delete_and_fts_sync() {
+        let db = mem_db().await;
+        db.insert_capture(&NewCapture::new(
+            "cap-x",
+            LOCAL_SOURCE_ID,
+            "note",
+            "Task's capture",
+        ))
+        .await
+        .expect("FK target capture");
+        db.insert_task(&NewTask {
+            due_label: "tomorrow".to_owned(),
+            capture_id: Some("cap-x".to_owned()),
+            remote_id: Some("tr-1".to_owned()),
+            raw_payload_json: Some("{} ".to_owned()),
+            ..NewTask::new("task-a", LOCAL_SOURCE_ID, "quixotic deliverable")
+        })
+        .await
+        .expect("insert task");
+        let got = db
+            .get_task(LOCAL_SOURCE_ID, "task-a")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.status, "upcoming");
+        assert_eq!(got.capture_id.as_deref(), Some("cap-x"));
+        assert_eq!(got.remote_id.as_deref(), Some("tr-1"));
+        assert_eq!(got.sync_state, SYNC_STATE_LOCAL_ONLY);
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "quixotic", 10)
+                .await
+                .expect("fts")
+                .len(),
+            1
+        );
+
+        db.set_task_status(LOCAL_SOURCE_ID, "task-a", "completed")
+            .await
+            .expect("status");
+        assert_eq!(
+            db.list_tasks(LOCAL_SOURCE_ID, Some("completed"))
+                .await
+                .expect("filter")
+                .len(),
+            1
+        );
+        assert!(
+            db.list_tasks(LOCAL_SOURCE_ID, Some("overdue"))
+                .await
+                .expect("filter")
+                .is_empty()
+        );
+        assert_eq!(fts_row_count(&db, "tasks_fts", "task-a").await, 1);
+
+        db.update_task(
+            LOCAL_SOURCE_ID,
+            "task-a",
+            "mordant deliverable",
+            "next week",
+            "overdue",
+        )
+        .await
+        .expect("update");
+        assert!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "quixotic", 10)
+                .await
+                .expect("old gone")
+                .is_empty()
+        );
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "mordant", 10)
+                .await
+                .expect("new")
+                .len(),
+            1
+        );
+
+        db.delete_task(LOCAL_SOURCE_ID, "task-a")
+            .await
+            .expect("delete");
+        assert_eq!(fts_row_count(&db, "tasks_fts", "task-a").await, 0);
+        assert!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "mordant", 10)
+                .await
+                .expect("gone")
+                .is_empty()
+        );
+        assert!(
+            !db.delete_task(LOCAL_SOURCE_ID, "task-a")
+                .await
+                .expect("second delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn task_search_is_source_scoped() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p2", "MCP two"))
+            .await
+            .expect("mcp source");
+        db.insert_task(&NewTask::new(
+            "task-local",
+            LOCAL_SOURCE_ID,
+            "umbra planning",
+        ))
+        .await
+        .expect("local task");
+        db.insert_task(&NewTask::new("task-mcp", "mcp:p2", "umbra remote planning"))
+            .await
+            .expect("mcp task");
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "umbra", 10)
+                .await
+                .expect("local"),
+            vec!["task-local"]
+        );
+        assert_eq!(
+            db.search_task_ids("mcp:p2", "umbra", 10)
+                .await
+                .expect("mcp"),
+            vec!["task-mcp"]
+        );
+    }
+
+    #[tokio::test]
+    async fn events_collections_and_memberships_are_source_scoped() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p3", "MCP three"))
+            .await
+            .expect("mcp source");
+
+        db.insert_event(&NewEvent {
+            time_label: "10:00".to_owned(),
+            location: "Aurora hall".to_owned(),
+            ..NewEvent::new("ev-a", LOCAL_SOURCE_ID, "Standup")
+        })
+        .await
+        .expect("event");
+        db.insert_event(&NewEvent::new("ev-m", "mcp:p3", "Remote sync"))
+            .await
+            .expect("mcp event");
+        let events = db.list_events(LOCAL_SOURCE_ID).await.expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].location, "Aurora hall");
+        assert_eq!(db.list_events("mcp:p3").await.expect("events").len(), 1);
+        assert!(
+            !db.delete_event(LOCAL_SOURCE_ID, "ev-m")
+                .await
+                .expect("cross delete"),
+            "deleting an event from another source must be a no-op"
+        );
+        assert!(
+            db.delete_event(LOCAL_SOURCE_ID, "ev-a")
+                .await
+                .expect("delete")
+        );
+        assert!(
+            db.list_events(LOCAL_SOURCE_ID)
+                .await
+                .expect("events 2")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_memberships_enforce_source_consistency() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p4", "MCP four"))
+            .await
+            .expect("mcp source");
+        db.insert_capture(&NewCapture::new(
+            "cap-l",
+            LOCAL_SOURCE_ID,
+            "note",
+            "Local cap",
+        ))
+        .await
+        .expect("local capture");
+        db.insert_capture(&NewCapture::new("cap-m", "mcp:p4", "note", "Remote cap"))
+            .await
+            .expect("mcp capture");
+
+        db.insert_collection(&NewCollection {
+            kind: "smart".to_owned(),
+            rule: Some("kind = web".to_owned()),
+            capture_ids: vec!["cap-l".to_owned(), "cap-m".to_owned()],
+            ..NewCollection::new("col-1", LOCAL_SOURCE_ID, "Reading pile")
+        })
+        .await
+        .expect("collection");
+        let cols = db.list_collections(LOCAL_SOURCE_ID).await.expect("cols");
+        assert_eq!(cols.len(), 1);
+        assert_eq!(
+            cols[0].capture_ids,
+            vec!["cap-l"],
+            "cross-source membership skipped"
+        );
+        assert_eq!(cols[0].rule.as_deref(), Some("kind = web"));
+
+        assert!(
+            db.add_collection_capture(LOCAL_SOURCE_ID, "col-1", "cap-m")
+                .await
+                .expect("cross add")
+                .eq(&false)
+        );
+        assert!(
+            !db.add_collection_capture(LOCAL_SOURCE_ID, "col-ghost", "cap-l")
+                .await
+                .expect("ghost add")
+        );
+        assert!(
+            !db.add_collection_capture(LOCAL_SOURCE_ID, "col-1", "cap-l")
+                .await
+                .expect("dup add"),
+            "duplicate membership is ignored idempotently"
+        );
+
+        db.update_collection(LOCAL_SOURCE_ID, "col-1", "Renamed", "manual", None)
+            .await
+            .expect("update");
+        let cols = db.list_collections(LOCAL_SOURCE_ID).await.expect("cols 2");
+        assert_eq!(cols[0].name, "Renamed");
+        assert_eq!(cols[0].rule, None);
+
+        assert!(
+            db.remove_collection_capture(LOCAL_SOURCE_ID, "col-1", "cap-l")
+                .await
+                .expect("remove")
+        );
+        let cols = db.list_collections(LOCAL_SOURCE_ID).await.expect("cols 3");
+        assert!(cols[0].capture_ids.is_empty());
+
+        // Deleting a capture cascades its membership away.
+        db.add_collection_capture(LOCAL_SOURCE_ID, "col-1", "cap-l")
+            .await
+            .expect("re-add");
+        db.delete_capture(LOCAL_SOURCE_ID, "cap-l")
+            .await
+            .expect("del capture");
+        let cols = db.list_collections(LOCAL_SOURCE_ID).await.expect("cols 4");
+        assert!(cols[0].capture_ids.is_empty());
+
+        assert!(
+            db.delete_collection(LOCAL_SOURCE_ID, "col-1")
+                .await
+                .expect("del col")
+        );
+        assert!(
+            db.list_collections(LOCAL_SOURCE_ID)
+                .await
+                .expect("cols 5")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_and_pending_changes_roundtrip_with_seq_ordering() {
+        let db = mem_db().await;
+        db.set_setting("theme", "dark").await.expect("set");
+        db.set_setting("theme", "light").await.expect("upsert");
+        assert_eq!(
+            db.get_setting("theme").await.expect("get").as_deref(),
+            Some("light")
+        );
+        assert_eq!(db.get_setting("missing").await.expect("get"), None);
+        assert_eq!(
+            db.list_settings().await.expect("list"),
+            vec![("theme".to_owned(), "light".to_owned())]
+        );
+        assert!(db.delete_setting("theme").await.expect("del"));
+        assert!(!db.delete_setting("theme").await.expect("second del"));
+
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p6", "MCP six"))
+            .await
+            .expect("mcp source");
+        let mcp = "mcp:p6";
+        let seq1 = db
+            .record_pending_change(LOCAL_SOURCE_ID, "quick-capture", "Added note")
+            .await
+            .expect("seq1");
+        let seq2 = db
+            .record_pending_change(mcp, "task-toggle", "Toggled")
+            .await
+            .expect("seq2");
+        assert!(seq2 > seq1, "seq is globally monotonic");
+        let local = db
+            .list_pending_changes(LOCAL_SOURCE_ID)
+            .await
+            .expect("pending");
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].kind, "quick-capture");
+        assert_eq!(
+            db.list_pending_changes(mcp)
+                .await
+                .expect("pending mcp")
+                .len(),
+            1
+        );
+        assert!(db.delete_pending_change(seq1).await.expect("del pending"));
+        assert_eq!(db.clear_pending_changes(mcp).await.expect("clear"), 1);
+        assert!(
+            db.list_pending_changes(mcp)
+                .await
+                .expect("cleared")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_source_data_keeps_other_sources_sources_and_settings() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p5", "MCP five"))
+            .await
+            .expect("mcp source");
+        let mcp = "mcp:p5";
+        db.insert_capture(&NewCapture::new(
+            "cap-l",
+            LOCAL_SOURCE_ID,
+            "note",
+            "Local one",
+        ))
+        .await
+        .expect("cap l");
+        db.insert_capture(&NewCapture::new("cap-m", mcp, "note", "Remote one"))
+            .await
+            .expect("cap m");
+        db.insert_task(&NewTask::new("task-l", LOCAL_SOURCE_ID, "Local task"))
+            .await
+            .expect("task l");
+        db.insert_event(&NewEvent::new("ev-l", LOCAL_SOURCE_ID, "Local event"))
+            .await
+            .expect("event l");
+        db.insert_collection(&NewCollection {
+            capture_ids: vec!["cap-l".to_owned()],
+            ..NewCollection::new("col-l", LOCAL_SOURCE_ID, "Local col")
+        })
+        .await
+        .expect("col l");
+        db.record_pending_change(LOCAL_SOURCE_ID, "quick-capture", "Local change")
+            .await
+            .expect("pending l");
+        db.set_setting("theme", "dark").await.expect("setting");
+
+        db.clear_source_data(LOCAL_SOURCE_ID).await.expect("clear");
+
+        assert!(
+            db.list_captures(LOCAL_SOURCE_ID)
+                .await
+                .expect("c")
+                .is_empty()
+        );
+        assert!(
+            db.list_tasks(LOCAL_SOURCE_ID, None)
+                .await
+                .expect("t")
+                .is_empty()
+        );
+        assert!(db.list_events(LOCAL_SOURCE_ID).await.expect("e").is_empty());
+        assert!(
+            db.list_collections(LOCAL_SOURCE_ID)
+                .await
+                .expect("col")
+                .is_empty()
+        );
+        assert!(
+            db.list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .expect("p")
+                .is_empty()
+        );
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "Local", 10)
+                .await
+                .expect("fts cleared")
+                .is_empty()
+        );
+        // Other source untouched; sources and settings survive.
+        assert_eq!(db.list_captures(mcp).await.expect("mcp caps").len(), 1);
+        assert_eq!(db.list_workspace_sources().await.expect("sources").len(), 2);
+        assert_eq!(
+            db.get_setting("theme").await.expect("setting").as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_persistence_wal_and_busy_timeout() {
+        let path = unique_temp_db_path("restart");
+        let nested = path.parent().expect("parent").join("restart-nested");
+        let nested_db = nested.join("space.db");
+        let db = Database::connect_file(&nested_db)
+            .await
+            .expect("connect file");
+        let journal = sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+            .fetch_one(db.pool())
+            .await
+            .expect("journal mode");
+        assert_eq!(journal.to_lowercase(), "wal");
+        let busy = sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+            .fetch_one(db.pool())
+            .await
+            .expect("busy timeout");
+        assert_eq!(busy, 5000);
+
+        db.insert_capture(&NewCapture {
+            body: "durable content".to_owned(),
+            ..NewCapture::new("cap-durable", LOCAL_SOURCE_ID, "note", "Durable note")
+        })
+        .await
+        .expect("insert");
+        db.set_setting("last_view", "library")
+            .await
+            .expect("setting");
+        db.close().await;
+
+        // Parent-dir creation happened implicitly; reopen the same file.
+        let db2 = Database::connect_file(&nested_db).await.expect("reopen");
+        let caps = db2.list_captures(LOCAL_SOURCE_ID).await.expect("list");
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].title, "Durable note");
+        assert_eq!(caps[0].body, "durable content");
+        assert_eq!(
+            db2.get_setting("last_view")
+                .await
+                .expect("setting")
+                .as_deref(),
+            Some("library")
+        );
+        assert_eq!(
+            db2.search_capture_ids(LOCAL_SOURCE_ID, "durabl", 10)
+                .await
+                .expect("fts reopen")
+                .len(),
+            1
+        );
+        db2.close().await;
+
+        cleanup_db_files(&nested_db);
+        let _ = std::fs::remove_dir(nested);
+        let _ = path;
+    }
+
+    #[tokio::test]
+    async fn fts_field_parity_covers_image_caption_kind_and_due_label() {
+        let db = mem_db().await;
+        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p7", "MCP seven"))
+            .await
+            .expect("mcp source");
+        let mcp = "mcp:p7";
+
+        // image_caption is searchable, scoped by source.
+        db.insert_capture(&NewCapture {
+            image_caption: Some("lathyrus macro plant".to_owned()),
+            ..NewCapture::new("cap-shot", LOCAL_SOURCE_ID, "screenshot", "Desk sketch")
+        })
+        .await
+        .expect("local shot");
+        db.insert_capture(&NewCapture {
+            image_caption: Some("lathyrus remote macro".to_owned()),
+            ..NewCapture::new("cap-mcp-shot", mcp, "screenshot", "Remote sketch")
+        })
+        .await
+        .expect("mcp shot");
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "lathyrus", 10)
+                .await
+                .expect("caption")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_capture_ids(mcp, "lathyrus", 10)
+                .await
+                .expect("caption mcp")
+                .len(),
+            1
+        );
+
+        // kind is searchable ('voice' matches only the voice capture's kind column).
+        db.insert_capture(&NewCapture {
+            audio_duration: Some("1:30".to_owned()),
+            ..NewCapture::new("cap-voice", LOCAL_SOURCE_ID, "voice", "Standup memo")
+        })
+        .await
+        .expect("voice");
+        let voice_hits = db
+            .search_capture_ids(LOCAL_SOURCE_ID, "voice", 10)
+            .await
+            .expect("kind");
+        assert_eq!(voice_hits, vec!["cap-voice"]);
+        assert!(
+            db.search_capture_ids(mcp, "voice", 10)
+                .await
+                .expect("kind mcp")
+                .is_empty()
+        );
+
+        // Capture UPDATE rebuilds the kind/image_caption columns (row stays searchable).
+        db.update_capture(LOCAL_SOURCE_ID, "cap-voice", "Standup memo", "sum", "body")
+            .await
+            .expect("update");
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "voice", 10)
+                .await
+                .expect("kind after update"),
+            vec!["cap-voice"]
+        );
+
+        // Task due_label is searchable and re-indexed on update, scoped by source.
+        db.insert_task(&NewTask {
+            due_label: "tomorrow dawn".to_owned(),
+            ..NewTask::new("task-due", LOCAL_SOURCE_ID, "Ship release")
+        })
+        .await
+        .expect("local task");
+        db.insert_task(&NewTask {
+            due_label: "tomorrow dawn".to_owned(),
+            ..NewTask::new("task-mcp-due", mcp, "Remote ship")
+        })
+        .await
+        .expect("mcp task");
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "tomorrow", 10)
+                .await
+                .expect("due")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_task_ids(mcp, "tomorrow", 10)
+                .await
+                .expect("due mcp")
+                .len(),
+            1
+        );
+        db.update_task(
+            LOCAL_SOURCE_ID,
+            "task-due",
+            "Ship release",
+            "next friday",
+            "overdue",
+        )
+        .await
+        .expect("update due");
+        assert!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "tomorrow", 10)
+                .await
+                .expect("due gone")
+                .is_empty(),
+            "old due_label must not linger in tasks_fts"
+        );
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "friday", 10)
+                .await
+                .expect("new due")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_task_ids(mcp, "tomorrow", 10)
+                .await
+                .expect("mcp due intact")
+                .len(),
+            1,
+            "other source's tasks_fts row is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn placeholder_config_stays_inert() {
+        assert_eq!(
+            crate::database::DatabaseConfig::PLACEHOLDER.filename,
+            "open-essential.db"
+        );
+    }
+}

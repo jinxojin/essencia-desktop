@@ -1,11 +1,19 @@
 //! Layer 5 — business services above persistence and integrations.
 //!
-//! [`SpaceService`] is the Phase 4 Essential Space facade the app core
-//! coordinates through. It delegates sample data to [`crate::integrations::mock`]
-//! and hides sync behind a pluggable [`SyncAdapter`] boundary. No `iced`,
-//! `ui`, or `database` imports in this layer.
+//! [`SpaceService`] is the synchronous Essential Space facade the app core
+//! uses in pure unit tests, while [`store::SpaceStore`] provides the async
+//! SQLite + FTS5 persistence facade above `crate::database`, `crate::platform`,
+//! and `crate::integrations::mock`. No `iced`, `ui`, or `app` imports.
 
 use crate::integrations::mock;
+use serde::{Deserialize, Serialize};
+
+pub mod store;
+
+pub use store::{
+    LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
+    WorkspacePreferences, WorkspaceSnapshot,
+};
 
 /// Placeholder registry for application services.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,7 +27,7 @@ impl ServiceRegistry {
 }
 
 /// Service-level capture kind (mirrors the mock kind labels).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceCaptureKind {
     /// Text note.
     Note,
@@ -32,7 +40,7 @@ pub enum ServiceCaptureKind {
 }
 
 /// Service-level extracted link record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedLinkRecord {
     /// Generic sample URL.
     pub url: String,
@@ -43,7 +51,7 @@ pub struct ExtractedLinkRecord {
 }
 
 /// Service-level capture record handed to the app layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRecord {
     /// Stable sample identifier.
     pub id: String,
@@ -72,7 +80,7 @@ pub struct CaptureRecord {
 }
 
 /// Service-level task status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceTaskStatus {
     /// Ahead of the due time.
     Upcoming,
@@ -83,7 +91,7 @@ pub enum ServiceTaskStatus {
 }
 
 /// Service-level task record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     /// Stable sample identifier.
     pub id: String,
@@ -98,7 +106,7 @@ pub struct TaskRecord {
 }
 
 /// Service-level event record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRecord {
     /// Stable sample identifier.
     pub id: String,
@@ -111,7 +119,7 @@ pub struct EventRecord {
 }
 
 /// Service-level collection record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionRecord {
     /// Stable sample identifier.
     pub id: String,
@@ -126,7 +134,7 @@ pub struct CollectionRecord {
 }
 
 /// Service-level clipboard preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardRecord {
     /// Placeholder clipboard text.
     pub text: String,
@@ -135,7 +143,7 @@ pub struct ClipboardRecord {
 }
 
 /// Honest sync status handed to the app layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInfo {
     /// `false` while no Essential Space MCP server is connected.
     pub connected: bool,
@@ -143,10 +151,32 @@ pub struct SyncInfo {
     pub mode_label: &'static str,
     /// Honest explanation note.
     pub note: &'static str,
+    /// Capability flags for the current workspace source.
+    pub capabilities: WorkspaceCapabilities,
+}
+
+/// Capability flags describing what the current workspace source allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCapabilities {
+    /// Full read/write access to the local workspace persistence.
+    pub local_full: bool,
+    /// Remote source content is read-only while no push channel exists.
+    pub read_only: bool,
+}
+
+impl WorkspaceCapabilities {
+    /// Honest offline capabilities: local workspace is fully writable,
+    /// no remote source exists to read from.
+    pub fn offline_local() -> Self {
+        Self {
+            local_full: true,
+            read_only: false,
+        }
+    }
 }
 
 /// A single change recorded locally, waiting to sync once MCP exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingChangeRecord {
     /// Monotonic sequence number within the adapter.
     pub seq: u32,
@@ -182,6 +212,7 @@ impl SyncAdapter for OfflineMcpAdapter {
             connected: false,
             mode_label: mock::MOCK_SYNC_MODE_LABEL,
             note: mock::MOCK_SYNC_NOTE,
+            capabilities: WorkspaceCapabilities::offline_local(),
         }
     }
 
@@ -394,6 +425,8 @@ mod tests {
         assert!(!status.connected);
         assert_eq!(status.mode_label, "LOCAL · MCP OFFLINE");
         assert!(status.note.contains("MCP"));
+        assert!(status.capabilities.local_full);
+        assert!(!status.capabilities.read_only);
         assert!(service.pending_changes().is_empty());
     }
 

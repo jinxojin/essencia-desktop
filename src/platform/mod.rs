@@ -1,11 +1,18 @@
-//! Layer boundary stub — OS / Wayland / window-system detection.
-//! Later phases may use `wayland-client`/xkb knowledge here; Phase 1 only
-//! exposes a minimal target description.
+//! Cross-cutting platform utilities — OS target detection and native
+//! app-data path resolution (pure `std`, imported by `services` only).
+
+use std::path::PathBuf;
+
+/// Application directory name under the OS user data root.
+pub const APP_DATA_DIR_NAME: &str = "open-essential";
+
+/// Default SQLite database filename inside the application data directory.
+pub const DEFAULT_DB_FILENAME: &str = "open-essential.db";
 
 /// The detected platform target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformTarget {
-    /// Operating system identifier (std::env::consts::OS).
+    /// Operating system identifier (`std::env::consts::OS`).
     pub os: &'static str,
 }
 
@@ -15,5 +22,153 @@ impl PlatformTarget {
         Self {
             os: std::env::consts::OS,
         }
+    }
+}
+
+/// Resolve the OS-native Open Essential data directory using `std::env`.
+///
+/// * Linux / BSD: `$XDG_DATA_HOME/open-essential`, falling back to
+///   `$HOME/.local/share/open-essential`.
+/// * macOS: `$HOME/Library/Application Support/open-essential`.
+/// * Windows: `%LOCALAPPDATA%\open-essential`, falling back to
+///   `%USERPROFILE%\AppData\Local\open-essential`.
+///
+/// Falls back to `./open-essential-data` only if the OS provides none of the
+/// expected environment variables.
+pub fn default_data_dir() -> PathBuf {
+    resolve_data_dir(
+        std::env::consts::OS,
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+    )
+}
+
+/// Resolve the default SQLite database file path inside [`default_data_dir`].
+pub fn default_db_path() -> PathBuf {
+    default_data_dir().join(DEFAULT_DB_FILENAME)
+}
+
+/// Pure, unit-testable path resolver parameterized by OS and environment values.
+pub fn resolve_data_dir(
+    os: &str,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+) -> PathBuf {
+    let non_empty = |p: Option<PathBuf>| p.filter(|path| !path.as_os_str().is_empty());
+
+    match os {
+        "macos" => {
+            if let Some(home) = non_empty(home) {
+                return home
+                    .join("Library")
+                    .join("Application Support")
+                    .join(APP_DATA_DIR_NAME);
+            }
+        }
+        "windows" => {
+            if let Some(local) = non_empty(local_app_data) {
+                return local.join(APP_DATA_DIR_NAME);
+            }
+            if let Some(profile) = non_empty(user_profile) {
+                return profile
+                    .join("AppData")
+                    .join("Local")
+                    .join(APP_DATA_DIR_NAME);
+            }
+        }
+        _ => {
+            if let Some(xdg) = non_empty(xdg_data_home) {
+                return xdg.join(APP_DATA_DIR_NAME);
+            }
+            if let Some(home) = non_empty(home) {
+                return home.join(".local").join("share").join(APP_DATA_DIR_NAME);
+            }
+        }
+    }
+
+    PathBuf::from(format!("{APP_DATA_DIR_NAME}-data"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_prefers_xdg_data_home_then_falls_back_to_home() {
+        let with_xdg = resolve_data_dir(
+            "linux",
+            Some(PathBuf::from("/custom/xdg")),
+            Some(PathBuf::from("/home/alice")),
+            None,
+            None,
+        );
+        assert_eq!(with_xdg, PathBuf::from("/custom/xdg/open-essential"));
+
+        let empty_xdg = resolve_data_dir(
+            "linux",
+            Some(PathBuf::new()),
+            Some(PathBuf::from("/home/alice")),
+            None,
+            None,
+        );
+        assert_eq!(
+            empty_xdg,
+            PathBuf::from("/home/alice/.local/share/open-essential")
+        );
+    }
+
+    #[test]
+    fn macos_uses_library_application_support() {
+        let dir = resolve_data_dir(
+            "macos",
+            Some(PathBuf::from("/ignored")),
+            Some(PathBuf::from("/Users/alice")),
+            None,
+            None,
+        );
+        assert_eq!(
+            dir,
+            PathBuf::from("/Users/alice/Library/Application Support/open-essential")
+        );
+    }
+
+    #[test]
+    fn windows_prefers_local_app_data_then_user_profile() {
+        let with_local = resolve_data_dir(
+            "windows",
+            None,
+            None,
+            Some(PathBuf::from("C:/Users/Alice/AppData/Local")),
+            Some(PathBuf::from("C:/Users/Alice")),
+        );
+        assert_eq!(
+            with_local,
+            PathBuf::from("C:/Users/Alice/AppData/Local/open-essential")
+        );
+
+        let with_profile = resolve_data_dir(
+            "windows",
+            None,
+            None,
+            None,
+            Some(PathBuf::from("C:/Users/Alice")),
+        );
+        assert_eq!(
+            with_profile,
+            PathBuf::from("C:/Users/Alice/AppData/Local/open-essential")
+        );
+    }
+
+    #[test]
+    fn missing_env_falls_back_gracefully() {
+        assert_eq!(
+            resolve_data_dir("linux", None, None, None, None),
+            PathBuf::from("open-essential-data")
+        );
+        assert!(default_db_path().ends_with(DEFAULT_DB_FILENAME));
     }
 }

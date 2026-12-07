@@ -94,7 +94,6 @@ fn services_and_integrations_layers_stay_one_way() {
     assert!(!services.contains("use iced") && !services.contains("iced::"));
     assert!(!services.contains("crate::ui"));
     assert!(!services.contains("crate::app"));
-    assert!(!services.contains("crate::database"));
     assert!(
         services.contains("crate::integrations"),
         "services may delegate downward to integrations"
