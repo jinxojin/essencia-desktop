@@ -4,11 +4,16 @@
 //! integration imports. All types are owned, `Clone`, `Debug`, `PartialEq`
 //! and `Eq` so UI messages and unit tests stay simple.
 
+use std::path::PathBuf;
+
 use crate::services::{
     CaptureDetailRecord, CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord,
-    ExtractedLinkRecord, McpWorkspaceSnapshot, ServiceCaptureKind, ServiceTaskStatus, SyncInfo,
-    TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
+    ExtractedLinkRecord, McpWorkspaceSnapshot, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus,
+    StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
+    WorkspaceData,
 };
+
+use super::{SidebarMode, ThemeMode};
 
 pub use crate::services::WorkspaceCapabilities;
 
@@ -111,6 +116,8 @@ pub struct Capture {
     pub related_ids: Vec<String>,
     /// Human-readable creation time.
     pub created_label: String,
+    /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    pub created_at: Option<String>,
 }
 
 impl From<CaptureRecord> for Capture {
@@ -128,6 +135,7 @@ impl From<CaptureRecord> for Capture {
             collection_ids: record.collection_ids,
             related_ids: record.related_ids,
             created_label: record.created_label,
+            created_at: record.created_at,
         }
     }
 }
@@ -170,6 +178,9 @@ pub struct SpaceTask {
     pub priority: Option<String>,
     /// Last remote `updatedAt` (RFC3339) copied verbatim for `expectedUpdatedAt`.
     pub updated_at: Option<String>,
+    /// Structured due timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local) — the
+    /// source of truth for dynamic Overdue recomputation and label refresh.
+    pub due_at: Option<String>,
 }
 
 impl From<TaskRecord> for SpaceTask {
@@ -182,6 +193,7 @@ impl From<TaskRecord> for SpaceTask {
             capture_id: record.capture_id,
             priority: record.priority,
             updated_at: record.updated_at,
+            due_at: record.due_at,
         }
     }
 }
@@ -406,6 +418,174 @@ impl From<TranscriptChunkRecord> for TranscriptChunkData {
     }
 }
 
+/// How the local SQLite workspace store should be opened (Phase 5D).
+///
+/// Mirrors [`StoreOpenMode`] without exposing it: the UI layer only ever
+/// sees this app-domain enum, never `crate::services` store types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreOpenTarget {
+    /// Open the OS-native default database file.
+    DefaultFile,
+    /// Open (creating if missing) a specific database file.
+    File(PathBuf),
+    /// Open a shared in-memory database (tests).
+    InMemory,
+}
+
+impl From<StoreOpenTarget> for StoreOpenMode {
+    fn from(target: StoreOpenTarget) -> Self {
+        match target {
+            StoreOpenTarget::DefaultFile => StoreOpenMode::DefaultFile,
+            StoreOpenTarget::File(path) => StoreOpenMode::File(path),
+            StoreOpenTarget::InMemory => StoreOpenMode::InMemory,
+        }
+    }
+}
+
+/// Identifier-only FTS5 search hits in BM25 order (best match first).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSearchHits {
+    /// Matching capture ids, best match first.
+    pub capture_ids: Vec<String>,
+    /// Matching task ids, best match first.
+    pub task_ids: Vec<String>,
+}
+
+impl From<SearchHitIds> for LocalSearchHits {
+    fn from(hits: SearchHitIds) -> Self {
+        LocalSearchHits {
+            capture_ids: hits.capture_ids,
+            task_ids: hits.task_ids,
+        }
+    }
+}
+
+/// The full local SQLite workspace as the app layer sees it (Phase 5D).
+///
+/// Carries the persisted rows plus the stored UI preferences, so a single
+/// [`AppMessage::WorkspaceLoaded`](super::AppMessage::WorkspaceLoaded)
+/// hydrates both content and presentation settings on boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWorkspaceData {
+    /// Local captures with collection memberships populated.
+    pub captures: Vec<Capture>,
+    /// Local tasks.
+    pub tasks: Vec<SpaceTask>,
+    /// Local events.
+    pub events: Vec<SpaceEvent>,
+    /// Local collections with capture memberships.
+    pub collections: Vec<Collection>,
+    /// Clipboard preview, `None` when the active workspace source does not
+    /// provide one (a loaded SQLite store never fabricates a mock banner).
+    pub clipboard_preview: Option<ClipboardPreview>,
+    /// Persisted theme.
+    pub theme: ThemeMode,
+    /// Persisted sidebar layout (never `Overlay` — hover peeks are not stored).
+    pub sidebar_mode: SidebarMode,
+    /// Persisted reduced-motion preference.
+    pub reduced_motion: bool,
+    /// Human-readable database location (`<path>` or `"in-memory"`).
+    pub db_location: String,
+}
+
+impl LocalWorkspaceData {
+    /// Convert a service-layer [`WorkspaceData`] payload plus the store's
+    /// location label into the app-domain workspace payload.
+    pub fn from_store(data: WorkspaceData, db_location: String) -> Self {
+        LocalWorkspaceData {
+            captures: data.captures.into_iter().map(Capture::from).collect(),
+            tasks: data.tasks.into_iter().map(SpaceTask::from).collect(),
+            events: data.events.into_iter().map(SpaceEvent::from).collect(),
+            collections: data.collections.into_iter().map(Collection::from).collect(),
+            clipboard_preview: data.clipboard.map(ClipboardPreview::from),
+            theme: ThemeMode::from_label(&data.preferences.theme),
+            sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
+            reduced_motion: data.preferences.reduced_motion,
+            db_location,
+        }
+    }
+}
+
+/// App-domain capture → service record (used by the store runtime to
+/// persist optimistic local writes).
+impl From<&Capture> for CaptureRecord {
+    fn from(capture: &Capture) -> Self {
+        CaptureRecord {
+            id: capture.id.clone(),
+            kind: ServiceCaptureKind::from(capture.kind),
+            title: capture.title.clone(),
+            summary: capture.summary.clone(),
+            body: capture.body.clone(),
+            audio_duration: capture.audio_duration.clone(),
+            image_caption: capture.image_caption.clone(),
+            image_asset: capture.image_asset.clone(),
+            links: capture
+                .links
+                .iter()
+                .map(|link| ExtractedLinkRecord {
+                    url: link.url.clone(),
+                    title: link.title.clone(),
+                    domain: link.domain.clone(),
+                })
+                .collect(),
+            collection_ids: capture.collection_ids.clone(),
+            related_ids: capture.related_ids.clone(),
+            created_label: capture.created_label.clone(),
+            created_at: capture.created_at.clone(),
+        }
+    }
+}
+
+impl From<CaptureKind> for ServiceCaptureKind {
+    fn from(kind: CaptureKind) -> Self {
+        match kind {
+            CaptureKind::Note => ServiceCaptureKind::Note,
+            CaptureKind::Voice => ServiceCaptureKind::Voice,
+            CaptureKind::Screenshot => ServiceCaptureKind::Screenshot,
+            CaptureKind::Web => ServiceCaptureKind::Web,
+        }
+    }
+}
+
+/// App-domain task → service record.
+impl From<&SpaceTask> for TaskRecord {
+    fn from(task: &SpaceTask) -> Self {
+        TaskRecord {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            due_label: task.due_label.clone(),
+            status: ServiceTaskStatus::from(task.status),
+            capture_id: task.capture_id.clone(),
+            priority: task.priority.clone(),
+            updated_at: task.updated_at.clone(),
+            due_at: task.due_at.clone(),
+        }
+    }
+}
+
+impl From<TaskStatus> for ServiceTaskStatus {
+    fn from(status: TaskStatus) -> Self {
+        match status {
+            TaskStatus::Upcoming => ServiceTaskStatus::Upcoming,
+            TaskStatus::Overdue => ServiceTaskStatus::Overdue,
+            TaskStatus::Completed => ServiceTaskStatus::Completed,
+        }
+    }
+}
+
+/// App-domain collection → service record.
+impl From<&Collection> for CollectionRecord {
+    fn from(collection: &Collection) -> Self {
+        CollectionRecord {
+            id: collection.id.clone(),
+            name: collection.name.clone(),
+            smart: collection.smart,
+            rule: collection.rule.clone(),
+            capture_ids: collection.capture_ids.clone(),
+        }
+    }
+}
+
 /// Lifecycle state of the Essential Space MCP OAuth connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum McpAuthState {
@@ -538,5 +718,46 @@ mod tests {
         };
         assert_eq!(draft.clone(), draft);
         assert_eq!(WorkspaceView::Settings, WorkspaceView::Settings);
+    }
+
+    #[test]
+    fn capture_and_task_conversions_carry_structured_timestamps() {
+        let service = SpaceService::new();
+
+        let mut record = service.captures().remove(0);
+        record.created_at = Some("2026-12-07T10:00:00".to_owned());
+        let capture = Capture::from(record.clone());
+        assert_eq!(capture.created_at, record.created_at);
+        // App-domain → service record round trip must never drop the stamp.
+        let back = CaptureRecord::from(&capture);
+        assert_eq!(back.created_at, record.created_at);
+
+        let mut task = service.tasks().remove(0);
+        task.due_at = Some("2026-12-08T09:00:00".to_owned());
+        let space = SpaceTask::from(task.clone());
+        assert_eq!(space.due_at, task.due_at);
+        let back = TaskRecord::from(&space);
+        assert_eq!(back.due_at, task.due_at);
+    }
+
+    #[test]
+    fn store_clipboard_maps_to_optional_preview() {
+        // A loaded store workspace carries no clipboard → no ghost banner.
+        let local =
+            LocalWorkspaceData::from_store(WorkspaceData::default(), "in-memory".to_owned());
+        assert!(local.clipboard_preview.is_none());
+
+        let data = WorkspaceData {
+            clipboard: Some(ClipboardRecord {
+                text: "copied snippet".to_owned(),
+                source_label: "Clipboard · store".to_owned(),
+            }),
+            ..WorkspaceData::default()
+        };
+        let local = LocalWorkspaceData::from_store(data, "in-memory".to_owned());
+        assert_eq!(
+            local.clipboard_preview.as_ref().map(|p| p.text.as_str()),
+            Some("copied snippet")
+        );
     }
 }

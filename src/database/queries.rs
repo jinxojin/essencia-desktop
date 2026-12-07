@@ -128,6 +128,8 @@ pub struct NewCapture {
     pub remote_updated_at: Option<String>,
     /// Lossless remote payload JSON.
     pub raw_payload_json: Option<String>,
+    /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    pub created_at: Option<String>,
     /// Extracted links.
     pub links: Vec<NewLink>,
     /// Related capture identifiers.
@@ -148,6 +150,7 @@ impl NewCapture {
             image_caption: None,
             image_asset: None,
             created_label: String::new(),
+            created_at: None,
             remote_id: None,
             sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
             remote_updated_at: None,
@@ -189,6 +192,8 @@ pub struct DbCapture {
     pub remote_updated_at: Option<String>,
     /// Lossless remote payload JSON.
     pub raw_payload_json: Option<String>,
+    /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    pub created_at: Option<String>,
     /// Extracted links, ordered by position.
     pub links: Vec<DbLink>,
     /// Related capture identifiers.
@@ -222,6 +227,8 @@ pub struct NewTask {
     pub remote_updated_at: Option<String>,
     /// Lossless remote payload JSON.
     pub raw_payload_json: Option<String>,
+    /// Structured due timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    pub due_at: Option<String>,
 }
 
 impl NewTask {
@@ -238,6 +245,7 @@ impl NewTask {
             sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
             remote_updated_at: None,
             raw_payload_json: None,
+            due_at: None,
         }
     }
 }
@@ -265,6 +273,8 @@ pub struct DbTask {
     pub remote_updated_at: Option<String>,
     /// Lossless remote payload JSON.
     pub raw_payload_json: Option<String>,
+    /// Structured due timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    pub due_at: Option<String>,
 }
 
 /// Fields for inserting an event.
@@ -417,18 +427,18 @@ pub struct DbPendingChange {
 
 const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-     remote_updated_at, raw_payload_json FROM captures WHERE source_id = ? AND capture_id = ?";
+     remote_updated_at, raw_payload_json, created_at FROM captures WHERE source_id = ? AND capture_id = ?";
 const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-     remote_updated_at, raw_payload_json FROM captures WHERE source_id = ? ORDER BY rowid";
+     remote_updated_at, raw_payload_json, created_at FROM captures WHERE source_id = ? ORDER BY rowid";
 const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
-     remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks WHERE source_id = ? \
+     remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks WHERE source_id = ? \
      AND task_id = ?";
 const TASK_SELECT_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label, status, \
-     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks \
+     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
      WHERE source_id = ? ORDER BY rowid";
 const TASK_SELECT_BY_SOURCE_STATUS: &str = "SELECT task_id, source_id, title, due_label, status, \
-     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json FROM tasks \
+     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
      WHERE source_id = ? AND status = ? ORDER BY rowid";
 const EVENT_SELECT_BY_SOURCE: &str = "SELECT event_id, source_id, title, time_label, location, \
      remote_id, sync_state, remote_updated_at, raw_payload_json FROM events WHERE source_id = ? \
@@ -502,6 +512,7 @@ async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCaptur
         sync_state: get_str(row, "sync_state")?,
         remote_updated_at: get_opt_str(row, "remote_updated_at")?,
         raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+        created_at: get_opt_str(row, "created_at")?,
         links: links_for(pool, &capture_id).await?,
         related_ids: relations_for(pool, &capture_id).await?,
     })
@@ -590,7 +601,7 @@ impl Database {
         sqlx::query(
             "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
              audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-             remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             remote_updated_at, raw_payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&capture.capture_id)
         .bind(&capture.source_id)
@@ -606,6 +617,7 @@ impl Database {
         .bind(&capture.sync_state)
         .bind(capture.remote_updated_at.as_deref())
         .bind(capture.raw_payload_json.as_deref())
+        .bind(capture.created_at.as_deref())
         .execute(&mut *tx)
         .await?;
         for (position, link) in capture.links.iter().enumerate() {
@@ -708,6 +720,24 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Backfill or clear the structured `created_at` timestamp of one capture.
+    pub async fn set_capture_created_at(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        created_at: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET created_at = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(created_at)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Link two captures inside the same `source_id` (`false` if either
     /// capture is missing from `source_id`). Safe for 2-pass seeding and
     /// bidirectional relations when `foreign_keys = ON`.
@@ -732,14 +762,22 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Delete one capture within `source_id` (links/relations cascade; the FTS
-    /// trigger removes the search row).
+    /// Delete one capture within `source_id` along with any linked tasks
+    /// (links/relations cascade; FTS triggers remove both capture and task
+    /// search rows).
     pub async fn delete_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM tasks WHERE source_id = ? AND capture_id = ?")
+            .bind(source_id)
+            .bind(capture_id)
+            .execute(&mut *tx)
+            .await?;
         let result = sqlx::query("DELETE FROM captures WHERE source_id = ? AND capture_id = ?")
             .bind(source_id)
             .bind(capture_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -749,7 +787,7 @@ impl Database {
     pub async fn insert_task(&self, task: &NewTask) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO tasks (task_id, source_id, title, due_label, status, capture_id, \
-             remote_id, sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             remote_id, sync_state, remote_updated_at, raw_payload_json, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.source_id)
@@ -761,6 +799,7 @@ impl Database {
         .bind(&task.sync_state)
         .bind(task.remote_updated_at.as_deref())
         .bind(task.raw_payload_json.as_deref())
+        .bind(task.due_at.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -789,6 +828,7 @@ impl Database {
             sync_state: get_str(&row, "sync_state")?,
             remote_updated_at: get_opt_str(&row, "remote_updated_at")?,
             raw_payload_json: get_opt_str(&row, "raw_payload_json")?,
+            due_at: get_opt_str(&row, "due_at")?,
         }))
     }
 
@@ -820,12 +860,14 @@ impl Database {
                     sync_state: get_str(row, "sync_state")?,
                     remote_updated_at: get_opt_str(row, "remote_updated_at")?,
                     raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+                    due_at: get_opt_str(row, "due_at")?,
                 })
             })
             .collect()
     }
 
-    /// Update task title/due/status; the FTS trigger rebuilds the search row.
+    /// Update task title/due/status; `due_at` is preserved untouched and the
+    /// FTS trigger rebuilds the search row.
     pub async fn update_task(
         &self,
         source_id: &str,
@@ -857,6 +899,22 @@ impl Database {
     ) -> Result<bool, DbError> {
         let result = sqlx::query("UPDATE tasks SET status = ? WHERE source_id = ? AND task_id = ?")
             .bind(status)
+            .bind(source_id)
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Backfill or clear the structured `due_at` timestamp of one task.
+    pub async fn set_task_due_at(
+        &self,
+        source_id: &str,
+        task_id: &str,
+        due_at: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query("UPDATE tasks SET due_at = ? WHERE source_id = ? AND task_id = ?")
+            .bind(due_at)
             .bind(source_id)
             .bind(task_id)
             .execute(&self.pool)
@@ -1221,7 +1279,9 @@ mod tests {
     use crate::database::{
         LOCAL_SOURCE_ID, SYNC_STATE_DELETED, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_SYNCED,
     };
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::{Path, PathBuf};
+    use std::str::FromStr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     async fn mem_db() -> Database {
@@ -2206,6 +2266,249 @@ mod tests {
             1,
             "other source's tasks_fts row is untouched"
         );
+    }
+
+    async fn bare_memory_pool() -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str("sqlite::memory:")
+                    .expect("sqlite options")
+                    .in_memory(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .expect("bare in-memory pool")
+    }
+
+    async fn migration_versions(pool: &SqlitePool) -> Vec<i64> {
+        sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .expect("migration versions")
+    }
+
+    #[tokio::test]
+    async fn migration_0002_applies_on_fresh_database() {
+        let db = mem_db().await;
+        assert_eq!(migration_versions(db.pool()).await, vec![1, 2]);
+        for (table, column) in [("captures", "created_at"), ("tasks", "due_at")] {
+            let cols = sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info(?)")
+                .bind(table)
+                .fetch_all(db.pool())
+                .await
+                .expect("table columns");
+            assert!(cols.iter().any(|c| c == column), "{table}.{column} missing");
+        }
+        let indexes = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_source_due'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("due index");
+        assert_eq!(indexes, vec!["idx_tasks_source_due".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn migration_0002_upgrades_a_database_that_only_ran_0001() {
+        let pool = bare_memory_pool().await;
+        let m1_only =
+            sqlx::migrate::Migrator::with_migrations(vec![sqlx::migrate::Migration::new(
+                1,
+                std::borrow::Cow::Borrowed("0001_initial"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0001_SQL.clone(),
+                false,
+            )]);
+        m1_only.run(&pool).await.expect("migration 0001 only");
+        assert_eq!(migration_versions(&pool).await, vec![1]);
+
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             created_label, sync_state) VALUES ('cap-old', 'local', 'note', 'Legacy note', \
+             '', '', 'yesterday', 'local_only')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy capture");
+        sqlx::query(
+            "INSERT INTO tasks (task_id, source_id, title, due_label, status, sync_state) \
+             VALUES ('task-old', 'local', 'Legacy task', 'soon', 'upcoming', 'local_only')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy task");
+
+        crate::database::embedded_migrations()
+            .run(&pool)
+            .await
+            .expect("0002 upgrades an already-migrated 0001 database");
+        assert_eq!(migration_versions(&pool).await, vec![1, 2]);
+
+        let db = crate::database::Database {
+            pool: pool.clone(),
+            path: None,
+        };
+        let legacy = db
+            .get_capture("local", "cap-old")
+            .await
+            .expect("legacy get")
+            .expect("legacy present");
+        assert_eq!(legacy.title, "Legacy note");
+        assert_eq!(legacy.created_at, None);
+        assert!(
+            db.set_capture_created_at("local", "cap-old", Some("2026-12-07T08:00:00"))
+                .await
+                .expect("backfill created_at")
+        );
+
+        let legacy_task = db
+            .get_task("local", "task-old")
+            .await
+            .expect("legacy task get")
+            .expect("legacy task present");
+        assert_eq!(legacy_task.title, "Legacy task");
+        assert_eq!(legacy_task.due_at, None);
+        assert!(
+            db.set_task_due_at("local", "task-old", Some("2026-12-09T18:00:00"))
+                .await
+                .expect("backfill due_at")
+        );
+
+        let cap = db
+            .get_capture("local", "cap-old")
+            .await
+            .expect("reload cap")
+            .expect("present");
+        assert_eq!(cap.created_at.as_deref(), Some("2026-12-07T08:00:00"));
+        let task = db
+            .get_task("local", "task-old")
+            .await
+            .expect("reload task")
+            .expect("present");
+        assert_eq!(task.due_at.as_deref(), Some("2026-12-09T18:00:00"));
+        assert_eq!(db.list_captures("local").await.expect("list").len(), 1);
+        assert_eq!(db.list_tasks("local", None).await.expect("list").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn capture_created_at_and_task_due_at_roundtrip_and_survive_updates() {
+        let db = mem_db().await;
+
+        let mut capture = NewCapture::new("cap-ts", LOCAL_SOURCE_ID, "note", "Timestamped");
+        assert_eq!(capture.created_at, None, "builder defaults to None");
+        capture.created_at = Some("2026-12-07T09:15:00".to_owned());
+        db.insert_capture(&capture).await.expect("insert capture");
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-ts")
+            .await
+            .expect("get capture")
+            .expect("present");
+        assert_eq!(got.created_at.as_deref(), Some("2026-12-07T09:15:00"));
+        assert_eq!(
+            db.list_captures(LOCAL_SOURCE_ID)
+                .await
+                .expect("list captures")[0]
+                .created_at
+                .as_deref(),
+            Some("2026-12-07T09:15:00")
+        );
+
+        assert!(
+            db.set_capture_created_at(LOCAL_SOURCE_ID, "cap-ts", Some("2026-12-07T10:30:00"))
+                .await
+                .expect("set created_at")
+        );
+        db.update_capture(LOCAL_SOURCE_ID, "cap-ts", "Renamed", "sum", "body")
+            .await
+            .expect("text update");
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-ts")
+            .await
+            .expect("get capture 2")
+            .expect("present");
+        assert_eq!(got.title, "Renamed");
+        assert_eq!(got.created_at.as_deref(), Some("2026-12-07T10:30:00"));
+        assert!(
+            db.set_capture_created_at(LOCAL_SOURCE_ID, "cap-ts", None)
+                .await
+                .expect("clear created_at")
+        );
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-ts")
+            .await
+            .expect("get capture 3")
+            .expect("present");
+        assert_eq!(got.created_at, None);
+
+        let mut task = NewTask::new("task-ts", LOCAL_SOURCE_ID, "Due task");
+        assert_eq!(task.due_at, None, "builder defaults to None");
+        task.due_at = Some("2026-12-08T17:00:00".to_owned());
+        db.insert_task(&task).await.expect("insert task");
+        let got = db
+            .get_task(LOCAL_SOURCE_ID, "task-ts")
+            .await
+            .expect("get task")
+            .expect("present");
+        assert_eq!(got.due_at.as_deref(), Some("2026-12-08T17:00:00"));
+        assert_eq!(
+            db.list_tasks(LOCAL_SOURCE_ID, Some("upcoming"))
+                .await
+                .expect("list tasks")[0]
+                .due_at
+                .as_deref(),
+            Some("2026-12-08T17:00:00")
+        );
+
+        assert!(
+            db.set_task_due_at(LOCAL_SOURCE_ID, "task-ts", Some("2026-12-10T09:00:00"))
+                .await
+                .expect("set due_at")
+        );
+        db.update_task(
+            LOCAL_SOURCE_ID,
+            "task-ts",
+            "Renamed task",
+            "next week",
+            "overdue",
+        )
+        .await
+        .expect("task update");
+        let got = db
+            .get_task(LOCAL_SOURCE_ID, "task-ts")
+            .await
+            .expect("get task 2")
+            .expect("present");
+        assert_eq!(got.status, "overdue");
+        assert_eq!(got.due_at.as_deref(), Some("2026-12-10T09:00:00"));
+
+        assert!(
+            db.set_task_status(LOCAL_SOURCE_ID, "task-ts", "completed")
+                .await
+                .expect("status toggle")
+        );
+        let got = db
+            .get_task(LOCAL_SOURCE_ID, "task-ts")
+            .await
+            .expect("get task 3")
+            .expect("present");
+        assert_eq!(
+            got.due_at.as_deref(),
+            Some("2026-12-10T09:00:00"),
+            "status toggle must preserve due_at"
+        );
+
+        assert!(
+            db.set_task_due_at(LOCAL_SOURCE_ID, "task-ts", None)
+                .await
+                .expect("clear due_at")
+        );
+        let got = db
+            .get_task(LOCAL_SOURCE_ID, "task-ts")
+            .await
+            .expect("get task 4")
+            .expect("present");
+        assert_eq!(got.due_at, None);
     }
 
     #[tokio::test]

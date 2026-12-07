@@ -71,6 +71,7 @@ fn app_layer_stays_pure_rust() {
         "src/app/mod.rs",
         "src/app/domain.rs",
         "src/app/mcp_runtime.rs",
+        "src/app/store_runtime.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(
@@ -90,8 +91,10 @@ fn app_layer_stays_pure_rust() {
             "{rel} must not import the UI layer"
         );
         assert!(
-            !source.contains("reqwest::") && !source.contains("keyring::"),
-            "{rel} must not touch HTTP or keyring directly"
+            !source.contains("reqwest::")
+                && !source.contains("keyring::")
+                && !source.contains("sqlx::"),
+            "{rel} must not touch HTTP, keyring, or sqlx directly"
         );
     }
 }

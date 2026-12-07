@@ -19,12 +19,15 @@ platform (cross-cutting, imported by services only)
 2. **`src/ui` — Iced shell (Layer 2).** `iced` + `app` only. Theme tokens
    mirror `design/TOKENS.toml`. **Never imports `database` or
    `integrations`** — UI != DB/MCP is the core boundary rule.
-3. **`src/database` — persistence (Layer 3).** SQLite + migrations in
-   Phase 3 (sqlx/tokio planned). No UI imports.
-4. **`src/integrations` — external world (Layer 4).** MCP (rmcp), HTTP
-   (reqwest), keyring — planned, not present in Phase 1. No UI imports.
-5. **`src/services` — business logic (Layer 5).** Coordinates `database`
-   and `integrations`; `app` will drive it in later phases. Never imports `ui`.
+3. **`src/database` — persistence (Layer 3).** Local-first SQLite + FTS5
+   (`sqlx 0.9` + embedded `migrations/0001_initial.sql`, WAL mode, source-scoped
+   MCP-ready metadata). No UI, app, services, or integrations imports.
+4. **`src/integrations` — external world (Layer 4).** Essential Space MCP v1.0
+   (`reqwest` JSON-RPC 2.0 + OAuth 2.1 PKCE + `keyring 4.2` OS credential store)
+   and the offline synthetic `mock` provider. No UI, app, services, or database imports.
+5. **`src/services` — business logic (Layer 5).** Coordinates `database`,
+   `integrations`, and `platform` (`SpaceStore` for SQLite + FTS5,
+   `McpWorkspaceService` for live Essential MCP). Never imports `ui` or `app`.
 
 **Cross-cutting `src/platform`:** OS/Wayland/X11 detection; imported by
 services, never by `ui`/`app` logic paths that must stay portable.

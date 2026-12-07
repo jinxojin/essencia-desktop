@@ -9,6 +9,7 @@ description = "Open Essential — local-first desktop client for Essential Space
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 iced = { version = "0.14", features = ["image", "tokio"] }
 keyring = "4.2"
 reqwest = { version = "0.13", features = ["json", "form"] }

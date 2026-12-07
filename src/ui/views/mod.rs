@@ -134,6 +134,13 @@ pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Elemen
     if let Some(banner) = view_load_banner(mode, &state.load_state) {
         main = main.push(banner);
     }
+    // Persistence failures surface everywhere EXCEPT Settings, which renders
+    // its own richer local-storage banner (with dismiss) for the same error.
+    if state.view != WorkspaceView::Settings
+        && let Some(err) = &state.persistence_error
+    {
+        main = main.push(error_banner(mode, err));
+    }
     main = main.push(match state.view {
         WorkspaceView::ForYou => for_you::for_you_with_motion(state, motion),
         WorkspaceView::Library => library::library(state),
@@ -541,6 +548,27 @@ mod tests {
         let _ = root(&state);
         update(&mut state, AppMessage::DismissError);
         let _ = root(&state);
+    }
+
+    #[test]
+    fn persistence_error_banner_surfaces_in_every_view_construction() {
+        for mode in MODES {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::PersistenceFailed("db locked".to_owned()),
+            );
+            assert_eq!(state.persistence_error.as_deref(), Some("db locked"));
+            // Root constructs with the banner pushed on every destination
+            // (Settings instead renders its own local-storage banner).
+            for view in VIEWS {
+                update(&mut state, AppMessage::SelectNav(view));
+                let _element: Element<'_, AppMessage> = root(&state);
+            }
+            update(&mut state, AppMessage::DismissPersistenceError);
+            assert!(state.persistence_error.is_none());
+            let _element: Element<'_, AppMessage> = root(&state);
+        }
     }
 
     #[test]

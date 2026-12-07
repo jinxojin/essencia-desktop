@@ -21,6 +21,34 @@ use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
 use super::{kind_title, list_row_button, meta_row, owned_row, scroll_body, section_label};
 
+/// Honest footer copy: connected MCP reports its own mode; a store-backed
+/// local space persists immediately (so no pending counter); an in-memory
+/// local space shows the queued-change count or states that nothing is queued.
+fn footer_note(state: &AppState) -> String {
+    if state.sync_status.connected {
+        return state.sync_status.mode_label.to_owned();
+    }
+    if state.store_backed {
+        return format!(
+            "{} · local SQLite · changes persist immediately",
+            state.sync_status.mode_label
+        );
+    }
+    if state.pending_changes.is_empty() {
+        return format!("{} · no pending changes", state.sync_status.mode_label);
+    }
+    format!(
+        "{} · {} pending local change{}",
+        state.sync_status.mode_label,
+        state.pending_changes.len(),
+        if state.pending_changes.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    )
+}
+
 /// The inspector body for a selected capture. Settled-form delegation of
 /// [`inspector_with_motion`] — checkbox endpoints render exactly as before.
 pub fn inspector(state: &AppState, capture: &Capture) -> Element<'static, AppMessage> {
@@ -142,6 +170,7 @@ pub fn inspector_with_motion(
     let original = surface_panel(mode, original.spacing(spacing::SM)).width(Length::Fill);
 
     let linked: Vec<&crate::app::SpaceTask> = app::tasks_for_capture(state, &capture.id);
+    let can_delete_tasks = !state.sync_status.connected;
     let tasks = Column::with_children(
         std::iter::once(section_label(mode, "LINKED TASKS"))
             .chain(linked.iter().enumerate().map(|(index, task)| {
@@ -167,6 +196,8 @@ pub fn inspector_with_motion(
                             .size(typography::CAPTION)
                             .color(parse_hex(if task.status == TaskStatus::Overdue {
                                 tokens.error
+                            } else if completed {
+                                tokens.text_muted
                             } else {
                                 tokens.text_secondary
                             }))
@@ -176,12 +207,28 @@ pub fn inspector_with_motion(
                     .spacing(spacing::MD),
                     Some(AppMessage::ToggleTaskComplete(task.id.clone())),
                 );
+                let row = if can_delete_tasks {
+                    owned_row(vec![
+                        row,
+                        icon_button(
+                            mode,
+                            ButtonVariant::Ghost,
+                            "×",
+                            "Delete task",
+                            Some(AppMessage::DeleteTask(task.id.clone())),
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM)
+                } else {
+                    owned_row(vec![row])
+                };
                 if index > 0 {
                     column![divider_subtle(mode), row]
                         .spacing(spacing::XS)
                         .into()
                 } else {
-                    row
+                    row.into()
                 }
             }))
             .collect::<Vec<Element<AppMessage>>>(),
@@ -242,19 +289,45 @@ pub fn inspector_with_motion(
     let collections = Column::with_children(
         std::iter::once(section_label(mode, "COLLECTIONS"))
             .chain(state.collections.iter().map(|collection| {
-                let capture_id = capture.id.clone();
-                let collection_id = collection.id.clone();
-                toggle_switch(
-                    mode,
-                    collection.name.clone(),
-                    capture.collection_ids.iter().any(|id| id == &collection_id),
-                    move |_| AppMessage::ToggleCollectionMembership {
-                        capture_id: capture_id.clone(),
-                        collection_id: collection_id.clone(),
-                    },
-                )
-                .width(Length::Fill)
-                .into()
+                if collection.smart {
+                    // Rule-driven membership: no manual toggle to mislead —
+                    // an honest status line with the live member count.
+                    let members = app::captures_in_collection(state, &collection.id).len();
+                    owned_row(vec![
+                        text(collection.name.clone())
+                            .font(UI_FONT_SEMIBOLD)
+                            .size(typography::SMALL)
+                            .color(parse_hex(tokens.text_primary))
+                            .width(Length::Fill)
+                            .into(),
+                        text(format!(
+                            "rule '{}' · {} live · read-only",
+                            collection.rule.as_deref().unwrap_or("auto"),
+                            members
+                        ))
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM)
+                    .into()
+                } else {
+                    let capture_id = capture.id.clone();
+                    let collection_id = collection.id.clone();
+                    toggle_switch(
+                        mode,
+                        collection.name.clone(),
+                        capture.collection_ids.iter().any(|id| id == &collection_id),
+                        move |_| AppMessage::ToggleCollectionMembership {
+                            capture_id: capture_id.clone(),
+                            collection_id: collection_id.clone(),
+                        },
+                    )
+                    .width(Length::Fill)
+                    .into()
+                }
             }))
             .collect::<Vec<Element<AppMessage>>>(),
     )
@@ -435,23 +508,12 @@ pub fn inspector_with_motion(
             .into()
         };
 
-    let honesty = text(if state.sync_status.connected {
-        state.sync_status.mode_label.to_owned()
-    } else {
-        format!(
-            "{} · {} pending local change{}",
-            state.sync_status.mode_label,
-            state.pending_changes.len(),
-            if state.pending_changes.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    })
-    .font(MONO_FONT)
-    .size(typography::CAPTION)
-    .color(parse_hex(tokens.text_muted));
+    // Quiet honesty footer: the SQLite workspace persists immediately, so a
+    // store-backed local space never shows a pending-changes counter.
+    let honesty = text(footer_note(state))
+        .font(MONO_FONT)
+        .size(typography::CAPTION)
+        .color(parse_hex(tokens.text_muted));
 
     let mut sections: Vec<Element<'static, AppMessage>> =
         vec![header.into(), summary.into(), original.into()];
@@ -528,6 +590,63 @@ mod tests {
             let _element: Element<'static, AppMessage> =
                 inspector_with_motion(&state, capture, &motion);
         }
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+    }
+
+    #[test]
+    fn inspector_renders_smart_collections_read_only_and_quiet_store_footer() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let state = with_selection(mode, "cap-note-1");
+            assert!(
+                state.collections.iter().any(|c| c.smart),
+                "sample workspace seeds a smart collection"
+            );
+            let _element: Element<'static, AppMessage> =
+                inspector(&state, app::selected_capture(&state).unwrap());
+        }
+
+        // Store-backed local mode: SQLite footer cue, no pending-changes noise.
+        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        state.store_backed = true;
+        let note = footer_note(&state);
+        assert!(note.contains("local SQLite"), "store footer: {note}");
+        assert!(
+            !note.contains("pending"),
+            "store footer must be quiet: {note}"
+        );
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+
+        // Connected MCP: footer is just the mode label, delete affordance hidden.
+        let mut connected = with_selection(ThemeMode::Dark, "cap-note-1");
+        connected.sync_status.connected = true;
+        assert_eq!(footer_note(&connected), connected.sync_status.mode_label);
+        let capture = app::selected_capture(&connected).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&connected, capture);
+
+        // In-memory local mode with a queued change keeps the honest counter.
+        let mut memory = with_selection(ThemeMode::Dark, "cap-voice-1");
+        assert!(footer_note(&memory).contains("no pending changes"));
+        if let Some(task) = app::tasks_for_capture(&memory, "cap-voice-1").first() {
+            let task_id = task.id.clone();
+            update(&mut memory, AppMessage::ToggleTaskComplete(task_id));
+            assert!(footer_note(&memory).contains("pending local change"));
+        }
+    }
+
+    #[test]
+    fn inspector_linked_task_delete_dispatch_removes_local_task() {
+        let mut state = with_selection(ThemeMode::Dark, "cap-voice-1");
+        let task = app::tasks_for_capture(&state, "cap-voice-1")
+            .first()
+            .expect("cap-voice-1 has a linked task")
+            .id
+            .clone();
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        update(&mut state, AppMessage::DeleteTask(task.clone()));
+        assert!(!state.tasks.iter().any(|t| t.id == task));
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'static, AppMessage> = inspector(&state, capture);
     }

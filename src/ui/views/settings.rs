@@ -1,5 +1,6 @@
 //! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! appearance, MCP connection/sync status (bound to `state.sync_status`),
+//! appearance, local SQLite storage (location, persistence error, Clear
+//! workspace), MCP connection/sync status (bound to `state.sync_status`),
 //! quiet dev load-state previews, and the about note. All load-state preview
 //! controls live here — never in the headers of the main views. Styling is
 //! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
@@ -19,6 +20,46 @@ use iced::widget::{Column, Row, column, container, text};
 use iced::{Alignment, Element, Length};
 
 use super::{meta_pair, scroll_body, section_label};
+
+/// Local SQLite + FTS5 storage section embedded inside Settings (Phase 5E):
+/// the active database location plus the persistence error banner (with its
+/// non-destructive dismiss) whenever the store reported a failure.
+fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let location = if state.db_location.is_empty() {
+        "not opened yet".to_owned()
+    } else {
+        state.db_location.clone()
+    };
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "LOCAL STORAGE · SQLITE + FTS5"),
+        meta_pair(mode, "DATABASE".to_owned(), location).into(),
+        text("Captures, tasks, and collections persist locally; nothing leaves this machine unless Essential MCP is connected.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(err) = &state.persistence_error {
+        body.push(error_banner(mode, err));
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Dismiss persistence error",
+                Some(AppMessage::DismissPersistenceError),
+            )
+            .into(),
+        );
+    }
+
+    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
+        .width(Length::Fill)
+        .into()
+}
 
 /// MCP connection & sync section embedded inside Settings.
 fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
@@ -124,7 +165,14 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         Some(AppMessage::ResetMockData),
                     )
                     .into(),
-                    text("Reset restores the pristine local sample space.")
+                    action_button(
+                        mode,
+                        ButtonVariant::Destructive,
+                        "Clear workspace",
+                        Some(AppMessage::ClearWorkspace),
+                    )
+                    .into(),
+                    text("Reset restores the pristine local sample space; Clear empties captures, tasks, and collections.")
                         .font(UI_FONT)
                         .size(typography::CAPTION)
                         .color(parse_hex(tokens.text_muted))
@@ -479,7 +527,14 @@ pub fn settings_with_motion<'a>(
     .width(Length::Fill);
 
     scroll_body(
-        column![appearance, mcp_connection_section(state), previews, about].spacing(spacing::MD),
+        column![
+            appearance,
+            local_storage_section(state),
+            mcp_connection_section(state),
+            previews,
+            about
+        ]
+        .spacing(spacing::MD),
     )
 }
 
@@ -487,6 +542,46 @@ pub fn settings_with_motion<'a>(
 mod tests {
     use super::*;
     use crate::app::{ThemeMode, boot_with_theme, update};
+
+    #[test]
+    fn settings_surfaces_db_location_and_persistence_error_with_dismiss() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        // Before any load: the section renders the honest "not opened yet"
+        // placeholder.
+        let _ = settings(&state);
+        state.db_location = "in-memory".to_owned();
+        let _ = settings(&state);
+
+        state.persistence_error = Some("db locked".to_owned());
+        let _ = settings(&state);
+        update(&mut state, AppMessage::DismissPersistenceError);
+        assert!(state.persistence_error.is_none());
+        let _ = settings(&state);
+
+        // Persistence failures from the store render the same banner.
+        update(
+            &mut state,
+            AppMessage::PersistenceFailed("write failed".to_owned()),
+        );
+        assert_eq!(state.persistence_error.as_deref(), Some("write failed"));
+        let _ = settings(&state);
+    }
+
+    #[test]
+    fn settings_clear_workspace_action_empties_the_local_space() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        assert!(!state.captures.is_empty());
+        update(&mut state, AppMessage::ClearWorkspace);
+        assert!(state.captures.is_empty());
+        assert!(state.tasks.is_empty());
+        assert!(state.collections.is_empty());
+        assert!(state.selected_capture.is_none());
+        let _ = settings(&state);
+        // Reset restores the sample space afterwards.
+        update(&mut state, AppMessage::ResetMockData);
+        assert!(!state.captures.is_empty());
+        let _ = settings(&state);
+    }
 
     #[test]
     fn settings_mcp_section_constructs_with_and_without_pending_changes() {

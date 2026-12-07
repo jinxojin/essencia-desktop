@@ -59,7 +59,15 @@ impl McpRuntime {
     }
 
     /// Execute one [`AppEffect`] asynchronously and map to [`AppMessage`].
+    ///
+    /// Local `Store*` effects belong to [`super::StoreRuntime`]: they are
+    /// acknowledged here with the harmless [`AppMessage::DismissPersistenceError`]
+    /// no-op so a shell that forwards every effect through this runtime
+    /// keeps compiling and never misroutes a store effect into MCP state.
     pub async fn execute(self, effect: AppEffect) -> AppMessage {
+        if effect.is_store() {
+            return AppMessage::DismissPersistenceError;
+        }
         match effect {
             AppEffect::McpStartOAuth { open_browser } => {
                 match self.service.start_oauth(open_browser).await {
@@ -149,7 +157,7 @@ impl McpRuntime {
                     .service
                     .create_todo(content, None, due_hint, None)
                     .await
-                    .map(SpaceTask::from);
+                    .map(|task| Box::new(SpaceTask::from(task)));
                 AppMessage::McpTodoMutated(result)
             }
             AppEffect::McpToggleTodo {
@@ -161,7 +169,7 @@ impl McpRuntime {
                     .service
                     .toggle_todo(&todo_id, currently_completed, expected_updated_at)
                     .await
-                    .map(SpaceTask::from);
+                    .map(|task| Box::new(SpaceTask::from(task)));
                 AppMessage::McpTodoMutated(result)
             }
             AppEffect::McpAcceptSuggestion {
@@ -172,7 +180,7 @@ impl McpRuntime {
                     .service
                     .accept_todo_suggestion(&record_id, &suggestion_id)
                     .await
-                    .map(SpaceTask::from);
+                    .map(|task| Box::new(SpaceTask::from(task)));
                 AppMessage::McpSuggestionAccepted {
                     record_id,
                     suggestion_id,
@@ -189,6 +197,8 @@ impl McpRuntime {
                     .await;
                 AppMessage::McpTodoDeleted { todo_id, result }
             }
+            // Store* effects are filtered by `is_store()` above; unreachable.
+            _ => AppMessage::DismissPersistenceError,
         }
     }
 }

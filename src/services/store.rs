@@ -27,6 +27,7 @@ pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 use crate::integrations::mock;
 use crate::platform::default_db_path;
 
+use super::datetime;
 use super::{
     CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
     ServiceCaptureKind, ServiceTaskStatus, SpaceService, TaskRecord,
@@ -107,8 +108,9 @@ pub struct WorkspaceData {
     pub tasks: Vec<TaskRecord>,
     /// Local collections with capture memberships.
     pub collections: Vec<CollectionRecord>,
-    /// Clipboard preview placeholder (mock-provided, not persisted).
-    pub clipboard: ClipboardRecord,
+    /// Clipboard preview. `None` for a loaded local workspace: the store
+    /// never fabricates the mock clipboard, so no ghost banner on reload.
+    pub clipboard: Option<ClipboardRecord>,
     /// Persisted UI preferences.
     pub preferences: WorkspacePreferences,
 }
@@ -264,6 +266,7 @@ impl SpaceStore {
     /// Load the full local workspace, populating `collection_ids` on every
     /// capture from the collection membership rows.
     pub async fn load_workspace(&self) -> Result<WorkspaceData, DbError> {
+        let now = datetime::now_local();
         let collections_db = self.db.list_collections(LOCAL_SOURCE_ID).await?;
         let mut membership: HashMap<String, Vec<String>> = HashMap::new();
         for collection in &collections_db {
@@ -300,7 +303,13 @@ impl SpaceStore {
                     .cloned()
                     .unwrap_or_default(),
                 related_ids: db_capture.related_ids,
-                created_label: db_capture.created_label,
+                created_label: db_capture
+                    .created_at
+                    .as_deref()
+                    .and_then(datetime::parse_local_iso)
+                    .map(|created| datetime::format_created_label(created, now))
+                    .unwrap_or(db_capture.created_label),
+                created_at: db_capture.created_at,
             });
         }
 
@@ -322,14 +331,35 @@ impl SpaceStore {
             .list_tasks(LOCAL_SOURCE_ID, None)
             .await?
             .into_iter()
-            .map(|t| TaskRecord {
-                id: t.task_id,
-                title: t.title,
-                due_label: t.due_label,
-                status: task_status_from_label(&t.status),
-                capture_id: t.capture_id,
-                priority: None,
-                updated_at: t.remote_updated_at,
+            .map(|t| {
+                let stored_status = task_status_from_label(&t.status);
+                // Overdue is evaluated dynamically against the current local
+                // clock; completed tasks keep their stored status and due label.
+                let structured_due = t.due_at.as_deref().and_then(datetime::parse_local_iso);
+                let status = if stored_status == ServiceTaskStatus::Completed {
+                    ServiceTaskStatus::Completed
+                } else if let Some(due) = structured_due {
+                    if due < now {
+                        ServiceTaskStatus::Overdue
+                    } else {
+                        ServiceTaskStatus::Upcoming
+                    }
+                } else {
+                    stored_status
+                };
+                let due_label = structured_due
+                    .map(|due| datetime::format_relative_label(due, now))
+                    .unwrap_or(t.due_label);
+                TaskRecord {
+                    id: t.task_id,
+                    title: t.title,
+                    due_label,
+                    status,
+                    capture_id: t.capture_id,
+                    priority: None,
+                    updated_at: t.remote_updated_at,
+                    due_at: t.due_at,
+                }
             })
             .collect();
 
@@ -344,16 +374,12 @@ impl SpaceStore {
             })
             .collect();
 
-        let preview = mock::clipboard_preview();
         Ok(WorkspaceData {
             captures,
             events,
             tasks,
             collections,
-            clipboard: ClipboardRecord {
-                text: preview.text,
-                source_label: preview.source_label,
-            },
+            clipboard: None,
             preferences: self.load_preferences().await?,
         })
     }
@@ -386,6 +412,11 @@ impl SpaceStore {
                     existing.raw_payload_json.as_deref(),
                 )
                 .await?;
+            if let Some(created_at) = record.created_at.as_deref() {
+                self.db
+                    .set_capture_created_at(source_id, &record.id, Some(created_at))
+                    .await?;
+            }
             let current: Vec<String> =
                 sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
                     .bind(&record.id)
@@ -456,6 +487,11 @@ impl SpaceStore {
                     task_status_label(record.status),
                 )
                 .await?;
+            if record.due_at.is_some() {
+                self.db
+                    .set_task_due_at(source_id, &record.id, record.due_at.as_deref())
+                    .await?;
+            }
         } else {
             self.db
                 .insert_task(&new_task(source_id, record, sync_state))
@@ -493,6 +529,36 @@ impl SpaceStore {
                 .await?;
         }
         Ok(updated)
+    }
+
+    /// Delete a task within `source_id`; queues an outbox entry only for
+    /// non-local sources (the quiet local-only rule).
+    pub async fn delete_task(&self, source_id: &str, task_id: &str) -> Result<bool, DbError> {
+        let deleted = self.db.delete_task(source_id, task_id).await?;
+        if deleted {
+            self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Delete a collection within `source_id` (memberships cascade); queues
+    /// an outbox entry only for non-local sources.
+    pub async fn delete_collection(
+        &self,
+        source_id: &str,
+        collection_id: &str,
+    ) -> Result<bool, DbError> {
+        let deleted = self.db.delete_collection(source_id, collection_id).await?;
+        if deleted {
+            self.record_outbox(
+                source_id,
+                "collection-delete",
+                &format!("collection {collection_id}"),
+            )
+            .await?;
+        }
+        Ok(deleted)
     }
 
     /// Insert-or-update a collection in `source_id`, reconciling memberships,
@@ -754,6 +820,7 @@ fn new_capture(source_id: &str, record: &CaptureRecord, sync_state: &str) -> New
         image_caption: record.image_caption.clone(),
         image_asset: record.image_asset.clone(),
         created_label: record.created_label.clone(),
+        created_at: record.created_at.clone(),
         remote_id: None,
         sync_state: sync_state.to_owned(),
         remote_updated_at: None,
@@ -781,6 +848,7 @@ fn new_task(source_id: &str, record: &TaskRecord, sync_state: &str) -> NewTask {
         due_label: record.due_label.clone(),
         status: task_status_label(record.status).to_owned(),
         capture_id: record.capture_id.clone(),
+        due_at: record.due_at.clone(),
         remote_id: None,
         sync_state: sync_state.to_owned(),
         remote_updated_at: None,
@@ -865,6 +933,25 @@ mod tests {
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
             created_label: "just now".to_owned(),
+            created_at: None,
+        }
+    }
+
+    fn sample_task(
+        id: &str,
+        title: &str,
+        status: ServiceTaskStatus,
+        due_at: Option<String>,
+    ) -> TaskRecord {
+        TaskRecord {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            due_label: "tomorrow".to_owned(),
+            status,
+            capture_id: None,
+            priority: None,
+            updated_at: None,
+            due_at,
         }
     }
 
@@ -897,6 +984,9 @@ mod tests {
                 .any(|r| data.captures.iter().any(|c| &c.id == r))
         );
         assert_eq!(data.preferences, WorkspacePreferences::default());
+        // The local store never fabricates a mock clipboard preview: the app
+        // must not render a ghost banner after a reload.
+        assert!(data.clipboard.is_none());
     }
 
     #[tokio::test]
@@ -1157,6 +1247,7 @@ mod tests {
             capture_id: Some("cap-note-1".to_owned()),
             priority: None,
             updated_at: None,
+            due_at: None,
         };
         store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
         let mut edited = task.clone();
@@ -1233,5 +1324,224 @@ mod tests {
             .find(|c| c.id == "col-manual-1")
             .expect("col");
         assert!(!manual1.capture_ids.contains(&"cap-web-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn save_capture_persists_created_at_and_refreshes_relative_label() {
+        let store = mem_store().await;
+        let now = datetime::now_local();
+        let mut record = sample_capture("cap-ts-1", ServiceCaptureKind::Note, "Timestamped note");
+        record.created_at = Some(datetime::format_local_iso(now - chrono::Duration::hours(2)));
+        store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+        let stored = store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, "cap-ts-1")
+            .await
+            .unwrap()
+            .expect("saved");
+        assert_eq!(stored.created_at, record.created_at);
+        let loaded = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-ts-1")
+            .expect("loaded")
+            .clone();
+        assert_eq!(loaded.created_at, record.created_at);
+        assert_eq!(loaded.created_label, "2 hr ago");
+
+        // Update path backfills a newer structured created_at.
+        let mut edited = record.clone();
+        edited.created_at = Some(datetime::format_local_iso(
+            now - chrono::Duration::minutes(90),
+        ));
+        store.save_capture(LOCAL_SOURCE_ID, &edited).await.unwrap();
+        let data = store.load_workspace().await.unwrap();
+        let loaded = data
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-ts-1")
+            .expect("reloaded");
+        assert_eq!(loaded.created_at, edited.created_at);
+        assert_eq!(loaded.created_label, "1 hr ago");
+    }
+
+    #[tokio::test]
+    async fn overdue_and_due_labels_evaluated_dynamically_on_load() {
+        let store = mem_store().await;
+        let now = datetime::now_local();
+        let past = datetime::format_local_iso(now - chrono::Duration::hours(26));
+        let future = datetime::format_local_iso(now + chrono::Duration::hours(26));
+        store
+            .save_task(
+                LOCAL_SOURCE_ID,
+                &sample_task(
+                    "task-past-due",
+                    "Past due task",
+                    ServiceTaskStatus::Upcoming,
+                    Some(past.clone()),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .save_task(
+                LOCAL_SOURCE_ID,
+                &sample_task(
+                    "task-future",
+                    "Future task",
+                    ServiceTaskStatus::Upcoming,
+                    Some(future.clone()),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let data = store.load_workspace().await.unwrap();
+        let past_task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == "task-past-due")
+            .expect("past");
+        assert_eq!(past_task.status, ServiceTaskStatus::Overdue);
+        assert_eq!(past_task.due_at.as_deref(), Some(past.as_str()));
+        assert!(past_task.due_label.starts_with("Yesterday "));
+        let future_task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == "task-future")
+            .expect("future");
+        assert_eq!(future_task.status, ServiceTaskStatus::Upcoming);
+        assert!(future_task.due_label.starts_with("Tomorrow "));
+
+        // Completing keeps the structured due_at; the label stays relative and
+        // the status no longer flips to Overdue.
+        store
+            .set_task_status(
+                LOCAL_SOURCE_ID,
+                "task-past-due",
+                ServiceTaskStatus::Completed,
+            )
+            .await
+            .unwrap();
+        let data = store.load_workspace().await.unwrap();
+        let done = data
+            .tasks
+            .iter()
+            .find(|t| t.id == "task-past-due")
+            .expect("done");
+        assert_eq!(done.status, ServiceTaskStatus::Completed);
+        assert_eq!(done.due_at.as_deref(), Some(past.as_str()));
+        assert!(done.due_label.starts_with("Yesterday "));
+    }
+
+    #[tokio::test]
+    async fn delete_task_is_quiet_locally_and_queues_mcp_outbox() {
+        let store = mem_store().await;
+        assert!(store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
+        assert!(!store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
+        assert!(
+            store
+                .database()
+                .get_task(LOCAL_SOURCE_ID, "task-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .database()
+                .list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mcp = open_mcp_source(&store, "desk").await;
+        store
+            .save_task(
+                &mcp,
+                &sample_task("task-mcp-1", "MCP todo", ServiceTaskStatus::Upcoming, None),
+            )
+            .await
+            .unwrap();
+        assert!(store.delete_task(&mcp, "task-mcp-1").await.unwrap());
+        let outbox = store.database().list_pending_changes(&mcp).await.unwrap();
+        assert!(outbox.iter().any(|c| c.kind == "task-delete"));
+        assert!(
+            store
+                .database()
+                .list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_collection_cascades_locally_and_queues_mcp_outbox() {
+        let store = mem_store().await;
+        let fresh = CollectionRecord {
+            id: "col-del".to_owned(),
+            name: "To delete".to_owned(),
+            smart: false,
+            rule: None,
+            capture_ids: vec!["cap-note-1".to_owned()],
+        };
+        store
+            .save_collection(LOCAL_SOURCE_ID, &fresh)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delete_collection(LOCAL_SOURCE_ID, "col-del")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_collection(LOCAL_SOURCE_ID, "col-del")
+                .await
+                .unwrap()
+        );
+        let data = store.load_workspace().await.unwrap();
+        assert!(!data.collections.iter().any(|c| c.id == "col-del"));
+        let note = data
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .expect("cap-note-1");
+        assert!(!note.collection_ids.contains(&"col-del".to_owned()));
+        assert!(
+            store
+                .database()
+                .list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mcp = open_mcp_source(&store, "desk").await;
+        let remote = CollectionRecord {
+            id: "col-mcp-del".to_owned(),
+            name: "MCP collection".to_owned(),
+            smart: false,
+            rule: None,
+            capture_ids: Vec::new(),
+        };
+        store.save_collection(&mcp, &remote).await.unwrap();
+        assert!(store.delete_collection(&mcp, "col-mcp-del").await.unwrap());
+        let outbox = store.database().list_pending_changes(&mcp).await.unwrap();
+        assert!(outbox.iter().any(|c| c.kind == "collection-delete"));
+        assert!(
+            store
+                .database()
+                .list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

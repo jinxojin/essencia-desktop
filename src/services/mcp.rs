@@ -20,6 +20,7 @@ use crate::integrations::mcp::{
     exchange_code, open_browser_best_effort, parse_callback_input,
 };
 
+use super::datetime::normalize_timestamp;
 use super::{
     CaptureRecord, ServiceCaptureKind, ServiceTaskStatus, SyncInfo, TaskRecord,
     WorkspaceCapabilities,
@@ -423,6 +424,7 @@ impl McpWorkspaceService {
                     collection_ids: Vec::new(),
                     related_ids: Vec::new(),
                     created_label: compact_timestamp(&hit.created_at),
+                    created_at: normalize_timestamp(&hit.created_at),
                 })
                 .collect()
         } else {
@@ -559,6 +561,7 @@ fn record_item_to_capture(item: EssentialRecordItem) -> CaptureRecord {
         collection_ids: Vec::new(),
         related_ids: Vec::new(),
         created_label: compact_timestamp(&item.created_at),
+        created_at: normalize_timestamp(&item.created_at),
     }
 }
 
@@ -585,6 +588,7 @@ fn note_item_to_capture(item: EssentialNoteItem) -> CaptureRecord {
         collection_ids: Vec::new(),
         related_ids: Vec::new(),
         created_label: compact_timestamp(&item.created_at),
+        created_at: normalize_timestamp(&item.created_at),
     }
 }
 
@@ -594,6 +598,7 @@ fn todo_item_to_task(item: EssentialTodoItem) -> TaskRecord {
     } else {
         ServiceTaskStatus::Upcoming
     };
+    let due_at = item.due_date.as_deref().and_then(normalize_timestamp);
     let due_label = if status == ServiceTaskStatus::Completed {
         "Done".to_owned()
     } else if let Some(hint) = item.due_hint.filter(|s| !s.trim().is_empty()) {
@@ -612,6 +617,7 @@ fn todo_item_to_task(item: EssentialTodoItem) -> TaskRecord {
         capture_id: item.record_id,
         priority: Some(item.priority.as_wire().to_owned()),
         updated_at: item.updated_at,
+        due_at,
     }
 }
 
@@ -730,6 +736,7 @@ mod tests {
         assert_eq!(task.due_label, "2026-12-08 14:30");
         assert_eq!(task.priority.as_deref(), Some("HIGH"));
         assert_eq!(task.updated_at.as_deref(), Some("2026-12-07T11:00:00Z"));
+        assert_eq!(task.due_at.as_deref(), Some("2026-12-08T14:30:00"));
     }
 
     #[test]

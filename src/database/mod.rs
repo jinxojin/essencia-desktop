@@ -45,18 +45,31 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_0001_SQL: sqlx::SqlStr =
     sqlx::SqlStr::from_static(include_str!("../../migrations/0001_initial.sql"));
 
+/// Migration 0002 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0002_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0002_timestamps.sql"));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
     static MIGRATOR: std::sync::OnceLock<sqlx::migrate::Migrator> = std::sync::OnceLock::new();
     MIGRATOR.get_or_init(|| {
-        sqlx::migrate::Migrator::with_migrations(vec![sqlx::migrate::Migration::new(
-            1,
-            std::borrow::Cow::Borrowed("0001_initial"),
-            sqlx::migrate::MigrationType::Simple,
-            MIGRATION_0001_SQL.clone(),
-            false,
-        )])
+        sqlx::migrate::Migrator::with_migrations(vec![
+            sqlx::migrate::Migration::new(
+                1,
+                std::borrow::Cow::Borrowed("0001_initial"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0001_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                2,
+                std::borrow::Cow::Borrowed("0002_timestamps"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0002_SQL.clone(),
+                false,
+            ),
+        ])
     })
 }
 

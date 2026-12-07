@@ -24,9 +24,11 @@ public, documented specifications actually state.
 
 1. **Do less, do it well** — the shell stays quiet; features earn their screen
    space.
-2. **Local-first** — data lives locally (in-memory synthetic sample space in
-   Phase 4; local SQLite + FTS5 in Phase 5; secrets in the OS keyring in
-   Phase 6).
+2. **Local-first with optional MCP priority** — data persists locally in SQLite
+   with FTS5 full-text search (Phase 5; `--db <path>` and `--memory` supported),
+   and OAuth secrets live exclusively in the OS keyring (Phase 6). Connecting
+   Essential Space MCP prioritizes live remote data while keeping local storage
+   isolated under `source_id = "local"`.
 3. **Honest status** — the UI always states what is connected (`LOCAL · MCP
    OFFLINE` until an official or compatible Essential Space MCP server is
    configured).

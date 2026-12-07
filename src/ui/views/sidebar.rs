@@ -36,6 +36,29 @@ fn sidebar_header_controls(
     vec![sidebar_dock_button(mode, sidebar_mode)]
 }
 
+/// Bottom utility footer copy: stays quiet when nothing is queued. A
+/// store-backed local space persists straight to SQLite, so it never shows a
+/// pending-changes counter; only an in-memory local space reports a queue.
+fn footer_note(state: &AppState) -> String {
+    if state.pending_changes.is_empty() {
+        if state.store_backed {
+            "changes saved to local SQLite".to_owned()
+        } else {
+            "no pending changes".to_owned()
+        }
+    } else {
+        format!(
+            "{} pending local change{}",
+            state.pending_changes.len(),
+            if state.pending_changes.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    }
+}
+
 /// The sidebar column (root applies the animated width and vertical hairline).
 pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     let mode = state.theme;
@@ -112,18 +135,10 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     )
     .width(Length::Fill);
 
-    let pending = text(format!(
-        "{} pending local change{}",
-        state.pending_changes.len(),
-        if state.pending_changes.len() == 1 {
-            ""
-        } else {
-            "s"
-        }
-    ))
-    .font(MONO_FONT)
-    .size(typography::CAPTION)
-    .color(parse_hex(tokens.text_muted));
+    let pending = text(footer_note(state))
+        .font(MONO_FONT)
+        .size(typography::CAPTION)
+        .color(parse_hex(tokens.text_muted));
 
     let footer = column![settings_item, pending].spacing(spacing::SM);
 
@@ -185,5 +200,32 @@ mod tests {
             assert_eq!(sidebar_header_controls(mode, hidden.sidebar_mode).len(), 1);
             let _element: Element<'static, AppMessage> = sidebar(&hidden).into();
         }
+    }
+
+    #[test]
+    fn sidebar_footer_stays_quiet_in_local_store_backed_mode() {
+        // In-memory local mode: quiet when nothing is queued, counts when queued.
+        let mut memory = boot_with_theme(ThemeMode::Dark);
+        assert_eq!(footer_note(&memory), "no pending changes");
+        let task_id = memory.tasks[0].id.clone();
+        update(&mut memory, AppMessage::ToggleTaskComplete(task_id));
+        assert!(!memory.pending_changes.is_empty());
+        assert!(footer_note(&memory).contains("pending local change"));
+        let _element: Element<'static, AppMessage> = sidebar(&memory).into();
+
+        // Store-backed local mode: mutations persist immediately, so the
+        // footer never shows a pending-changes counter.
+        let mut store = boot_with_theme(ThemeMode::Dark);
+        store.store_backed = true;
+        assert_eq!(footer_note(&store), "changes saved to local SQLite");
+        let task_id = store.tasks[0].id.clone();
+        update(&mut store, AppMessage::ToggleTaskComplete(task_id));
+        assert!(
+            store.pending_changes.is_empty(),
+            "store-backed mutations must not queue a phantom change"
+        );
+        let quiet = footer_note(&store);
+        assert!(!quiet.contains("pending"), "quiet footer: {quiet}");
+        let _element: Element<'static, AppMessage> = sidebar(&store).into();
     }
 }

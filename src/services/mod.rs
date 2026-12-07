@@ -8,9 +8,14 @@
 use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
+pub mod datetime;
 pub mod mcp;
 pub mod store;
 
+pub use datetime::{
+    format_created_label, format_local_iso, format_relative_label, is_overdue, normalize_timestamp,
+    now_local, parse_due_input, parse_local_iso,
+};
 pub use mcp::{
     CaptureDetailRecord, MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, McpOAuthPrompt,
     McpSearchPayload, McpWorkspaceService, McpWorkspaceSnapshot, TodoSuggestionRecord,
@@ -83,6 +88,9 @@ pub struct CaptureRecord {
     pub related_ids: Vec<String>,
     /// Human-readable creation time.
     pub created_label: String,
+    /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 /// Service-level task status.
@@ -115,6 +123,9 @@ pub struct TaskRecord {
     /// Last remote `updatedAt` (RFC3339) copied verbatim for `expectedUpdatedAt`.
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Structured due timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
+    #[serde(default)]
+    pub due_at: Option<String>,
 }
 
 /// Service-level event record.
@@ -410,6 +421,7 @@ impl SpaceService {
             collection_ids: capture.collection_ids,
             related_ids: capture.related_ids,
             created_label: capture.created_label,
+            created_at: None,
         }
     }
 
@@ -426,6 +438,7 @@ impl SpaceService {
             capture_id: task.capture_id,
             priority: None,
             updated_at: None,
+            due_at: None,
         }
     }
 }

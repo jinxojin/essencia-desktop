@@ -76,12 +76,12 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 - [x] Updated `docs/PRODUCT.md` and `tests/boundaries.rs`.
 - [ ] serde/serde_json adoption — pending (paired with persistence in Phase 5).
 
-## Phase 5 — Persistence (SQLite + FTS5) — ⏸️ paused at checkpoint (`dbb8a11`, foundation complete)
-- [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` (`rust-version = 1.94`, ADR-0002).
-- [x] MCP-ready, source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 search (`src/database`), std platform path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
-- [ ] UI SQLite offline-mirror wiring — paused while prioritizing live Essential Space MCP connection (Phase 6).
+## Phase 5 — Persistence (SQLite + FTS5) — ✅ done (2026-12-07)
+- [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` + `iced/tokio` (`rust-version = 1.94`, ADR-0002).
+- [x] MCP-ready, source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 BM25 search (`src/database`), std platform data path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
+- [x] Opaque `StoreRuntime` & `AppEffect` persistence pipeline (`src/app/store_runtime.rs`, `src/app/mod.rs`), `--db <path>` / `--memory` CLI flags with session-only `--dark`/`--no-motion` overrides (`src/ui/mod.rs`), Settings DB location + Clear workspace + Reset sample data, and non-destructive persistence error banners.
 
-## Phase 6 — Essential Space MCP client & OAuth 2.1 — 🔄 in progress (client wired; live verification next)
+## Phase 6 — Essential Space MCP client & OAuth 2.1 — 🔄 in progress (client proven against server; upstream account gate active)
 - [x] Verified read-only MCP v1.0 discovery against `https://mcp.essential.com/mcp` (`docs/MCP_SPEC.md`, 13 tools, OAuth 2.1 PKCE + RFC 7591 at `https://mcp.nothing.tech`).
 - [x] Adopted `reqwest 0.13.5` + `keyring 4.2.0` + `uuid`/`sha2`/`base64`/`url` (ADR-0003).
 - [x] OAuth 2.1 PKCE (`S256`) + desktop loopback + manual callback URL fallback + OS keyring token store (`src/integrations/mcp/`).

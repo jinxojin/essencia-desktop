@@ -10,7 +10,7 @@ pub mod views;
 
 use crate::app::{
     self, APP_TITLE, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField, SidebarMode,
-    ThemeMode, WorkspaceView,
+    StoreOpenTarget, StoreRuntime, ThemeMode, WorkspaceView,
 };
 use crate::ui::motion::MotionState;
 use iced::Element;
@@ -31,6 +31,14 @@ use std::time::Instant;
 ///   Inspector is visible immediately (live inspector screenshots).
 /// * `--no-motion` — boot with `reduced_motion` enabled so every damped
 ///   spring collapses to instant 0ms snaps and no frame subscription runs.
+/// * `--db <path>` — open a specific SQLite database file instead of the
+///   OS-native default location.
+/// * `--memory` — run against a shared in-memory database (nothing is
+///   persisted to disk). Takes precedence over `--db`.
+///
+/// `--dark` and `--no-motion` are SESSION-ONLY overrides: they beat the
+/// persisted preferences returned by the on-boot `WorkspaceLoaded` load and
+/// are never written back to the database.
 ///
 /// Unknown arguments are reported on stderr and ignored, so the parse is
 /// total and unit-testable.
@@ -58,6 +66,10 @@ pub struct LaunchOptions {
     pub selected_capture: Option<String>,
     /// Disable spring animation on boot (`--no-motion` → reduced motion).
     pub no_motion: bool,
+    /// Custom SQLite database path (`--db <path>`; `None` = OS default).
+    pub db_path: Option<String>,
+    /// Shared in-memory database, nothing persisted (`--memory`).
+    pub memory: bool,
 }
 
 impl Default for LaunchOptions {
@@ -69,6 +81,8 @@ impl Default for LaunchOptions {
             query: String::new(),
             selected_capture: None,
             no_motion: false,
+            db_path: None,
+            memory: false,
         }
     }
 }
@@ -105,6 +119,11 @@ impl LaunchOptions {
                     None => eprintln!("open-essential: --select expects a capture id"),
                 },
                 "--no-motion" => options.no_motion = true,
+                "--db" => match args.next().filter(|value| !value.trim().is_empty()) {
+                    Some(value) => options.db_path = Some(value),
+                    None => eprintln!("open-essential: --db expects a database file path"),
+                },
+                "--memory" => options.memory = true,
                 other => eprintln!("open-essential: ignoring unknown argument '{other}'"),
             }
         }
@@ -129,6 +148,18 @@ impl LaunchOptions {
             "search" => Some(WorkspaceView::Search),
             "settings" => Some(WorkspaceView::Settings),
             _ => None,
+        }
+    }
+
+    /// Resolve the [`StoreOpenTarget`] paired with these options:
+    /// `--memory` wins over `--db`; neither flag opens the OS default file.
+    pub fn store_target(&self) -> StoreOpenTarget {
+        if self.memory {
+            StoreOpenTarget::InMemory
+        } else if let Some(path) = &self.db_path {
+            StoreOpenTarget::File(std::path::PathBuf::from(path))
+        } else {
+            StoreOpenTarget::DefaultFile
         }
     }
 
@@ -373,18 +404,43 @@ pub struct ShellState {
     pub motion: MotionState,
     /// Optional opaque live Essential MCP runtime (`None` in pure unit tests).
     mcp: Option<McpRuntime>,
+    /// Optional opaque local SQLite + FTS5 runtime (`None` in pure unit
+    /// tests, so [`ShellState::new`] stays zero-IO).
+    store: Option<StoreRuntime>,
+    /// Session-only launch overrides re-applied after every
+    /// [`AppMessage::WorkspaceLoaded`], so `--dark`/`--no-motion` beat the
+    /// persisted preferences without ever writing them back.
+    cli: LaunchOptions,
 }
 
 impl ShellState {
     /// Wrap `app` with every spring already settled at its current target,
-    /// so boot renders the final layout with no intro animation.
+    /// so boot renders the final layout with no intro animation. Zero-IO:
+    /// no runtime is constructed.
     pub fn new(app: AppState) -> Self {
         let motion = MotionState::from_state(&app);
         ShellState {
             app,
             motion,
             mcp: None,
+            store: None,
+            cli: LaunchOptions::default(),
         }
+    }
+
+    /// Wrap `app` with the live OS-keyring-backed Essential MCP runtime
+    /// and the local [`StoreRuntime`] opened for `options.store_target()`.
+    pub fn with_live_runtimes(app: AppState, options: &LaunchOptions) -> Self {
+        let mut shell = Self::new(app);
+        shell.cli = options.clone();
+        match McpRuntime::new_default() {
+            Ok(runtime) => shell.mcp = Some(runtime),
+            Err(err) => {
+                tracing::warn!(%err, "Essential MCP runtime unavailable on boot");
+            }
+        }
+        shell.store = Some(StoreRuntime::new(options.store_target()));
+        shell
     }
 
     /// Wrap `app` with the live OS-keyring-backed Essential MCP runtime enabled.
@@ -478,6 +534,7 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
     shell.motion.sync_targets(&shell.app);
     batch_effects(
         shell.mcp.as_ref(),
+        shell.store.as_ref(),
         ui_task.map(UiMessage::App),
         effects,
         false,
@@ -512,12 +569,15 @@ fn root_mapped(shell: &ShellState) -> Element<'_, UiMessage> {
 pub fn run_with_options(options: LaunchOptions) -> iced::Result {
     let mut app = iced::application(
         move || {
-            let shell = ShellState::with_live_mcp(options.boot());
+            let shell = ShellState::with_live_runtimes(options.boot(), &options);
             let mut boot_tasks = vec![options.boot_task().map(UiMessage::App)];
             if let Some(mcp) = shell.mcp.clone() {
                 boot_tasks.push(Task::perform(mcp.boot_auto_sync(), |opt| {
                     opt.map_or(UiMessage::Noop, UiMessage::App)
                 }));
+            }
+            if let Some(store) = shell.store.clone() {
+                boot_tasks.push(Task::perform(store.boot_load(), UiMessage::App));
             }
             (shell, Task::batch(boot_tasks))
         },
@@ -657,6 +717,7 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
 
 fn batch_effects(
     mcp: Option<&McpRuntime>,
+    store: Option<&StoreRuntime>,
     ui_task: Task<UiMessage>,
     effects: Vec<AppEffect>,
     start_loopback: bool,
@@ -669,10 +730,24 @@ fn batch_effects(
                 opt.map_or(UiMessage::Noop, UiMessage::App)
             }));
         }
-        for effect in effects {
+        for effect in effects.iter().filter(|effect| effect.is_mcp()) {
             let rt = runtime.clone();
-            tasks.push(Task::perform(rt.execute(effect), UiMessage::App));
+            tasks.push(Task::perform(rt.execute(effect.clone()), UiMessage::App));
         }
+    }
+    if let Some(runtime) = store {
+        // Chain local SQLite effects sequentially so dependent writes from one
+        // transition (e.g. `StoreSaveCapture` followed by `StoreSaveTask` with a
+        // `capture_id` FK) always commit in emission order instead of racing.
+        let mut store_chain = Task::none();
+        for effect in effects.iter().filter(|effect| effect.is_store()) {
+            let rt = runtime.clone();
+            let next = Task::perform(rt.execute(effect.clone()), |opt| {
+                opt.map_or(UiMessage::Noop, UiMessage::App)
+            });
+            store_chain = store_chain.chain(next);
+        }
+        tasks.push(store_chain);
     }
     Task::batch(tasks)
 }
@@ -708,10 +783,24 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                     ..
                 }
             );
+            let workspace_loaded_ok = matches!(message, AppMessage::WorkspaceLoaded(Ok(_)));
             let (ui_task, effects) = update_app(&mut shell.app, message);
+            if workspace_loaded_ok && (shell.cli.dark || shell.cli.no_motion) {
+                // Session-only CLI overrides beat the persisted preferences
+                // loaded from the store, without touching what is saved.
+                if shell.cli.dark {
+                    shell.app.theme = ThemeMode::Dark;
+                }
+                if shell.cli.no_motion {
+                    shell.app.reduced_motion = true;
+                }
+            }
+            // Resync after any override; reduced motion snaps so the boot
+            // load never plays an intro animation.
             shell.motion.sync_targets(&shell.app);
             batch_effects(
                 shell.mcp.as_ref(),
+                shell.store.as_ref(),
                 ui_task.map(UiMessage::App),
                 effects,
                 start_loopback,
@@ -723,6 +812,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{ClipboardPreview, LocalWorkspaceData};
 
     fn args(values: &[&str]) -> impl Iterator<Item = String> {
         values
@@ -1515,5 +1605,166 @@ mod tests {
             keyboard_event_to_message(enter, iced::event::Status::Ignored, window),
             Some(UiMessage::App(AppMessage::SearchActivateSelected))
         );
+    }
+
+    #[test]
+    fn db_and_memory_flags_parse_and_map_to_store_targets() {
+        assert_eq!(
+            LaunchOptions::default().store_target(),
+            StoreOpenTarget::DefaultFile
+        );
+
+        let db = LaunchOptions::parse(args(&["--db", "/tmp/space.db"]));
+        assert_eq!(db.db_path.as_deref(), Some("/tmp/space.db"));
+        assert!(!db.memory);
+        match db.store_target() {
+            StoreOpenTarget::File(path) => {
+                assert_eq!(path, std::path::PathBuf::from("/tmp/space.db"));
+            }
+            other => panic!("expected File target, got {other:?}"),
+        }
+
+        let mem = LaunchOptions::parse(args(&["--memory"]));
+        assert!(mem.memory);
+        assert_eq!(mem.store_target(), StoreOpenTarget::InMemory);
+
+        // --memory wins over --db when both are given.
+        let both = LaunchOptions::parse(args(&["--db", "/tmp/space.db", "--memory"]));
+        assert_eq!(both.store_target(), StoreOpenTarget::InMemory);
+
+        // Missing or blank --db values fall back to the default target.
+        assert_eq!(
+            LaunchOptions::parse(args(&["--db"])),
+            LaunchOptions::default()
+        );
+        assert_eq!(
+            LaunchOptions::parse(args(&["--db", "   "])),
+            LaunchOptions::default()
+        );
+
+        // Combines with every other flag.
+        let combined = LaunchOptions::parse(args(&["--dark", "--memory", "--view", "settings"]));
+        assert!(combined.dark);
+        assert!(combined.memory);
+        assert_eq!(combined.view, WorkspaceView::Settings);
+    }
+
+    #[test]
+    fn shell_state_new_is_zero_io_with_no_runtimes() {
+        let shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(shell.mcp.is_none(), "new() must not build the MCP runtime");
+        assert!(shell.store.is_none(), "new() must not open the store");
+        assert_eq!(shell.cli, LaunchOptions::default());
+    }
+
+    fn sample_store_data(
+        theme: ThemeMode,
+        sidebar_mode: SidebarMode,
+        reduced_motion: bool,
+    ) -> Box<LocalWorkspaceData> {
+        Box::new(LocalWorkspaceData {
+            captures: Vec::new(),
+            tasks: Vec::new(),
+            events: Vec::new(),
+            collections: Vec::new(),
+            clipboard_preview: Some(ClipboardPreview {
+                text: "copied snippet".to_owned(),
+                source_label: "Clipboard · store".to_owned(),
+            }),
+            theme,
+            sidebar_mode,
+            reduced_motion,
+            db_location: "in-memory".to_owned(),
+        })
+    }
+
+    #[test]
+    fn session_cli_overrides_survive_workspace_loaded_without_touching_saved_prefs() {
+        let options = LaunchOptions::parse(args(&["--dark", "--no-motion"]));
+        let mut shell = ShellState::new(options.boot());
+        shell.cli = options.clone();
+        assert_eq!(shell.app.theme, ThemeMode::Dark);
+        assert!(shell.app.reduced_motion);
+
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::WorkspaceLoaded(Ok(sample_store_data(
+                ThemeMode::Light,
+                SidebarMode::Hidden,
+                false,
+            )))),
+        );
+        // Persisted, non-overridden preferences ARE applied from the store…
+        assert_eq!(shell.app.sidebar_mode, SidebarMode::Hidden);
+        assert_eq!(shell.app.db_location, "in-memory");
+        // …but the session-only --dark/--no-motion overrides survive the load.
+        assert_eq!(shell.app.theme, ThemeMode::Dark, "--dark must win");
+        assert!(shell.app.reduced_motion, "--no-motion must win");
+        // Reduced motion snaps after the override resync: no boot intro.
+        assert!(
+            !shell.motion.is_animating(),
+            "boot load must render settled"
+        );
+        assert!(!should_request_frames(&shell));
+    }
+
+    #[test]
+    fn workspace_loaded_without_cli_overrides_applies_saved_prefs() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::WorkspaceLoaded(Ok(sample_store_data(
+                ThemeMode::Dark,
+                SidebarMode::Hidden,
+                true,
+            )))),
+        );
+        assert_eq!(shell.app.theme, ThemeMode::Dark);
+        assert!(shell.app.reduced_motion);
+        assert_eq!(shell.app.db_location, "in-memory");
+        assert!(
+            !shell.motion.is_animating(),
+            "reduced motion snaps the load"
+        );
+    }
+
+    #[test]
+    fn failed_workspace_load_surfaces_persistence_error() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::WorkspaceLoaded(Err("db locked".to_owned()))),
+        );
+        assert_eq!(shell.app.persistence_error.as_deref(), Some("db locked"));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::DismissPersistenceError),
+        );
+        assert!(shell.app.persistence_error.is_none());
+    }
+
+    #[test]
+    fn store_effects_route_without_runtimes_and_with_a_live_store_runtime() {
+        // No runtime wired (ShellState::new): the emitted store effects are
+        // simply dropped — zero IO, state still transitions normally.
+        let mut plain = ShellState::new(LaunchOptions::default().boot());
+        let task_id = plain.app.tasks[0].id.clone();
+        let _ = update_shell(
+            &mut plain,
+            UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
+        );
+        assert_eq!(plain.app.tasks[0].status, app::TaskStatus::Completed);
+
+        // Live store handle (lazy in-memory, opens only when the task runs):
+        // routing store effects through it constructs without panicking and
+        // app-core transitions stay identical.
+        let mut live = ShellState::new(LaunchOptions::default().boot());
+        live.store = Some(StoreRuntime::new(StoreOpenTarget::InMemory));
+        let task_id = live.app.tasks[0].id.clone();
+        let _ = update_shell(
+            &mut live,
+            UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
+        );
+        assert_eq!(live.app.tasks[0].status, app::TaskStatus::Completed);
     }
 }

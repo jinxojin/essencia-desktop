@@ -9,6 +9,7 @@
 
 pub mod domain;
 pub mod mcp_runtime;
+pub mod store_runtime;
 
 use std::collections::BTreeMap;
 
@@ -16,13 +17,17 @@ use tracing::debug;
 
 pub use domain::{
     Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardPreview, Collection,
-    ExtractedLink, McpAuthState, McpSyncData, PendingChange, QuickCaptureDraft, SpaceEvent,
-    SpaceTask, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState,
-    WorkspaceCapabilities, WorkspaceView,
+    ExtractedLink, LocalSearchHits, LocalWorkspaceData, McpAuthState, McpSyncData, PendingChange,
+    QuickCaptureDraft, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
+    TodoSuggestion, TranscriptChunkData, ViewLoadState, WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
+pub use store_runtime::StoreRuntime;
 
-use crate::services::{MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, SpaceService};
+use crate::services::{
+    MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, SpaceService, format_created_label,
+    format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
+};
 
 /// Presentation mode toggled by the user (Light / Dark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +42,23 @@ impl ThemeMode {
         match self {
             Self::Light => Self::Dark,
             Self::Dark => Self::Light,
+        }
+    }
+
+    /// Settings label persisted by the local store.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Parse a persisted settings label (unknown values fall back to light).
+    pub fn from_label(label: &str) -> Self {
+        if label == "dark" {
+            Self::Dark
+        } else {
+            Self::Light
         }
     }
 }
@@ -56,6 +78,27 @@ pub enum SidebarMode {
     Hidden,
     /// Floating overlay above the content, dismissible with Esc.
     Overlay,
+}
+
+impl SidebarMode {
+    /// Settings label persisted by the local store (`overlay` is collapsed
+    /// to `hidden` at write time by the store; the label is still honest).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Docked => "docked",
+            Self::Hidden => "hidden",
+            Self::Overlay => "overlay",
+        }
+    }
+
+    /// Parse a persisted settings label (unknown values fall back to docked).
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "hidden" => Self::Hidden,
+            "overlay" => Self::Overlay,
+            _ => Self::Docked,
+        }
+    }
 }
 
 /// Which Quick Capture input field currently holds keyboard (Tab) focus.
@@ -117,6 +160,11 @@ pub enum AppMessage {
     SearchQueryChanged(String),
     /// Delete a capture everywhere (ignored when unknown).
     DeleteCapture(String),
+    /// Delete a task everywhere (ignored when unknown).
+    DeleteTask(String),
+    /// Delete a collection everywhere, cleaning its memberships (ignored
+    /// when unknown).
+    DeleteCollection(String),
     /// Narrow the Library grid to a capture kind (`None` = All kinds).
     SelectLibraryFilter(Option<CaptureKind>),
     /// Open or close the Quick Capture modal dialog.
@@ -229,12 +277,13 @@ pub enum AppMessage {
     McpSuggestionAccepted {
         record_id: String,
         suggestion_id: String,
-        result: Result<SpaceTask, String>,
+        /// Boxed to keep the enum variant size bounded.
+        result: Result<Box<SpaceTask>, String>,
     },
     /// Soft-delete a confirmed Essential todo (`todos_delete`).
     McpDeleteTodo(String),
     /// Result of `essential_create_todo` / `essential_complete_todo` / `essential_update_todo`.
-    McpTodoMutated(Result<SpaceTask, String>),
+    McpTodoMutated(Result<Box<SpaceTask>, String>),
     /// Result of `essential_delete_todo`.
     McpTodoDeleted {
         todo_id: String,
@@ -248,6 +297,25 @@ pub enum AppMessage {
     },
     /// Dismiss any non-destructive Essential MCP error banner.
     McpDismissError,
+    /// Full local SQLite workspace loaded by the [`StoreRuntime`] (Phase 5D).
+    /// Never overwrites live connected MCP captures/tasks.
+    WorkspaceLoaded(Result<Box<LocalWorkspaceData>, String>),
+    /// Local FTS5 BM25 search hits returned by the [`StoreRuntime`];
+    /// replies with a stale `seq` or changed query are dropped.
+    SearchResultsReady {
+        /// Sequence number echoed from [`AppEffect::StoreSearch`].
+        seq: u64,
+        /// Query the hits belong to.
+        query: String,
+        /// BM25-ordered hit ids, or a persistence error.
+        result: Result<Box<LocalSearchHits>, String>,
+    },
+    /// Recoverable local persistence failure shown as an inline banner.
+    PersistenceFailed(String),
+    /// Dismiss the local persistence error banner.
+    DismissPersistenceError,
+    /// Delete every local workspace row (store rows plus in-memory lists).
+    ClearWorkspace,
 }
 
 /// Async side effects emitted by [`update_with_effects`] for the UI shell to run.
@@ -290,6 +358,107 @@ pub enum AppEffect {
         todo_id: String,
         expected_updated_at: Option<String>,
     },
+    /// FTS5 BM25 search over local captures/tasks (Phase 5D), executed by
+    /// the [`StoreRuntime`]; the reply echoes `seq` for staleness gating.
+    StoreSearch {
+        /// Search sequence number at emit time.
+        seq: u64,
+        /// Trimmed query text.
+        query: String,
+    },
+    /// Persist a locally created capture (quick capture / clipboard).
+    StoreSaveCapture {
+        /// Capture to insert-or-update.
+        capture: Box<Capture>,
+    },
+    /// Persist a locally created task.
+    StoreSaveTask {
+        /// Task to insert-or-update.
+        task: Box<SpaceTask>,
+    },
+    /// Persist a task completion toggle.
+    StoreToggleTask {
+        /// Task identifier.
+        task_id: String,
+        /// New status.
+        status: TaskStatus,
+    },
+    /// Persist a capture deletion.
+    StoreDeleteCapture {
+        /// Capture identifier.
+        capture_id: String,
+    },
+    /// Persist a task deletion.
+    StoreDeleteTask {
+        /// Task identifier.
+        task_id: String,
+    },
+    /// Persist a collection deletion (memberships cascade in the store).
+    StoreDeleteCollection {
+        /// Collection identifier.
+        collection_id: String,
+    },
+    /// Persist a locally created collection.
+    StoreSaveCollection {
+        /// Collection to insert-or-update.
+        collection: Box<Collection>,
+    },
+    /// Persist a collection membership toggle.
+    StoreToggleCollectionMembership {
+        /// Capture identifier.
+        capture_id: String,
+        /// Collection identifier.
+        collection_id: String,
+    },
+    /// Persist the theme preference.
+    StoreSaveTheme {
+        /// Current theme mode.
+        theme: ThemeMode,
+    },
+    /// Persist the sidebar dock/hidden preference (Overlay hover peeks
+    /// are never persisted).
+    StoreSaveSidebarMode {
+        /// Current sidebar layout.
+        mode: SidebarMode,
+    },
+    /// Persist the reduced-motion preference.
+    StoreSaveReducedMotion {
+        /// `true` when motion reduction is on.
+        on: bool,
+    },
+    /// Delete all local workspace rows (never re-seeding).
+    StoreClearWorkspace,
+    /// Restore the pristine synthetic samples inside the store.
+    StoreResetSampleData,
+    /// Reload the full local workspace and preferences from the store.
+    StoreReloadWorkspace,
+}
+
+impl AppEffect {
+    /// `true` when the effect belongs to [`McpRuntime`] (live Essential MCP).
+    pub fn is_mcp(&self) -> bool {
+        matches!(
+            self,
+            Self::McpStartOAuth { .. }
+                | Self::McpCompleteManualCallback(_)
+                | Self::McpCancelOAuth
+                | Self::McpSyncWorkspace
+                | Self::McpCheckHealth
+                | Self::McpDisconnect
+                | Self::McpFetchDetail { .. }
+                | Self::McpFetchTranscript { .. }
+                | Self::McpSearchRemote { .. }
+                | Self::McpCreateTodo { .. }
+                | Self::McpToggleTodo { .. }
+                | Self::McpAcceptSuggestion { .. }
+                | Self::McpDeleteTodo { .. }
+        )
+    }
+
+    /// `true` when the effect belongs to [`StoreRuntime`] (local SQLite).
+    pub fn is_store(&self) -> bool {
+        !self.is_mcp()
+    }
 }
 
 /// Application state: presentation settings plus Essential Space domain data.
@@ -361,6 +530,19 @@ pub struct AppState {
     pub mcp_search_captures: Option<Vec<Capture>>,
     /// Latest live remote search tasks (when connected to Essential MCP).
     pub mcp_search_tasks: Option<Vec<SpaceTask>>,
+    /// Recoverable local persistence error banner, if any (Phase 5D).
+    pub persistence_error: Option<String>,
+    /// Local FTS5 capture hit ids for the current query, BM25 order first
+    /// (`None` until the store answers — falls back to substring filter).
+    pub local_search_capture_ids: Option<Vec<String>>,
+    /// Local FTS5 task hit ids for the current query, BM25 order first.
+    pub local_search_task_ids: Option<Vec<String>>,
+    /// Human-readable local store location (empty until first load).
+    pub db_location: String,
+    /// `true` once a real SQLite workspace has been loaded via
+    /// [`AppMessage::WorkspaceLoaded`]: local mutations persist to the store
+    /// directly, so they must never queue phantom MCP pending changes.
+    pub store_backed: bool,
 }
 
 /// Initial honest status line for the offline space.
@@ -377,6 +559,20 @@ pub const CLIPBOARD_CAPTURE_TITLE: &str = "Clipboard capture (sample)";
 
 /// Title given to freshly created collections.
 pub const NEW_COLLECTION_FALLBACK: &str = "New collection (sample)";
+
+/// Store-backed fallback title for a capture saved without a title.
+pub const UNTITLED_NOTE_TITLE: &str = "Untitled note";
+
+/// Store-backed fallback title for a clipboard capture.
+pub const CLIPBOARD_NOTE_TITLE: &str = "Clipboard note";
+
+/// Store-backed fallback name for a collection created without a name.
+pub const UNTITLED_COLLECTION_NAME: &str = "Untitled collection";
+
+/// Honest status line once the real SQLite workspace has been loaded.
+pub fn store_status(db_location: &str) -> String {
+    format!("Local SQLite workspace · {db_location} · MCP offline")
+}
 
 /// Initial application state (light theme, synthetic sample data loaded).
 pub fn boot() -> AppState {
@@ -422,6 +618,11 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         search_seq: 0,
         mcp_search_captures: None,
         mcp_search_tasks: None,
+        persistence_error: None,
+        local_search_capture_ids: None,
+        local_search_task_ids: None,
+        db_location: String::new(),
+        store_backed: false,
     }
 }
 
@@ -437,6 +638,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::ToggleTheme => {
             state.theme = state.theme.toggled();
             debug!(theme = ?state.theme, "theme toggled");
+            effects.push(AppEffect::StoreSaveTheme { theme: state.theme });
         }
         AppMessage::SelectNav(view) => {
             state.view = view;
@@ -505,9 +707,20 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 effects.push(AppEffect::McpCreateTodo { content, due_hint });
                 return effects;
             }
-            let id = format!("cap-local-{}", state.captures.len() + 1);
+            let id = next_unique_id(
+                "cap-local-",
+                state.captures.len() + 1,
+                state.captures.iter().map(|c| c.id.as_str()),
+            );
+            let now = now_local();
+            let created_at = Some(format_local_iso(now));
+            let created_label = format_created_label(now, now);
             let final_title = if title.is_empty() {
-                QUICK_CAPTURE_TITLE.to_owned()
+                if state.store_backed {
+                    UNTITLED_NOTE_TITLE.to_owned()
+                } else {
+                    QUICK_CAPTURE_TITLE.to_owned()
+                }
             } else {
                 title
             };
@@ -516,7 +729,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             } else {
                 body.chars().take(60).collect()
             };
-            state.captures.push(Capture {
+            let capture = Capture {
                 id: id.clone(),
                 kind: CaptureKind::Note,
                 title: final_title.clone(),
@@ -528,22 +741,51 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
-                created_label: "Just now".to_owned(),
+                created_label,
+                created_at,
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::StoreSaveCapture {
+                capture: Box::new(capture),
             });
             if !due.is_empty() {
-                let task_id = format!("task-local-{}", state.tasks.len() + 1);
-                state.tasks.insert(
-                    0,
-                    SpaceTask {
-                        id: task_id,
-                        title: final_title,
-                        due_label: due,
-                        status: TaskStatus::Upcoming,
-                        capture_id: Some(id.clone()),
-                        priority: None,
-                        updated_at: None,
-                    },
+                let task_id = next_unique_id(
+                    "task-local-",
+                    state.tasks.len() + 1,
+                    state.tasks.iter().map(|t| t.id.as_str()),
                 );
+                // Parse the natural due input (both word orders) against the
+                // local clock; a due that already lies in the past opens as
+                // Overdue immediately instead of pretending to be upcoming.
+                let parsed_due = parse_due_input(&due, now);
+                let (status, due_label, due_at) = match parsed_due {
+                    Some(due_at) => (
+                        if due_at < now {
+                            TaskStatus::Overdue
+                        } else {
+                            TaskStatus::Upcoming
+                        },
+                        format_relative_label(due_at, now),
+                        Some(format_local_iso(due_at)),
+                    ),
+                    None => (TaskStatus::Upcoming, due.clone(), None),
+                };
+                let task = SpaceTask {
+                    id: task_id,
+                    title: final_title,
+                    due_label,
+                    status,
+                    capture_id: Some(id.clone()),
+                    priority: None,
+                    updated_at: None,
+                    due_at,
+                };
+                // Appending mirrors the store's rowid order so the optimistic
+                // in-memory ordering matches the SQLite reload ordering.
+                state.tasks.push(task.clone());
+                effects.push(AppEffect::StoreSaveTask {
+                    task: Box::new(task),
+                });
             }
             state.quick_capture = QuickCaptureDraft::default();
             state.quick_capture_field = QuickCaptureField::Title;
@@ -556,11 +798,20 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             let Some(preview) = state.clipboard_preview.take() else {
                 return effects;
             };
-            let id = format!("cap-clipboard-{}", state.captures.len() + 1);
-            state.captures.push(Capture {
+            let now = now_local();
+            let id = next_unique_id(
+                "cap-clipboard-",
+                state.captures.len() + 1,
+                state.captures.iter().map(|c| c.id.as_str()),
+            );
+            let capture = Capture {
                 id: id.clone(),
                 kind: CaptureKind::Note,
-                title: CLIPBOARD_CAPTURE_TITLE.to_owned(),
+                title: if state.store_backed {
+                    CLIPBOARD_NOTE_TITLE.to_owned()
+                } else {
+                    CLIPBOARD_CAPTURE_TITLE.to_owned()
+                },
                 summary: preview.text.chars().take(60).collect(),
                 body: preview.text,
                 audio_duration: None,
@@ -569,7 +820,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
-                created_label: "Just now".to_owned(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::StoreSaveCapture {
+                capture: Box::new(capture),
             });
             record_change(
                 state,
@@ -619,9 +875,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     } else {
                         TaskStatus::Completed
                     };
-                    if task.status == TaskStatus::Completed {
-                        task.due_label = "Done".to_owned();
-                    }
+                    // The due label is never rewritten with the completion
+                    // status: tasks keep their real due timestamp display.
                     effects.push(AppEffect::McpToggleTodo {
                         todo_id: id,
                         currently_completed,
@@ -631,16 +886,28 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 return effects;
             }
             let mut toggled_title: Option<String> = None;
+            let mut toggled_status: Option<TaskStatus> = None;
             if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
                 task.status = match task.status {
-                    TaskStatus::Completed => TaskStatus::Upcoming,
+                    TaskStatus::Completed => {
+                        // Re-opening recomputes Overdue vs Upcoming from the
+                        // structured due timestamp instead of blindly claiming
+                        // Upcoming; the due label is never overwritten.
+                        match task.due_at.as_deref() {
+                            Some(due_at) if is_overdue(due_at, now_local()) => TaskStatus::Overdue,
+                            _ => TaskStatus::Upcoming,
+                        }
+                    }
                     _ => TaskStatus::Completed,
                 };
-                task.due_label = match task.status {
-                    TaskStatus::Completed => "Done".to_owned(),
-                    _ => "Sample slot".to_owned(),
-                };
                 toggled_title = Some(task.title.clone());
+                toggled_status = Some(task.status);
+            }
+            if let Some(status) = toggled_status {
+                effects.push(AppEffect::StoreToggleTask {
+                    task_id: id,
+                    status,
+                });
             }
             if let Some(title) = toggled_title {
                 record_change(state, "task-toggle", format!("Toggled task {title}"));
@@ -648,12 +915,27 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::CreateCollection(name) => {
-            create_collection(state, name);
+            let id = create_collection(state, name);
+            if let Some(collection) = state.collections.iter().find(|c| c.id == id).cloned() {
+                effects.push(AppEffect::StoreSaveCollection {
+                    collection: Box::new(collection),
+                });
+            }
         }
         AppMessage::ToggleCollectionMembership {
             capture_id,
             collection_id,
         } => {
+            // Smart collections are rule-driven: a manual membership toggle
+            // would fight the rule, so it is refused.
+            if state
+                .collections
+                .iter()
+                .any(|c| c.id == collection_id && c.smart)
+            {
+                debug!("manual membership toggle refused on smart collection");
+                return effects;
+            }
             if state.collections.iter().any(|c| c.id == collection_id)
                 && state.captures.iter().any(|c| c.id == capture_id)
             {
@@ -679,6 +961,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     format!("Toggled {capture_id} in {collection_id}"),
                 );
                 debug!("collection membership toggled");
+                effects.push(AppEffect::StoreToggleCollectionMembership {
+                    capture_id,
+                    collection_id,
+                });
             }
         }
         AppMessage::SearchQueryChanged(query) => {
@@ -687,13 +973,20 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.search_query = query;
             state.search_selected_index = 0;
             state.search_seq = state.search_seq.saturating_add(1);
+            state.local_search_capture_ids = None;
+            state.local_search_task_ids = None;
             let trimmed = state.search_query.trim().to_owned();
             if trimmed.is_empty() {
                 state.mcp_search_captures = None;
                 state.mcp_search_tasks = None;
-            } else if state.sync_status.connected
-                && (state.sync_status.capabilities.can_search_remote
-                    || state.sync_status.capabilities.can_read_todos)
+            } else if !state.sync_status.connected {
+                // Offline: FTS5 BM25 answers the local query (Phase 5D).
+                effects.push(AppEffect::StoreSearch {
+                    seq: state.search_seq,
+                    query: trimmed,
+                });
+            } else if state.sync_status.capabilities.can_search_remote
+                || state.sync_status.capabilities.can_read_todos
             {
                 effects.push(AppEffect::McpSearchRemote {
                     seq: state.search_seq,
@@ -749,14 +1042,21 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::HideSidebar => {
             state.sidebar_mode = SidebarMode::Hidden;
             debug!("sidebar collapsed to hidden");
+            effects.push(AppEffect::StoreSaveSidebarMode {
+                mode: SidebarMode::Hidden,
+            });
         }
         AppMessage::OpenSidebarOverlay => {
+            // Hover-revealed peek: presentation-only, never persisted.
             state.sidebar_mode = SidebarMode::Overlay;
             debug!("sidebar raised as overlay");
         }
         AppMessage::PinSidebar => {
             state.sidebar_mode = SidebarMode::Docked;
             debug!("sidebar pinned back to docked");
+            effects.push(AppEffect::StoreSaveSidebarMode {
+                mode: SidebarMode::Docked,
+            });
         }
         AppMessage::ToggleSidebar => {
             state.sidebar_mode = match state.sidebar_mode {
@@ -764,6 +1064,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 SidebarMode::Hidden | SidebarMode::Overlay => SidebarMode::Docked,
             };
             debug!(sidebar_mode = ?state.sidebar_mode, "sidebar dock/undock toggled");
+            effects.push(AppEffect::StoreSaveSidebarMode {
+                mode: state.sidebar_mode,
+            });
         }
         AppMessage::ToggleReducedMotion => {
             state.reduced_motion = !state.reduced_motion;
@@ -771,6 +1074,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 reduced_motion = state.reduced_motion,
                 "reduced-motion toggled"
             );
+            effects.push(AppEffect::StoreSaveReducedMotion {
+                on: state.reduced_motion,
+            });
         }
         AppMessage::SearchMoveSelection(delta) => {
             // Keyboard navigation is pure presentation state: it never
@@ -870,13 +1176,22 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::SubmitCollectionDraft => {
             let trimmed = state.collection_draft.trim();
             let name = if trimmed.is_empty() {
-                NEW_COLLECTION_FALLBACK.to_owned()
+                if state.store_backed {
+                    UNTITLED_COLLECTION_NAME.to_owned()
+                } else {
+                    NEW_COLLECTION_FALLBACK.to_owned()
+                }
             } else {
                 trimmed.to_owned()
             };
             state.collection_draft = String::new();
             let id = create_collection(state, name);
             if !id.is_empty() {
+                if let Some(collection) = state.collections.iter().find(|c| c.id == id).cloned() {
+                    effects.push(AppEffect::StoreSaveCollection {
+                        collection: Box::new(collection),
+                    });
+                }
                 state.selected_collection = Some(id);
             }
         }
@@ -897,16 +1212,55 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             for capture in &mut state.captures {
                 capture.related_ids.retain(|rid| rid != &id);
             }
-            for task in &mut state.tasks {
-                if task.capture_id.as_deref() == Some(id.as_str()) {
-                    task.capture_id = None;
-                }
-            }
+            state
+                .tasks
+                .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
             }
             record_change(state, "capture-delete", format!("Deleted capture {id}"));
+            effects.push(AppEffect::StoreDeleteCapture { capture_id: id });
             debug!("capture deleted across all references");
+        }
+        AppMessage::DeleteTask(id) => {
+            if state.sync_status.connected {
+                state.mcp_error = Some(
+                    "Todo deletion while connected uses the Essential MCP todos_delete scope."
+                        .to_owned(),
+                );
+                return effects;
+            }
+            if !state.tasks.iter().any(|t| t.id == id) {
+                return effects;
+            }
+            state.tasks.retain(|t| t.id != id);
+            record_change(state, "task-delete", format!("Deleted task {id}"));
+            effects.push(AppEffect::StoreDeleteTask { task_id: id });
+            debug!("task deleted");
+        }
+        AppMessage::DeleteCollection(id) => {
+            if state.sync_status.connected {
+                state.mcp_error =
+                    Some("Essential MCP v1.0 does not expose collection endpoints.".to_owned());
+                return effects;
+            }
+            if !state.collections.iter().any(|c| c.id == id) {
+                return effects;
+            }
+            state.collections.retain(|c| c.id != id);
+            for capture in &mut state.captures {
+                capture.collection_ids.retain(|cid| cid != &id);
+            }
+            if state.selected_collection.as_deref() == Some(id.as_str()) {
+                state.selected_collection = None;
+            }
+            record_change(
+                state,
+                "collection-delete",
+                format!("Deleted collection {id}"),
+            );
+            effects.push(AppEffect::StoreDeleteCollection { collection_id: id });
+            debug!("collection deleted across all references");
         }
         AppMessage::SimulateLoading => {
             state.load_state = ViewLoadState::Loading;
@@ -925,6 +1279,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             debug!("view error dismissed");
         }
         AppMessage::ResetMockData => {
+            let store_backed = state.store_backed;
             state.service.reset();
             state.captures = state
                 .service
@@ -951,8 +1306,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 .into_iter()
                 .map(Collection::from)
                 .collect();
-            state.clipboard_preview =
-                Some(ClipboardPreview::from(state.service.clipboard_preview()));
+            state.clipboard_preview = if store_backed {
+                // The store reload triggered by StoreResetSampleData supplies
+                // the real clipboard state; never show the mock banner in
+                // store-backed mode.
+                None
+            } else {
+                Some(ClipboardPreview::from(state.service.clipboard_preview()))
+            };
             state.quick_capture = QuickCaptureDraft::default();
             state.quick_capture_field = QuickCaptureField::Title;
             state.search_query = String::new();
@@ -960,8 +1321,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.library_filter = None;
             state.quick_capture_open = false;
             state.search_open = false;
-            state.sidebar_mode = SidebarMode::Docked;
-            state.reduced_motion = false;
+            if !store_backed {
+                // Sample mode resets to pristine defaults. Store-backed mode
+                // only restores workspace rows: the user's persisted prefs
+                // (sidebar mode, motion, db location) survive the reset.
+                state.sidebar_mode = SidebarMode::Docked;
+                state.reduced_motion = false;
+                state.db_location = String::new();
+            }
             state.selected_collection = None;
             state.collection_draft = String::new();
             state.sync_status = SyncStatus::from(state.service.sync_status());
@@ -974,6 +1341,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.search_seq = 0;
             state.mcp_search_captures = None;
             state.mcp_search_tasks = None;
+            state.persistence_error = None;
+            state.local_search_capture_ids = None;
+            state.local_search_task_ids = None;
+            effects.push(AppEffect::StoreResetSampleData);
             debug!("synthetic sample data reset");
         }
         AppMessage::McpConnectBrowser => {
@@ -1113,10 +1484,23 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::McpDisconnected(result) => {
             let err_note = result.err();
-            // Return cleanly to local sample/standalone mode.
-            let _ = update_with_effects(state, AppMessage::ResetMockData);
+            // Honest return to local mode: reset only MCP-owned state and
+            // never the workspace rows. Sample-data reset is NOT emitted —
+            // persisted user rows survive a disconnect — and the store
+            // reload makes SQLite authoritative again.
+            state.mcp_auth = McpAuthState::Disconnected;
+
+            state.mcp_callback_draft.clear();
+            state.capture_details.clear();
+            state.search_seq = 0;
+            state.mcp_search_captures = None;
+            state.mcp_search_tasks = None;
+            state.service.reset_sync();
+            state.pending_changes.clear();
+            state.sync_status = SyncStatus::from(state.service.sync_status());
             state.status = INITIAL_STATUS.to_owned();
             state.mcp_error = err_note;
+            effects.push(AppEffect::StoreReloadWorkspace);
         }
         AppMessage::McpDetailLoaded { capture_id, result } => match result {
             Ok(detail) => {
@@ -1205,7 +1589,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             result,
         } => match result {
             Ok(task) => {
-                upsert_task(&mut state.tasks, task);
+                upsert_task(&mut state.tasks, *task);
                 if let Some(detail) = state.capture_details.get_mut(&record_id) {
                     detail
                         .todo_suggestions
@@ -1235,7 +1619,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::McpTodoMutated(result) => match result {
             Ok(task) => {
-                upsert_task(&mut state.tasks, task);
+                upsert_task(&mut state.tasks, *task);
                 state.mcp_error = None;
             }
             Err(err) => {
@@ -1275,6 +1659,95 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::McpDismissError => {
             state.mcp_error = None;
         }
+        AppMessage::WorkspaceLoaded(result) => match result {
+            Ok(data) => {
+                if state.sync_status.connected {
+                    // MCP priority: live connected captures/tasks are never
+                    // overwritten by local store rows.
+                    state.load_state = ViewLoadState::Ready;
+                    state.persistence_error = None;
+                    return effects;
+                }
+                let data = *data;
+                state.captures = data.captures;
+                state.tasks = data.tasks;
+                state.events = data.events;
+                state.collections = data.collections;
+                state.clipboard_preview = data.clipboard_preview;
+                state.theme = data.theme;
+                state.sidebar_mode = data.sidebar_mode;
+                state.reduced_motion = data.reduced_motion;
+                state.db_location = data.db_location;
+                state.store_backed = true;
+                // Honest status: the SQLite workspace is live, MCP is not.
+                state.status = store_status(&state.db_location);
+                if let Some(selected) = state.selected_capture.as_deref()
+                    && !state.captures.iter().any(|c| c.id == selected)
+                {
+                    state.selected_capture = None;
+                }
+                state.selected_collection = state
+                    .selected_collection
+                    .take()
+                    .filter(|cid| state.collections.iter().any(|c| &c.id == cid));
+                state.load_state = ViewLoadState::Ready;
+                // persistence_error deliberately survives a successful reload:
+                // the banner stays visible until DismissPersistenceError.
+                debug!("local workspace loaded from store");
+            }
+            Err(err) => {
+                state.persistence_error = Some(err);
+            }
+        },
+        AppMessage::SearchResultsReady { seq, query, result } => {
+            // Drop stale replies: only the current query's hits may reorder.
+            if seq != state.search_seq || query != state.search_query.trim() {
+                return effects;
+            }
+            match result {
+                Ok(hits) => {
+                    state.local_search_capture_ids = Some(hits.capture_ids);
+                    state.local_search_task_ids = Some(hits.task_ids);
+                }
+                Err(err) => {
+                    state.persistence_error = Some(err);
+                }
+            }
+        }
+        AppMessage::PersistenceFailed(err) => {
+            state.persistence_error = Some(err);
+            debug!("local persistence error recorded");
+            // Re-sync in-memory state from the store so the UI never keeps
+            // optimistic rows that failed to persist; the banner remains
+            // visible until explicitly dismissed.
+            effects.push(AppEffect::StoreReloadWorkspace);
+        }
+        AppMessage::DismissPersistenceError => {
+            state.persistence_error = None;
+        }
+        AppMessage::ClearWorkspace => {
+            if state.sync_status.connected {
+                state.mcp_error = Some(
+                    "Cannot clear the local workspace while Essential MCP is connected.".to_owned(),
+                );
+                return effects;
+            }
+            state.captures.clear();
+            state.tasks.clear();
+            state.events.clear();
+            state.collections.clear();
+            state.selected_capture = None;
+            state.selected_collection = None;
+            state.local_search_capture_ids = None;
+            state.local_search_task_ids = None;
+            record_change(
+                state,
+                "workspace-clear",
+                "Cleared the local workspace".to_owned(),
+            );
+            effects.push(AppEffect::StoreClearWorkspace);
+            debug!("local workspace cleared");
+        }
     }
     effects
 }
@@ -1287,6 +1760,23 @@ fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
     }
 }
 
+/// Allocate a deterministic, collision-free local identifier (`<prefix><n>`),
+/// skipping any id already present after deletions or reloads.
+fn next_unique_id<'a>(
+    prefix: &str,
+    start: usize,
+    existing: impl Iterator<Item = &'a str> + Clone,
+) -> String {
+    let mut n = start.max(1);
+    loop {
+        let candidate = format!("{prefix}{n}");
+        if !existing.clone().any(|id| id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Create a new manual collection; returns its id (empty when the name is
 /// blank). Always records a pending change so the sync screen stays honest.
 fn create_collection(state: &mut AppState, name: String) -> String {
@@ -1294,7 +1784,11 @@ fn create_collection(state: &mut AppState, name: String) -> String {
     if name.is_empty() {
         return String::new();
     }
-    let id = format!("col-local-{}", state.collections.len() + 1);
+    let id = next_unique_id(
+        "col-local-",
+        state.collections.len() + 1,
+        state.collections.iter().map(|c| c.id.as_str()),
+    );
     state.collections.push(Collection {
         id: id.clone(),
         name,
@@ -1313,6 +1807,12 @@ fn create_collection(state: &mut AppState, name: String) -> String {
 
 /// Record a local pending change through the service's sync boundary.
 fn record_change(state: &mut AppState, kind: &'static str, summary: String) {
+    if state.store_backed {
+        // SQLite is authoritative locally: mutations persist immediately and
+        // nothing is queued for an MCP sync, so no phantom pending change.
+        debug!("local store mutation persisted without queueing a sync change");
+        return;
+    }
     let record = state.service.record_change(kind, summary);
     state.pending_changes.push(PendingChange {
         seq: record.seq,
@@ -1406,6 +1906,19 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
     let Some(collection) = state.collections.iter().find(|c| c.id == collection_id) else {
         return Vec::new();
     };
+    if collection.smart {
+        let rule = collection.rule.as_deref().unwrap_or("").to_lowercase();
+        if rule.contains("image") || rule.contains("web") {
+            // Smart membership is evaluated live from the rule so it tracks
+            // the current library contents instead of a frozen row set.
+            return state
+                .captures
+                .iter()
+                .filter(|c| smart_rule_matches(&rule, c, &state.captures))
+                .collect();
+        }
+        // Unknown rule label: honest fallback to the stored membership.
+    }
     collection
         .capture_ids
         .iter()
@@ -1413,8 +1926,28 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
         .collect()
 }
 
-/// Search across capture titles, summaries, and bodies (or live Essential MCP
-/// remote hits when connected).
+/// Deterministic interpreter for the synthetic smart-collection rules:
+/// * an `image` rule matches captures embedding a sample image asset,
+/// * a `web` rule matches web captures plus curated captures related to one.
+fn smart_rule_matches(rule: &str, capture: &Capture, all: &[Capture]) -> bool {
+    if rule.contains("image") {
+        return capture.image_asset.is_some();
+    }
+    if rule.contains("web") {
+        if capture.kind == CaptureKind::Web {
+            return true;
+        }
+        return capture.related_ids.iter().any(|rid| {
+            all.iter()
+                .any(|c| &c.id == rid && c.kind == CaptureKind::Web)
+        });
+    }
+    false
+}
+
+/// Captures matching the query: live Essential MCP remote hits when
+/// connected, local FTS5 BM25-ordered hits when the store has answered, and
+/// the substring filter as the fallback before the store replies.
 pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -1425,6 +1958,12 @@ pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture>
     {
         return remote.iter().collect();
     }
+    if let Some(ids) = state.local_search_capture_ids.as_ref() {
+        return ids
+            .iter()
+            .filter_map(|id| state.captures.iter().find(|c| &c.id == id))
+            .collect();
+    }
     state
         .captures
         .iter()
@@ -1432,7 +1971,9 @@ pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture>
         .collect()
 }
 
-/// Search across task titles (or live Essential MCP remote todo hits when connected).
+/// Tasks matching the query: live Essential MCP remote todo hits when
+/// connected, local FTS5 BM25-ordered hits when the store has answered, and
+/// the substring filter as the fallback before the store replies.
 pub fn search_tasks<'a>(state: &'a AppState, query: &str) -> Vec<&'a SpaceTask> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -1442,6 +1983,12 @@ pub fn search_tasks<'a>(state: &'a AppState, query: &str) -> Vec<&'a SpaceTask> 
         && let Some(remote) = state.mcp_search_tasks.as_ref()
     {
         return remote.iter().collect();
+    }
+    if let Some(ids) = state.local_search_task_ids.as_ref() {
+        return ids
+            .iter()
+            .filter_map(|id| state.tasks.iter().find(|t| &t.id == id))
+            .collect();
     }
     state
         .tasks
@@ -1534,7 +2081,11 @@ mod tests {
         let saved = state.captures.last().expect("saved capture");
         assert_eq!(saved.kind, CaptureKind::Note);
         assert_eq!(saved.title, "Sample idea");
-        assert_eq!(saved.created_label, "Just now");
+        assert_eq!(saved.created_label, "just now");
+        assert!(
+            saved.created_at.is_some(),
+            "capture must carry the real structured created_at stamp"
+        );
         assert_eq!(state.quick_capture, QuickCaptureDraft::default());
         assert_eq!(state.pending_changes.len(), 1);
         assert_eq!(state.pending_changes[0].kind, "quick-capture");
@@ -1703,6 +2254,8 @@ mod tests {
         for task in &state.tasks {
             assert_ne!(task.capture_id.as_deref(), Some("cap-shot-1"));
         }
+        // Deleting `cap-shot-1` also removes its two linked tasks (`task-1`, `task-4`).
+        assert_eq!(state.tasks.len(), 10);
         assert_eq!(state.pending_changes.last().unwrap().kind, "capture-delete");
     }
 
@@ -1862,9 +2415,12 @@ mod tests {
         update(&mut state, AppMessage::QuickCaptureSave);
         assert!(!state.quick_capture_open);
         assert_eq!(state.tasks.len(), tasks_before + 1);
-        assert_eq!(state.tasks[0].title, "Sample task title");
-        assert_eq!(state.tasks[0].due_label, "Tomorrow 14:00");
-        assert!(state.tasks[0].capture_id.is_some());
+        // The linked task appends (matching the store's rowid order) instead
+        // of jumping to the front.
+        let linked = state.tasks.last().expect("linked task");
+        assert_eq!(linked.title, "Sample task title");
+        assert_eq!(linked.due_label, "Tomorrow 14:00");
+        assert!(linked.capture_id.is_some());
     }
 
     #[test]
@@ -2395,6 +2951,7 @@ mod tests {
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label: "2026-12-07 10:00".to_owned(),
+                created_at: Some("2026-12-07T10:00:00".to_owned()),
             }],
             tasks: vec![SpaceTask {
                 id: "todo-1".to_owned(),
@@ -2404,6 +2961,7 @@ mod tests {
                 capture_id: Some("rec-1".to_owned()),
                 priority: Some("HIGH".to_owned()),
                 updated_at: Some("2026-12-07T10:00:00Z".to_owned()),
+                due_at: None,
             }],
             granted_scopes: vec![
                 "search_read".to_owned(),
@@ -2513,5 +3071,687 @@ mod tests {
             },
         );
         assert!(state.mcp_search_captures.is_some());
+    }
+
+    fn capture(id: &str, title: &str) -> Capture {
+        Capture {
+            id: id.to_owned(),
+            kind: CaptureKind::Note,
+            title: title.to_owned(),
+            summary: title.to_owned(),
+            body: String::new(),
+            audio_duration: None,
+            image_caption: None,
+            image_asset: None,
+            links: Vec::new(),
+            collection_ids: Vec::new(),
+            related_ids: Vec::new(),
+            created_label: "earlier".to_owned(),
+            created_at: None,
+        }
+    }
+
+    fn sample_local_data() -> LocalWorkspaceData {
+        LocalWorkspaceData {
+            captures: vec![capture("cap-db-1", "From disk")],
+            tasks: vec![SpaceTask {
+                id: "task-db-1".to_owned(),
+                title: "From disk".to_owned(),
+                due_label: "Tomorrow 09:00".to_owned(),
+                status: TaskStatus::Upcoming,
+                capture_id: None,
+                priority: None,
+                updated_at: None,
+                due_at: Some("2026-12-08T09:00:00".to_owned()),
+            }],
+            events: Vec::new(),
+            collections: Vec::new(),
+            clipboard_preview: Some(ClipboardPreview {
+                text: "disk clipboard".to_owned(),
+                source_label: "Clipboard · disk".to_owned(),
+            }),
+            theme: ThemeMode::Dark,
+            sidebar_mode: SidebarMode::Hidden,
+            reduced_motion: true,
+            db_location: "in-memory".to_owned(),
+        }
+    }
+
+    #[test]
+    fn preference_effects_emit_for_theme_sidebar_and_motion() {
+        let mut state = boot();
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::ToggleTheme),
+            vec![AppEffect::StoreSaveTheme {
+                theme: ThemeMode::Dark
+            }]
+        );
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::ToggleSidebar),
+            vec![AppEffect::StoreSaveSidebarMode {
+                mode: SidebarMode::Hidden
+            }]
+        );
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::PinSidebar),
+            vec![AppEffect::StoreSaveSidebarMode {
+                mode: SidebarMode::Docked
+            }]
+        );
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::HideSidebar),
+            vec![AppEffect::StoreSaveSidebarMode {
+                mode: SidebarMode::Hidden
+            }]
+        );
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::ToggleReducedMotion),
+            vec![AppEffect::StoreSaveReducedMotion { on: true }]
+        );
+        // Overlay is a hover peek: it is never persisted.
+        assert!(update_with_effects(&mut state, AppMessage::OpenSidebarOverlay).is_empty());
+        assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+    }
+
+    #[test]
+    fn local_mutations_emit_store_effects() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Persist me".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+        assert_eq!(fx.len(), 1);
+        assert!(
+            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == "cap-local-29")
+        );
+
+        let fx = update_with_effects(&mut state, AppMessage::CaptureClipboard);
+        assert!(
+            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == "cap-clipboard-30")
+        );
+
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::ToggleTaskComplete("task-1".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreToggleTask {
+                task_id: "task-1".to_owned(),
+                status: TaskStatus::Completed
+            }]
+        );
+
+        let fx = update_with_effects(&mut state, AppMessage::CreateCollection("Pile".to_owned()));
+        assert!(
+            matches!(&fx[0], AppEffect::StoreSaveCollection { collection } if collection.name == "Pile")
+        );
+        let col_id = state.collections.last().unwrap().id.clone();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::ToggleCollectionMembership {
+                capture_id: "cap-note-1".to_owned(),
+                collection_id: col_id.clone(),
+            },
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreToggleCollectionMembership {
+                capture_id: "cap-note-1".to_owned(),
+                collection_id: col_id
+            }]
+        );
+
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::DeleteCapture("cap-local-29".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreDeleteCapture {
+                capture_id: "cap-local-29".to_owned()
+            }]
+        );
+
+        let fx = update_with_effects(&mut state, AppMessage::ResetMockData);
+        assert_eq!(fx, vec![AppEffect::StoreResetSampleData]);
+    }
+
+    #[test]
+    fn quick_capture_with_due_persists_capture_and_task() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Due note".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureDueChanged("Tomorrow 14:00".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+        assert_eq!(fx.len(), 2);
+        assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { .. }));
+        assert!(
+            matches!(&fx[1], AppEffect::StoreSaveTask { task } if task.due_label == "Tomorrow 14:00")
+        );
+    }
+
+    #[test]
+    fn search_effect_prefers_mcp_when_connected_and_store_when_offline() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSearch {
+                seq: 1,
+                query: "sample".to_owned()
+            }]
+        );
+        // Connected: MCP remote search wins and no local effect is emitted.
+        state.sync_status.connected = true;
+        state.sync_status.capabilities.can_search_remote = true;
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::McpSearchRemote {
+                seq: 2,
+                query: "sample".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
+        let mut state = boot();
+        update(&mut state, AppMessage::ToggleSearch);
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sampl".to_owned()),
+        );
+        assert_eq!(state.search_seq, 2);
+        // Stale seq=1 reply (and mismatched query) must be ignored.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::SearchResultsReady {
+                seq: 1,
+                query: "sample".to_owned(),
+                result: Ok(Box::new(LocalSearchHits {
+                    capture_ids: vec!["cap-note-1".to_owned()],
+                    task_ids: Vec::new(),
+                })),
+            },
+        );
+        assert!(state.local_search_capture_ids.is_none());
+        // Matching seq + query is accepted and reorders by BM25 ids.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::SearchResultsReady {
+                seq: 2,
+                query: "sampl".to_owned(),
+                result: Ok(Box::new(LocalSearchHits {
+                    capture_ids: vec!["cap-web-1".to_owned(), "cap-note-1".to_owned()],
+                    task_ids: vec!["task-1".to_owned()],
+                })),
+            },
+        );
+        let capture_ids: Vec<&str> = search_captures(&state, "sampl")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(capture_ids, vec!["cap-web-1", "cap-note-1"]);
+        let task_ids: Vec<&str> = search_tasks(&state, "sampl")
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(task_ids, vec!["task-1"]);
+        // Unknown ids in the hit list resolve to nothing.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::SearchResultsReady {
+                seq: 2,
+                query: "sampl".to_owned(),
+                result: Ok(Box::new(LocalSearchHits {
+                    capture_ids: vec!["cap-ghost-9".to_owned()],
+                    task_ids: Vec::new(),
+                })),
+            },
+        );
+        assert!(search_captures(&state, "sampl").is_empty());
+        // Typing a fresh query drops the ordering back to the substring
+        // filter and records no pending sync change.
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        assert!(state.local_search_capture_ids.is_none());
+        assert!(!search_captures(&state, "sample").is_empty());
+        assert!(state.pending_changes.is_empty());
+    }
+
+    #[test]
+    fn workspace_loaded_hydrates_local_mode_but_never_overwrites_live_mcp() {
+        // Local mode: full hydration including preferences.
+        let mut state = boot();
+        update(&mut state, AppMessage::HideSidebar);
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        assert_eq!(state.captures.len(), 1);
+        assert_eq!(state.captures[0].id, "cap-db-1");
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.theme, ThemeMode::Dark);
+        assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+        assert!(state.reduced_motion);
+        assert_eq!(state.db_location, "in-memory");
+        assert_eq!(state.load_state, ViewLoadState::Ready);
+
+        // Connected: live MCP captures/tasks are preserved untouched.
+        let mut connected = boot();
+        connected.sync_status.connected = true;
+        connected.captures = vec![capture("rec-live-1", "Live recording")];
+        connected.tasks = vec![SpaceTask {
+            id: "todo-live-1".to_owned(),
+            title: "Live todo".to_owned(),
+            due_label: "Tomorrow".to_owned(),
+            status: TaskStatus::Upcoming,
+            capture_id: None,
+            priority: Some("HIGH".to_owned()),
+            updated_at: Some("2026-12-07T10:00:00Z".to_owned()),
+            due_at: None,
+        }];
+        let captures_before = connected.captures.clone();
+        let tasks_before = connected.tasks.clone();
+        let _ = update_with_effects(
+            &mut connected,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        assert_eq!(connected.captures, captures_before);
+        assert_eq!(connected.tasks, tasks_before);
+
+        // Error path lands in the persistence banner and can be dismissed.
+        let _ = update_with_effects(
+            &mut connected,
+            AppMessage::WorkspaceLoaded(Err("db locked".to_owned())),
+        );
+        assert_eq!(connected.persistence_error.as_deref(), Some("db locked"));
+        update(&mut connected, AppMessage::DismissPersistenceError);
+        assert!(connected.persistence_error.is_none());
+        let _ = update_with_effects(
+            &mut connected,
+            AppMessage::PersistenceFailed("write failed".to_owned()),
+        );
+        assert_eq!(connected.persistence_error.as_deref(), Some("write failed"));
+        let fx = update_with_effects(&mut connected, AppMessage::DismissPersistenceError);
+        assert!(fx.is_empty());
+        assert!(connected.persistence_error.is_none());
+    }
+
+    #[test]
+    fn mcp_disconnect_resets_only_mcp_state_and_never_sample_data() {
+        let mut state = boot();
+        state.sync_status.connected = true;
+        state.captures = vec![capture("rec-live-1", "Live recording")];
+        let fx = update_with_effects(&mut state, AppMessage::McpDisconnected(Ok(())));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, AppEffect::StoreResetSampleData)),
+            "disconnect must never wipe persisted workspace rows via sample reset"
+        );
+        assert_eq!(fx, vec![AppEffect::StoreReloadWorkspace]);
+        assert!(!state.sync_status.connected);
+        assert!(state.pending_changes.is_empty());
+        assert_eq!(state.status, INITIAL_STATUS);
+        // The store reload reply then restores honest local hydration.
+    }
+
+    #[test]
+    fn clear_workspace_clears_local_lists_and_refuses_when_connected() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::ClearWorkspace);
+        assert_eq!(fx, vec![AppEffect::StoreClearWorkspace]);
+        assert!(state.captures.is_empty());
+        assert!(state.tasks.is_empty());
+        assert!(state.events.is_empty());
+        assert!(state.collections.is_empty());
+        assert!(state.selected_capture.is_none());
+        assert_eq!(
+            state.pending_changes.last().unwrap().kind,
+            "workspace-clear"
+        );
+        // Connected refusal: no destructive effect, honest banner instead.
+        state.sync_status.connected = true;
+        let fx = update_with_effects(&mut state, AppMessage::ClearWorkspace);
+        assert!(fx.is_empty());
+        assert!(state.mcp_error.is_some());
+    }
+
+    #[test]
+    fn effect_routing_helpers_split_mcp_and_store_families() {
+        assert!(AppEffect::McpCheckHealth.is_mcp());
+        assert!(!AppEffect::McpCheckHealth.is_store());
+        assert!(
+            AppEffect::McpSearchRemote {
+                seq: 1,
+                query: "x".to_owned()
+            }
+            .is_mcp()
+        );
+        assert!(AppEffect::StoreReloadWorkspace.is_store());
+        assert!(!AppEffect::StoreReloadWorkspace.is_mcp());
+        assert!(
+            AppEffect::StoreSearch {
+                seq: 1,
+                query: "x".to_owned()
+            }
+            .is_store()
+        );
+    }
+
+    #[test]
+    fn reset_still_restores_pristine_state_with_new_persistence_fields() {
+        let mut state = boot();
+        let _ = update_with_effects(&mut state, AppMessage::PersistenceFailed("boom".to_owned()));
+        state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+        state.db_location = "in-memory".to_owned();
+        update(&mut state, AppMessage::ResetMockData);
+        assert_eq!(state, boot());
+    }
+
+    #[test]
+    fn quick_capture_sets_real_created_at_and_structured_due() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Due both orders".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureDueChanged("Tomorrow 16:00".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        let capture = state.captures.last().expect("saved capture");
+        assert!(capture.created_at.is_some());
+        assert_eq!(capture.created_label, "just now");
+        let task = state.tasks.last().expect("linked task");
+        assert_eq!(task.status, TaskStatus::Upcoming);
+        assert_eq!(task.due_label, "Tomorrow 16:00");
+        let due_at = task.due_at.as_deref().expect("structured due timestamp");
+        assert_eq!(due_at.len(), 19, "expected YYYY-MM-DDTHH:MM:SS: {due_at}");
+    }
+
+    #[test]
+    fn past_due_opens_immediately_overdue_in_both_word_orders() {
+        for input in ["Yesterday 09:00", "09:00 yesterday", "2026-01-02T08:00:00"] {
+            let mut state = boot();
+            update(
+                &mut state,
+                AppMessage::QuickCaptureTitleChanged("Late work".to_owned()),
+            );
+            update(
+                &mut state,
+                AppMessage::QuickCaptureDueChanged(input.to_owned()),
+            );
+            update(&mut state, AppMessage::QuickCaptureSave);
+            let task = state.tasks.last().expect("linked task");
+            assert_eq!(task.status, TaskStatus::Overdue, "due input: {input}");
+            assert!(task.due_at.is_some(), "structured due for: {input}");
+        }
+    }
+
+    #[test]
+    fn toggle_never_overwrites_due_label_and_recomputes_overdue_on_uncheck() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Late task".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureDueChanged("Yesterday 09:00".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        let id = state.tasks.last().expect("linked task").id.clone();
+        let label_before = state.tasks.last().unwrap().due_label.clone();
+        update(&mut state, AppMessage::ToggleTaskComplete(id.clone()));
+        let task = state.tasks.iter().find(|t| t.id == id).expect("task");
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(
+            task.due_label, label_before,
+            "completion must not rewrite the label"
+        );
+        // Unchecking a past-due task recomputes Overdue from due_at.
+        update(&mut state, AppMessage::ToggleTaskComplete(id.clone()));
+        let task = state.tasks.iter().find(|t| t.id == id).expect("task");
+        assert_eq!(task.status, TaskStatus::Overdue);
+        assert_eq!(task.due_label, label_before);
+        // A task without a structured due reopens as Upcoming, label intact.
+        update(
+            &mut state,
+            AppMessage::ToggleTaskComplete("task-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::ToggleTaskComplete("task-1".to_owned()),
+        );
+        let plain = state
+            .tasks
+            .iter()
+            .find(|t| t.id == "task-1")
+            .expect("task-1");
+        assert_eq!(plain.status, TaskStatus::Upcoming);
+        assert_eq!(plain.due_label, "Today 17:00");
+    }
+
+    #[test]
+    fn store_mode_is_quiet_honest_and_task_delete_wired() {
+        let mut state = boot();
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        assert!(state.store_backed);
+        assert!(state.status.contains("SQLite"));
+        assert!(!state.status.contains("synthetic sample data"));
+        // Real store clipboard state, not the mock ghost banner.
+        assert_eq!(
+            state
+                .clipboard_preview
+                .as_ref()
+                .expect("store clipboard")
+                .source_label,
+            "Clipboard · disk"
+        );
+        // Local mutations persist directly: zero phantom pending changes.
+        update(
+            &mut state,
+            AppMessage::QuickCaptureBodyChanged("quiet body".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+        assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { .. }));
+        let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-db-1".to_owned()));
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreDeleteTask {
+                task_id: "task-db-1".to_owned()
+            }]
+        );
+        assert!(!state.tasks.iter().any(|t| t.id == "task-db-1"));
+        assert!(
+            state.pending_changes.is_empty(),
+            "store mode must stay quiet"
+        );
+    }
+
+    #[test]
+    fn store_workspace_without_clipboard_clears_ghost_banner() {
+        let mut data = sample_local_data();
+        data.clipboard_preview = None;
+        let mut state = boot();
+        assert!(state.clipboard_preview.is_some());
+        let _ = update_with_effects(&mut state, AppMessage::WorkspaceLoaded(Ok(Box::new(data))));
+        assert!(
+            state.clipboard_preview.is_none(),
+            "no ghost clipboard after reload"
+        );
+    }
+
+    #[test]
+    fn persistence_failure_reloads_and_keeps_banner_until_dismissed() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PersistenceFailed("write failed".to_owned()),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreReloadWorkspace]);
+        assert_eq!(state.persistence_error.as_deref(), Some("write failed"));
+        // A successful reload must not silently hide the failure banner.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        assert_eq!(state.persistence_error.as_deref(), Some("write failed"));
+        update(&mut state, AppMessage::DismissPersistenceError);
+        assert!(state.persistence_error.is_none());
+    }
+
+    #[test]
+    fn reset_in_store_mode_preserves_persisted_prefs_and_drops_ghost_clipboard() {
+        let mut state = boot();
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+        assert!(state.reduced_motion);
+        assert_eq!(state.db_location, "in-memory");
+        let fx = update_with_effects(&mut state, AppMessage::ResetMockData);
+        assert_eq!(fx, vec![AppEffect::StoreResetSampleData]);
+        assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+        assert!(state.reduced_motion);
+        assert_eq!(state.db_location, "in-memory");
+        assert!(state.clipboard_preview.is_none());
+        assert_eq!(state.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn store_mode_fallback_labels_drop_sample_suffix() {
+        let mut state = boot();
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureBodyChanged("body only".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        assert_eq!(state.captures.last().unwrap().title, UNTITLED_NOTE_TITLE);
+        update(&mut state, AppMessage::CaptureClipboard);
+        assert_eq!(state.captures.last().unwrap().title, CLIPBOARD_NOTE_TITLE);
+        update(&mut state, AppMessage::SubmitCollectionDraft);
+        assert_eq!(
+            state.collections.last().unwrap().name,
+            UNTITLED_COLLECTION_NAME
+        );
+    }
+
+    #[test]
+    fn delete_task_and_collection_are_wired_end_to_end() {
+        let mut state = boot();
+        state.selected_collection = Some("col-manual-1".to_owned());
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::DeleteCollection("col-manual-1".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreDeleteCollection {
+                collection_id: "col-manual-1".to_owned()
+            }]
+        );
+        assert!(!state.collections.iter().any(|c| c.id == "col-manual-1"));
+        assert!(
+            state
+                .captures
+                .iter()
+                .all(|c| !c.collection_ids.iter().any(|cid| cid == "col-manual-1")),
+            "memberships must be cleaned from every capture"
+        );
+        assert!(state.selected_collection.is_none());
+        let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-2".to_owned()));
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreDeleteTask {
+                task_id: "task-2".to_owned()
+            }]
+        );
+        assert!(!state.tasks.iter().any(|t| t.id == "task-2"));
+        // Unknown ids are honest no-ops.
+        assert!(
+            update_with_effects(&mut state, AppMessage::DeleteTask("nope".to_owned())).is_empty()
+        );
+        assert!(
+            update_with_effects(&mut state, AppMessage::DeleteCollection("nope".to_owned()))
+                .is_empty()
+        );
+        // Connected refusal: honest banner, no destructive local effect.
+        state.sync_status.connected = true;
+        let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-1".to_owned()));
+        assert!(fx.is_empty());
+        assert!(state.mcp_error.is_some());
+    }
+
+    #[test]
+    fn smart_collections_refuse_manual_toggles_and_evaluate_rules_live() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::ToggleCollectionMembership {
+                capture_id: "cap-note-1".to_owned(),
+                collection_id: "col-smart-1".to_owned(),
+            },
+        );
+        assert!(
+            fx.is_empty(),
+            "manual toggles on smart collections are refused"
+        );
+        let web_total = state
+            .captures
+            .iter()
+            .filter(|c| c.kind == CaptureKind::Web)
+            .count();
+        assert!(web_total > 0);
+        let smart_web = captures_in_collection(&state, "col-smart-1");
+        assert_eq!(
+            smart_web
+                .iter()
+                .filter(|c| c.kind == CaptureKind::Web)
+                .count(),
+            web_total,
+            "the web rule must match every current web capture"
+        );
+        let img_total = state
+            .captures
+            .iter()
+            .filter(|c| c.image_asset.is_some())
+            .count();
+        assert!(img_total > 0);
+        assert_eq!(
+            captures_in_collection(&state, "col-smart-2").len(),
+            img_total,
+            "the image rule must match every current image capture"
+        );
     }
 }
