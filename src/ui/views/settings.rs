@@ -6,95 +6,332 @@
 //! The Dark mode and Reduce motion switches are spring-animated pills driven
 //! by `MotionState::theme_toggle` / `reduced_motion_toggle`.
 
-use crate::app::{AppMessage, AppState, ThemeMode, ViewLoadState};
-use crate::ui::components::controls::{ButtonVariant, action_button, animated_toggle_switch};
+use crate::app::{AppMessage, AppState, McpAuthState, ThemeMode, ViewLoadState};
+use crate::ui::components::controls::{
+    ButtonVariant, InputExtras, action_button, animated_toggle_switch, labeled_input_advanced,
+};
 use crate::ui::components::feedback::error_banner;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use iced::widget::{Column, Row, column, text};
+use iced::widget::{Column, Row, column, container, text};
 use iced::{Alignment, Element, Length};
 
 use super::{meta_pair, scroll_body, section_label};
 
 /// MCP connection & sync section embedded inside Settings.
-fn mcp_connection_section(state: &AppState) -> Element<'static, AppMessage> {
+fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
 
-    let mut log_children: Vec<Element<'static, AppMessage>> = vec![section_label(
-        mode,
-        format!("PENDING LOCAL CHANGES · {}", state.pending_changes.len()),
-    )];
-    if state.pending_changes.is_empty() {
-        log_children.push(
-            text("No local changes recorded yet.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .into(),
-        );
-    } else {
-        log_children.extend(state.pending_changes.iter().map(|change| {
-            meta_pair(
-                mode,
-                format!("#{} · {}", change.seq, change.kind),
-                change.summary.clone(),
-            )
-            .into()
-        }));
-    }
-
-    let actions = Row::with_children(vec![
-        action_button(
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(
             mode,
-            ButtonVariant::Secondary,
-            "Reset sample data",
-            Some(AppMessage::ResetMockData),
-        )
-        .into(),
-        text("Reset restores the pristine sample space.")
+            format!(
+                "MCP CONNECTION · {}",
+                state.sync_status.mode_label.to_uppercase()
+            ),
+        ),
+        text(state.sync_status.note.to_owned())
             .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
             .width(Length::Fill)
             .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::MD);
+    ];
 
-    surface_panel(
-        mode,
-        column![
-            section_label(
+    if let Some(err) = &state.mcp_error {
+        body.push(error_banner(mode, err));
+        body.push(
+            action_button(
                 mode,
-                format!(
-                    "MCP CONNECTION · {}",
-                    state.sync_status.mode_label.to_uppercase()
-                ),
-            ),
-            text(state.sync_status.note.to_owned())
-                .font(UI_FONT)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-            text(
-                "Nothing is synced or pushed while the server is offline; every action stays local.",
+                ButtonVariant::Ghost,
+                "Dismiss error",
+                Some(AppMessage::McpDismissError),
             )
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
-            divider_subtle(mode),
-            Column::with_children(log_children).spacing(spacing::XS),
-            divider_subtle(mode),
-            actions,
-        ]
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fill)
-    .into()
+            .into(),
+        );
+    }
+
+    match &state.mcp_auth {
+        McpAuthState::Disconnected => {
+            body.push(
+                text("Connect via OAuth 2.1 PKCE (mcp.nothing.tech) to prioritize live Essential recordings, notes, and confirmed todos. Tokens stay in your OS keyring.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            body.push(
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Primary,
+                        "Connect Essential MCP",
+                        Some(AppMessage::McpConnectBrowser),
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Secondary,
+                        "Manual OAuth URL",
+                        Some(AppMessage::McpConnectManual),
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+            );
+            body.push(divider_subtle(mode).into());
+
+            let mut log_children: Vec<Element<'a, AppMessage>> = vec![section_label(
+                mode,
+                format!("PENDING LOCAL CHANGES · {}", state.pending_changes.len()),
+            )];
+            if state.pending_changes.is_empty() {
+                log_children.push(
+                    text("No local changes recorded yet.")
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
+                );
+            } else {
+                log_children.extend(state.pending_changes.iter().map(|change| {
+                    meta_pair(
+                        mode,
+                        format!("#{} · {}", change.seq, change.kind),
+                        change.summary.clone(),
+                    )
+                    .into()
+                }));
+            }
+            body.push(
+                Column::with_children(log_children)
+                    .spacing(spacing::XS)
+                    .into(),
+            );
+            body.push(divider_subtle(mode).into());
+            body.push(
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Secondary,
+                        "Reset sample data",
+                        Some(AppMessage::ResetMockData),
+                    )
+                    .into(),
+                    text("Reset restores the pristine local sample space.")
+                        .font(UI_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::MD)
+                .into(),
+            );
+        }
+        McpAuthState::StartingOAuth => {
+            body.push(
+                text("Discovering mcp.nothing.tech metadata & registering public PKCE client…")
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            body.push(
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    Some(AppMessage::McpCancelAuth),
+                )
+                .into(),
+            );
+        }
+        McpAuthState::AwaitingCallback {
+            auth_url,
+            redirect_uri,
+            loopback_active,
+        } => {
+            let status_hint = if *loopback_active {
+                format!(
+                    "Browser opened · listening on {redirect_uri}. If you authorized from another device, paste the callback URL below."
+                )
+            } else {
+                "Open the authorization URL below, approve scopes, then paste the redirected callback URL."
+                    .to_owned()
+            };
+            body.push(
+                text(status_hint)
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            body.push(
+                container(labeled_input_advanced(
+                    mode,
+                    "AUTHORIZATION URL (COPY IF NEEDED)",
+                    "",
+                    auth_url,
+                    |_| AppMessage::McpDismissError,
+                    InputExtras {
+                        hint: None,
+                        mono: true,
+                        id: None,
+                        on_submit: None,
+                    },
+                ))
+                .width(Length::Fill)
+                .into(),
+            );
+            body.push(
+                container(labeled_input_advanced(
+                    mode,
+                    "CALLBACK URL",
+                    "http://127.0.0.1:49152/callback?code=...&state=...",
+                    &state.mcp_callback_draft,
+                    AppMessage::McpCallbackDraftChanged,
+                    InputExtras {
+                        hint: None,
+                        mono: true,
+                        id: None,
+                        on_submit: Some(AppMessage::McpSubmitManualCallback),
+                    },
+                ))
+                .width(Length::Fill)
+                .into(),
+            );
+            body.push(
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Primary,
+                        "Complete sign-in",
+                        if state.mcp_callback_draft.trim().is_empty() {
+                            None
+                        } else {
+                            Some(AppMessage::McpSubmitManualCallback)
+                        },
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Cancel",
+                        Some(AppMessage::McpCancelAuth),
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+            );
+        }
+        McpAuthState::ExchangingCode => {
+            body.push(
+                text("Exchanging OAuth code, saving tokens to OS keyring, and syncing Essential Space…")
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        McpAuthState::Syncing => {
+            body.push(
+                text("Syncing live recordings, notes, and confirmed todos from Essential MCP…")
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        McpAuthState::Connected {
+            server_label,
+            granted_scopes,
+            health_note,
+        } => {
+            let scopes_line = if granted_scopes.is_empty() {
+                "__default__ only".to_owned()
+            } else {
+                granted_scopes.join(" · ")
+            };
+            body.push(meta_pair(mode, "SERVER".to_owned(), server_label.clone()).into());
+            body.push(meta_pair(mode, "GRANTED SCOPES".to_owned(), scopes_line).into());
+            let caps = state.sync_status.capabilities;
+            let todo_caps = match (
+                caps.can_read_todos,
+                caps.can_write_todos,
+                caps.can_delete_todos,
+            ) {
+                (true, true, true) => "read / write / delete",
+                (true, true, false) => "read / write",
+                (true, false, _) => "read-only",
+                (false, _, _) => "not granted",
+            };
+            body.push(
+                meta_pair(
+                    mode,
+                    "CAPABILITIES".to_owned(),
+                    format!("Recordings & notes: read-only · Todos: {todo_caps}"),
+                )
+                .into(),
+            );
+            if let Some(note) = health_note {
+                body.push(
+                    text(note.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            body.push(divider_subtle(mode).into());
+            body.push(
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Primary,
+                        "Sync now",
+                        Some(AppMessage::McpSyncRequested),
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Secondary,
+                        "Check health",
+                        Some(AppMessage::McpCheckHealth),
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Destructive,
+                        "Disconnect",
+                        Some(AppMessage::McpDisconnect),
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+            );
+        }
+    }
+
+    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
+        .width(Length::Fill)
+        .into()
 }
 
 /// Settings: appearance, MCP connection/sync, quiet dev load-state previews,
@@ -307,6 +544,32 @@ mod tests {
             }
             assert!(!motion.is_animating());
             let _ = settings_with_motion(&state, &motion);
+        }
+    }
+
+    #[test]
+    fn settings_constructs_across_all_mcp_auth_states() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = boot_with_theme(mode);
+            for auth in [
+                McpAuthState::Disconnected,
+                McpAuthState::StartingOAuth,
+                McpAuthState::AwaitingCallback {
+                    auth_url: "https://mcp.nothing.tech/oauth2/authorize?client_id=test".to_owned(),
+                    redirect_uri: "http://127.0.0.1:49152/callback".to_owned(),
+                    loopback_active: true,
+                },
+                McpAuthState::ExchangingCode,
+                McpAuthState::Syncing,
+                McpAuthState::Connected {
+                    server_label: "Essential 1.0".to_owned(),
+                    granted_scopes: vec!["records_read".to_owned(), "todos_write".to_owned()],
+                    health_note: Some("Essential MCP reachable".to_owned()),
+                },
+            ] {
+                state.mcp_auth = auth;
+                let _ = settings(&state);
+            }
         }
     }
 }

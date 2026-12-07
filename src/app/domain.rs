@@ -5,9 +5,12 @@
 //! and `Eq` so UI messages and unit tests stay simple.
 
 use crate::services::{
-    CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
-    ServiceCaptureKind, ServiceTaskStatus, SyncInfo, TaskRecord,
+    CaptureDetailRecord, CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord,
+    ExtractedLinkRecord, McpWorkspaceSnapshot, ServiceCaptureKind, ServiceTaskStatus, SyncInfo,
+    TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
 };
+
+pub use crate::services::WorkspaceCapabilities;
 
 /// Top-level navigation destination of the Essential Space shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +166,10 @@ pub struct SpaceTask {
     pub status: TaskStatus,
     /// Capture identifier tied to this task, if any.
     pub capture_id: Option<String>,
+    /// Optional priority label (`HIGH`, `MEDIUM`, `LOW`) from Essential MCP.
+    pub priority: Option<String>,
+    /// Last remote `updatedAt` (RFC3339) copied verbatim for `expectedUpdatedAt`.
+    pub updated_at: Option<String>,
 }
 
 impl From<TaskRecord> for SpaceTask {
@@ -173,6 +180,8 @@ impl From<TaskRecord> for SpaceTask {
             due_label: record.due_label,
             status: TaskStatus::from(record.status),
             capture_id: record.capture_id,
+            priority: record.priority,
+            updated_at: record.updated_at,
         }
     }
 }
@@ -260,12 +269,14 @@ pub struct QuickCaptureDraft {
 /// Honest MCP sync status held in app state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStatus {
-    /// `false` while no Essential Space MCP server is connected.
+    /// `true` while connected to a live Essential Space MCP server.
     pub connected: bool,
-    /// Mode label such as `"LOCAL · MCP OFFLINE"`.
+    /// Mode label such as `"LOCAL · MCP OFFLINE"` or `"ESSENTIAL MCP · LIVE"`.
     pub mode_label: &'static str,
     /// Honest explanation note.
     pub note: &'static str,
+    /// Scope-gated capabilities of the active workspace source.
+    pub capabilities: WorkspaceCapabilities,
 }
 
 impl From<SyncInfo> for SyncStatus {
@@ -274,8 +285,151 @@ impl From<SyncInfo> for SyncStatus {
             connected: info.connected,
             mode_label: info.mode_label,
             note: info.note,
+            capabilities: info.capabilities,
         }
     }
+}
+
+/// Pending AI-suggested action item on an Essential recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoSuggestion {
+    pub suggestion_id: String,
+    pub record_id: String,
+    pub content: String,
+    pub priority: Option<String>,
+    pub due_label: String,
+}
+
+impl From<TodoSuggestionRecord> for TodoSuggestion {
+    fn from(r: TodoSuggestionRecord) -> Self {
+        Self {
+            suggestion_id: r.suggestion_id,
+            record_id: r.record_id,
+            content: r.content,
+            priority: r.priority,
+            due_label: r.due_label,
+        }
+    }
+}
+
+/// Lazy-loaded detail for a live Essential MCP recording or note.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptureDetail {
+    pub loading: bool,
+    pub loaded: bool,
+    pub key_points: Vec<String>,
+    pub attachments: Vec<String>,
+    pub todo_suggestions: Vec<TodoSuggestion>,
+    pub transcript: Option<String>,
+    pub transcript_next_offset: Option<u64>,
+    pub transcript_has_more: bool,
+    pub loading_transcript: bool,
+}
+
+/// Pure app-layer payload carrying a full synced Essential MCP workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSyncData {
+    pub captures: Vec<Capture>,
+    pub tasks: Vec<SpaceTask>,
+    pub granted_scopes: Vec<String>,
+    pub server_label: String,
+    pub capabilities: WorkspaceCapabilities,
+    pub warnings: Vec<String>,
+}
+
+impl From<McpWorkspaceSnapshot> for McpSyncData {
+    fn from(snap: McpWorkspaceSnapshot) -> Self {
+        Self {
+            captures: snap.captures.into_iter().map(Capture::from).collect(),
+            tasks: snap.tasks.into_iter().map(SpaceTask::from).collect(),
+            granted_scopes: snap.granted_scopes,
+            server_label: snap.server_label,
+            capabilities: snap.capabilities,
+            warnings: snap.warnings,
+        }
+    }
+}
+
+/// Pure app-layer payload for a lazily fetched recording or note detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureDetailData {
+    pub capture_id: String,
+    pub title: String,
+    pub summary: String,
+    pub body: String,
+    pub key_points: Vec<String>,
+    pub audio_duration: Option<String>,
+    pub attachments: Vec<String>,
+    pub linked_capture_ids: Vec<String>,
+    pub todo_suggestions: Vec<TodoSuggestion>,
+    pub confirmed_todos: Vec<SpaceTask>,
+}
+
+impl From<CaptureDetailRecord> for CaptureDetailData {
+    fn from(r: CaptureDetailRecord) -> Self {
+        Self {
+            capture_id: r.capture_id,
+            title: r.title,
+            summary: r.summary,
+            body: r.body,
+            key_points: r.key_points,
+            audio_duration: r.audio_duration,
+            attachments: r.attachments,
+            linked_capture_ids: r.linked_capture_ids,
+            todo_suggestions: r
+                .todo_suggestions
+                .into_iter()
+                .map(TodoSuggestion::from)
+                .collect(),
+            confirmed_todos: r.confirmed_todos.into_iter().map(SpaceTask::from).collect(),
+        }
+    }
+}
+
+/// Pure app-layer payload for one transcript passage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptChunkData {
+    pub capture_id: String,
+    pub text: String,
+    pub next_offset: Option<u64>,
+    pub has_more: bool,
+}
+
+impl From<TranscriptChunkRecord> for TranscriptChunkData {
+    fn from(r: TranscriptChunkRecord) -> Self {
+        Self {
+            capture_id: r.capture_id,
+            text: r.text,
+            next_offset: r.next_offset,
+            has_more: r.has_more,
+        }
+    }
+}
+
+/// Lifecycle state of the Essential Space MCP OAuth connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum McpAuthState {
+    /// No MCP session active (local standalone/sample mode).
+    #[default]
+    Disconnected,
+    /// Discovering OAuth endpoints and registering public client.
+    StartingOAuth,
+    /// Waiting for browser redirect or pasted callback URL.
+    AwaitingCallback {
+        auth_url: String,
+        redirect_uri: String,
+        loopback_active: bool,
+    },
+    /// Exchanging authorization code for tokens and fetching initial workspace.
+    ExchangingCode,
+    /// Refreshing live workspace data from Essential MCP.
+    Syncing,
+    /// Connected to Essential Space MCP v1.0.
+    Connected {
+        server_label: String,
+        granted_scopes: Vec<String>,
+        health_note: Option<String>,
+    },
 }
 
 /// A local change recorded by the app, waiting to sync once MCP exists.

@@ -328,6 +328,8 @@ impl SpaceStore {
                 due_label: t.due_label,
                 status: task_status_from_label(&t.status),
                 capture_id: t.capture_id,
+                priority: None,
+                updated_at: t.remote_updated_at,
             })
             .collect();
 
@@ -1153,6 +1155,8 @@ mod tests {
             due_label: "tomorrow".to_owned(),
             status: ServiceTaskStatus::Upcoming,
             capture_id: Some("cap-note-1".to_owned()),
+            priority: None,
+            updated_at: None,
         };
         store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
         let mut edited = task.clone();

@@ -67,7 +67,11 @@ fn strip_comment_lines(source: &str) -> String {
 
 #[test]
 fn app_layer_stays_pure_rust() {
-    for rel in ["src/app/mod.rs", "src/app/domain.rs"] {
+    for rel in [
+        "src/app/mod.rs",
+        "src/app/domain.rs",
+        "src/app/mcp_runtime.rs",
+    ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(
             !source.contains("use iced") && !source.contains("iced::"),
@@ -85,21 +89,40 @@ fn app_layer_stays_pure_rust() {
             !source.contains("crate::ui"),
             "{rel} must not import the UI layer"
         );
+        assert!(
+            !source.contains("reqwest::") && !source.contains("keyring::"),
+            "{rel} must not touch HTTP or keyring directly"
+        );
     }
 }
 
 #[test]
 fn services_and_integrations_layers_stay_one_way() {
-    let services = strip_comment_lines(&read_source("src/services/mod.rs"));
-    assert!(!services.contains("use iced") && !services.contains("iced::"));
-    assert!(!services.contains("crate::ui"));
-    assert!(!services.contains("crate::app"));
+    for rel in [
+        "src/services/mod.rs",
+        "src/services/mcp.rs",
+        "src/services/store.rs",
+    ] {
+        let services = strip_comment_lines(&read_source(rel));
+        assert!(!services.contains("use iced") && !services.contains("iced::"));
+        assert!(!services.contains("crate::ui"));
+        assert!(!services.contains("crate::app"));
+    }
+    let services_root = strip_comment_lines(&read_source("src/services/mod.rs"));
     assert!(
-        services.contains("crate::integrations"),
+        services_root.contains("crate::integrations"),
         "services may delegate downward to integrations"
     );
 
-    for rel in ["src/integrations/mod.rs", "src/integrations/mock.rs"] {
+    for rel in [
+        "src/integrations/mod.rs",
+        "src/integrations/mock.rs",
+        "src/integrations/mcp/mod.rs",
+        "src/integrations/mcp/types.rs",
+        "src/integrations/mcp/keyring.rs",
+        "src/integrations/mcp/oauth.rs",
+        "src/integrations/mcp/client.rs",
+    ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(!source.contains("use iced") && !source.contains("iced::"));
         assert!(!source.contains("crate::ui"));
@@ -137,6 +160,12 @@ fn ui_layer_touches_only_app_and_iced() {
         assert!(
             !source.contains("crate::services"),
             "{rel} must not import the services layer"
+        );
+        assert!(
+            !source.contains("reqwest::")
+                && !source.contains("keyring::")
+                && !source.contains("sqlx::"),
+            "{rel} must not import network, keyring, or database crates"
         );
     }
 }

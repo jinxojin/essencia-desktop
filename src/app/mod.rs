@@ -8,15 +8,21 @@
 //! wired in.
 
 pub mod domain;
+pub mod mcp_runtime;
+
+use std::collections::BTreeMap;
 
 use tracing::debug;
 
 pub use domain::{
-    Capture, CaptureKind, ClipboardPreview, Collection, ExtractedLink, PendingChange,
-    QuickCaptureDraft, SpaceEvent, SpaceTask, SyncStatus, TaskStatus, ViewLoadState, WorkspaceView,
+    Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardPreview, Collection,
+    ExtractedLink, McpAuthState, McpSyncData, PendingChange, QuickCaptureDraft, SpaceEvent,
+    SpaceTask, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState,
+    WorkspaceCapabilities, WorkspaceView,
 };
+pub use mcp_runtime::McpRuntime;
 
-use crate::services::SpaceService;
+use crate::services::{MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, SpaceService};
 
 /// Presentation mode toggled by the user (Light / Dark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +178,118 @@ pub enum AppMessage {
     DismissError,
     /// Restore the pristine synthetic sample data.
     ResetMockData,
+    /// Begin Essential MCP OAuth 2.1 PKCE login using the desktop browser + loopback listener.
+    McpConnectBrowser,
+    /// Begin Essential MCP OAuth 2.1 PKCE login in manual callback-URL mode (remote/headless).
+    McpConnectManual,
+    /// OAuth discovery + client registration succeeded; display auth URL to user.
+    McpOAuthStarted {
+        auth_url: String,
+        redirect_uri: String,
+        loopback_active: bool,
+    },
+    /// OAuth discovery, registration, or loopback failed before code exchange.
+    McpOAuthFailed(String),
+    /// User edited the manual OAuth callback URL text field.
+    McpCallbackDraftChanged(String),
+    /// Submit the pasted OAuth callback URL to finish code exchange.
+    McpSubmitManualCallback,
+    /// Cancel an in-progress OAuth sign-in flow.
+    McpCancelAuth,
+    /// Refresh recordings, notes, and confirmed todos from Essential MCP.
+    McpSyncRequested,
+    /// Live workspace sync (or OAuth completion) returned from Essential MCP.
+    McpWorkspaceSynced(Result<Box<McpSyncData>, String>),
+    /// Run `essential_health` connection diagnostic.
+    McpCheckHealth,
+    /// Result of `essential_health`.
+    McpHealthResult(Result<String, String>),
+    /// Revoke OAuth tokens, clear OS keyring, and return to local mode.
+    McpDisconnect,
+    /// Result of disconnect + keyring clear.
+    McpDisconnected(Result<(), String>),
+    /// Lazy-loaded detail for a recording summary or full note.
+    McpDetailLoaded {
+        capture_id: String,
+        result: Result<Box<CaptureDetailData>, String>,
+    },
+    /// Request the next (or first) paginated transcript passage for a recording.
+    McpLoadTranscript(String),
+    /// Paginated transcript passage returned by `essential_get_record_transcript`.
+    McpTranscriptLoaded {
+        capture_id: String,
+        result: Result<TranscriptChunkData, String>,
+    },
+    /// Promote an AI-suggested action item on a recording into a confirmed todo.
+    McpAcceptTodoSuggestion {
+        record_id: String,
+        suggestion_id: String,
+    },
+    /// Result of `essential_accept_todo_suggestion`.
+    McpSuggestionAccepted {
+        record_id: String,
+        suggestion_id: String,
+        result: Result<SpaceTask, String>,
+    },
+    /// Soft-delete a confirmed Essential todo (`todos_delete`).
+    McpDeleteTodo(String),
+    /// Result of `essential_create_todo` / `essential_complete_todo` / `essential_update_todo`.
+    McpTodoMutated(Result<SpaceTask, String>),
+    /// Result of `essential_delete_todo`.
+    McpTodoDeleted {
+        todo_id: String,
+        result: Result<(), String>,
+    },
+    /// Remote search (`essential_search` + `essential_list_todos`) completed.
+    McpSearchCompleted {
+        seq: u64,
+        query: String,
+        result: Result<(Vec<Capture>, Vec<SpaceTask>), String>,
+    },
+    /// Dismiss any non-destructive Essential MCP error banner.
+    McpDismissError,
+}
+
+/// Async side effects emitted by [`update_with_effects`] for the UI shell to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEffect {
+    McpStartOAuth {
+        open_browser: bool,
+    },
+    McpCompleteManualCallback(String),
+    McpCancelOAuth,
+    McpSyncWorkspace,
+    McpCheckHealth,
+    McpDisconnect,
+    McpFetchDetail {
+        capture_id: String,
+        kind: CaptureKind,
+    },
+    McpFetchTranscript {
+        capture_id: String,
+        offset: u64,
+    },
+    McpSearchRemote {
+        seq: u64,
+        query: String,
+    },
+    McpCreateTodo {
+        content: String,
+        due_hint: Option<String>,
+    },
+    McpToggleTodo {
+        todo_id: String,
+        currently_completed: bool,
+        expected_updated_at: Option<String>,
+    },
+    McpAcceptSuggestion {
+        record_id: String,
+        suggestion_id: String,
+    },
+    McpDeleteTodo {
+        todo_id: String,
+        expected_updated_at: Option<String>,
+    },
 }
 
 /// Application state: presentation settings plus Essential Space domain data.
@@ -229,6 +347,20 @@ pub struct AppState {
     pub pending_changes: Vec<PendingChange>,
     /// Services facade producing sample data and the sync boundary.
     pub service: SpaceService,
+    /// Live Essential Space MCP OAuth lifecycle state.
+    pub mcp_auth: McpAuthState,
+    /// Draft input for pasting an OAuth callback URL manually.
+    pub mcp_callback_draft: String,
+    /// Recoverable inline Essential MCP error banner, if any.
+    pub mcp_error: Option<String>,
+    /// Lazy-loaded detail cache (key points, attachments, suggestions, transcript) keyed by capture id.
+    pub capture_details: BTreeMap<String, CaptureDetail>,
+    /// Monotonic sequence number for dropping stale async remote search replies.
+    pub search_seq: u64,
+    /// Latest live remote search captures (when connected to Essential MCP).
+    pub mcp_search_captures: Option<Vec<Capture>>,
+    /// Latest live remote search tasks (when connected to Essential MCP).
+    pub mcp_search_tasks: Option<Vec<SpaceTask>>,
 }
 
 /// Initial honest status line for the offline space.
@@ -283,11 +415,24 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         sync_status: SyncStatus::from(service.sync_status()),
         pending_changes: Vec::new(),
         service,
+        mcp_auth: McpAuthState::Disconnected,
+        mcp_callback_draft: String::new(),
+        mcp_error: None,
+        capture_details: BTreeMap::new(),
+        search_seq: 0,
+        mcp_search_captures: None,
+        mcp_search_tasks: None,
     }
 }
 
-/// Pure state transition driven by a UI message.
+/// Pure state transition driven by a UI message (discarding emitted async effects).
 pub fn update(state: &mut AppState, message: AppMessage) {
+    let _ = update_with_effects(state, message);
+}
+
+/// Pure state transition returning any async [`AppEffect`]s to execute in the shell.
+pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<AppEffect> {
+    let mut effects = Vec::new();
     match message {
         AppMessage::ToggleTheme => {
             state.theme = state.theme.toggled();
@@ -313,7 +458,7 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             // Tab focus cycling inside the Quick Capture modal is pure
             // presentation state: it never records a pending sync change.
             if !state.quick_capture_open {
-                return;
+                return effects;
             }
             state.quick_capture_field = match (state.quick_capture_field, reverse) {
                 (QuickCaptureField::Title, false) | (QuickCaptureField::Due, true) => {
@@ -336,7 +481,29 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             let body = state.quick_capture.body.trim().to_owned();
             let due = state.quick_capture.due_label.trim().to_owned();
             if title.is_empty() && body.is_empty() {
-                return;
+                return effects;
+            }
+            if state.sync_status.connected {
+                if !state.sync_status.capabilities.can_write_todos {
+                    state.mcp_error = Some(
+                        "Essential MCP is connected without todos_write scope; creating todos is disabled."
+                            .to_owned(),
+                    );
+                    return effects;
+                }
+                let content = match (title.is_empty(), body.is_empty()) {
+                    (false, false) => format!("{title} — {body}"),
+                    (false, true) => title,
+                    (true, false) => body,
+                    (true, true) => return effects,
+                };
+                let due_hint = (!due.is_empty()).then_some(due);
+                state.quick_capture = QuickCaptureDraft::default();
+                state.quick_capture_field = QuickCaptureField::Title;
+                state.quick_capture_open = false;
+                state.mcp_error = None;
+                effects.push(AppEffect::McpCreateTodo { content, due_hint });
+                return effects;
             }
             let id = format!("cap-local-{}", state.captures.len() + 1);
             let final_title = if title.is_empty() {
@@ -373,6 +540,8 @@ pub fn update(state: &mut AppState, message: AppMessage) {
                         due_label: due,
                         status: TaskStatus::Upcoming,
                         capture_id: Some(id.clone()),
+                        priority: None,
+                        updated_at: None,
                     },
                 );
             }
@@ -385,7 +554,7 @@ pub fn update(state: &mut AppState, message: AppMessage) {
         }
         AppMessage::CaptureClipboard => {
             let Some(preview) = state.clipboard_preview.take() else {
-                return;
+                return effects;
             };
             let id = format!("cap-clipboard-{}", state.captures.len() + 1);
             state.captures.push(Capture {
@@ -410,15 +579,57 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             debug!("clipboard captured");
         }
         AppMessage::SelectCapture(id) => {
-            if state.captures.iter().any(|c| c.id == id) {
-                state.selected_capture = Some(id);
+            if let Some(capture) = state.captures.iter().find(|c| c.id == id) {
+                let kind = capture.kind;
+                state.selected_capture = Some(id.clone());
                 debug!("capture selected for inspector");
+                if state.sync_status.connected
+                    && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
+                {
+                    let needs_fetch = state
+                        .capture_details
+                        .get(&id)
+                        .is_none_or(|d| !d.loaded && !d.loading);
+                    if needs_fetch {
+                        let entry = state.capture_details.entry(id.clone()).or_default();
+                        entry.loading = true;
+                        effects.push(AppEffect::McpFetchDetail {
+                            capture_id: id,
+                            kind,
+                        });
+                    }
+                }
             }
         }
         AppMessage::DeselectCapture => {
             state.selected_capture = None;
         }
         AppMessage::ToggleTaskComplete(id) => {
+            if state.sync_status.connected {
+                if !state.sync_status.capabilities.can_write_todos {
+                    state.mcp_error =
+                        Some("Cannot update todo: todos_write scope was not granted.".to_owned());
+                    return effects;
+                }
+                if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
+                    let currently_completed = task.status == TaskStatus::Completed;
+                    let expected_updated_at = task.updated_at.clone();
+                    task.status = if currently_completed {
+                        TaskStatus::Upcoming
+                    } else {
+                        TaskStatus::Completed
+                    };
+                    if task.status == TaskStatus::Completed {
+                        task.due_label = "Done".to_owned();
+                    }
+                    effects.push(AppEffect::McpToggleTodo {
+                        todo_id: id,
+                        currently_completed,
+                        expected_updated_at,
+                    });
+                }
+                return effects;
+            }
             let mut toggled_title: Option<String> = None;
             if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
                 task.status = match task.status {
@@ -475,6 +686,20 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             debug!(query_len = query.chars().count(), "search query changed");
             state.search_query = query;
             state.search_selected_index = 0;
+            state.search_seq = state.search_seq.saturating_add(1);
+            let trimmed = state.search_query.trim().to_owned();
+            if trimmed.is_empty() {
+                state.mcp_search_captures = None;
+                state.mcp_search_tasks = None;
+            } else if state.sync_status.connected
+                && (state.sync_status.capabilities.can_search_remote
+                    || state.sync_status.capabilities.can_read_todos)
+            {
+                effects.push(AppEffect::McpSearchRemote {
+                    seq: state.search_seq,
+                    query: trimmed,
+                });
+            }
         }
         AppMessage::SelectLibraryFilter(kind) => {
             state.library_filter = kind;
@@ -551,16 +776,16 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             // Keyboard navigation is pure presentation state: it never
             // records a pending sync change.
             if !state.search_open {
-                return;
+                return effects;
             }
             let query = state.search_query.trim().to_owned();
             if query.is_empty() {
-                return;
+                return effects;
             }
             let total = search_captures(state, &query).len() + search_tasks(state, &query).len();
             if total == 0 {
                 state.search_selected_index = 0;
-                return;
+                return effects;
             }
             let current = state.search_selected_index.min(total - 1);
             let moved = (current as i32 + delta).clamp(0, total as i32 - 1);
@@ -575,11 +800,11 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             // against the live result lists, then delegate to the existing
             // transitions (capture open / task toggle).
             if !state.search_open {
-                return;
+                return effects;
             }
             let query = state.search_query.trim().to_owned();
             if query.is_empty() {
-                return;
+                return effects;
             }
             let activation = {
                 let captures = search_captures(state, &query);
@@ -606,7 +831,7 @@ pub fn update(state: &mut AppState, message: AppMessage) {
                         state.search_open = false;
                         state.search_selected_index = 0;
                     }
-                    update(state, message);
+                    effects.extend(update_with_effects(state, message));
                 }
                 None => {
                     state.search_selected_index = 0;
@@ -615,12 +840,21 @@ pub fn update(state: &mut AppState, message: AppMessage) {
         }
         AppMessage::OpenSearchResult(id) => {
             state.search_selected_index = 0;
+            if !state.captures.iter().any(|c| c.id == id)
+                && let Some(hit) = state
+                    .mcp_search_captures
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|c| c.id == id))
+                    .cloned()
+            {
+                state.captures.insert(0, hit);
+            }
             if state.captures.iter().any(|c| c.id == id) {
-                state.selected_capture = Some(id);
                 state.search_open = false;
                 if matches!(state.view, WorkspaceView::Settings | WorkspaceView::Search) {
                     state.view = WorkspaceView::Library;
                 }
+                effects.extend(update_with_effects(state, AppMessage::SelectCapture(id)));
             }
         }
         AppMessage::DismissClipboardBanner => {
@@ -647,8 +881,14 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             }
         }
         AppMessage::DeleteCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
             if !state.captures.iter().any(|c| c.id == id) {
-                return;
+                return effects;
             }
             state.captures.retain(|c| c.id != id);
             for collection in &mut state.collections {
@@ -727,8 +967,323 @@ pub fn update(state: &mut AppState, message: AppMessage) {
             state.sync_status = SyncStatus::from(state.service.sync_status());
             state.pending_changes.clear();
             state.load_state = ViewLoadState::Ready;
+            state.mcp_auth = McpAuthState::Disconnected;
+            state.mcp_callback_draft.clear();
+            state.mcp_error = None;
+            state.capture_details.clear();
+            state.search_seq = 0;
+            state.mcp_search_captures = None;
+            state.mcp_search_tasks = None;
             debug!("synthetic sample data reset");
         }
+        AppMessage::McpConnectBrowser => {
+            state.mcp_auth = McpAuthState::StartingOAuth;
+            state.mcp_error = None;
+            state.mcp_callback_draft.clear();
+            effects.push(AppEffect::McpStartOAuth { open_browser: true });
+        }
+        AppMessage::McpConnectManual => {
+            state.mcp_auth = McpAuthState::StartingOAuth;
+            state.mcp_error = None;
+            state.mcp_callback_draft.clear();
+            effects.push(AppEffect::McpStartOAuth {
+                open_browser: false,
+            });
+        }
+        AppMessage::McpOAuthStarted {
+            auth_url,
+            redirect_uri,
+            loopback_active,
+        } => {
+            state.mcp_auth = McpAuthState::AwaitingCallback {
+                auth_url,
+                redirect_uri,
+                loopback_active,
+            };
+            state.mcp_error = None;
+        }
+        AppMessage::McpOAuthFailed(err) => {
+            state.mcp_auth = McpAuthState::Disconnected;
+            state.mcp_error = Some(err);
+        }
+        AppMessage::McpCallbackDraftChanged(draft) => {
+            state.mcp_callback_draft = draft;
+        }
+        AppMessage::McpSubmitManualCallback => {
+            let trimmed = state.mcp_callback_draft.trim().to_owned();
+            if trimmed.is_empty() {
+                state.mcp_error = Some("Paste the full callback URL from your browser.".to_owned());
+                return effects;
+            }
+            state.mcp_auth = McpAuthState::ExchangingCode;
+            state.mcp_error = None;
+            effects.push(AppEffect::McpCompleteManualCallback(trimmed));
+        }
+        AppMessage::McpCancelAuth => {
+            state.mcp_auth = McpAuthState::Disconnected;
+            state.mcp_callback_draft.clear();
+            state.mcp_error = None;
+            effects.push(AppEffect::McpCancelOAuth);
+        }
+        AppMessage::McpSyncRequested => {
+            if state.sync_status.connected {
+                state.mcp_auth = McpAuthState::Syncing;
+                state.mcp_error = None;
+                effects.push(AppEffect::McpSyncWorkspace);
+            }
+        }
+        AppMessage::McpWorkspaceSynced(result) => match result {
+            Ok(data) => {
+                let data = *data;
+                state.captures = data.captures;
+                state.tasks = data.tasks;
+                // Essential MCP v1.0 does not expose collections or events endpoints.
+                state.events.clear();
+                state.collections.clear();
+                state.clipboard_preview = None;
+                state.pending_changes.clear();
+                state.capture_details.clear();
+                state.mcp_callback_draft.clear();
+                state.mcp_error = if data.warnings.is_empty() {
+                    None
+                } else {
+                    Some(data.warnings.join(" · "))
+                };
+                state.load_state = ViewLoadState::Ready;
+                if let Some(selected) = state.selected_capture.as_deref()
+                    && !state.captures.iter().any(|c| c.id == selected)
+                {
+                    state.selected_capture = None;
+                }
+                state.sync_status = SyncStatus {
+                    connected: true,
+                    mode_label: MCP_CONNECTED_MODE_LABEL,
+                    note: MCP_CONNECTED_NOTE,
+                    capabilities: data.capabilities,
+                };
+                state.status = format!(
+                    "Connected to {} — {} captures · {} todos",
+                    data.server_label,
+                    state.captures.len(),
+                    state.tasks.len()
+                );
+                state.mcp_auth = McpAuthState::Connected {
+                    server_label: data.server_label,
+                    granted_scopes: data.granted_scopes,
+                    health_note: None,
+                };
+            }
+            Err(err) => {
+                if !state.sync_status.connected {
+                    state.mcp_auth = McpAuthState::Disconnected;
+                } else if let McpAuthState::Syncing = state.mcp_auth {
+                    state.mcp_auth = McpAuthState::Connected {
+                        server_label: "Essential 1.0".to_owned(),
+                        granted_scopes: Vec::new(),
+                        health_note: None,
+                    };
+                }
+                state.mcp_error = Some(err);
+            }
+        },
+        AppMessage::McpCheckHealth => {
+            if state.sync_status.connected {
+                state.mcp_error = None;
+                effects.push(AppEffect::McpCheckHealth);
+            }
+        }
+        AppMessage::McpHealthResult(result) => match result {
+            Ok(note) => {
+                state.mcp_error = None;
+                if let McpAuthState::Connected {
+                    ref mut health_note,
+                    ..
+                } = state.mcp_auth
+                {
+                    *health_note = Some(note);
+                }
+            }
+            Err(err) => {
+                state.mcp_error = Some(err);
+            }
+        },
+        AppMessage::McpDisconnect => {
+            state.mcp_error = None;
+            effects.push(AppEffect::McpDisconnect);
+        }
+        AppMessage::McpDisconnected(result) => {
+            let err_note = result.err();
+            // Return cleanly to local sample/standalone mode.
+            let _ = update_with_effects(state, AppMessage::ResetMockData);
+            state.status = INITIAL_STATUS.to_owned();
+            state.mcp_error = err_note;
+        }
+        AppMessage::McpDetailLoaded { capture_id, result } => match result {
+            Ok(detail) => {
+                let detail = *detail;
+                if let Some(capture) = state.captures.iter_mut().find(|c| c.id == capture_id) {
+                    if !detail.title.trim().is_empty() {
+                        capture.title = detail.title;
+                    }
+                    if !detail.summary.trim().is_empty() {
+                        capture.summary = detail.summary;
+                    }
+                    if !detail.body.trim().is_empty() {
+                        capture.body = detail.body;
+                    }
+                    if detail.audio_duration.is_some() {
+                        capture.audio_duration = detail.audio_duration;
+                    }
+                    if !detail.linked_capture_ids.is_empty() {
+                        capture.related_ids = detail.linked_capture_ids;
+                    }
+                }
+                for todo in detail.confirmed_todos {
+                    upsert_task(&mut state.tasks, todo);
+                }
+                let entry = state.capture_details.entry(capture_id).or_default();
+                entry.loading = false;
+                entry.loaded = true;
+                entry.key_points = detail.key_points;
+                entry.attachments = detail.attachments;
+                entry.todo_suggestions = detail.todo_suggestions;
+            }
+            Err(err) => {
+                if let Some(entry) = state.capture_details.get_mut(&capture_id) {
+                    entry.loading = false;
+                }
+                state.mcp_error = Some(err);
+            }
+        },
+        AppMessage::McpLoadTranscript(capture_id) => {
+            if !state.sync_status.connected || !state.sync_status.capabilities.can_read_records {
+                return effects;
+            }
+            let entry = state.capture_details.entry(capture_id.clone()).or_default();
+            if entry.loading_transcript {
+                return effects;
+            }
+            let offset = entry.transcript_next_offset.unwrap_or(0);
+            entry.loading_transcript = true;
+            effects.push(AppEffect::McpFetchTranscript { capture_id, offset });
+        }
+        AppMessage::McpTranscriptLoaded { capture_id, result } => match result {
+            Ok(chunk) => {
+                let entry = state.capture_details.entry(capture_id).or_default();
+                entry.loading_transcript = false;
+                match &mut entry.transcript {
+                    Some(existing) => existing.push_str(&chunk.text),
+                    None => entry.transcript = Some(chunk.text),
+                }
+                entry.transcript_next_offset = chunk.next_offset;
+                entry.transcript_has_more = chunk.has_more;
+            }
+            Err(err) => {
+                if let Some(entry) = state.capture_details.get_mut(&capture_id) {
+                    entry.loading_transcript = false;
+                }
+                state.mcp_error = Some(err);
+            }
+        },
+        AppMessage::McpAcceptTodoSuggestion {
+            record_id,
+            suggestion_id,
+        } => {
+            if !state.sync_status.connected || !state.sync_status.capabilities.can_write_todos {
+                state.mcp_error =
+                    Some("Cannot accept suggestion: todos_write scope was not granted.".to_owned());
+                return effects;
+            }
+            effects.push(AppEffect::McpAcceptSuggestion {
+                record_id,
+                suggestion_id,
+            });
+        }
+        AppMessage::McpSuggestionAccepted {
+            record_id,
+            suggestion_id,
+            result,
+        } => match result {
+            Ok(task) => {
+                upsert_task(&mut state.tasks, task);
+                if let Some(detail) = state.capture_details.get_mut(&record_id) {
+                    detail
+                        .todo_suggestions
+                        .retain(|s| s.suggestion_id != suggestion_id);
+                }
+                state.mcp_error = None;
+            }
+            Err(err) => {
+                state.mcp_error = Some(err);
+            }
+        },
+        AppMessage::McpDeleteTodo(todo_id) => {
+            if !state.sync_status.connected || !state.sync_status.capabilities.can_delete_todos {
+                state.mcp_error =
+                    Some("Cannot delete todo: todos_delete scope was not granted.".to_owned());
+                return effects;
+            }
+            let expected_updated_at = state
+                .tasks
+                .iter()
+                .find(|t| t.id == todo_id)
+                .and_then(|t| t.updated_at.clone());
+            effects.push(AppEffect::McpDeleteTodo {
+                todo_id,
+                expected_updated_at,
+            });
+        }
+        AppMessage::McpTodoMutated(result) => match result {
+            Ok(task) => {
+                upsert_task(&mut state.tasks, task);
+                state.mcp_error = None;
+            }
+            Err(err) => {
+                state.mcp_error = Some(err);
+                if state.sync_status.connected {
+                    // Resync on error (e.g. 409 conflict) so optimistic UI never diverges.
+                    effects.push(AppEffect::McpSyncWorkspace);
+                }
+            }
+        },
+        AppMessage::McpTodoDeleted { todo_id, result } => match result {
+            Ok(()) => {
+                state.tasks.retain(|t| t.id != todo_id);
+                state.mcp_error = None;
+            }
+            Err(err) => {
+                state.mcp_error = Some(err);
+                if state.sync_status.connected {
+                    effects.push(AppEffect::McpSyncWorkspace);
+                }
+            }
+        },
+        AppMessage::McpSearchCompleted { seq, query, result } => {
+            if seq != state.search_seq || query != state.search_query.trim() {
+                return effects;
+            }
+            match result {
+                Ok((captures, tasks)) => {
+                    state.mcp_search_captures = Some(captures);
+                    state.mcp_search_tasks = Some(tasks);
+                }
+                Err(err) => {
+                    state.mcp_error = Some(err);
+                }
+            }
+        }
+        AppMessage::McpDismissError => {
+            state.mcp_error = None;
+        }
+    }
+    effects
+}
+
+fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
+    if let Some(existing) = tasks.iter_mut().find(|t| t.id == updated.id) {
+        *existing = updated;
+    } else {
+        tasks.insert(0, updated);
     }
 }
 
@@ -858,11 +1413,17 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
         .collect()
 }
 
-/// Search across capture titles, summaries, and bodies.
+/// Search across capture titles, summaries, and bodies (or live Essential MCP
+/// remote hits when connected).
 pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
+    }
+    if state.sync_status.connected
+        && let Some(remote) = state.mcp_search_captures.as_ref()
+    {
+        return remote.iter().collect();
     }
     state
         .captures
@@ -871,11 +1432,16 @@ pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture>
         .collect()
 }
 
-/// Search across task titles.
+/// Search across task titles (or live Essential MCP remote todo hits when connected).
 pub fn search_tasks<'a>(state: &'a AppState, query: &str) -> Vec<&'a SpaceTask> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
+    }
+    if state.sync_status.connected
+        && let Some(remote) = state.mcp_search_tasks.as_ref()
+    {
+        return remote.iter().collect();
     }
     state
         .tasks
@@ -1801,5 +2367,151 @@ mod tests {
         assert_eq!(state.sidebar_mode, SidebarMode::Docked);
         assert!(!state.reduced_motion);
         assert_eq!(state, boot());
+    }
+
+    #[test]
+    fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
+        let mut state = boot();
+        let start_fx = update_with_effects(&mut state, AppMessage::McpConnectManual);
+        assert_eq!(state.mcp_auth, McpAuthState::StartingOAuth);
+        assert_eq!(
+            start_fx,
+            vec![AppEffect::McpStartOAuth {
+                open_browser: false
+            }]
+        );
+
+        let sync = McpSyncData {
+            captures: vec![Capture {
+                id: "rec-1".to_owned(),
+                kind: CaptureKind::Voice,
+                title: "Weekly standup".to_owned(),
+                summary: "Discussed MCP client".to_owned(),
+                body: String::new(),
+                audio_duration: Some("03:20".to_owned()),
+                image_caption: None,
+                image_asset: None,
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: "2026-12-07 10:00".to_owned(),
+            }],
+            tasks: vec![SpaceTask {
+                id: "todo-1".to_owned(),
+                title: "Ship Essential MCP".to_owned(),
+                due_label: "Tomorrow".to_owned(),
+                status: TaskStatus::Upcoming,
+                capture_id: Some("rec-1".to_owned()),
+                priority: Some("HIGH".to_owned()),
+                updated_at: Some("2026-12-07T10:00:00Z".to_owned()),
+            }],
+            granted_scopes: vec![
+                "search_read".to_owned(),
+                "records_read".to_owned(),
+                "todos_read".to_owned(),
+                "todos_write".to_owned(),
+            ],
+            server_label: "Essential 1.0".to_owned(),
+            capabilities: WorkspaceCapabilities {
+                local_full: false,
+                read_only: false,
+                can_search_remote: true,
+                can_read_records: true,
+                can_read_notes: false,
+                can_read_todos: true,
+                can_write_todos: true,
+                can_delete_todos: false,
+                can_create_capture: false,
+                can_delete_capture: false,
+            },
+            warnings: vec!["recordings: upstream device gate".to_owned()],
+        };
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::McpWorkspaceSynced(Ok(Box::new(sync))),
+        );
+        assert!(state.sync_status.connected);
+        assert!(
+            state
+                .mcp_error
+                .as_deref()
+                .is_some_and(|e| e.contains("upstream device gate"))
+        );
+        assert_eq!(state.captures.len(), 1);
+        assert!(state.collections.is_empty());
+
+        // Selecting a live recording lazily fetches its full summary/suggestions.
+        let fx = update_with_effects(&mut state, AppMessage::SelectCapture("rec-1".to_owned()));
+        assert_eq!(
+            fx,
+            vec![AppEffect::McpFetchDetail {
+                capture_id: "rec-1".to_owned(),
+                kind: CaptureKind::Voice,
+            }]
+        );
+
+        // Deleting captures is refused honestly in Essential MCP v1.0.
+        let _ = update_with_effects(&mut state, AppMessage::DeleteCapture("rec-1".to_owned()));
+        assert_eq!(state.captures.len(), 1);
+        assert!(state.mcp_error.is_some());
+
+        // Disconnecting restores local mode cleanly.
+        let disc_fx = update_with_effects(&mut state, AppMessage::McpDisconnect);
+        assert_eq!(disc_fx, vec![AppEffect::McpDisconnect]);
+        let _ = update_with_effects(&mut state, AppMessage::McpDisconnected(Ok(())));
+        assert!(!state.sync_status.connected);
+        assert_eq!(state.mcp_auth, McpAuthState::Disconnected);
+    }
+
+    #[test]
+    fn mcp_search_drops_stale_sequence_numbers() {
+        let mut state = boot();
+        state.sync_status.connected = true;
+        state.sync_status.capabilities.can_search_remote = true;
+
+        let fx1 = update_with_effects(
+            &mut state,
+            AppMessage::SearchQueryChanged("alpha".to_owned()),
+        );
+        let fx2 = update_with_effects(
+            &mut state,
+            AppMessage::SearchQueryChanged("beta".to_owned()),
+        );
+        assert_eq!(
+            fx1,
+            vec![AppEffect::McpSearchRemote {
+                seq: 1,
+                query: "alpha".to_owned()
+            }]
+        );
+        assert_eq!(
+            fx2,
+            vec![AppEffect::McpSearchRemote {
+                seq: 2,
+                query: "beta".to_owned()
+            }]
+        );
+
+        // Stale seq=1 response must be ignored.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::McpSearchCompleted {
+                seq: 1,
+                query: "alpha".to_owned(),
+                result: Ok((Vec::new(), Vec::new())),
+            },
+        );
+        assert!(state.mcp_search_captures.is_none());
+
+        // Matching seq=2 response is accepted.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::McpSearchCompleted {
+                seq: 2,
+                query: "beta".to_owned(),
+                result: Ok((Vec::new(), Vec::new())),
+            },
+        );
+        assert!(state.mcp_search_captures.is_some());
     }
 }

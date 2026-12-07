@@ -8,8 +8,14 @@
 use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
+pub mod mcp;
 pub mod store;
 
+pub use mcp::{
+    CaptureDetailRecord, MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, McpOAuthPrompt,
+    McpSearchPayload, McpWorkspaceService, McpWorkspaceSnapshot, TodoSuggestionRecord,
+    TranscriptChunkRecord,
+};
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
     WorkspacePreferences, WorkspaceSnapshot,
@@ -103,6 +109,12 @@ pub struct TaskRecord {
     pub status: ServiceTaskStatus,
     /// Capture identifier tied to the task, if any.
     pub capture_id: Option<String>,
+    /// Optional priority label (`HIGH`, `MEDIUM`, `LOW`) for Essential todos.
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// Last remote `updatedAt` (RFC3339) copied verbatim for `expectedUpdatedAt`.
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 /// Service-level event record.
@@ -160,8 +172,32 @@ pub struct SyncInfo {
 pub struct WorkspaceCapabilities {
     /// Full read/write access to the local workspace persistence.
     pub local_full: bool,
-    /// Remote source content is read-only while no push channel exists.
+    /// Active source has no write/delete capabilities at all.
     pub read_only: bool,
+    /// Whether `essential_search` is available (`search_read`).
+    #[serde(default)]
+    pub can_search_remote: bool,
+    /// Whether recordings/transcripts can be read (`records_read`).
+    #[serde(default)]
+    pub can_read_records: bool,
+    /// Whether notes can be read (`notes_read`).
+    #[serde(default)]
+    pub can_read_notes: bool,
+    /// Whether confirmed todos can be read (`todos_read`).
+    #[serde(default)]
+    pub can_read_todos: bool,
+    /// Whether todos can be created, edited, completed, or accepted (`todos_write`).
+    #[serde(default)]
+    pub can_write_todos: bool,
+    /// Whether confirmed todos can be soft-deleted (`todos_delete`).
+    #[serde(default)]
+    pub can_delete_todos: bool,
+    /// Whether notes/captures can be created directly (true locally, false on Essential MCP v1.0).
+    #[serde(default)]
+    pub can_create_capture: bool,
+    /// Whether notes/captures can be deleted (true locally, false on Essential MCP v1.0).
+    #[serde(default)]
+    pub can_delete_capture: bool,
 }
 
 impl WorkspaceCapabilities {
@@ -171,6 +207,14 @@ impl WorkspaceCapabilities {
         Self {
             local_full: true,
             read_only: false,
+            can_search_remote: false,
+            can_read_records: true,
+            can_read_notes: true,
+            can_read_todos: true,
+            can_write_todos: true,
+            can_delete_todos: true,
+            can_create_capture: true,
+            can_delete_capture: true,
         }
     }
 }
@@ -380,6 +424,8 @@ impl SpaceService {
                 _ => ServiceTaskStatus::Completed,
             },
             capture_id: task.capture_id,
+            priority: None,
+            updated_at: None,
         }
     }
 }

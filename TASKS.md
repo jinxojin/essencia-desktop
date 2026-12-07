@@ -76,14 +76,18 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 - [x] Updated `docs/PRODUCT.md` and `tests/boundaries.rs`.
 - [ ] serde/serde_json adoption — pending (paired with persistence in Phase 5).
 
-## Phase 5 — Persistence (SQLite + FTS5) — ☐ (pending MSRV/dependency approval)
-- [ ] Adopt `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` (MSRV 1.88 -> 1.94 impact — requires ADR-0002 + user approval).
-- [ ] SQLite migrations in `migrations/` + FTS5 full-text search in `src/database`.
+## Phase 5 — Persistence (SQLite + FTS5) — ⏸️ paused at checkpoint (`dbb8a11`, foundation complete)
+- [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` (`rust-version = 1.94`, ADR-0002).
+- [x] MCP-ready, source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 search (`src/database`), std platform path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
+- [ ] UI SQLite offline-mirror wiring — paused while prioritizing live Essential Space MCP connection (Phase 6).
 
-## Phase 6 — MCP sync & networking — ☐
-- [ ] `rmcp 3.12.1` client in `src/integrations` implementing `SyncAdapter` once an official/compatible Essential Space MCP server is available.
-- [ ] `keyring 4.2.0` (Secret Service on Linux) for secrets; `reqwest 0.13.5` HTTP client.
-- [ ] Document only capabilities the MCP spec actually defines.
+## Phase 6 — Essential Space MCP client & OAuth 2.1 — 🔄 in progress (client wired; live verification next)
+- [x] Verified read-only MCP v1.0 discovery against `https://mcp.essential.com/mcp` (`docs/MCP_SPEC.md`, 13 tools, OAuth 2.1 PKCE + RFC 7591 at `https://mcp.nothing.tech`).
+- [x] Adopted `reqwest 0.13.5` + `keyring 4.2.0` + `uuid`/`sha2`/`base64`/`url` (ADR-0003).
+- [x] OAuth 2.1 PKCE (`S256`) + desktop loopback + manual callback URL fallback + OS keyring token store (`src/integrations/mcp/`).
+- [x] Live JSON-RPC 2.0 client for all 13 verified Essential MCP tools (`essential_health`, `essential_search`, records/summary/transcript, notes, confirmed todos CRUD + AI suggestions) with automatic `401` refresh and `409` optimistic-concurrency handling.
+- [x] Capability-gated `services` / `app` / Settings / Inspector / Quick Capture UI wiring.
+- [ ] Live end-to-end test against user's Essential Space account + optional offline SQLite mirror integration.
 
 ## Phase 7 — Accessibility & input polish — ☐
 - [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.

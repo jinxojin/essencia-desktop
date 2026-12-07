@@ -9,7 +9,8 @@ pub mod theme;
 pub mod views;
 
 use crate::app::{
-    self, APP_TITLE, AppMessage, AppState, QuickCaptureField, SidebarMode, ThemeMode, WorkspaceView,
+    self, APP_TITLE, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField, SidebarMode,
+    ThemeMode, WorkspaceView,
 };
 use crate::ui::motion::MotionState;
 use iced::Element;
@@ -370,6 +371,8 @@ pub struct ShellState {
     pub app: AppState,
     /// Per-widget damped springs synced from `app` every transition.
     pub motion: MotionState,
+    /// Optional opaque live Essential MCP runtime (`None` in pure unit tests).
+    mcp: Option<McpRuntime>,
 }
 
 impl ShellState {
@@ -377,7 +380,23 @@ impl ShellState {
     /// so boot renders the final layout with no intro animation.
     pub fn new(app: AppState) -> Self {
         let motion = MotionState::from_state(&app);
-        ShellState { app, motion }
+        ShellState {
+            app,
+            motion,
+            mcp: None,
+        }
+    }
+
+    /// Wrap `app` with the live OS-keyring-backed Essential MCP runtime enabled.
+    pub fn with_live_mcp(app: AppState) -> Self {
+        let mut shell = Self::new(app);
+        match McpRuntime::new_default() {
+            Ok(runtime) => shell.mcp = Some(runtime),
+            Err(err) => {
+                tracing::warn!(%err, "Essential MCP runtime unavailable on boot");
+            }
+        }
+        shell
     }
 }
 
@@ -395,6 +414,8 @@ pub enum UiMessage {
     PointerMoved(f32),
     /// The cursor left the window while undocked; hides a peeking drawer.
     PointerLeft,
+    /// Completed background task that had no message to emit.
+    Noop,
 }
 
 /// True exactly while the shell must subscribe to `iced::event::listen()`
@@ -453,9 +474,14 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
     let Some(message) = target else {
         return Task::none();
     };
-    let task = update(&mut shell.app, message).map(UiMessage::App);
+    let (ui_task, effects) = update_app(&mut shell.app, message);
     shell.motion.sync_targets(&shell.app);
-    task
+    batch_effects(
+        shell.mcp.as_ref(),
+        ui_task.map(UiMessage::App),
+        effects,
+        false,
+    )
 }
 
 /// True exactly while the shell must subscribe to `iced::window::frames()`:
@@ -486,8 +512,14 @@ fn root_mapped(shell: &ShellState) -> Element<'_, UiMessage> {
 pub fn run_with_options(options: LaunchOptions) -> iced::Result {
     let mut app = iced::application(
         move || {
-            let shell = ShellState::new(options.boot());
-            (shell, options.boot_task().map(UiMessage::App))
+            let shell = ShellState::with_live_mcp(options.boot());
+            let mut boot_tasks = vec![options.boot_task().map(UiMessage::App)];
+            if let Some(mcp) = shell.mcp.clone() {
+                boot_tasks.push(Task::perform(mcp.boot_auto_sync(), |opt| {
+                    opt.map_or(UiMessage::Noop, UiMessage::App)
+                }));
+            }
+            (shell, Task::batch(boot_tasks))
         },
         update_shell,
         root_mapped,
@@ -579,17 +611,22 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
 /// while the matching overlay is closed the mapped messages are dropped before
 /// touching app state — the focused widget still receives its own key event
 /// normally, so nothing is ever swallowed.
+#[cfg(test)]
 fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
+    update_app(state, message).0
+}
+
+fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, Vec<AppEffect>) {
     if !state.search_open
         && matches!(
             message,
             AppMessage::SearchMoveSelection(_) | AppMessage::SearchActivateSelected
         )
     {
-        return Task::none();
+        return (Task::none(), Vec::new());
     }
     if !state.quick_capture_open && matches!(message, AppMessage::QuickCaptureCycleField { .. }) {
-        return Task::none();
+        return (Task::none(), Vec::new());
     }
     let open_before = state.search_open;
     let capture_before = state.quick_capture_open;
@@ -597,7 +634,7 @@ fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
     let index_before = state.search_selected_index;
     let query_changed = matches!(message, AppMessage::SearchQueryChanged(_));
     let field_cycled = matches!(message, AppMessage::QuickCaptureCycleField { .. });
-    crate::app::update(state, message);
+    let effects = crate::app::update_with_effects(state, message);
 
     let mut tasks: Vec<Task<AppMessage>> = Vec::new();
     if let Some(target) = focus_target(open_before, capture_before, &query_before, state) {
@@ -615,10 +652,32 @@ fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
             total,
         )));
     }
+    (Task::batch(tasks), effects)
+}
+
+fn batch_effects(
+    mcp: Option<&McpRuntime>,
+    ui_task: Task<UiMessage>,
+    effects: Vec<AppEffect>,
+    start_loopback: bool,
+) -> Task<UiMessage> {
+    let mut tasks = vec![ui_task];
+    if let Some(runtime) = mcp {
+        if start_loopback {
+            let rt = runtime.clone();
+            tasks.push(Task::perform(rt.await_loopback(), |opt| {
+                opt.map_or(UiMessage::Noop, UiMessage::App)
+            }));
+        }
+        for effect in effects {
+            let rt = runtime.clone();
+            tasks.push(Task::perform(rt.execute(effect), UiMessage::App));
+        }
+    }
     Task::batch(tasks)
 }
 
-/// Shell transition: [`UiMessage::App`] forwards through [`update`] and then
+/// Shell transition: [`UiMessage::App`] forwards through [`update_app`] and then
 /// syncs every spring target from the evolved app state (interruptible —
 /// running springs redirect without losing momentum), [`UiMessage::Frame`]
 /// advances the solver by the frame delta and touches no app state, and
@@ -628,6 +687,7 @@ fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
 /// animating inside [`MotionState`].
 pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessage> {
     match message {
+        UiMessage::Noop => Task::none(),
         UiMessage::Frame(now) => {
             shell.motion.tick(now);
             Task::none()
@@ -641,9 +701,21 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             dispatch_hover(shell, target)
         }
         UiMessage::App(message) => {
-            let task = update(&mut shell.app, message).map(UiMessage::App);
+            let start_loopback = matches!(
+                message,
+                AppMessage::McpOAuthStarted {
+                    loopback_active: true,
+                    ..
+                }
+            );
+            let (ui_task, effects) = update_app(&mut shell.app, message);
             shell.motion.sync_targets(&shell.app);
-            task
+            batch_effects(
+                shell.mcp.as_ref(),
+                ui_task.map(UiMessage::App),
+                effects,
+                start_loopback,
+            )
         }
     }
 }

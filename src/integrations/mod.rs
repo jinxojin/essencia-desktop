@@ -1,8 +1,8 @@
-//! Layer 4 — external integrations (MCP, HTTP, keyring).
-//!
-//! Phase 4 ships only the honest [`mock`] sample-data provider for the
-//! Essential Space domain; `ui` must not import this layer.
+//! Layer 4 — external integrations (Essential Space MCP, HTTP, OS keyring,
+//! and the offline synthetic [`mock`] provider). `ui` and `app` must never
+//! import this layer directly.
 
+pub mod mcp;
 pub mod mock;
 
 pub use mock::{

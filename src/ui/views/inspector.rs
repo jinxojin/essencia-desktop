@@ -12,7 +12,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::app::{self, AppMessage, AppState, Capture, CaptureKind, TaskStatus};
 use crate::ui::components::controls::{
-    ButtonVariant, checkbox_glyph_animated, icon_button, toggle_switch,
+    ButtonVariant, action_button, checkbox_glyph_animated, icon_button, toggle_switch,
 };
 use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
 use crate::ui::motion::MotionState;
@@ -84,14 +84,17 @@ pub fn inspector_with_motion(
         );
     }
     if let Some(duration) = &capture.audio_duration {
+        let cue = if state.sync_status.connected {
+            format!("{duration} recording · audio download not exposed by Essential MCP v1.0")
+        } else {
+            format!("{duration} voice memo · audio playback needs an MCP server")
+        };
         original = original.push(
-            text(format!(
-                "{duration} voice memo · audio playback needs an MCP server"
-            ))
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill),
+            text(cue)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
         );
     }
     if let Some(handle) = capture
@@ -258,50 +261,211 @@ pub fn inspector_with_motion(
     .spacing(spacing::XS);
     let collections = surface_panel(mode, collections).width(Length::Fill);
 
-    // Full-width destructive button with the label cleanly centered inside.
-    let delete = button(
-        container(
-            text("Delete capture".to_owned())
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([spacing::SM, spacing::MLG])
-    .style(ButtonVariant::Destructive.style_fn(mode))
-    .on_press(AppMessage::DeleteCapture(capture.id.clone()));
-
-    let honesty = text(format!(
-        "{} · {} pending local change{}",
-        state.sync_status.mode_label,
-        state.pending_changes.len(),
-        if state.pending_changes.len() == 1 {
-            ""
-        } else {
-            "s"
+    let detail_opt = state.capture_details.get(&capture.id);
+    let mut mcp_panels: Vec<Element<'static, AppMessage>> = Vec::new();
+    if let Some(detail) = detail_opt {
+        if detail.loading {
+            mcp_panels.push(
+                surface_panel(
+                    mode,
+                    text("Loading full detail from Essential MCP…")
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .into(),
+            );
         }
-    ))
+        if !detail.key_points.is_empty() {
+            let mut items: Vec<Element<'static, AppMessage>> =
+                vec![section_label(mode, "KEY POINTS")];
+            items.extend(detail.key_points.iter().map(|pt| {
+                text(format!("• {pt}"))
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill)
+                    .into()
+            }));
+            mcp_panels.push(
+                surface_panel(mode, Column::with_children(items).spacing(spacing::XS))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if !detail.attachments.is_empty() {
+            let mut items: Vec<Element<'static, AppMessage>> =
+                vec![section_label(mode, "ATTACHMENTS · METADATA")];
+            items.extend(detail.attachments.iter().map(|att| {
+                text(att.clone())
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into()
+            }));
+            mcp_panels.push(
+                surface_panel(mode, Column::with_children(items).spacing(spacing::XS))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if !detail.todo_suggestions.is_empty() {
+            let can_write = state.sync_status.capabilities.can_write_todos;
+            let mut items: Vec<Element<'static, AppMessage>> =
+                vec![section_label(mode, "AI SUGGESTED TODOS")];
+            for sug in &detail.todo_suggestions {
+                let row = Row::with_children(vec![
+                    column![
+                        text(sug.content.clone())
+                            .font(UI_FONT)
+                            .size(typography::SMALL)
+                            .color(parse_hex(tokens.text_primary))
+                            .width(Length::Fill),
+                        text(sug.due_label.clone())
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted)),
+                    ]
+                    .spacing(spacing::XS)
+                    .width(Length::Fill)
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Secondary,
+                        "Accept",
+                        if can_write {
+                            Some(AppMessage::McpAcceptTodoSuggestion {
+                                record_id: sug.record_id.clone(),
+                                suggestion_id: sug.suggestion_id.clone(),
+                            })
+                        } else {
+                            None
+                        },
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM);
+                items.push(row.into());
+            }
+            mcp_panels.push(
+                surface_panel(mode, Column::with_children(items).spacing(spacing::SM))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+    }
+
+    if state.sync_status.connected
+        && capture.kind == CaptureKind::Voice
+        && state.sync_status.capabilities.can_read_records
+    {
+        let mut items: Vec<Element<'static, AppMessage>> = vec![section_label(mode, "TRANSCRIPT")];
+        let loading_tx = detail_opt.is_some_and(|d| d.loading_transcript);
+        let has_more = detail_opt.is_some_and(|d| d.transcript_has_more);
+        let existing = detail_opt.and_then(|d| d.transcript.as_ref());
+        if let Some(tx) = existing {
+            items.push(
+                text(tx.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if loading_tx {
+            items.push(
+                text("Loading transcript passage…")
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .into(),
+            );
+        } else if existing.is_none() || has_more {
+            let label = if existing.is_none() {
+                "Load transcript"
+            } else {
+                "Load next passage"
+            };
+            items.push(
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    label,
+                    Some(AppMessage::McpLoadTranscript(capture.id.clone())),
+                )
+                .into(),
+            );
+        }
+        mcp_panels.push(
+            surface_panel(mode, Column::with_children(items).spacing(spacing::SM))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    // Full-width destructive button (hidden when connected MCP source is read-only for captures).
+    let delete_section: Element<'static, AppMessage> =
+        if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+            text("Recordings and notes are read-only in Essential MCP v1.0.")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into()
+        } else {
+            button(
+                container(
+                    text("Delete capture".to_owned())
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([spacing::SM, spacing::MLG])
+            .style(ButtonVariant::Destructive.style_fn(mode))
+            .on_press(AppMessage::DeleteCapture(capture.id.clone()))
+            .into()
+        };
+
+    let honesty = text(if state.sync_status.connected {
+        state.sync_status.mode_label.to_owned()
+    } else {
+        format!(
+            "{} · {} pending local change{}",
+            state.sync_status.mode_label,
+            state.pending_changes.len(),
+            if state.pending_changes.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    })
     .font(MONO_FONT)
     .size(typography::CAPTION)
     .color(parse_hex(tokens.text_muted));
 
-    scroll_body(
-        column![
-            header,
-            summary,
-            original,
-            tasks,
-            related,
-            collections,
-            divider_subtle(mode),
-            delete,
-            honesty
-        ]
-        .spacing(spacing::MD),
-    )
+    let mut sections: Vec<Element<'static, AppMessage>> =
+        vec![header.into(), summary.into(), original.into()];
+    sections.extend(mcp_panels);
+    sections.push(tasks.into());
+    sections.push(related.into());
+    if !state.collections.is_empty() {
+        sections.push(collections.into());
+    }
+    sections.push(divider_subtle(mode).into());
+    sections.push(delete_section);
+    sections.push(honesty.into());
+
+    scroll_body(Column::with_children(sections).spacing(spacing::MD))
 }
 
 #[cfg(test)]
@@ -364,6 +528,38 @@ mod tests {
             let _element: Element<'static, AppMessage> =
                 inspector_with_motion(&state, capture, &motion);
         }
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+    }
+
+    #[test]
+    fn inspector_renders_mcp_key_points_suggestions_and_transcript() {
+        use crate::app::{CaptureDetail, TodoSuggestion};
+        let mut state = with_selection(ThemeMode::Dark, "cap-voice-1");
+        state.sync_status.connected = true;
+        state.sync_status.capabilities.can_read_records = true;
+        state.sync_status.capabilities.can_write_todos = true;
+        state.sync_status.capabilities.can_delete_capture = false;
+        state.capture_details.insert(
+            "cap-voice-1".to_owned(),
+            CaptureDetail {
+                loading: false,
+                loaded: true,
+                key_points: vec!["Ship OAuth PKCE".to_owned()],
+                attachments: vec!["notes.pdf (application/pdf)".to_owned()],
+                todo_suggestions: vec![TodoSuggestion {
+                    suggestion_id: "sug-1".to_owned(),
+                    record_id: "cap-voice-1".to_owned(),
+                    content: "Accept AI suggestion".to_owned(),
+                    priority: Some("HIGH".to_owned()),
+                    due_label: "Tomorrow".to_owned(),
+                }],
+                transcript: Some("Sample transcript passage.".to_owned()),
+                transcript_next_offset: Some(26),
+                transcript_has_more: true,
+                loading_transcript: false,
+            },
+        );
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'static, AppMessage> = inspector(&state, capture);
     }

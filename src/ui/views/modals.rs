@@ -143,15 +143,22 @@ pub fn quick_capture_due_id() -> iced::widget::Id {
 pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let can_save =
-        !state.quick_capture.title.trim().is_empty() || !state.quick_capture.body.trim().is_empty();
+    let mcp_mode = state.sync_status.connected;
+    let can_write_mcp_todo = !mcp_mode || state.sync_status.capabilities.can_write_todos;
+    let can_save = can_write_mcp_todo
+        && (!state.quick_capture.title.trim().is_empty()
+            || !state.quick_capture.body.trim().is_empty());
 
     let header = Row::with_children(vec![
-        text("QUICK CAPTURE")
-            .font(DISPLAY_FONT)
-            .size(typography::MD)
-            .color(parse_hex(tokens.text_display))
-            .into(),
+        text(if mcp_mode {
+            "NEW ESSENTIAL TODO"
+        } else {
+            "QUICK CAPTURE"
+        })
+        .font(DISPLAY_FONT)
+        .size(typography::MD)
+        .color(parse_hex(tokens.text_display))
+        .into(),
         Space::new().width(Length::Fill).into(),
         modal_close_control(mode).into(),
     ])
@@ -207,8 +214,20 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     ]
     .spacing(spacing::MD);
 
+    let footer_hint = if !mcp_mode {
+        "CTRL+N · SAVES LOCALLY"
+    } else if can_write_mcp_todo {
+        "CTRL+N · CREATES ESSENTIAL TODO"
+    } else {
+        "READ-ONLY · NEEDS todos_write SCOPE"
+    };
+    let save_label = if mcp_mode {
+        "Create todo"
+    } else {
+        "Save capture"
+    };
     let actions = Row::with_children(vec![
-        text("CTRL+N · SAVES LOCALLY")
+        text(footer_hint)
             .font(MONO_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
@@ -224,7 +243,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         action_button(
             mode,
             ButtonVariant::Primary,
-            "Save capture",
+            save_label,
             if can_save {
                 Some(AppMessage::QuickCaptureSave)
             } else {
