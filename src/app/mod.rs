@@ -455,30 +455,64 @@ pub enum AppEffect {
     StoreReloadWorkspace,
 }
 
+/// Which async runtime family owns an [`AppEffect`].
+///
+/// [`AppEffect::family`] matches EVERY variant explicitly: adding a new
+/// variant (Media, AI, …) breaks that match until its family is declared,
+/// so no catch-all can ever silently drop a future effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectFamily {
+    /// Live Essential MCP effects, executed by [`McpRuntime`].
+    Mcp,
+    /// Local SQLite effects, executed by [`StoreRuntime`].
+    Store,
+}
+
 impl AppEffect {
+    /// The runtime family this effect belongs to. Exhaustive on purpose:
+    /// every [`AppEffect`] variant must name its family.
+    pub fn family(&self) -> EffectFamily {
+        match self {
+            Self::McpStartOAuth { .. }
+            | Self::McpCompleteManualCallback(_)
+            | Self::McpCancelOAuth
+            | Self::McpSyncWorkspace
+            | Self::McpCheckHealth
+            | Self::McpDisconnect
+            | Self::McpFetchDetail { .. }
+            | Self::McpFetchTranscript { .. }
+            | Self::McpSearchRemote { .. }
+            | Self::McpCreateTodo { .. }
+            | Self::McpToggleTodo { .. }
+            | Self::McpAcceptSuggestion { .. }
+            | Self::McpDeleteTodo { .. } => EffectFamily::Mcp,
+            Self::StoreSearch { .. }
+            | Self::StoreSaveCapture { .. }
+            | Self::StoreSaveTask { .. }
+            | Self::StoreToggleTask { .. }
+            | Self::StoreDeleteCapture { .. }
+            | Self::StoreDeleteTask { .. }
+            | Self::StoreDeleteCollection { .. }
+            | Self::StoreSaveCollection { .. }
+            | Self::StoreToggleCollectionMembership { .. }
+            | Self::StoreSaveTheme { .. }
+            | Self::StoreSaveExtraDark { .. }
+            | Self::StoreSaveSidebarMode { .. }
+            | Self::StoreSaveReducedMotion { .. }
+            | Self::StoreClearWorkspace
+            | Self::StoreResetSampleData
+            | Self::StoreReloadWorkspace => EffectFamily::Store,
+        }
+    }
+
     /// `true` when the effect belongs to [`McpRuntime`] (live Essential MCP).
     pub fn is_mcp(&self) -> bool {
-        matches!(
-            self,
-            Self::McpStartOAuth { .. }
-                | Self::McpCompleteManualCallback(_)
-                | Self::McpCancelOAuth
-                | Self::McpSyncWorkspace
-                | Self::McpCheckHealth
-                | Self::McpDisconnect
-                | Self::McpFetchDetail { .. }
-                | Self::McpFetchTranscript { .. }
-                | Self::McpSearchRemote { .. }
-                | Self::McpCreateTodo { .. }
-                | Self::McpToggleTodo { .. }
-                | Self::McpAcceptSuggestion { .. }
-                | Self::McpDeleteTodo { .. }
-        )
+        self.family() == EffectFamily::Mcp
     }
 
     /// `true` when the effect belongs to [`StoreRuntime`] (local SQLite).
     pub fn is_store(&self) -> bool {
-        !self.is_mcp()
+        self.family() == EffectFamily::Store
     }
 }
 

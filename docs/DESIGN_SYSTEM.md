@@ -13,14 +13,17 @@ Both must stay in sync.
 
 ## 1. Color — solid surface tiers, hairlines, no effects
 
-Two full palettes (light/dark) share token names; every screen must work in
-both. Depth comes from **solid tiers**, never elevation effects:
+Three full palettes — Light, Dark, Extra Dark (OLED) — share token names;
+every screen must work in all three. The theme cycles Light → Dark →
+Extra Dark → Light. Dark uses Nothing's layered neutral grays; Extra Dark
+is the pure-black OLED nested tier. Depth comes from **solid tiers**, never
+elevation effects:
 
-| Tier | Light | Dark | Use |
-|---|---|---|---|
-| background | #F2F2F2 | #000000 | window fill |
-| surface | #FFFFFF | #0E0E0E | panels, cards |
-| surface_raised | #EAEAEA | #171717 | hover, insets, selected-row backing |
+| Tier | Light | Dark | Extra Dark | Use |
+|---|---|---|---|---|
+| background | #F2F2F2 | #111111 | #000000 | window fill |
+| surface | #FFFFFF | #1A1A1A | #0E0E0E | panels, cards |
+| surface_raised | #EAEAEA | #242424 | #171717 | hover, insets, selected-row backing |
 
 Separation is 1px hairlines (`divider_subtle` for routine rules,
 `divider_strong` for emphasis). **Zero drop shadows, zero glassmorphism,
@@ -38,6 +41,14 @@ inversion** — text/background swap (e.g. `text_primary` fill with
 colors (`success`, `warning`, `error`) and `focus_ring` (#2563EB light /
 #3B82F6 dark) are fixed tokens; contrast pairings must meet WCAG AA per
 docs/ACCESSIBILITY.md.
+
+Essential Yellow is the **execution** color, separate from red: the
+`execute` button variant and "proceed/next" actions fill `essential_yellow`
+(#F5C400 light / #FFD400 dark & extra dark) with `essential_yellow_ink`
+(#111111) labels, and AI-processing affordances (the AI badge and dot) ride
+on `essential_yellow_surface` with `essential_yellow_text` labels — darkened
+to #7A5900 in light mode so 11px labels pass WCAG AA on #FDF6D8 (see
+docs/ACCESSIBILITY.md). Yellow never signals destruction or error.
 
 ## 3. Typography — roles and per-screen budget
 

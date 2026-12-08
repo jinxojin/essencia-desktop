@@ -128,11 +128,72 @@ fn app_layer_stays_pure_rust() {
 }
 
 #[test]
+fn database_layer_never_imports_upper_layers() {
+    for rel in [
+        "src/database/mod.rs",
+        "src/database/queries.rs",
+        "src/database/fts.rs",
+    ] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(
+            !source.contains("use iced") && !source.contains("iced::"),
+            "{rel} must not import iced"
+        );
+        assert!(
+            !source.contains("crate::ui"),
+            "{rel} must not import the UI layer"
+        );
+        assert!(
+            !source.contains("crate::app"),
+            "{rel} must not import the app layer"
+        );
+        assert!(
+            !source.contains("crate::services"),
+            "{rel} must not import the services layer"
+        );
+        assert!(
+            !source.contains("crate::integrations"),
+            "{rel} must not import the integrations layer"
+        );
+    }
+}
+
+#[test]
+fn platform_layer_never_imports_upper_layers() {
+    let source = strip_comment_lines(&read_source("src/platform/mod.rs"));
+    assert!(
+        !source.contains("use iced") && !source.contains("iced::"),
+        "src/platform/mod.rs must not import iced"
+    );
+    assert!(
+        !source.contains("crate::ui"),
+        "src/platform/mod.rs must not import the UI layer"
+    );
+    assert!(
+        !source.contains("crate::app"),
+        "src/platform/mod.rs must not import the app layer"
+    );
+    assert!(
+        !source.contains("crate::services"),
+        "src/platform/mod.rs must not import the services layer"
+    );
+    assert!(
+        !source.contains("crate::database"),
+        "src/platform/mod.rs must not import the database layer"
+    );
+    assert!(
+        !source.contains("crate::integrations"),
+        "src/platform/mod.rs must not import the integrations layer"
+    );
+}
+
+#[test]
 fn services_and_integrations_layers_stay_one_way() {
     for rel in [
         "src/services/mod.rs",
         "src/services/mcp.rs",
         "src/services/store.rs",
+        "src/services/datetime.rs",
     ] {
         let services = strip_comment_lines(&read_source(rel));
         assert!(!services.contains("use iced") && !services.contains("iced::"));
@@ -167,6 +228,7 @@ fn services_and_integrations_layers_stay_one_way() {
 fn ui_layer_touches_only_app_and_iced() {
     for rel in [
         "src/ui/mod.rs",
+        "src/ui/keyboard.rs",
         "src/ui/views/mod.rs",
         "src/ui/views/sidebar.rs",
         "src/ui/views/for_you.rs",
@@ -175,8 +237,15 @@ fn ui_layer_touches_only_app_and_iced() {
         "src/ui/views/collections.rs",
         "src/ui/views/modals.rs",
         "src/ui/views/settings.rs",
+        "src/ui/views/media.rs",
         "src/ui/components/surfaces.rs",
+        "src/ui/components/controls.rs",
+        "src/ui/components/feedback.rs",
+        "src/ui/components/state.rs",
         "src/ui/components/mod.rs",
+        "src/ui/theme/mod.rs",
+        "src/ui/theme/styles.rs",
+        "src/ui/theme/fonts.rs",
         "src/ui/motion/mod.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));

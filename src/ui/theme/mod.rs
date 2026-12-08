@@ -58,7 +58,7 @@ pub const LIGHT_TOKENS: ColorTokens = ColorTokens {
     error: "#C2141C",
     essential_yellow: "#F5C400",
     essential_yellow_ink: "#111111",
-    essential_yellow_text: "#9A7200",
+    essential_yellow_text: "#7A5900",
     essential_yellow_surface: "#FDF6D8",
 };
 
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(LIGHT_TOKENS.error, "#C2141C");
         assert_eq!(LIGHT_TOKENS.essential_yellow, "#F5C400");
         assert_eq!(LIGHT_TOKENS.essential_yellow_ink, "#111111");
-        assert_eq!(LIGHT_TOKENS.essential_yellow_text, "#9A7200");
+        assert_eq!(LIGHT_TOKENS.essential_yellow_text, "#7A5900");
         assert_eq!(LIGHT_TOKENS.essential_yellow_surface, "#FDF6D8");
     }
 

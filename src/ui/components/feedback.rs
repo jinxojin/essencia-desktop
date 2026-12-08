@@ -7,7 +7,7 @@
 
 use crate::app::ThemeMode;
 use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::{ai_badge_style, ai_dot_style, no_shadow};
+use crate::ui::theme::styles::{ai_badge_style, ai_dot_style, no_shadow, segment_cell_style};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
 use iced::widget::{Space, column, container, row, text};
@@ -67,17 +67,7 @@ pub fn segmented_bar<'a, Message: Clone + 'a>(
                 container(iced::widget::Space::new())
                     .width(Pixels(12.0))
                     .height(Pixels(24.0))
-                    .style(move |_| container::Style {
-                        text_color: None,
-                        background: Some(Background::Color(color)),
-                        border: Border {
-                            color,
-                            width: 0.0,
-                            radius: radius::NONE.into(),
-                        },
-                        shadow: no_shadow(),
-                        snap: false,
-                    })
+                    .style(segment_cell_style(color))
                     .into()
             })
             .collect::<Vec<Element<'a, Message>>>(),

@@ -71,7 +71,7 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
         let clipboard_header: Element<'static, AppMessage> = owned_row(vec![
             // The source label rides right-aligned on the header row so it
             // never wraps into fragments beside the buttons.
-            section_label(mode, "CLIPBOARD DETECTED (SAMPLE)"),
+            section_label(mode, "CLIPBOARD DETECTED"),
             container(text("")).width(Length::Fill).into(),
             text(source)
                 .font(MONO_FONT)

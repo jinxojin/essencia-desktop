@@ -19,7 +19,7 @@ use crate::services::{
 };
 
 use super::domain::{LocalSearchHits, LocalWorkspaceData, StoreOpenTarget};
-use super::{AppEffect, AppMessage};
+use super::{AppEffect, AppMessage, EffectFamily};
 
 /// FTS5 hit cap applied to local BM25 searches.
 const SEARCH_LIMIT: i64 = 50;
@@ -54,11 +54,21 @@ impl StoreRuntime {
     }
 
     /// Open the store once and load the full local workspace + preferences.
+    /// Holds the same `write_gate` as [`Self::execute`] mutations so a boot
+    /// reload can never read torn mid-write state.
     pub async fn boot_load(self) -> AppMessage {
-        self.reload_message().await
+        let _write_guard = self.write_gate.lock().await;
+        self.reload_unlocked().await
     }
 
     async fn reload_message(&self) -> AppMessage {
+        let _write_guard = self.write_gate.lock().await;
+        self.reload_unlocked().await
+    }
+
+    /// Reload WITHOUT the gate: call only while the caller already holds
+    /// `write_gate` (e.g. from [`Self::execute`] or [`Self::boot_load`]).
+    async fn reload_unlocked(&self) -> AppMessage {
         match self.store().await {
             Ok(store) => match store.load_workspace().await {
                 Ok(data) => AppMessage::WorkspaceLoaded(Ok(Box::new(
@@ -75,10 +85,13 @@ impl StoreRuntime {
     /// [`super::McpRuntime`]) and for successful mutations that need no UI
     /// feedback; failures surface as [`AppMessage::PersistenceFailed`].
     pub async fn execute(self, effect: AppEffect) -> Option<AppMessage> {
-        if effect.is_mcp() {
+        if effect.family() != EffectFamily::Store {
             return None;
         }
-        let is_read_only = matches!(effect, AppEffect::StoreSearch { .. });
+        let is_read_only = matches!(
+            effect,
+            AppEffect::StoreSearch { .. } | AppEffect::StoreReloadWorkspace
+        );
         let _write_guard = if is_read_only {
             None
         } else {
@@ -197,7 +210,7 @@ impl StoreRuntime {
             ),
             AppEffect::StoreClearWorkspace => {
                 match store.clear_workspace().await.map_err(|err| err.to_string()) {
-                    Ok(()) => Some(self.reload_message().await),
+                    Ok(()) => Some(self.reload_unlocked().await),
                     Err(err) => Some(AppMessage::PersistenceFailed(format!(
                         "clear workspace failed: {err}"
                     ))),
@@ -209,15 +222,31 @@ impl StoreRuntime {
                     .await
                     .map_err(|err| err.to_string())
                 {
-                    Ok(()) => Some(self.reload_message().await),
+                    Ok(()) => Some(self.reload_unlocked().await),
                     Err(err) => Some(AppMessage::PersistenceFailed(format!(
                         "reset sample data failed: {err}"
                     ))),
                 }
             }
             AppEffect::StoreReloadWorkspace => Some(self.reload_message().await),
-            // MCP effects were filtered above; never reachable.
-            _ => None,
+            // MCP effects were filtered by the `EffectFamily::Store` gate
+            // above; an exhaustive match with NO `_ =>` catch-all keeps a
+            // future Media/AI variant a compile error until it is routed.
+            AppEffect::McpStartOAuth { .. }
+            | AppEffect::McpCompleteManualCallback(_)
+            | AppEffect::McpCancelOAuth
+            | AppEffect::McpSyncWorkspace
+            | AppEffect::McpCheckHealth
+            | AppEffect::McpDisconnect
+            | AppEffect::McpFetchDetail { .. }
+            | AppEffect::McpFetchTranscript { .. }
+            | AppEffect::McpSearchRemote { .. }
+            | AppEffect::McpCreateTodo { .. }
+            | AppEffect::McpToggleTodo { .. }
+            | AppEffect::McpAcceptSuggestion { .. }
+            | AppEffect::McpDeleteTodo { .. } => {
+                unreachable!("checked by EffectFamily::Store")
+            }
         }
     }
 }

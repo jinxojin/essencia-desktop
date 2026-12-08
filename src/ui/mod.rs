@@ -4,6 +4,7 @@
 //! `crate::database`, `crate::integrations`, or `crate::services`.
 
 pub mod components;
+pub mod keyboard;
 pub mod motion;
 pub mod theme;
 pub mod views;
@@ -12,10 +13,10 @@ use crate::app::{
     self, APP_TITLE, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField, SidebarMode,
     StoreOpenTarget, StoreRuntime, ThemeMode, WorkspaceView,
 };
+use crate::ui::keyboard::keyboard_event_to_message;
 use crate::ui::motion::MotionState;
 use iced::Element;
 use iced::Task;
-use iced::keyboard::{Key, Modifiers};
 use std::time::Instant;
 
 /// Parsed command-line launch options for the desktop shell.
@@ -297,66 +298,6 @@ pub fn quick_capture_should_focus(open_before: bool, state_after: &AppState) -> 
     !open_before && state_after.quick_capture_open
 }
 
-/// Maps Search-overlay navigation keys (state-independent — Iced 0.14
-/// requires subscription closures to be non-capturing): `↓` →
-/// `SearchMoveSelection(1)`, `↑` → `SearchMoveSelection(-1)`, and `Enter` →
-/// `SearchActivateSelected`. Every other key maps to `None` so the keystroke
-/// keeps flowing to the focused widget. The overlay gate lives in [`update`]:
-/// while Search is closed both cursor messages are dropped there, so the
-/// routing only ever touches state when `state.search_open` is true.
-fn search_nav_message(key: Key<&str>) -> Option<AppMessage> {
-    match key {
-        Key::Named(iced::keyboard::key::Named::ArrowDown) => {
-            Some(AppMessage::SearchMoveSelection(1))
-        }
-        Key::Named(iced::keyboard::key::Named::ArrowUp) => {
-            Some(AppMessage::SearchMoveSelection(-1))
-        }
-        Key::Named(iced::keyboard::key::Named::Enter) => Some(AppMessage::SearchActivateSelected),
-        _ => None,
-    }
-}
-
-/// Maps the `Tab` key to the Quick Capture field cycle (state-independent —
-/// Iced 0.14 requires subscription closures to be non-capturing): `Tab` →
-/// `QuickCaptureCycleField { reverse: false }`, `Shift+Tab` →
-/// `QuickCaptureCycleField { reverse: true }`. Command-modified `Tab` and every
-/// other key map to `None` so the keystroke keeps flowing to the focused
-/// widget. The gate lives in [`update`]: while Quick Capture is CLOSED the
-/// message is dropped there, so plain `Tab` keeps Iced's native focus
-/// traversal everywhere else.
-fn quick_capture_tab_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
-    match key {
-        Key::Named(iced::keyboard::key::Named::Tab) if !modifiers.command() => {
-            Some(AppMessage::QuickCaptureCycleField {
-                reverse: modifiers.shift(),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Global shell shortcuts under the platform command modifier
-/// (`Ctrl` on Linux/Windows, `Cmd` on macOS): `K` toggles Search, `N`
-/// toggles Quick Capture, `B` cycles the sidebar layout, and `1`/`2`/`3`
-/// navigate the Essential Space destinations while `,` opens Settings.
-/// Non-command keys return `None`.
-fn workspace_shortcut_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
-    if !modifiers.command() {
-        return None;
-    }
-    match key {
-        Key::Character("k") => Some(AppMessage::ToggleSearch),
-        Key::Character("n") => Some(AppMessage::ToggleQuickCapture),
-        Key::Character("b") => Some(AppMessage::ToggleSidebar),
-        Key::Character("1") => Some(AppMessage::SelectNav(WorkspaceView::ForYou)),
-        Key::Character("2") => Some(AppMessage::SelectNav(WorkspaceView::Library)),
-        Key::Character("3") => Some(AppMessage::SelectNav(WorkspaceView::Collections)),
-        Key::Character(",") => Some(AppMessage::SelectNav(WorkspaceView::Settings)),
-        _ => None,
-    }
-}
-
 /// Which overlay input a shell transition must dispatch focus to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -595,36 +536,6 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
     app.default_font(theme::fonts::UI_FONT).run()
 }
 
-/// Translates window keyboard events into shell messages.
-///
-/// `Esc` is handled regardless of [`iced::event::Status`] so pressing it once
-/// closes an open Search or Quick Capture modal immediately even while a
-/// `text_input` holds focus (Iced's `text_input` captures `Esc` to unfocus
-/// itself, which would otherwise swallow the first press under
-/// `iced::keyboard::listen()`). All other shortcuts still require
-/// [`iced::event::Status::Ignored`] so focused inputs keep normal editing.
-fn keyboard_event_to_message(
-    event: iced::Event,
-    status: iced::event::Status,
-    _window: iced::window::Id,
-) -> Option<UiMessage> {
-    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
-    else {
-        return None;
-    };
-    if matches!(key.as_ref(), Key::Named(iced::keyboard::key::Named::Escape)) {
-        return Some(UiMessage::App(AppMessage::CloseOverlay));
-    }
-    if status != iced::event::Status::Ignored {
-        return None;
-    }
-    let key = key.as_ref();
-    search_nav_message(key.clone())
-        .or_else(|| workspace_shortcut_message(key.clone(), modifiers))
-        .or_else(|| quick_capture_tab_message(key.clone(), modifiers))
-        .map(UiMessage::App)
-}
-
 /// Global keyboard shortcuts, conditional spring frames, and conditional
 /// mouse tracking: `Esc` closes active overlays (including on the first press
 /// while a modal `text_input` is focused), `Ctrl/Cmd+K` toggles Search,
@@ -672,7 +583,7 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
 /// touching app state — the focused widget still receives its own key event
 /// normally, so nothing is ever swallowed.
 #[cfg(test)]
-fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
+pub(crate) fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
     update_app(state, message).0
 }
 
@@ -1072,113 +983,6 @@ mod tests {
     }
 
     #[test]
-    fn search_nav_maps_arrows_and_enter_and_the_update_gate_drops_them_when_closed() {
-        assert_eq!(
-            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown)),
-            Some(AppMessage::SearchMoveSelection(1))
-        );
-        assert_eq!(
-            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowUp)),
-            Some(AppMessage::SearchMoveSelection(-1))
-        );
-        assert_eq!(
-            search_nav_message(Key::Named(iced::keyboard::key::Named::Enter)),
-            Some(AppMessage::SearchActivateSelected)
-        );
-        // Ordinary typing keys are never mapped — they keep flowing to the
-        // focused widget untouched.
-        assert_eq!(search_nav_message(Key::Character("x")), None);
-
-        // Search closed: the update gate drops both cursor messages, so state
-        // is untouched — nothing is swallowed.
-        let mut state = LaunchOptions::default().boot();
-        let _ = update(&mut state, AppMessage::SearchMoveSelection(1));
-        let _ = update(&mut state, AppMessage::SearchActivateSelected);
-        assert!(!state.search_open);
-        assert_eq!(state.search_selected_index, 0);
-        assert!(state.selected_capture.is_none());
-
-        // Search open: the same messages route through to app-core.
-        let _ = update(&mut state, AppMessage::ToggleSearch);
-        let _ = update(
-            &mut state,
-            AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
-        );
-        let _ = update(&mut state, AppMessage::SearchMoveSelection(3));
-        assert_eq!(state.search_selected_index, 0, "no results → cursor resets");
-    }
-
-    #[test]
-    fn workspace_shortcuts_map_command_keys_to_destinations() {
-        let command = Modifiers::COMMAND;
-        let plain = Modifiers::NONE;
-        for (key, view) in [
-            ("1", WorkspaceView::ForYou),
-            ("2", WorkspaceView::Library),
-            ("3", WorkspaceView::Collections),
-            (",", WorkspaceView::Settings),
-        ] {
-            assert_eq!(
-                workspace_shortcut_message(Key::Character(key), command),
-                Some(AppMessage::SelectNav(view)),
-                "Ctrl/Cmd+{key} must navigate to {view:?}"
-            );
-            // Without the command modifier the keystroke belongs to the input.
-            assert_eq!(workspace_shortcut_message(Key::Character(key), plain), None);
-        }
-        // The pre-existing shell keys keep working under the command modifier.
-        assert_eq!(
-            workspace_shortcut_message(Key::Character("k"), command),
-            Some(AppMessage::ToggleSearch)
-        );
-        assert_eq!(
-            workspace_shortcut_message(Key::Character("n"), command),
-            Some(AppMessage::ToggleQuickCapture)
-        );
-        assert_eq!(
-            workspace_shortcut_message(Key::Character("9"), command),
-            None
-        );
-    }
-
-    #[test]
-    fn keyboard_routing_end_to_end_moves_and_activates_the_search_cursor() {
-        // Open via Ctrl+K mapping, type, then ↓ twice and Enter through the
-        // same mapping/gating the subscription + update use.
-        let mut state = LaunchOptions::default().boot();
-        let command = Modifiers::COMMAND;
-        let open = workspace_shortcut_message(Key::Character("k"), command);
-        let _ = update(&mut state, open.expect("Ctrl+K toggles Search"));
-        assert!(state.search_open);
-
-        let _ = update(
-            &mut state,
-            AppMessage::SearchQueryChanged("sample".to_owned()),
-        );
-        let _ = update(
-            &mut state,
-            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown))
-                .expect("↓ maps to move-down"),
-        );
-        let _ = update(
-            &mut state,
-            search_nav_message(Key::Named(iced::keyboard::key::Named::ArrowDown))
-                .expect("second ↓ maps to move-down"),
-        );
-        assert_eq!(state.search_selected_index, 2);
-
-        let enter = Key::Named(iced::keyboard::key::Named::Enter);
-        let _ = update(
-            &mut state,
-            search_nav_message(enter).expect("Enter maps to activate"),
-        );
-        // Activation opened the highlighted capture and closed Search.
-        assert!(!state.search_open);
-        assert!(state.selected_capture.is_some());
-        assert_eq!(state.search_selected_index, 0);
-    }
-
-    #[test]
     fn quick_capture_open_focuses_title_but_typing_never_refocuses() {
         // Idle: nothing to focus.
         let mut state = LaunchOptions::default().boot();
@@ -1277,30 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_capture_tab_cycles_distinct_modal_field_ids() {
-        let tab = Key::Named(iced::keyboard::key::Named::Tab);
-        assert_eq!(
-            quick_capture_tab_message(tab.clone(), Modifiers::empty()),
-            Some(AppMessage::QuickCaptureCycleField { reverse: false })
-        );
-        assert_eq!(
-            quick_capture_tab_message(tab.clone(), Modifiers::SHIFT),
-            Some(AppMessage::QuickCaptureCycleField { reverse: true })
-        );
-        assert_eq!(
-            quick_capture_tab_message(tab, Modifiers::COMMAND),
-            None,
-            "Cmd/Ctrl+Tab must never be captured"
-        );
-        let title_id = quick_capture_field_id(QuickCaptureField::Title);
-        let details_id = quick_capture_field_id(QuickCaptureField::Details);
-        let due_id = quick_capture_field_id(QuickCaptureField::Due);
-        assert_ne!(title_id, details_id);
-        assert_ne!(details_id, due_id);
-        assert_ne!(title_id, due_id);
-    }
-
-    #[test]
     fn responsive_max_width_caps_keep_reading_narrower_than_library() {
         assert_eq!(views::CONTENT_MAX_WIDTH, 900.0);
         assert_eq!(views::LIBRARY_MAX_WIDTH, 1160.0);
@@ -1333,31 +1113,6 @@ mod tests {
         assert!(state.search_open);
         assert_eq!(state.search_query, "voice");
         assert!(state.pending_changes.is_empty());
-    }
-
-    #[test]
-    fn ctrl_b_maps_to_sidebar_cycle_under_the_command_modifier() {
-        assert_eq!(
-            workspace_shortcut_message(Key::Character("b"), Modifiers::COMMAND),
-            Some(AppMessage::ToggleSidebar),
-            "Ctrl/Cmd+B must cycle the sidebar layout"
-        );
-        // Without the command modifier the keystroke belongs to the input.
-        assert_eq!(
-            workspace_shortcut_message(Key::Character("b"), Modifiers::NONE),
-            None
-        );
-
-        // End-to-end through the same mapping the subscription uses.
-        let mut state = LaunchOptions::default().boot();
-        let _ = update(
-            &mut state,
-            workspace_shortcut_message(Key::Character("b"), Modifiers::COMMAND)
-                .expect("Ctrl+B flips the sidebar to Undocked"),
-        );
-        assert_eq!(state.sidebar_mode, app::SidebarMode::Hidden);
-        let _ = update(&mut state, AppMessage::ToggleSidebar);
-        assert_eq!(state.sidebar_mode, app::SidebarMode::Docked);
     }
 
     #[test]
@@ -1559,52 +1314,6 @@ mod tests {
         assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Overlay);
         let _ = update_shell(&mut shell, UiMessage::PointerLeft);
         assert_eq!(shell.app.sidebar_mode, app::SidebarMode::Hidden);
-    }
-
-    #[test]
-    fn escape_closes_overlay_even_when_captured_by_focused_input() {
-        let window = iced::window::Id::unique();
-        let make_key_press = |key: Key, modifiers: Modifiers| {
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: iced::keyboard::key::Physical::Unidentified(
-                    iced::keyboard::key::NativeCode::Unidentified,
-                ),
-                location: iced::keyboard::Location::Standard,
-                modifiers,
-                text: None,
-                repeat: false,
-            })
-        };
-
-        let esc = make_key_press(
-            Key::Named(iced::keyboard::key::Named::Escape),
-            Modifiers::empty(),
-        );
-        // Must fire immediately on BOTH Captured (focused text_input) and Ignored.
-        assert_eq!(
-            keyboard_event_to_message(esc.clone(), iced::event::Status::Captured, window),
-            Some(UiMessage::App(AppMessage::CloseOverlay))
-        );
-        assert_eq!(
-            keyboard_event_to_message(esc, iced::event::Status::Ignored, window),
-            Some(UiMessage::App(AppMessage::CloseOverlay))
-        );
-
-        // Non-Escape captured keys (e.g. Enter/Tab consumed by a widget) stay gated.
-        let enter = make_key_press(
-            Key::Named(iced::keyboard::key::Named::Enter),
-            Modifiers::empty(),
-        );
-        assert_eq!(
-            keyboard_event_to_message(enter.clone(), iced::event::Status::Captured, window),
-            None
-        );
-        assert_eq!(
-            keyboard_event_to_message(enter, iced::event::Status::Ignored, window),
-            Some(UiMessage::App(AppMessage::SearchActivateSelected))
-        );
     }
 
     #[test]

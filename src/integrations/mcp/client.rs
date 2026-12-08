@@ -53,7 +53,9 @@ impl EssentialMcpClient {
             .build()
             .map_err(|err| McpError::Network(err.to_string()))?;
 
-        let cached = store.load().unwrap_or(None);
+        // Load honestly: `Ok(None)` (keyring NoEntry) means signed out, but a
+        // real keyring failure must surface instead of masquerading as one.
+        let cached = store.load()?;
         Ok(Self {
             http,
             endpoint: endpoint.into(),
@@ -74,12 +76,17 @@ impl EssentialMcpClient {
     }
 
     /// Return the currently stored session metadata (if connected).
+    /// A token-store failure is logged, not silently reported as signed out.
     pub async fn current_session(&self) -> Option<OAuthSession> {
         let mut guard = self.session.lock().await;
-        if guard.is_none()
-            && let Ok(Some(loaded)) = self.store.load()
-        {
-            *guard = Some(loaded);
+        if guard.is_none() {
+            match self.store.load() {
+                Ok(Some(loaded)) => *guard = Some(loaded),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "failed to load stored MCP session from token store");
+                }
+            }
         }
         guard.clone()
     }
@@ -669,7 +676,7 @@ pub(crate) fn parse_records_page(payload: &Value) -> EssentialPage<EssentialReco
             audio_duration: extract_audio_duration(obj),
             raw_json: obj.to_string(),
         })
-        .filter(|r| !r.id.is_empty())
+        .filter(|r| !r.id.trim().is_empty())
         .collect();
 
     EssentialPage {
@@ -788,7 +795,7 @@ pub(crate) fn parse_notes_page(payload: &Value) -> EssentialPage<EssentialNoteIt
                 .unwrap_or_default(),
             raw_json: obj.to_string(),
         })
-        .filter(|n| !n.id.is_empty())
+        .filter(|n| !n.id.trim().is_empty())
         .collect();
 
     EssentialPage {
@@ -863,7 +870,7 @@ pub(crate) fn parse_todos_page(payload: &Value) -> EssentialPage<EssentialTodoIt
     let items = find_items_array(payload, &["todos", "items", "results", "data"])
         .iter()
         .map(parse_todo_item)
-        .filter(|t| !t.id.is_empty())
+        .filter(|t| !t.id.trim().is_empty())
         .collect();
     EssentialPage {
         items,
@@ -1011,5 +1018,38 @@ mod tests {
             client.list_notes(10, None).await,
             Err(McpError::InsufficientScope(SCOPE_NOTES_READ))
         ));
+    }
+
+    #[test]
+    fn pages_reject_items_with_missing_or_blank_ids() {
+        let records = parse_records_page(&json!({
+            "records": [
+                {"title": "no id at all"},
+                {"id": "   ", "title": "whitespace-only id"},
+                {"recordId": "rec-ok", "title": "kept"}
+            ]
+        }));
+        assert_eq!(records.items.len(), 1);
+        assert_eq!(records.items[0].id, "rec-ok");
+
+        let todos = parse_todos_page(&json!({
+            "todos": [
+                {"content": "no id at all"},
+                {"id": " \t ", "content": "whitespace-only id"},
+                {"todoId": "todo-ok", "content": "kept"}
+            ]
+        }));
+        assert_eq!(todos.items.len(), 1);
+        assert_eq!(todos.items[0].id, "todo-ok");
+
+        let notes = parse_notes_page(&json!({
+            "notes": [
+                {"title": "no id at all"},
+                {"id": "", "title": "empty id"},
+                {"noteId": "note-ok", "title": "kept"}
+            ]
+        }));
+        assert_eq!(notes.items.len(), 1);
+        assert_eq!(notes.items[0].id, "note-ok");
     }
 }

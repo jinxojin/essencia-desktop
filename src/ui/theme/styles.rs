@@ -289,6 +289,38 @@ pub fn chip_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy
     }
 }
 
+/// Segmented-meter cell: flat `color` fill, flush same-color border at zero
+/// width, `none` radius, no shadow. Used by the feedback `segmented_bar`.
+pub fn segment_cell_style(color: Color) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| container::Style {
+        text_color: None,
+        background: Some(Background::Color(color)),
+        border: Border {
+            color,
+            width: 0.0,
+            radius: radius::NONE.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Selected chip: monochrome inversion — `text_primary` fill, `background`
+/// label, 1px `text_primary` hairline, pill radius. Never red.
+pub fn selected_chip_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| container::Style {
+        text_color: Some(parse_hex(tokens.background)),
+        background: Some(Background::Color(ink)),
+        border: token_border(tokens.text_primary, 1.0, radius::PILL),
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
 /// Text input: `surface` well, `text_secondary` placeholder, `divider_strong`
 /// hairline, `focus_ring` while focused, `small` radius.
 pub fn input_style(

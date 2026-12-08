@@ -7,7 +7,9 @@
 
 use crate::app::{AppMessage, SidebarMode, ThemeMode};
 use crate::ui::theme::fonts::{MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::{self, chip_style, input_style, no_shadow, surface_raised_panel};
+use crate::ui::theme::styles::{
+    self, chip_style, input_style, selected_chip_style, surface_raised_panel,
+};
 use crate::ui::theme::{motion, parse_hex, radius, spacing, tokens_for, typography};
 
 use super::surfaces::keycap;
@@ -18,7 +20,7 @@ use iced::widget::tooltip::Position;
 use iced::widget::{
     Column, Row, Space, button, container, mouse_area, stack, text, text_input, toggler, tooltip,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
+use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
 
 use std::borrow::Cow;
 
@@ -122,22 +124,11 @@ pub fn chip_appearance(
     mode: ThemeMode,
     selected: bool,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    let tokens = tokens_for(mode);
     let base = chip_style(mode);
+    let selected_style = selected_chip_style(mode);
     move |theme| {
         if selected {
-            let ink = parse_hex(tokens.text_primary);
-            iced::widget::container::Style {
-                text_color: Some(parse_hex(tokens.background)),
-                background: Some(Background::Color(ink)),
-                border: Border {
-                    color: ink,
-                    width: 1.0,
-                    radius: radius::PILL.into(),
-                },
-                shadow: no_shadow(),
-                snap: false,
-            }
+            selected_style(theme)
         } else {
             base(theme)
         }
@@ -812,6 +803,7 @@ pub fn animated_toggle_switch_inert<Message: 'static>(
 mod tests {
     use super::*;
     use crate::app::AppMessage;
+    use crate::ui::theme::styles::no_shadow;
     use crate::ui::theme::theme_for;
 
     const VARIANTS: [ButtonVariant; 5] = [

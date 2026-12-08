@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::database::queries::{NewCapture, NewCollection, NewEvent, NewLink, NewTask};
+use crate::database::queries::{NewCapture, NewCollection, NewEvent, NewLink, NewTask, SyncMeta};
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 use crate::integrations::mock;
@@ -199,7 +199,9 @@ impl SpaceStore {
     }
 
     /// Seed the synthetic workspace once; never again once the
-    /// `workspace_seeded` setting is `"1"`.
+    /// `workspace_seeded` setting is `"1"`. Seed rows and the seeded flag
+    /// commit in ONE SQLite transaction: a crash mid-seed rolls everything
+    /// back, so a future boot can never observe partial seed rows.
     pub async fn ensure_seeded(&self) -> Result<(), DbError> {
         if self
             .db
@@ -210,59 +212,69 @@ impl SpaceStore {
         {
             return Ok(());
         }
-        self.seed_workspace().await?;
-        self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await?;
+        let mut tx = self.db.pool().begin().await?;
+        self.seed_rows_tx(&mut tx).await?;
+        self.db
+            .set_setting_tx(&mut tx, SETTING_WORKSPACE_SEEDED, "1")
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// 2-pass seeding: capture rows first (no relations), then relations and
     /// collection memberships once every referenced row exists — safe under
-    /// `foreign_keys = ON`.
-    async fn seed_workspace(&self) -> Result<(), DbError> {
+    /// `foreign_keys = ON`. Runs inside the caller's transaction so the seed
+    /// is atomic end to end.
+    async fn seed_rows_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+    ) -> Result<(), DbError> {
         let service = SpaceService::new();
 
         // Pass 1: capture rows only (relations would violate FKs mid-seed).
         for record in service.captures() {
             self.db
-                .insert_capture(&new_capture(
-                    LOCAL_SOURCE_ID,
-                    &record,
-                    SYNC_STATE_LOCAL_ONLY,
-                ))
+                .insert_capture_tx(
+                    tx,
+                    &new_capture(LOCAL_SOURCE_ID, &record, SYNC_STATE_LOCAL_ONLY),
+                )
                 .await?;
         }
 
         // Pass 2: memberships, relations, events, and tasks.
         for collection in service.collections() {
             self.db
-                .insert_collection(&new_collection(LOCAL_SOURCE_ID, &collection))
+                .insert_collection_tx(tx, &new_collection(LOCAL_SOURCE_ID, &collection))
                 .await?;
         }
         for record in service.captures() {
             for related in &record.related_ids {
                 self.db
-                    .add_capture_relation(LOCAL_SOURCE_ID, &record.id, related)
+                    .add_capture_relation_tx(tx, LOCAL_SOURCE_ID, &record.id, related)
                     .await?;
             }
         }
         for event in service.events() {
             self.db
-                .insert_event(&NewEvent {
-                    event_id: event.id,
-                    source_id: LOCAL_SOURCE_ID.to_owned(),
-                    title: event.title,
-                    time_label: event.time_label,
-                    location: event.location,
-                    remote_id: None,
-                    sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
-                    remote_updated_at: None,
-                    raw_payload_json: None,
-                })
+                .insert_event_tx(
+                    tx,
+                    &NewEvent {
+                        event_id: event.id,
+                        source_id: LOCAL_SOURCE_ID.to_owned(),
+                        title: event.title,
+                        time_label: event.time_label,
+                        location: event.location,
+                        remote_id: None,
+                        sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+                        remote_updated_at: None,
+                        raw_payload_json: None,
+                    },
+                )
                 .await?;
         }
         for task in service.tasks() {
             self.db
-                .insert_task(&new_task(LOCAL_SOURCE_ID, &task, SYNC_STATE_LOCAL_ONLY))
+                .insert_task_tx(tx, &new_task(LOCAL_SOURCE_ID, &task, SYNC_STATE_LOCAL_ONLY))
                 .await?;
         }
         Ok(())
@@ -390,76 +402,88 @@ impl SpaceStore {
     }
 
     /// Insert-or-update a capture in `source_id`, reconciling collection
-    /// memberships and relations, honoring the quiet outbox rule.
+    /// memberships, relations, media fields, and links, honoring the quiet
+    /// outbox rule. All statements commit or roll back as one transaction.
     pub async fn save_capture(
         &self,
         source_id: &str,
         record: &CaptureRecord,
     ) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
-        if let Some(existing) = self.db.get_capture(source_id, &record.id).await? {
+        let capture = new_capture(source_id, record, sync_state);
+        // Pre-read outside the transaction: the in-memory pool has a single
+        // connection, so a pool read inside an open tx would deadlock.
+        let existing = self.db.get_capture(source_id, &record.id).await?;
+        let mut tx = self.db.pool().begin().await?;
+        if let Some(existing) = existing {
+            self.db.update_capture_full_tx(&mut tx, &capture).await?;
             self.db
-                .update_capture(
+                .set_capture_sync_meta_tx(
+                    &mut tx,
                     source_id,
                     &record.id,
-                    &record.title,
-                    &record.summary,
-                    &record.body,
-                )
-                .await?;
-            self.db
-                .set_capture_sync_meta(
-                    source_id,
-                    &record.id,
-                    sync_state,
-                    existing.remote_id.as_deref(),
-                    existing.remote_updated_at.as_deref(),
-                    existing.raw_payload_json.as_deref(),
+                    &SyncMeta {
+                        sync_state,
+                        remote_id: existing.remote_id.as_deref(),
+                        remote_updated_at: existing.remote_updated_at.as_deref(),
+                        raw_payload_json: existing.raw_payload_json.as_deref(),
+                    },
                 )
                 .await?;
             if let Some(created_at) = record.created_at.as_deref() {
                 self.db
-                    .set_capture_created_at(source_id, &record.id, Some(created_at))
+                    .set_capture_created_at_tx(&mut tx, source_id, &record.id, Some(created_at))
                     .await?;
             }
             let current: Vec<String> =
                 sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
                     .bind(&record.id)
-                    .fetch_all(self.db.pool())
+                    .fetch_all(&mut *tx)
                     .await?;
             for stale in current
                 .iter()
                 .filter(|c| !record.collection_ids.contains(c))
             {
                 self.db
-                    .remove_collection_capture(source_id, stale, &record.id)
+                    .remove_collection_capture_tx(&mut tx, source_id, stale, &record.id)
                     .await?;
             }
             for wanted in &record.collection_ids {
                 self.db
-                    .add_collection_capture(source_id, wanted, &record.id)
+                    .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
+                    .await?;
+            }
+            let current_relations = self
+                .db
+                .list_capture_relations_tx(&mut tx, &record.id)
+                .await?;
+            for stale in current_relations
+                .iter()
+                .filter(|r| !record.related_ids.contains(r))
+            {
+                self.db
+                    .remove_capture_relation_tx(&mut tx, &record.id, stale)
                     .await?;
             }
             for related in &record.related_ids {
                 self.db
-                    .add_capture_relation(source_id, &record.id, related)
+                    .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
                     .await?;
             }
         } else {
-            self.db
-                .insert_capture(&new_capture(source_id, record, sync_state))
-                .await?;
+            self.db.insert_capture_tx(&mut tx, &capture).await?;
             for wanted in &record.collection_ids {
                 self.db
-                    .add_collection_capture(source_id, wanted, &record.id)
+                    .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
                     .await?;
             }
             for related in &record.related_ids {
                 self.db
-                    .add_capture_relation(source_id, &record.id, related)
+                    .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
                     .await?;
             }
         }
+        tx.commit().await?;
         self.record_outbox(source_id, "capture-save", &format!("capture {}", record.id))
             .await
     }
@@ -567,22 +591,30 @@ impl SpaceStore {
     }
 
     /// Insert-or-update a collection in `source_id`, reconciling memberships,
-    /// honoring the quiet outbox rule.
+    /// honoring the quiet outbox rule. All statements commit or roll back as
+    /// one transaction.
     pub async fn save_collection(
         &self,
         source_id: &str,
         record: &CollectionRecord,
     ) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
-        let exists = self
+        // Snapshot the current membership outside the write transaction.
+        let existing = self
             .db
             .list_collections(source_id)
             .await?
-            .iter()
-            .any(|c| c.collection_id == record.id);
-        if exists {
+            .into_iter()
+            .find(|c| c.collection_id == record.id);
+        let current = existing
+            .as_ref()
+            .map(|c| c.capture_ids.clone())
+            .unwrap_or_default();
+        let mut tx = self.db.pool().begin().await?;
+        if existing.is_some() {
             self.db
-                .update_collection(
+                .update_collection_tx(
+                    &mut tx,
                     source_id,
                     &record.id,
                     &record.name,
@@ -590,35 +622,28 @@ impl SpaceStore {
                     record.rule.as_deref(),
                 )
                 .await?;
-            let current = self
-                .db
-                .list_collections(source_id)
-                .await?
-                .into_iter()
-                .find(|c| c.collection_id == record.id)
-                .map(|c| c.capture_ids)
-                .unwrap_or_default();
             for stale in current.iter().filter(|c| !record.capture_ids.contains(c)) {
                 self.db
-                    .remove_collection_capture(source_id, &record.id, stale)
+                    .remove_collection_capture_tx(&mut tx, source_id, &record.id, stale)
                     .await?;
             }
             for wanted in &record.capture_ids {
                 self.db
-                    .add_collection_capture(source_id, &record.id, wanted)
+                    .add_collection_capture_tx(&mut tx, source_id, &record.id, wanted)
                     .await?;
             }
         } else {
             self.db
-                .insert_collection(&new_collection(source_id, record))
+                .insert_collection_tx(&mut tx, &new_collection(source_id, record))
                 .await?;
         }
         sqlx::query(COLLECTION_SYNC_STATE_SQL)
             .bind(sync_state)
             .bind(source_id)
             .bind(&record.id)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         self.record_outbox(
             source_id,
             "collection-save",
@@ -628,34 +653,37 @@ impl SpaceStore {
     }
 
     /// Add the membership when absent, remove it when present, honoring the
-    /// quiet outbox rule.
+    /// quiet outbox rule. The membership flip and the collection sync-state
+    /// update share one transaction.
     pub async fn toggle_collection_membership(
         &self,
         source_id: &str,
         collection_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = self.db.pool().begin().await?;
         let present = sqlx::query_scalar::<_, i64>(MEMBERSHIP_EXISTS_SQL)
             .bind(collection_id)
             .bind(capture_id)
-            .fetch_one(self.db.pool())
+            .fetch_one(&mut *tx)
             .await?
             > 0;
         let changed = if present {
             self.db
-                .remove_collection_capture(source_id, collection_id, capture_id)
+                .remove_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
                 .await?
         } else {
             self.db
-                .add_collection_capture(source_id, collection_id, capture_id)
+                .add_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
                 .await?
         };
         sqlx::query(COLLECTION_SYNC_STATE_SQL)
             .bind(outbox_sync_state(source_id))
             .bind(source_id)
             .bind(collection_id)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         self.record_outbox(
             source_id,
             "collection-membership",
@@ -739,11 +767,17 @@ impl SpaceStore {
         self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await
     }
 
-    /// Clear local rows and reseed the pristine synthetic samples.
+    /// Clear local rows and reseed the pristine synthetic samples (seed rows
+    /// and the seeded flag commit in one transaction).
     pub async fn reset_sample_data(&self) -> Result<(), DbError> {
         self.db.clear_source_data(LOCAL_SOURCE_ID).await?;
-        self.seed_workspace().await?;
-        self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await
+        let mut tx = self.db.pool().begin().await?;
+        self.seed_rows_tx(&mut tx).await?;
+        self.db
+            .set_setting_tx(&mut tx, SETTING_WORKSPACE_SEEDED, "1")
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Export the current local workspace as a JSON snapshot.
@@ -912,9 +946,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
+        // Never remove the parent directory: it is the shared temp dir.
     }
 
     async fn mem_store() -> SpaceStore {
@@ -1567,5 +1599,120 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn capture_update_persists_media_links_and_prunes_relations() {
+        let store = mem_store().await;
+        let before = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-shot-1")
+            .expect("cap-shot-1 seeded")
+            .clone();
+        assert!(!before.related_ids.is_empty());
+        assert!(before.image_asset.is_some());
+
+        let updated = CaptureRecord {
+            id: "cap-shot-1".to_owned(),
+            kind: ServiceCaptureKind::Screenshot,
+            title: "Edited shot".to_owned(),
+            summary: "revised summary".to_owned(),
+            body: "edited body".to_owned(),
+            audio_duration: Some("00:30".to_owned()),
+            image_caption: None,
+            image_asset: None,
+            links: vec![ExtractedLinkRecord {
+                url: "https://example.com/new".to_owned(),
+                title: "New link".to_owned(),
+                domain: "example.com".to_owned(),
+            }],
+            collection_ids: vec!["col-manual-1".to_owned()],
+            related_ids: Vec::new(),
+            created_label: "edited".to_owned(),
+            created_at: None,
+        };
+        store.save_capture(LOCAL_SOURCE_ID, &updated).await.unwrap();
+
+        let after = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-shot-1")
+            .expect("cap-shot-1 survives the update")
+            .clone();
+        assert_eq!(after.title, "Edited shot");
+        assert_eq!(after.audio_duration.as_deref(), Some("00:30"));
+        assert_eq!(after.image_caption, None);
+        assert_eq!(after.image_asset, None);
+        assert_eq!(after.links.len(), 1);
+        assert_eq!(after.links[0].url, "https://example.com/new");
+        assert!(after.related_ids.is_empty());
+        assert_eq!(after.collection_ids, vec!["col-manual-1".to_owned()]);
+
+        // The collection side must agree with the pruned membership.
+        let collections = store.load_workspace().await.unwrap().collections;
+        for col in &collections {
+            if col.id == "col-manual-1" {
+                assert!(col.capture_ids.contains(&"cap-shot-1".to_owned()));
+            } else {
+                assert!(!col.capture_ids.contains(&"cap-shot-1".to_owned()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn save_capture_rolls_back_atomically_when_insert_fails() {
+        let store = mem_store().await;
+        let before = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-shot-1")
+            .expect("cap-shot-1 seeded")
+            .title
+            .clone();
+
+        // `capture_id` is a global primary key: saving the seeded id into an
+        // MCP source must fail on the capture INSERT inside the transaction.
+        let mcp = open_mcp_source(&store, "desk").await;
+        let clash = CaptureRecord {
+            collection_ids: vec!["col-manual-1".to_owned()],
+            ..sample_capture("cap-shot-1", ServiceCaptureKind::Note, "Cross-source clash")
+        };
+        assert!(store.save_capture(&mcp, &clash).await.is_err());
+
+        // Rollback: nothing was written for the MCP source…
+        assert!(
+            store
+                .database()
+                .get_capture(&mcp, "cap-shot-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .database()
+                .list_pending_changes(&mcp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // …and the seeded local row is untouched.
+        let local = store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, "cap-shot-1")
+            .await
+            .unwrap()
+            .expect("local row survives rollback");
+        assert_eq!(local.title, before);
     }
 }

@@ -1,6 +1,7 @@
 //! Standalone interactive design-system showcase for Open Essential.
 //!
-//! Exercises every bundled OFL font, both presentation modes, the UI scale
+//! Exercises every bundled OFL font, the three-tier theme cycle
+//! (Light -> Dark -> Extra Dark), the UI scale
 //! presets, the five-state machine, and the full component kit from
 //! `open_essential::ui::{theme, components}`. All styling derives from tokens:
 //! this file contains no hex literals, no shadows, no gradients, and no

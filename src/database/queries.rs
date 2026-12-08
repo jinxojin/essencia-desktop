@@ -11,7 +11,7 @@
 
 use super::{Database, DbError, SYNC_STATE_LOCAL_ONLY};
 use sqlx::Row;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::{SqlitePool, SqliteRow, SqliteTransaction};
 
 // ---------------------------------------------------------------------------
 // Workspace sources
@@ -95,6 +95,20 @@ impl NewLink {
             domain: String::new(),
         }
     }
+}
+
+/// MCP sync metadata applied to one capture row by
+/// [`Database::set_capture_sync_meta`].
+#[derive(Debug, Clone, Copy)]
+pub struct SyncMeta<'a> {
+    /// Generic sync state (see `crate::database` constants).
+    pub sync_state: &'a str,
+    /// Remote identifier on an MCP source.
+    pub remote_id: Option<&'a str>,
+    /// Remote revision timestamp.
+    pub remote_updated_at: Option<&'a str>,
+    /// Lossless remote payload JSON.
+    pub raw_payload_json: Option<&'a str>,
 }
 
 /// Fields for inserting a capture; defaults mirror local-first semantics.
@@ -598,6 +612,19 @@ impl Database {
     /// Insert a capture plus its links and relations in one transaction.
     pub async fn insert_capture(&self, capture: &NewCapture) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
+        self.insert_capture_tx(&mut tx, capture).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Insert capture row + links + relations inside an open transaction so
+    /// multi-statement store writes (and seeding) commit or roll back as a unit.
+    pub async fn insert_capture_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture: &NewCapture,
+    ) -> Result<(), DbError> {
+        let conn = tx.as_mut();
         sqlx::query(
             "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
              audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
@@ -618,7 +645,7 @@ impl Database {
         .bind(capture.remote_updated_at.as_deref())
         .bind(capture.raw_payload_json.as_deref())
         .bind(capture.created_at.as_deref())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         for (position, link) in capture.links.iter().enumerate() {
             sqlx::query(
@@ -630,17 +657,16 @@ impl Database {
             .bind(&link.title)
             .bind(&link.domain)
             .bind(position as i64)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
         for related in &capture.related_ids {
             sqlx::query("INSERT OR IGNORE INTO capture_relations (capture_id, related_capture_id) VALUES (?, ?)")
                 .bind(&capture.capture_id)
                 .bind(related)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -695,6 +721,53 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Update capture text AND media fields (`audio_duration`,
+    /// `image_caption`, `image_asset`) and replace the capture's links, all
+    /// inside an open transaction. The FTS trigger rebuilds the search row
+    /// from the new text. Returns `false` when the row is absent or foreign.
+    pub async fn update_capture_full_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture: &NewCapture,
+    ) -> Result<bool, DbError> {
+        let conn = tx.as_mut();
+        let result = sqlx::query(
+            "UPDATE captures SET title = ?, summary = ?, body = ?, audio_duration = ?, \
+             image_caption = ?, image_asset = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(&capture.title)
+        .bind(&capture.summary)
+        .bind(&capture.body)
+        .bind(capture.audio_duration.as_deref())
+        .bind(capture.image_caption.as_deref())
+        .bind(capture.image_asset.as_deref())
+        .bind(&capture.source_id)
+        .bind(&capture.capture_id)
+        .execute(&mut *conn)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM capture_links WHERE capture_id = ?")
+            .bind(&capture.capture_id)
+            .execute(&mut *conn)
+            .await?;
+        for (position, link) in capture.links.iter().enumerate() {
+            sqlx::query(
+                "INSERT OR IGNORE INTO capture_links (capture_id, url, title, domain, position) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&capture.capture_id)
+            .bind(&link.url)
+            .bind(&link.title)
+            .bind(&link.domain)
+            .bind(position as i64)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(true)
+    }
+
     /// Update generic MCP sync metadata for one capture.
     pub async fn set_capture_sync_meta(
         &self,
@@ -705,17 +778,39 @@ impl Database {
         remote_updated_at: Option<&str>,
         raw_payload_json: Option<&str>,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let meta = SyncMeta {
+            sync_state,
+            remote_id,
+            remote_updated_at,
+            raw_payload_json,
+        };
+        let result = self
+            .set_capture_sync_meta_tx(&mut tx, source_id, capture_id, &meta)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::set_capture_sync_meta`] but runs inside an open transaction.
+    pub async fn set_capture_sync_meta_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        meta: &SyncMeta<'_>,
+    ) -> Result<bool, DbError> {
         let result = sqlx::query(
             "UPDATE captures SET sync_state = ?, remote_id = ?, remote_updated_at = ?, \
              raw_payload_json = ? WHERE source_id = ? AND capture_id = ?",
         )
-        .bind(sync_state)
-        .bind(remote_id)
-        .bind(remote_updated_at)
-        .bind(raw_payload_json)
+        .bind(meta.sync_state)
+        .bind(meta.remote_id)
+        .bind(meta.remote_updated_at)
+        .bind(meta.raw_payload_json)
         .bind(source_id)
         .bind(capture_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -727,13 +822,29 @@ impl Database {
         capture_id: &str,
         created_at: Option<&str>,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .set_capture_created_at_tx(&mut tx, source_id, capture_id, created_at)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::set_capture_created_at`] but runs inside an open transaction.
+    pub async fn set_capture_created_at_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        created_at: Option<&str>,
+    ) -> Result<bool, DbError> {
         let result = sqlx::query(
             "UPDATE captures SET created_at = ? WHERE source_id = ? AND capture_id = ?",
         )
         .bind(created_at)
         .bind(source_id)
         .bind(capture_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -743,6 +854,22 @@ impl Database {
     /// bidirectional relations when `foreign_keys = ON`.
     pub async fn add_capture_relation(
         &self,
+        source_id: &str,
+        capture_id: &str,
+        related_capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .add_capture_relation_tx(&mut tx, source_id, capture_id, related_capture_id)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::add_capture_relation`] but runs inside an open transaction.
+    pub async fn add_capture_relation_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
         source_id: &str,
         capture_id: &str,
         related_capture_id: &str,
@@ -757,9 +884,44 @@ impl Database {
         .bind(source_id)
         .bind(capture_id)
         .bind(related_capture_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Drop one capture relation inside an open transaction.
+    pub async fn remove_capture_relation_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+        related_capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "DELETE FROM capture_relations WHERE capture_id = ? AND related_capture_id = ?",
+        )
+        .bind(capture_id)
+        .bind(related_capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Related capture ids of `capture_id` inside an open transaction.
+    pub async fn list_capture_relations_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT related_capture_id FROM capture_relations WHERE capture_id = ? \
+             ORDER BY rowid",
+        )
+        .bind(capture_id)
+        .fetch_all(tx.as_mut())
+        .await?;
+        rows.iter()
+            .map(|row| get_str(row, "related_capture_id"))
+            .collect()
     }
 
     /// Delete one capture within `source_id` along with any linked tasks
@@ -785,6 +947,18 @@ impl Database {
 
     /// Insert a task.
     pub async fn insert_task(&self, task: &NewTask) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        self.insert_task_tx(&mut tx, task).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Same as [`Self::insert_task`] but runs inside an open transaction.
+    pub async fn insert_task_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        task: &NewTask,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO tasks (task_id, source_id, title, due_label, status, capture_id, \
              remote_id, sync_state, remote_updated_at, raw_payload_json, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -800,7 +974,7 @@ impl Database {
         .bind(task.remote_updated_at.as_deref())
         .bind(task.raw_payload_json.as_deref())
         .bind(task.due_at.as_deref())
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(())
     }
@@ -936,6 +1110,18 @@ impl Database {
 
     /// Insert an event.
     pub async fn insert_event(&self, event: &NewEvent) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        self.insert_event_tx(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Same as [`Self::insert_event`] but runs inside an open transaction.
+    pub async fn insert_event_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        event: &NewEvent,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO events (event_id, source_id, title, time_label, location, remote_id, \
              sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -949,7 +1135,7 @@ impl Database {
         .bind(&event.sync_state)
         .bind(event.remote_updated_at.as_deref())
         .bind(event.raw_payload_json.as_deref())
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(())
     }
@@ -992,6 +1178,18 @@ impl Database {
     /// Insert a collection plus its initial memberships in one transaction.
     pub async fn insert_collection(&self, collection: &NewCollection) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
+        self.insert_collection_tx(&mut tx, collection).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Same as [`Self::insert_collection`] but runs inside an open transaction.
+    pub async fn insert_collection_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        collection: &NewCollection,
+    ) -> Result<(), DbError> {
+        let conn = tx.as_mut();
         sqlx::query(
             "INSERT INTO collections (collection_id, source_id, name, kind, rule, remote_id, \
              sync_state, remote_updated_at, raw_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1005,7 +1203,7 @@ impl Database {
         .bind(&collection.sync_state)
         .bind(collection.remote_updated_at.as_deref())
         .bind(collection.raw_payload_json.as_deref())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         for capture_id in &collection.capture_ids {
             sqlx::query(
@@ -1017,10 +1215,9 @@ impl Database {
             .bind(capture_id)
             .bind(capture_id)
             .bind(&collection.source_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1067,6 +1264,22 @@ impl Database {
         collection_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .add_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::add_collection_capture`] but runs inside an open transaction.
+    pub async fn add_collection_capture_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        collection_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
         let result = sqlx::query(
             "INSERT OR IGNORE INTO collection_captures (collection_id, capture_id) \
              SELECT ?, ? WHERE EXISTS (SELECT 1 FROM collections WHERE collection_id = ? \
@@ -1079,7 +1292,7 @@ impl Database {
         .bind(source_id)
         .bind(capture_id)
         .bind(source_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1087,6 +1300,22 @@ impl Database {
     /// Unassign a capture from a collection (both scoped to `source_id`).
     pub async fn remove_collection_capture(
         &self,
+        source_id: &str,
+        collection_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .remove_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::remove_collection_capture`] but runs inside an open transaction.
+    pub async fn remove_collection_capture_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
         source_id: &str,
         collection_id: &str,
         capture_id: &str,
@@ -1102,7 +1331,7 @@ impl Database {
         .bind(source_id)
         .bind(capture_id)
         .bind(source_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1110,6 +1339,24 @@ impl Database {
     /// Update collection name/kind/rule within `source_id`.
     pub async fn update_collection(
         &self,
+        source_id: &str,
+        collection_id: &str,
+        name: &str,
+        kind: &str,
+        rule: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .update_collection_tx(&mut tx, source_id, collection_id, name, kind, rule)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::update_collection`] but runs inside an open transaction.
+    pub async fn update_collection_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
         source_id: &str,
         collection_id: &str,
         name: &str,
@@ -1125,7 +1372,7 @@ impl Database {
         .bind(rule)
         .bind(source_id)
         .bind(collection_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1214,13 +1461,26 @@ impl Database {
 
     /// Insert or replace a setting (settings are global, not per-source).
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        self.set_setting_tx(&mut tx, key, value).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Same as [`Self::set_setting`] but runs inside an open transaction.
+    pub async fn set_setting_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
         Ok(())
     }
@@ -1307,9 +1567,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
+        // Never remove the parent directory: it is the shared temp dir.
     }
 
     async fn fts_row_count(db: &Database, table: &str, entity_id: &str) -> i64 {

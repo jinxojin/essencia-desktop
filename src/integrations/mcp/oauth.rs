@@ -296,12 +296,17 @@ pub fn parse_callback_input(
         return Err(McpError::OAuth(format!("{error}: {desc}")));
     }
 
-    if let Some(state) = find("state")
-        && state != expected_state
-    {
-        return Err(McpError::OAuth(
-            "OAuth state mismatch — start a fresh sign-in".to_owned(),
-        ));
+    // `state` is MANDATORY on the callback path (RFC 6749): a callback
+    // without it cannot be tied to a pending flow and is rejected exactly
+    // like a mismatch. The bare-code manual-paste path above never reaches
+    // this check.
+    match find("state") {
+        Some(state) if state == expected_state => {}
+        _ => {
+            return Err(McpError::OAuth(
+                "OAuth state missing or mismatch — start a fresh sign-in".to_owned(),
+            ));
+        }
     }
 
     if let Some(iss) = find("iss")
@@ -554,8 +559,10 @@ pub fn open_browser_best_effort(url: &str) {
 
 fn truncate_error(body: &str) -> String {
     let clean = body.trim();
-    if clean.len() > 200 {
-        format!("{}...", &clean[..200])
+    if clean.chars().count() > 200 {
+        // Char-boundary-safe: `&clean[..200]` panics on multi-byte UTF-8.
+        let head: String = clean.chars().take(200).collect();
+        format!("{head}...")
     } else {
         clean.to_owned()
     }
@@ -634,5 +641,42 @@ mod tests {
         let rendered = format!("{flow:?}");
         assert!(!rendered.contains("secret-pkce-verifier"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn parse_callback_requires_state_parameter() {
+        let err = parse_callback_input(
+            "http://127.0.0.1:49152/callback?code=abc123",
+            "st1",
+            "https://mcp.nothing.tech",
+        )
+        .expect_err("callback without a state parameter must be rejected");
+        assert!(matches!(&err, McpError::OAuth(msg) if msg.contains("state missing or mismatch")));
+        assert!(
+            parse_callback_input("code=abc123&state=st2", "st1", "https://mcp.nothing.tech")
+                .is_err()
+        );
+        assert_eq!(
+            parse_callback_input(
+                "http://127.0.0.1:49152/callback?code=abc123&state=st1",
+                "st1",
+                "https://mcp.nothing.tech",
+            )
+            .unwrap(),
+            "abc123"
+        );
+    }
+
+    #[test]
+    fn truncate_error_is_utf8_char_boundary_safe() {
+        // 300 three-byte chars: byte slicing at index 200 would panic in the
+        // middle of a multi-byte char.
+        let wide = "あ".repeat(300);
+        let truncated = truncate_error(&wide);
+        assert_eq!(truncated.chars().count(), 203);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.len(), 603);
+        assert_eq!(truncate_error("short body"), "short body");
+        assert_eq!(truncate_error("  padded  "), "padded");
     }
 }
