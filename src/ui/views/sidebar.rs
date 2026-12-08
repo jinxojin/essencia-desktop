@@ -98,7 +98,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     .height(ACTION_ROW_HEIGHT)
     .padding([0.0, spacing::MD])
     .style(ButtonVariant::Execute.style_fn(mode))
-    .on_press(AppMessage::ToggleQuickCapture);
+    .on_press(AppMessage::EssentialKeyTapText);
 
     let action_row = row![
         capture_button,

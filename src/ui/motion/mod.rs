@@ -12,7 +12,7 @@
 //! and reports [`MotionState::is_animating`] so the shell can request
 //! `iced::window::frames()` only while something is moving (0% CPU settled).
 
-use crate::app::{AppState, SidebarMode};
+use crate::app::{AppState, SidebarMode, VoiceCaptureMode};
 use crate::ui::theme::SpringToken;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -20,6 +20,25 @@ use std::time::Instant;
 // Re-export the token presets so the engine (and later view rounds) can use
 // `motion::springs::{SNAPPY, DRAWER, MODAL}` without duplicating numbers.
 pub use crate::ui::theme::motion::springs;
+
+/// `ai_status` value set while the Local AI pipeline is still working on a
+/// capture (mirrors `services::AI_STATUS_PROCESSING` without crossing the
+/// layer boundary — Layer 2 must not import `crate::services`).
+pub const AI_PROCESSING_STATUS: &str = "processing";
+
+/// True exactly while the shell must keep the frame stream alive beyond
+/// spring animation: a live voice recording (so `AiRuntime::live_voice_telemetry`
+/// polls RMS/elapsed per frame) or any capture whose Local AI pipeline is
+/// still [`AI_PROCESSING_STATUS`] (driving the Essential Yellow activity
+/// badge). A settled, pulse-idle workspace returns `false` so the frame
+/// subscription self-releases back to 0% idle CPU.
+pub fn is_active_pulse(state: &AppState) -> bool {
+    state.quick_capture.voice_mode != VoiceCaptureMode::Idle
+        || state
+            .captures
+            .iter()
+            .any(|capture| capture.ai_status == AI_PROCESSING_STATUS)
+}
 
 /// Numerical integration substep (seconds). Semi-implicit Euler is stable for
 /// every token preset at this step size; frames are subdivided into fixed

@@ -8,7 +8,7 @@
 //! switch are spring-animated pills driven by `MotionState::theme_toggle` /
 //! `extra_dark_toggle` / `reduced_motion_toggle`.
 
-use crate::app::{AppMessage, AppState, McpAuthState, ThemeMode, ViewLoadState};
+use crate::app::{AiConfigData, AppMessage, AppState, McpAuthState, ThemeMode, ViewLoadState};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, animated_toggle_switch,
     animated_toggle_switch_inert, labeled_input_advanced,
@@ -57,6 +57,160 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .into(),
         );
     }
+
+    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Local AI section embedded inside Settings (Milestone B2b): editable Gemma
+/// 4 E2B / Whisper large-v3-turbo endpoints, the optional `whisper-cli`
+/// fallback path, the live health readout (badge while probing), and the
+/// `Test local AI` action. Every edit persists via `AiConfigChanged`.
+fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let config = &state.ai_config;
+    let cli_value = config.whisper_cli_path.as_deref().unwrap_or("");
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "LOCAL AI · GEMMA 4 E2B + WHISPER"),
+        text("Local-first capture intelligence: Whisper transcribes, Gemma 4 E2B extracts tasks and titles. Nothing leaves this machine.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+        container(labeled_input_advanced(
+            mode,
+            "LLM ENDPOINT",
+            "http://127.0.0.1:8080/v1",
+            &config.llm_base_url,
+            |value| AppMessage::AiConfigChanged(AiConfigData {
+                llm_base_url: value,
+                ..config.clone()
+            }),
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+        container(labeled_input_advanced(
+            mode,
+            "LLM MODEL",
+            "gemma-4-e2b",
+            &config.llm_model,
+            |value| AppMessage::AiConfigChanged(AiConfigData {
+                llm_model: value,
+                ..config.clone()
+            }),
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+        container(labeled_input_advanced(
+            mode,
+            "WHISPER ENDPOINT",
+            "http://127.0.0.1:8178/v1",
+            &config.whisper_base_url,
+            |value| AppMessage::AiConfigChanged(AiConfigData {
+                whisper_base_url: value,
+                ..config.clone()
+            }),
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+        container(labeled_input_advanced(
+            mode,
+            "WHISPER MODEL",
+            "whisper-large-v3-turbo",
+            &config.whisper_model,
+            |value| AppMessage::AiConfigChanged(AiConfigData {
+                whisper_model: value,
+                ..config.clone()
+            }),
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+        container(labeled_input_advanced(
+            mode,
+            "WHISPER CLI PATH (OPTIONAL)",
+            "/usr/local/bin/whisper-cli",
+            cli_value,
+            |value| {
+                let path = value.trim().to_owned();
+                AppMessage::AiConfigChanged(AiConfigData {
+                    whisper_cli_path: (!path.is_empty()).then_some(path),
+                    ..config.clone()
+                })
+            },
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+    ];
+
+    body.push(divider_subtle(mode).into());
+    if state.ai_health_checking {
+        body.push(ai_processing_badge(mode, "CHECKING LOCAL AI"));
+    } else if let Some(health) = &state.ai_health {
+        let llm_line = format!(
+            "{} · {}",
+            if health.llm_ok { "OK" } else { "OFF" },
+            health.llm_detail
+        );
+        let whisper_line = format!(
+            "{} · {}",
+            if health.whisper_ok { "OK" } else { "OFF" },
+            health.whisper_detail
+        );
+        body.push(meta_pair(mode, "LLM HEALTH".to_owned(), llm_line).into());
+        body.push(meta_pair(mode, "WHISPER HEALTH".to_owned(), whisper_line).into());
+    } else {
+        body.push(
+            text("Health not checked yet — run “Test local AI” to probe both endpoints.")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Execute,
+            "Test local AI",
+            Some(AppMessage::AiCheckHealthRequested),
+        )
+        .into(),
+    );
 
     surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
         .width(Length::Fill)
@@ -579,6 +733,7 @@ pub fn settings_with_motion<'a>(
         column![
             appearance,
             local_storage_section(state),
+            local_ai_section(state),
             mcp_connection_section(state),
             previews,
             about

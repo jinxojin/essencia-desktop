@@ -1,7 +1,8 @@
 //! Layer 4 — external integrations (Essential Space MCP, HTTP, OS keyring,
-//! and the offline synthetic [`mock`] provider). `ui` and `app` must never
-//! import this layer directly.
+//! local AI servers, and the offline synthetic [`mock`] provider). `ui` and
+//! `app` must never import this layer directly.
 
+pub mod ai;
 pub mod mcp;
 pub mod mock;
 

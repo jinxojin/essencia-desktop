@@ -7,6 +7,7 @@
 //! sync status is honestly offline until an Essential Space MCP server is
 //! wired in.
 
+pub mod ai_runtime;
 pub mod domain;
 pub mod mcp_runtime;
 pub mod store_runtime;
@@ -15,11 +16,14 @@ use std::collections::BTreeMap;
 
 use tracing::debug;
 
+pub use ai_runtime::AiRuntime;
 pub use domain::{
-    Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardPreview, Collection,
-    ExtractedLink, LocalSearchHits, LocalWorkspaceData, McpAuthState, McpSyncData, PendingChange,
-    QuickCaptureDraft, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
-    TodoSuggestion, TranscriptChunkData, ViewLoadState, WorkspaceCapabilities, WorkspaceView,
+    AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, Capture, CaptureDetail,
+    CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection, ExtractedLink,
+    LocalSearchHits, LocalWorkspaceData, McpAuthState, McpSyncData, PendingChange,
+    QuickCaptureDraft, RecordedVoiceClip, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus,
+    TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -332,6 +336,53 @@ pub enum AppMessage {
     DismissPersistenceError,
     /// Delete every local workspace row (store rows plus in-memory lists).
     ClearWorkspace,
+    /// Essential key tap: open Quick Capture in text mode with a screen
+    /// attachment (emits [`AppEffect::MediaCaptureScreen`]).
+    EssentialKeyTapText,
+    /// Essential key hold-down: open Quick Capture in `HoldRecording` mode
+    /// (emits screen capture + `MediaStartVoice`).
+    EssentialKeyHoldVoiceStart,
+    /// Essential key release: stop the held recording
+    /// (`MediaStopVoice { discard: false }`).
+    EssentialKeyHoldVoiceRelease,
+    /// Tap-to-toggle long voice recording: start when `Idle`, stop when
+    /// `LongRecording`.
+    ToggleLongVoice,
+    /// Replace the Quick Capture body text (media-era unified text edit).
+    QuickCaptureTextChanged(String),
+    /// Drop the attached screenshot from the draft (non-destructive: the
+    /// media file itself stays on disk until the AI pipeline decides).
+    QuickCaptureDiscardImage,
+    /// Paste clipboard media into the draft (emits `MediaPasteClipboard`).
+    QuickCapturePasteClipboard,
+    /// Submit the draft: create the local capture with `ai_status =
+    /// "processing"` and run the Local AI pipeline on it.
+    QuickCaptureSubmit,
+    /// Screen capture reply; a reply with a stale `seq` is dropped.
+    QuickCaptureScreenReady {
+        seq: u64,
+        result: Result<String, String>,
+    },
+    /// Clipboard media reply; a reply with a stale `seq` is dropped.
+    QuickCaptureClipboardReady {
+        seq: u64,
+        result: Result<ClipboardAttach, String>,
+    },
+    /// Result of `MediaStartVoice`.
+    VoiceRecordingStarted(Result<(), String>),
+    /// Result of `MediaStopVoice`: a kept clip starts AI processing.
+    VoiceRecordingStopped {
+        result: Result<Box<RecordedVoiceClip>, String>,
+        discard: bool,
+    },
+    /// Local AI capture pipeline finished for a capture.
+    AiCaptureProcessed(Box<AiProcessedCapture>),
+    /// User edited the Local AI endpoint configuration (persisted).
+    AiConfigChanged(AiConfigData),
+    /// Run the Local AI endpoint health probe.
+    AiCheckHealthRequested,
+    /// Result of the Local AI health probe.
+    AiHealthChecked(Result<Box<AiHealthData>, String>),
 }
 
 /// Async side effects emitted by [`update_with_effects`] for the UI shell to run.
@@ -453,6 +504,55 @@ pub enum AppEffect {
     StoreResetSampleData,
     /// Reload the full local workspace and preferences from the store.
     StoreReloadWorkspace,
+    /// Persist the five Local AI endpoint settings rows.
+    StoreSaveAiConfig {
+        /// Endpoint configuration to persist.
+        config: Box<AiConfigData>,
+    },
+    /// Capture the current screen into `<media dir>/{stem}.png`; the reply
+    /// echoes `seq` for staleness gating.
+    MediaCaptureScreen {
+        /// Media request sequence number at emit time.
+        seq: u64,
+        /// File stem for the produced PNG.
+        stem: String,
+    },
+    /// Read clipboard media (image PNG or text) into the media directory.
+    MediaPasteClipboard {
+        /// Media request sequence number at emit time.
+        seq: u64,
+        /// File stem for a clipboard image PNG.
+        stem: String,
+    },
+    /// Start the microphone recorder writing `<media dir>/{stem}.wav` on
+    /// stop.
+    MediaStartVoice {
+        /// File stem for the produced WAV.
+        stem: String,
+    },
+    /// Stop the active recording; `discard` cancels and deletes the file.
+    MediaStopVoice {
+        /// `true` drops the take instead of keeping it.
+        discard: bool,
+    },
+    /// Run the Local AI capture pipeline (Whisper + Gemma extraction).
+    AiProcessCapture {
+        /// Capture identifier the result is written back to.
+        capture_id: String,
+        /// Typed quick-note text (may be empty for voice-only captures).
+        text: String,
+        /// Attached screenshot path, if any.
+        image_path: Option<String>,
+        /// Recorded WAV path, if any.
+        audio_path: Option<String>,
+        /// Endpoint configuration snapshot at emit time.
+        config: Box<AiConfigData>,
+    },
+    /// Probe both Local AI endpoints for reachability.
+    AiCheckHealth {
+        /// Endpoint configuration to probe.
+        config: Box<AiConfigData>,
+    },
 }
 
 /// Which async runtime family owns an [`AppEffect`].
@@ -466,6 +566,10 @@ pub enum EffectFamily {
     Mcp,
     /// Local SQLite effects, executed by [`StoreRuntime`].
     Store,
+    /// Screen/clipboard/voice capture effects, executed by [`AiRuntime`].
+    Media,
+    /// Local AI pipeline + health effects, executed by [`AiRuntime`].
+    Ai,
 }
 
 impl AppEffect {
@@ -501,7 +605,13 @@ impl AppEffect {
             | Self::StoreSaveReducedMotion { .. }
             | Self::StoreClearWorkspace
             | Self::StoreResetSampleData
-            | Self::StoreReloadWorkspace => EffectFamily::Store,
+            | Self::StoreReloadWorkspace
+            | Self::StoreSaveAiConfig { .. } => EffectFamily::Store,
+            Self::MediaCaptureScreen { .. }
+            | Self::MediaPasteClipboard { .. }
+            | Self::MediaStartVoice { .. }
+            | Self::MediaStopVoice { .. } => EffectFamily::Media,
+            Self::AiProcessCapture { .. } | Self::AiCheckHealth { .. } => EffectFamily::Ai,
         }
     }
 
@@ -514,10 +624,23 @@ impl AppEffect {
     pub fn is_store(&self) -> bool {
         self.family() == EffectFamily::Store
     }
+
+    /// `true` when the effect belongs to [`AiRuntime`] (media capture).
+    pub fn is_media(&self) -> bool {
+        self.family() == EffectFamily::Media
+    }
+
+    /// `true` when the effect belongs to [`AiRuntime`] (Local AI pipeline).
+    pub fn is_ai(&self) -> bool {
+        self.family() == EffectFamily::Ai
+    }
 }
 
 /// Application state: presentation settings plus Essential Space domain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only (no `Eq`): the embedded [`QuickCaptureDraft`] carries an
+/// `f32` live RMS level, which is reflexive but not transitive under `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
     /// Current presentation mode.
     pub theme: ThemeMode,
@@ -601,6 +724,14 @@ pub struct AppState {
     /// [`AppMessage::WorkspaceLoaded`]: local mutations persist to the store
     /// directly, so they must never queue phantom MCP pending changes.
     pub store_backed: bool,
+    /// Local AI endpoint configuration (editable in Settings).
+    pub ai_config: AiConfigData,
+    /// Last Local AI health probe result (`None` until first check).
+    pub ai_health: Option<AiHealthData>,
+    /// `true` while a health probe is in flight.
+    pub ai_health_checking: bool,
+    /// Monotonic sequence number for dropping stale media capture replies.
+    pub media_request_seq: u64,
 }
 
 /// Initial honest status line for the offline space.
@@ -626,6 +757,16 @@ pub const CLIPBOARD_NOTE_TITLE: &str = "Clipboard note";
 
 /// Store-backed fallback name for a collection created without a name.
 pub const UNTITLED_COLLECTION_NAME: &str = "Untitled collection";
+
+/// AI pipeline status for a capture awaiting Local AI processing.
+pub const AI_STATUS_PROCESSING: &str = "processing";
+
+/// Fallback title for a voice capture recorded without a typed title.
+pub const VOICE_CAPTURE_TITLE: &str = "Voice memo";
+
+/// Extracted-task due label meaning "no due date" (mirrors the service
+/// pipeline's no-due label); never sent as an MCP `due_hint`.
+const AI_NO_DUE_LABEL: &str = "No due date";
 
 /// Honest status line once the real SQLite workspace has been loaded.
 pub fn store_status(db_location: &str) -> String {
@@ -682,6 +823,10 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         local_search_task_ids: None,
         db_location: String::new(),
         store_backed: false,
+        ai_config: AiConfigData::default(),
+        ai_health: None,
+        ai_health_checking: false,
+        media_request_seq: 0,
     }
 }
 
@@ -815,6 +960,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 audio_duration: None,
                 image_caption: None,
                 image_asset: None,
+                audio_path: None,
+                transcript: None,
+                ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+                ai_discarded_image: false,
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
@@ -894,6 +1043,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 audio_duration: None,
                 image_caption: None,
                 image_asset: None,
+                audio_path: None,
+                transcript: None,
+                ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+                ai_discarded_image: false,
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
@@ -1490,9 +1643,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 let data = *data;
                 state.captures = data.captures;
                 state.tasks = data.tasks;
-                // Essential MCP v1.0 does not expose collections or events endpoints.
-                state.events.clear();
-                state.collections.clear();
+                // C6 fix: Essential MCP v1.0 exposes no collections/events
+                // endpoints, so a sync REPLACES captures/tasks but never
+                // clears local events and collections — they survive a sync.
                 state.clipboard_preview = None;
                 state.pending_changes.clear();
                 state.capture_details.clear();
@@ -1760,6 +1913,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.extra_dark_preferred = data.extra_dark_preferred;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
+                state.ai_config = data.ai_config;
                 state.db_location = data.db_location;
                 state.store_backed = true;
                 // Honest status: the SQLite workspace is live, MCP is not.
@@ -1831,6 +1985,335 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::StoreClearWorkspace);
             debug!("local workspace cleared");
         }
+        AppMessage::EssentialKeyTapText => {
+            open_quick_capture_media(state);
+            state.quick_capture.screen_capturing = true;
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::MediaCaptureScreen {
+                seq,
+                stem: format!("capture-{seq}"),
+            });
+            debug!("essential key tap: text capture with screen attachment");
+        }
+        AppMessage::EssentialKeyHoldVoiceStart => {
+            open_quick_capture_media(state);
+            state.quick_capture.voice_mode = VoiceCaptureMode::HoldRecording;
+            state.quick_capture.screen_capturing = true;
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::MediaCaptureScreen {
+                seq,
+                stem: format!("capture-{seq}"),
+            });
+            effects.push(AppEffect::MediaStartVoice {
+                stem: format!("voice-{seq}"),
+            });
+            debug!("essential key hold: hold-recording voice capture started");
+        }
+        AppMessage::EssentialKeyHoldVoiceRelease => {
+            if state.quick_capture.voice_mode != VoiceCaptureMode::HoldRecording {
+                return effects;
+            }
+            state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+            state.quick_capture.voice_rms = 0.0;
+            state.quick_capture.voice_elapsed_ms = 0;
+            effects.push(AppEffect::MediaStopVoice { discard: false });
+            debug!("essential key release: held recording stopped");
+        }
+        AppMessage::ToggleLongVoice => {
+            match state.quick_capture.voice_mode {
+                VoiceCaptureMode::Idle => {
+                    open_quick_capture_media(state);
+                    state.quick_capture.voice_mode = VoiceCaptureMode::LongRecording;
+                    state.media_request_seq += 1;
+                    let seq = state.media_request_seq;
+                    effects.push(AppEffect::MediaStartVoice {
+                        stem: format!("voice-{seq}"),
+                    });
+                }
+                VoiceCaptureMode::LongRecording => {
+                    state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+                    state.quick_capture.voice_rms = 0.0;
+                    state.quick_capture.voice_elapsed_ms = 0;
+                    effects.push(AppEffect::MediaStopVoice { discard: false });
+                }
+                VoiceCaptureMode::HoldRecording => {}
+            }
+            debug!("long-voice toggle applied");
+        }
+        AppMessage::QuickCaptureTextChanged(body) => {
+            state.quick_capture.body = body;
+            state.quick_capture_field = QuickCaptureField::Details;
+        }
+        AppMessage::QuickCaptureDiscardImage => {
+            state.quick_capture.attached_image = None;
+            state.quick_capture.screen_capturing = false;
+        }
+        AppMessage::QuickCapturePasteClipboard => {
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::MediaPasteClipboard {
+                seq,
+                stem: format!("clipboard-{seq}"),
+            });
+        }
+        AppMessage::QuickCaptureScreenReady { seq, result } => {
+            // Drop stale replies: only the latest media request attaches.
+            if seq != state.media_request_seq {
+                return effects;
+            }
+            state.quick_capture.screen_capturing = false;
+            if let Ok(path) = result {
+                state.quick_capture.attached_image = Some(path);
+            }
+        }
+        AppMessage::QuickCaptureClipboardReady { seq, result } => {
+            if seq != state.media_request_seq {
+                return effects;
+            }
+            match result {
+                Ok(ClipboardAttach::Image(path)) => {
+                    state.quick_capture.attached_image = Some(path);
+                }
+                Ok(ClipboardAttach::Text(text)) => {
+                    if state.quick_capture.body.trim().is_empty() {
+                        state.quick_capture.body = text;
+                    } else {
+                        state.quick_capture.body.push('\n');
+                        state.quick_capture.body.push_str(&text);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        AppMessage::VoiceRecordingStarted(result) => {
+            if result.is_err() {
+                state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+                state.quick_capture.voice_rms = 0.0;
+                state.quick_capture.voice_elapsed_ms = 0;
+            }
+        }
+        AppMessage::VoiceRecordingStopped { result, discard } => {
+            state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+            state.quick_capture.voice_rms = 0.0;
+            state.quick_capture.voice_elapsed_ms = 0;
+            if discard {
+                return effects;
+            }
+            let Ok(clip) = result else {
+                return effects;
+            };
+            let clip = *clip;
+            let now = now_local();
+            let note = state.quick_capture.body.trim().to_owned();
+            let attached = state.quick_capture.attached_image.clone();
+            let title = {
+                let typed = state.quick_capture.title.trim().to_owned();
+                if typed.is_empty() {
+                    VOICE_CAPTURE_TITLE.to_owned()
+                } else {
+                    typed
+                }
+            };
+            let id = next_unique_id(
+                "cap-voice-",
+                state.captures.len() + 1,
+                state.captures.iter().map(|c| c.id.as_str()),
+            );
+            let summary = if note.is_empty() {
+                title.clone()
+            } else {
+                note.chars().take(60).collect()
+            };
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Voice,
+                title,
+                summary,
+                body: note.clone(),
+                audio_duration: Some(format_duration_ms(clip.duration_ms)),
+                image_caption: None,
+                image_asset: attached.clone(),
+                audio_path: Some(clip.path.clone()),
+                transcript: None,
+                ai_status: AI_STATUS_PROCESSING.to_owned(),
+                ai_discarded_image: false,
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            });
+            state.quick_capture = QuickCaptureDraft::default();
+            state.quick_capture_field = QuickCaptureField::Title;
+            state.quick_capture_open = false;
+            state.selected_capture = Some(id.clone());
+            record_change(state, "voice-capture", format!("Saved voice capture {id}"));
+            effects.push(AppEffect::AiProcessCapture {
+                capture_id: id,
+                text: note,
+                image_path: attached,
+                audio_path: Some(clip.path),
+                config: Box::new(state.ai_config.clone()),
+            });
+            debug!("voice recording stopped: capture queued for AI");
+        }
+        AppMessage::QuickCaptureSubmit => {
+            let title = state.quick_capture.title.trim().to_owned();
+            let note = state.quick_capture.body.trim().to_owned();
+            let attached = state.quick_capture.attached_image.clone();
+            if title.is_empty() && note.is_empty() && attached.is_none() {
+                return effects;
+            }
+            let now = now_local();
+            let id = next_unique_id(
+                "cap-local-",
+                state.captures.len() + 1,
+                state.captures.iter().map(|c| c.id.as_str()),
+            );
+            let final_title = if title.is_empty() {
+                if state.store_backed {
+                    UNTITLED_NOTE_TITLE.to_owned()
+                } else {
+                    QUICK_CAPTURE_TITLE.to_owned()
+                }
+            } else {
+                title
+            };
+            let summary = if note.is_empty() {
+                final_title.clone()
+            } else {
+                note.chars().take(60).collect()
+            };
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Note,
+                title: final_title,
+                summary,
+                body: note.clone(),
+                audio_duration: None,
+                image_caption: None,
+                image_asset: attached.clone(),
+                audio_path: None,
+                transcript: None,
+                ai_status: AI_STATUS_PROCESSING.to_owned(),
+                ai_discarded_image: false,
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            });
+            state.quick_capture = QuickCaptureDraft::default();
+            state.quick_capture_field = QuickCaptureField::Title;
+            state.quick_capture_open = false;
+            state.selected_capture = Some(id.clone());
+            record_change(
+                state,
+                "quick-capture",
+                format!("Submitted quick capture {id}"),
+            );
+            effects.push(AppEffect::AiProcessCapture {
+                capture_id: id,
+                text: note,
+                image_path: attached,
+                audio_path: None,
+                config: Box::new(state.ai_config.clone()),
+            });
+            debug!("quick capture submitted: capture queued for AI");
+        }
+        AppMessage::AiCaptureProcessed(processed) => {
+            let processed = *processed;
+            let Some(capture) = state
+                .captures
+                .iter_mut()
+                .find(|c| c.id == processed.capture_id)
+            else {
+                return effects;
+            };
+            capture.title = processed.title;
+            capture.summary = processed.summary;
+            capture.body = processed.body;
+            capture.transcript = processed.transcript;
+            capture.image_asset = processed.image_asset;
+            capture.ai_status = processed.ai_status;
+            capture.ai_discarded_image = processed.ai_discarded_image;
+            effects.push(AppEffect::StoreSaveCapture {
+                capture: Box::new(capture.clone()),
+            });
+            // Auto-push extracted todos to Essential MCP only while a live
+            // connection with write capability exists.
+            let push_todos =
+                state.sync_status.connected && state.sync_status.capabilities.can_write_todos;
+            for extracted in processed.extracted_tasks {
+                let task_id = next_unique_id(
+                    "task-local-",
+                    state.tasks.len() + 1,
+                    state.tasks.iter().map(|t| t.id.as_str()),
+                );
+                let task = SpaceTask {
+                    id: task_id,
+                    title: extracted.title.clone(),
+                    due_label: extracted.due_label.clone(),
+                    status: extracted.status,
+                    capture_id: Some(processed.capture_id.clone()),
+                    priority: None,
+                    updated_at: None,
+                    due_at: extracted.due_at.clone(),
+                };
+                // Appending mirrors the store's rowid order (see C-parity rule).
+                state.tasks.push(task.clone());
+                effects.push(AppEffect::StoreSaveTask {
+                    task: Box::new(task),
+                });
+                if push_todos {
+                    let due_hint = (extracted.due_label != AI_NO_DUE_LABEL)
+                        .then(|| extracted.due_label.clone());
+                    effects.push(AppEffect::McpCreateTodo {
+                        content: extracted.title,
+                        due_hint,
+                    });
+                }
+            }
+            debug!(capture_id = %processed.capture_id, "AI capture processed");
+        }
+        AppMessage::AiConfigChanged(config) => {
+            state.ai_config = config.clone();
+            debug!("local AI configuration updated");
+            effects.push(AppEffect::StoreSaveAiConfig {
+                config: Box::new(config),
+            });
+        }
+        AppMessage::AiCheckHealthRequested => {
+            if state.ai_health_checking {
+                return effects;
+            }
+            state.ai_health_checking = true;
+            effects.push(AppEffect::AiCheckHealth {
+                config: Box::new(state.ai_config.clone()),
+            });
+        }
+        AppMessage::AiHealthChecked(result) => {
+            state.ai_health_checking = false;
+            state.ai_health = Some(match result {
+                Ok(data) => *data,
+                Err(err) => AiHealthData {
+                    llm_ok: false,
+                    llm_detail: err.clone(),
+                    whisper_ok: false,
+                    whisper_detail: err,
+                },
+            });
+        }
     }
     effects
 }
@@ -1857,6 +2340,33 @@ fn next_unique_id<'a>(
             return candidate;
         }
         n += 1;
+    }
+}
+
+/// Format a recording length as `MM:SS` (or `H:MM:SS` past an hour),
+/// mirroring the MCP layer's duration labels from raw milliseconds.
+fn format_duration_ms(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Open the Quick Capture modal on a clean draft for a media-driven capture
+/// (Essential key tap / hold): closes Search and steps a hover-revealed
+/// peeking sidebar out of the way, exactly like [`AppMessage::ToggleQuickCapture`].
+fn open_quick_capture_media(state: &mut AppState) {
+    state.quick_capture = QuickCaptureDraft::default();
+    state.quick_capture_field = QuickCaptureField::Title;
+    state.quick_capture_open = true;
+    state.search_open = false;
+    if state.sidebar_mode == SidebarMode::Overlay {
+        state.sidebar_mode = SidebarMode::Hidden;
     }
 }
 
@@ -3159,6 +3669,8 @@ mod tests {
             }]
         );
 
+        let collections_before = state.collections.len();
+        assert!(collections_before > 0, "mock boots with sample collections");
         let sync = McpSyncData {
             captures: vec![Capture {
                 id: "rec-1".to_owned(),
@@ -3169,6 +3681,10 @@ mod tests {
                 audio_duration: Some("03:20".to_owned()),
                 image_caption: None,
                 image_asset: None,
+                audio_path: None,
+                transcript: None,
+                ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+                ai_discarded_image: false,
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
@@ -3218,7 +3734,11 @@ mod tests {
                 .is_some_and(|e| e.contains("upstream device gate"))
         );
         assert_eq!(state.captures.len(), 1);
-        assert!(state.collections.is_empty());
+        assert_eq!(
+            state.collections.len(),
+            collections_before,
+            "C6: a workspace sync must never clear local collections"
+        );
 
         // Selecting a live recording lazily fetches its full summary/suggestions.
         let fx = update_with_effects(&mut state, AppMessage::SelectCapture("rec-1".to_owned()));
@@ -3305,6 +3825,10 @@ mod tests {
             audio_duration: None,
             image_caption: None,
             image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
@@ -3336,6 +3860,7 @@ mod tests {
             extra_dark_preferred: false,
             sidebar_mode: SidebarMode::Hidden,
             reduced_motion: true,
+            ai_config: crate::app::AiConfigData::default(),
             db_location: "in-memory".to_owned(),
         }
     }
@@ -3976,5 +4501,463 @@ mod tests {
             img_total,
             "the image rule must match every current image capture"
         );
+    }
+
+    #[test]
+    fn essential_key_tap_opens_quick_capture_with_screen_capture() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::EssentialKeyTapText);
+        assert!(state.quick_capture_open);
+        assert!(state.quick_capture.screen_capturing);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::MediaCaptureScreen { seq: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn essential_key_hold_starts_and_releases_hold_recording() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+        assert_eq!(
+            state.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording
+        );
+        assert!(state.quick_capture.screen_capturing);
+        assert_eq!(fx.len(), 2, "screen capture + voice start");
+        assert!(matches!(fx[1], AppEffect::MediaStartVoice { .. }));
+        let fx = update_with_effects(&mut state, AppMessage::EssentialKeyHoldVoiceRelease);
+        assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::MediaStopVoice { discard: false }]
+        ));
+    }
+
+    #[test]
+    fn toggle_long_voice_toggles_between_start_and_stop() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+        assert_eq!(
+            state.quick_capture.voice_mode,
+            VoiceCaptureMode::LongRecording
+        );
+        assert!(matches!(fx.as_slice(), [AppEffect::MediaStartVoice { .. }]));
+        let fx = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+        assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::MediaStopVoice { discard: false }]
+        ));
+    }
+
+    #[test]
+    fn stale_media_replies_are_dropped_by_sequence_gate() {
+        let mut state = boot();
+        update(&mut state, AppMessage::EssentialKeyTapText);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::QuickCaptureScreenReady {
+                seq: 1,
+                result: Ok("/tmp/capture-1.png".to_owned()),
+            },
+        );
+        assert!(fx.is_empty());
+        assert_eq!(
+            state.quick_capture.attached_image.as_deref(),
+            Some("/tmp/capture-1.png")
+        );
+        // A second request supersedes the first; its stale reply is ignored.
+        update(&mut state, AppMessage::QuickCapturePasteClipboard);
+        update_with_effects(
+            &mut state,
+            AppMessage::QuickCaptureScreenReady {
+                seq: 1,
+                result: Ok("/tmp/stale.png".to_owned()),
+            },
+        );
+        assert_eq!(
+            state.quick_capture.attached_image.as_deref(),
+            Some("/tmp/capture-1.png"),
+            "stale media replies must never overwrite the newest attachment"
+        );
+    }
+
+    #[test]
+    fn clipboard_text_pastes_into_quick_capture_body() {
+        let mut state = boot();
+        update(&mut state, AppMessage::EssentialKeyTapText);
+        update_with_effects(
+            &mut state,
+            AppMessage::QuickCaptureClipboardReady {
+                seq: 1,
+                result: Ok(ClipboardAttach::Text("pasted note".to_owned())),
+            },
+        );
+        assert_eq!(state.quick_capture.body, "pasted note");
+    }
+
+    #[test]
+    fn quick_capture_submit_creates_processing_capture_and_ai_effect() {
+        let mut state = boot();
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTextChanged("buy coffee".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Coffee run".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+        assert_eq!(state.captures.len(), 29);
+        let saved = state.captures.last().expect("submitted capture");
+        assert_eq!(saved.title, "Coffee run");
+        assert_eq!(saved.ai_status, AI_STATUS_PROCESSING);
+        assert_eq!(saved.audio_path, None);
+        assert!(!state.quick_capture_open);
+        assert_eq!(state.selected_capture.as_deref(), Some(saved.id.as_str()));
+        assert!(matches!(
+            fx.as_slice(),
+            [
+                AppEffect::StoreSaveCapture { .. },
+                AppEffect::AiProcessCapture { .. }
+            ]
+        ));
+        assert!(
+            state
+                .pending_changes
+                .iter()
+                .any(|c| c.kind == "quick-capture")
+        );
+    }
+
+    #[test]
+    fn quick_capture_submit_ignores_empty_draft() {
+        let mut state = boot();
+        let before = state.captures.len();
+        let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+        assert_eq!(state.captures.len(), before);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn voice_stop_creates_voice_capture_and_queues_ai_processing() {
+        let mut state = boot();
+        update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::VoiceRecordingStopped {
+                result: Ok(Box::new(RecordedVoiceClip {
+                    path: "/tmp/voice-1.wav".to_owned(),
+                    duration_ms: 65_400,
+                })),
+                discard: false,
+            },
+        );
+        let saved = state.captures.last().expect("voice capture");
+        assert_eq!(saved.kind, CaptureKind::Voice);
+        assert_eq!(saved.title, VOICE_CAPTURE_TITLE);
+        assert_eq!(saved.audio_duration.as_deref(), Some("01:05"));
+        assert_eq!(saved.audio_path.as_deref(), Some("/tmp/voice-1.wav"));
+        assert_eq!(saved.ai_status, AI_STATUS_PROCESSING);
+        assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+        assert!(!state.quick_capture_open);
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, AppEffect::StoreSaveCapture { .. }))
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, AppEffect::AiProcessCapture { .. }))
+        );
+    }
+
+    #[test]
+    fn discarded_voice_creates_no_capture() {
+        let mut state = boot();
+        update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+        let before = state.captures.len();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::VoiceRecordingStopped {
+                result: Ok(Box::new(RecordedVoiceClip {
+                    path: "/tmp/voice-discard.wav".to_owned(),
+                    duration_ms: 1_000,
+                })),
+                discard: true,
+            },
+        );
+        assert_eq!(state.captures.len(), before);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn failed_voice_stop_creates_no_capture() {
+        let mut state = boot();
+        update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+        let before = state.captures.len();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::VoiceRecordingStopped {
+                result: Err("recorder died".to_owned()),
+                discard: false,
+            },
+        );
+        assert_eq!(state.captures.len(), before);
+        assert!(fx.is_empty());
+        assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    }
+
+    #[test]
+    fn ai_processed_updates_capture_and_persists_extracted_tasks() {
+        let mut state = boot();
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTextChanged("raw text".to_owned()),
+        );
+        update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+        let capture_id = state.captures.last().unwrap().id.clone();
+        let processed = AiProcessedCapture {
+            capture_id: capture_id.clone(),
+            title: "Buy coffee".to_owned(),
+            summary: "Buy coffee tomorrow".to_owned(),
+            body: "Buy coffee tomorrow".to_owned(),
+            transcript: None,
+            image_asset: None,
+            ai_status: "completed".to_owned(),
+            ai_discarded_image: false,
+            extracted_tasks: vec![AiExtractedTask {
+                title: "Buy coffee".to_owned(),
+                due_label: "tomorrow".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            }],
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiCaptureProcessed(Box::new(processed)),
+        );
+        let capture = state
+            .captures
+            .iter()
+            .find(|c| c.id == capture_id)
+            .expect("processed capture");
+        assert_eq!(capture.title, "Buy coffee");
+        assert_eq!(capture.ai_status, "completed");
+        let task = state
+            .tasks
+            .iter()
+            .find(|t| t.capture_id.as_deref() == Some(capture_id.as_str()))
+            .expect("extracted task");
+        assert_eq!(task.title, "Buy coffee");
+        assert_eq!(task.due_label, "tomorrow");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, AppEffect::StoreSaveCapture { .. }))
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, AppEffect::StoreSaveTask { .. }))
+        );
+        // Offline MCP: no todo push.
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+        );
+    }
+
+    #[test]
+    fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
+        let mut state = boot();
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTextChanged("raw".to_owned()),
+        );
+        let sub_fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+        assert!(
+            sub_fx
+                .iter()
+                .any(|e| matches!(e, AppEffect::AiProcessCapture { .. })),
+            "submit queues the AI pipeline"
+        );
+        let capture_id = state.captures.last().unwrap().id.clone();
+        // A live MCP connection with `todos_write` (as established by a
+        // successful workspace sync) makes the processed todos auto-push.
+        state.sync_status = SyncStatus {
+            connected: true,
+            mode_label: crate::app::MCP_CONNECTED_MODE_LABEL,
+            note: crate::app::MCP_CONNECTED_NOTE,
+            capabilities: WorkspaceCapabilities {
+                local_full: false,
+                read_only: false,
+                can_search_remote: true,
+                can_read_records: true,
+                can_read_notes: false,
+                can_read_todos: true,
+                can_write_todos: true,
+                can_delete_todos: false,
+                can_create_capture: false,
+                can_delete_capture: false,
+            },
+        };
+        let processed = AiProcessedCapture {
+            capture_id,
+            title: "File receipt".to_owned(),
+            summary: "File receipt".to_owned(),
+            body: "File receipt".to_owned(),
+            transcript: None,
+            image_asset: None,
+            ai_status: "completed".to_owned(),
+            ai_discarded_image: false,
+            extracted_tasks: vec![
+                AiExtractedTask {
+                    title: "File receipt".to_owned(),
+                    due_label: "No due date".to_owned(),
+                    due_at: None,
+                    status: TaskStatus::Upcoming,
+                },
+                AiExtractedTask {
+                    title: "Pay invoice".to_owned(),
+                    due_label: "friday".to_owned(),
+                    due_at: None,
+                    status: TaskStatus::Upcoming,
+                },
+            ],
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiCaptureProcessed(Box::new(processed)),
+        );
+        let todos: Vec<&AppEffect> = fx
+            .iter()
+            .filter(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+            .collect();
+        assert_eq!(todos.len(), 2, "every extracted task pushes an MCP todo");
+        assert!(
+            matches!(
+                todos[0],
+                AppEffect::McpCreateTodo { content, due_hint: None }
+                    if content == "File receipt"
+            ),
+            "no-due label must not leak into the due hint"
+        );
+        assert!(
+            matches!(
+                todos[1],
+                AppEffect::McpCreateTodo { due_hint: Some(hint), .. } if hint == "friday"
+            ),
+            "real due hints ride along"
+        );
+    }
+
+    #[test]
+    fn mcp_workspace_sync_keeps_local_events_and_collections() {
+        let mut state = boot();
+        let events_before = state.events.len();
+        let collections_before = state.collections.len();
+        assert!(events_before > 0 && collections_before > 0);
+        update(
+            &mut state,
+            AppMessage::McpWorkspaceSynced(Ok(Box::new(crate::app::McpSyncData {
+                captures: Vec::new(),
+                tasks: Vec::new(),
+                granted_scopes: Vec::new(),
+                server_label: "sync-test".to_owned(),
+                capabilities: Default::default(),
+                warnings: Vec::new(),
+            }))),
+        );
+        assert_eq!(
+            state.events.len(),
+            events_before,
+            "events must survive sync"
+        );
+        assert_eq!(
+            state.collections.len(),
+            collections_before,
+            "local collections must survive sync"
+        );
+    }
+
+    #[test]
+    fn ai_config_change_persists_through_store_effect() {
+        let mut state = boot();
+        let config = AiConfigData {
+            llm_base_url: "http://127.0.0.1:9999/v1".to_owned(),
+            llm_model: "gemma-4-e2b-it".to_owned(),
+            whisper_base_url: "http://127.0.0.1:8178/v1".to_owned(),
+            whisper_model: "whisper-large-v3-turbo".to_owned(),
+            whisper_cli_path: Some("/usr/local/bin/whisper-cli".to_owned()),
+        };
+        let fx = update_with_effects(&mut state, AppMessage::AiConfigChanged(config.clone()));
+        assert_eq!(state.ai_config, config);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::StoreSaveAiConfig { .. }]
+        ));
+    }
+
+    #[test]
+    fn ai_health_check_request_is_single_flight_and_clears_on_reply() {
+        let mut state = boot();
+        assert!(!state.ai_health_checking);
+        let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
+        assert!(state.ai_health_checking);
+        assert!(matches!(fx.as_slice(), [AppEffect::AiCheckHealth { .. }]));
+        // Second request while in flight is ignored.
+        let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
+        assert!(fx.is_empty());
+        update_with_effects(
+            &mut state,
+            AppMessage::AiHealthChecked(Ok(Box::new(AiHealthData {
+                llm_ok: true,
+                llm_detail: "reachable".to_owned(),
+                whisper_ok: false,
+                whisper_detail: "connection refused".to_owned(),
+            }))),
+        );
+        assert!(!state.ai_health_checking);
+        let health = state.ai_health.as_ref().expect("health recorded");
+        assert!(health.llm_ok);
+        assert!(!health.whisper_ok);
+    }
+
+    #[test]
+    fn effect_family_routes_media_and_ai_effects() {
+        assert_eq!(
+            AppEffect::MediaCaptureScreen {
+                seq: 1,
+                stem: "s".into()
+            }
+            .family(),
+            EffectFamily::Media
+        );
+        assert_eq!(
+            AppEffect::MediaStopVoice { discard: false }.family(),
+            EffectFamily::Media
+        );
+        assert_eq!(
+            AppEffect::AiProcessCapture {
+                capture_id: "c".into(),
+                text: String::new(),
+                image_path: None,
+                audio_path: None,
+                config: Box::new(AiConfigData::default()),
+            }
+            .family(),
+            EffectFamily::Ai
+        );
+        assert_eq!(
+            AppEffect::AiCheckHealth {
+                config: Box::new(AiConfigData::default())
+            }
+            .family(),
+            EffectFamily::Ai
+        );
+        assert_eq!(AppEffect::StoreClearWorkspace.family(), EffectFamily::Store);
+        assert_eq!(AppEffect::McpSyncWorkspace.family(), EffectFamily::Mcp);
     }
 }

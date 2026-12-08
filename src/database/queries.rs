@@ -9,7 +9,7 @@
 //!
 //! No `iced`, `ui`, `app`, `services`, or `integrations` imports.
 
-use super::{Database, DbError, SYNC_STATE_LOCAL_ONLY};
+use super::{AI_STATUS_IDLE, Database, DbError, SYNC_STATE_LOCAL_ONLY};
 use sqlx::Row;
 use sqlx::sqlite::{SqlitePool, SqliteRow, SqliteTransaction};
 
@@ -132,6 +132,14 @@ pub struct NewCapture {
     pub image_caption: Option<String>,
     /// Image asset key.
     pub image_asset: Option<String>,
+    /// Disk path of recorded audio media (`None` until a recording exists).
+    pub audio_path: Option<String>,
+    /// ASR/vision transcript text (`None` until a pipeline produces one).
+    pub transcript: Option<String>,
+    /// AI pipeline status label (defaults to `idle`, see `AI_STATUS_IDLE`).
+    pub ai_status: String,
+    /// `true` when an AI pass discarded its image input.
+    pub ai_discarded_image: bool,
     /// Human-readable creation label.
     pub created_label: String,
     /// Remote identifier on an MCP source.
@@ -163,6 +171,10 @@ impl NewCapture {
             audio_duration: None,
             image_caption: None,
             image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: AI_STATUS_IDLE.to_owned(),
+            ai_discarded_image: false,
             created_label: String::new(),
             created_at: None,
             remote_id: None,
@@ -196,6 +208,14 @@ pub struct DbCapture {
     pub image_caption: Option<String>,
     /// Image asset key.
     pub image_asset: Option<String>,
+    /// Disk path of recorded audio media (`None` until a recording exists).
+    pub audio_path: Option<String>,
+    /// ASR/vision transcript text (`None` until a pipeline produces one).
+    pub transcript: Option<String>,
+    /// AI pipeline status label (defaults to `idle`, see `AI_STATUS_IDLE`).
+    pub ai_status: String,
+    /// `true` when an AI pass discarded its image input.
+    pub ai_discarded_image: bool,
     /// Human-readable creation label.
     pub created_label: String,
     /// Remote identifier on an MCP source.
@@ -441,10 +461,12 @@ pub struct DbPendingChange {
 
 const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-     remote_updated_at, raw_payload_json, created_at FROM captures WHERE source_id = ? AND capture_id = ?";
+     remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
+     ai_discarded_image FROM captures WHERE source_id = ? AND capture_id = ?";
 const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-     remote_updated_at, raw_payload_json, created_at FROM captures WHERE source_id = ? ORDER BY rowid";
+     remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
+     ai_discarded_image FROM captures WHERE source_id = ? ORDER BY rowid";
 const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
      remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks WHERE source_id = ? \
      AND task_id = ?";
@@ -521,6 +543,10 @@ async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCaptur
         audio_duration: get_opt_str(row, "audio_duration")?,
         image_caption: get_opt_str(row, "image_caption")?,
         image_asset: get_opt_str(row, "image_asset")?,
+        audio_path: get_opt_str(row, "audio_path")?,
+        transcript: get_opt_str(row, "transcript")?,
+        ai_status: get_str(row, "ai_status")?,
+        ai_discarded_image: get_bool(row, "ai_discarded_image")?,
         created_label: get_str(row, "created_label")?,
         remote_id: get_opt_str(row, "remote_id")?,
         sync_state: get_str(row, "sync_state")?,
@@ -628,7 +654,8 @@ impl Database {
         sqlx::query(
             "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
              audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
-             remote_updated_at, raw_payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
+             ai_discarded_image) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&capture.capture_id)
         .bind(&capture.source_id)
@@ -645,6 +672,10 @@ impl Database {
         .bind(capture.remote_updated_at.as_deref())
         .bind(capture.raw_payload_json.as_deref())
         .bind(capture.created_at.as_deref())
+        .bind(capture.audio_path.as_deref())
+        .bind(capture.transcript.as_deref())
+        .bind(&capture.ai_status)
+        .bind(capture.ai_discarded_image)
         .execute(&mut *conn)
         .await?;
         for (position, link) in capture.links.iter().enumerate() {
@@ -733,7 +764,8 @@ impl Database {
         let conn = tx.as_mut();
         let result = sqlx::query(
             "UPDATE captures SET title = ?, summary = ?, body = ?, audio_duration = ?, \
-             image_caption = ?, image_asset = ? WHERE source_id = ? AND capture_id = ?",
+             image_caption = ?, image_asset = ?, audio_path = ?, transcript = ?, \
+             ai_status = ?, ai_discarded_image = ? WHERE source_id = ? AND capture_id = ?",
         )
         .bind(&capture.title)
         .bind(&capture.summary)
@@ -741,6 +773,10 @@ impl Database {
         .bind(capture.audio_duration.as_deref())
         .bind(capture.image_caption.as_deref())
         .bind(capture.image_asset.as_deref())
+        .bind(capture.audio_path.as_deref())
+        .bind(capture.transcript.as_deref())
+        .bind(&capture.ai_status)
+        .bind(capture.ai_discarded_image)
         .bind(&capture.source_id)
         .bind(&capture.capture_id)
         .execute(&mut *conn)
@@ -2547,10 +2583,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_media_and_ai_fields_round_trip() {
+        let db = mem_db().await;
+        let mut capture = NewCapture::new("cap-media", LOCAL_SOURCE_ID, "voice", "Standup memo");
+        assert_eq!(capture.ai_status, AI_STATUS_IDLE);
+        assert!(!capture.ai_discarded_image);
+        capture.audio_path = Some("/data/media/standup.wav".to_owned());
+        capture.transcript = Some("discussed the roadmap".to_owned());
+        capture.ai_status = "transcribed".to_owned();
+        capture.ai_discarded_image = true;
+        db.insert_capture(&capture)
+            .await
+            .expect("insert media capture");
+
+        let loaded = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-media")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(
+            loaded.audio_path.as_deref(),
+            Some("/data/media/standup.wav")
+        );
+        assert_eq!(loaded.transcript.as_deref(), Some("discussed the roadmap"));
+        assert_eq!(loaded.ai_status, "transcribed");
+        assert!(loaded.ai_discarded_image);
+
+        // The transactional full-update path persists media/AI changes too.
+        let mut edited = capture.clone();
+        edited.audio_path = None;
+        edited.ai_status = "done".to_owned();
+        edited.ai_discarded_image = false;
+        let mut tx = db.pool().begin().await.expect("tx");
+        assert!(
+            db.update_capture_full_tx(&mut tx, &edited)
+                .await
+                .expect("update")
+        );
+        tx.commit().await.expect("commit");
+
+        let after = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-media")
+            .await
+            .expect("get after update")
+            .expect("present after update");
+        assert_eq!(after.audio_path, None);
+        assert_eq!(after.transcript.as_deref(), Some("discussed the roadmap"));
+        assert_eq!(after.ai_status, "done");
+        assert!(!after.ai_discarded_image);
+    }
+
+    #[tokio::test]
     async fn migration_0002_applies_on_fresh_database() {
         let db = mem_db().await;
-        assert_eq!(migration_versions(db.pool()).await, vec![1, 2]);
-        for (table, column) in [("captures", "created_at"), ("tasks", "due_at")] {
+        assert_eq!(migration_versions(db.pool()).await, vec![1, 2, 3]);
+        for (table, column) in [
+            ("captures", "created_at"),
+            ("tasks", "due_at"),
+            ("captures", "audio_path"),
+            ("captures", "transcript"),
+            ("captures", "ai_status"),
+            ("captures", "ai_discarded_image"),
+        ] {
             let cols = sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info(?)")
                 .bind(table)
                 .fetch_all(db.pool())
@@ -2565,6 +2659,13 @@ mod tests {
         .await
         .expect("due index");
         assert_eq!(indexes, vec!["idx_tasks_source_due".to_owned()]);
+        let media_indexes = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_captures_created_at'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("created_at index");
+        assert_eq!(media_indexes, vec!["idx_captures_created_at".to_owned()]);
     }
 
     #[tokio::test]
@@ -2601,7 +2702,7 @@ mod tests {
             .run(&pool)
             .await
             .expect("0002 upgrades an already-migrated 0001 database");
-        assert_eq!(migration_versions(&pool).await, vec![1, 2]);
+        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3]);
 
         let db = crate::database::Database {
             pool: pool.clone(),
@@ -2614,6 +2715,11 @@ mod tests {
             .expect("legacy present");
         assert_eq!(legacy.title, "Legacy note");
         assert_eq!(legacy.created_at, None);
+        // Migration 0003 backfills the AI defaults and leaves media NULL.
+        assert_eq!(legacy.audio_path, None);
+        assert_eq!(legacy.transcript, None);
+        assert_eq!(legacy.ai_status, crate::database::AI_STATUS_IDLE);
+        assert!(!legacy.ai_discarded_image);
         assert!(
             db.set_capture_created_at("local", "cap-old", Some("2026-12-07T08:00:00"))
                 .await

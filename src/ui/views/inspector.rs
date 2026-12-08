@@ -20,7 +20,10 @@ use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{kind_title, list_row_button, meta_row, owned_row, scroll_body, section_label};
+use super::{
+    AI_PROCESSING_STATUS, kind_title, list_row_button, meta_row, owned_row, scroll_body,
+    section_label,
+};
 
 /// Honest footer copy: connected MCP reports its own mode; a store-backed
 /// local space persists immediately (so no pending counter); an in-memory
@@ -66,17 +69,20 @@ pub fn inspector_with_motion(
     let mode = state.theme;
     let tokens = tokens_for(mode);
 
-    let header = owned_row(vec![
-        section_label(mode, "DETAIL"),
-        container(text("")).width(Length::Fill).into(),
-        icon_button(
-            mode,
-            ButtonVariant::Ghost,
-            "×",
-            "Close",
-            Some(AppMessage::DeselectCapture),
-        ),
-    ]);
+    let mut header_children: Vec<Element<'static, AppMessage>> =
+        vec![section_label(mode, "DETAIL")];
+    if capture.ai_status == AI_PROCESSING_STATUS {
+        header_children.push(ai_processing_badge(mode, "AI PROCESSING"));
+    }
+    header_children.push(container(text("")).width(Length::Fill).into());
+    header_children.push(icon_button(
+        mode,
+        ButtonVariant::Ghost,
+        "×",
+        "Close",
+        Some(AppMessage::DeselectCapture),
+    ));
+    let header = owned_row(header_children);
 
     let summary = surface_raised_panel(
         mode,
@@ -112,8 +118,33 @@ pub fn inspector_with_motion(
                 .width(Length::Fill),
         );
     }
+    if capture.ai_discarded_image {
+        original = original.push(
+            text("Screen discarded — unrelated to note")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+        );
+    }
+    if let Some(transcript) = capture.transcript.as_deref()
+        && !transcript.trim().is_empty()
+    {
+        original = original.push(section_label(mode, "TRANSCRIPT"));
+        original = original.push(
+            text(transcript.to_owned())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        );
+    }
     if let Some(duration) = &capture.audio_duration {
-        let cue = if state.sync_status.connected {
+        // A local WAV memo copied into the media directory plays honestly:
+        // say it is saved locally instead of blaming a missing MCP server.
+        let cue = if capture.audio_path.is_some() {
+            format!("{duration} voice memo · saved locally")
+        } else if state.sync_status.connected {
             format!("{duration} recording · audio download not exposed by Essential MCP v1.0")
         } else {
             format!("{duration} voice memo · audio playback needs an MCP server")
@@ -558,6 +589,46 @@ mod tests {
                 let _element: Element<'static, AppMessage> = inspector(&state, capture);
             }
         }
+    }
+
+    #[test]
+    fn inspector_surfaces_processing_discarded_screen_transcript_and_local_memo() {
+        // AI-processing badge + discarded-screen caption + local transcript.
+        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+            capture.ai_status = "processing".to_owned();
+            capture.ai_discarded_image = true;
+            capture.transcript = Some("  typed-once transcript line  ".to_owned());
+        }
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut themed = with_selection(mode, "cap-note-1");
+            if let Some(capture) = themed.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+                capture.ai_status = "processing".to_owned();
+                capture.ai_discarded_image = true;
+                capture.transcript = Some("  typed-once transcript line  ".to_owned());
+            }
+            let capture = app::selected_capture(&themed).unwrap();
+            let _element: Element<'static, AppMessage> = inspector(&themed, capture);
+        }
+        assert!(state.captures.iter().any(|c| c.ai_discarded_image));
+
+        // Whitespace-only transcripts stay hidden (no empty TRANSCRIPT panel).
+        let mut blank = with_selection(ThemeMode::Light, "cap-note-1");
+        if let Some(capture) = blank.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+            capture.transcript = Some("   ".to_owned());
+        }
+        let capture = app::selected_capture(&blank).unwrap();
+        let _element: Element<'static, AppMessage> = inspector(&blank, capture);
+
+        // A locally saved memo shows the honest copy, not the MCP placeholder.
+        let mut voice = with_selection(ThemeMode::Light, "cap-voice-1");
+        if let Some(capture) = voice.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+            capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
+            capture.audio_duration = Some("0:12".to_owned());
+        }
+        let capture = app::selected_capture(&voice).unwrap();
+        assert!(capture.audio_path.is_some() && capture.audio_duration.is_some());
+        let _element: Element<'static, AppMessage> = inspector(&voice, capture);
     }
 
     #[test]

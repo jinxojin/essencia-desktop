@@ -4,20 +4,21 @@
 //! (`components::modal_close_control`, `components::search_icon`) and
 //! `styles::borderless_input_style` — no inline style closures.
 
-use crate::app::{self, AppMessage, AppState, Capture, SpaceTask, TaskStatus};
+use crate::app::{self, AppMessage, AppState, Capture, SpaceTask, TaskStatus, VoiceCaptureMode};
 use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, InputHint, action_button, checkbox_glyph_animated, labeled_input,
-    labeled_input_advanced, modal_close_control, quiet_text_button, search_icon,
+    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, labeled_input,
+    modal_close_control, quiet_text_button, search_icon,
 };
-use crate::ui::components::feedback::empty_state;
+use crate::ui::components::feedback::{ai_processing_badge, empty_state};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::scrollable::Direction as ScrollDirection;
-use iced::widget::{Column, Row, Space, column, container, scrollable, text, text_input};
-use iced::{Alignment, Element, Length, Padding};
+use iced::widget::{Column, Row, Space, column, container, image, scrollable, text, text_input};
+use iced::{Alignment, ContentFit, Element, Length, Padding};
 
+use super::media;
 use super::{capture_card, kind_title, list_row_button, meta_pair, scroll_body, section_label};
 
 /// Search: one input filters captures and tasks across the local library.
@@ -136,135 +137,241 @@ pub fn quick_capture_due_id() -> iced::widget::Id {
     iced::widget::Id::new(QUICK_CAPTURE_DUE_ID)
 }
 
-/// Playful centered Quick Capture modal dialog (note + optional task due date).
-/// TITLE carries the stable [`QUICK_CAPTURE_TITLE_ID`] focus target, and both
-/// TITLE and TASK DUE submit the draft on Enter via
-/// [`AppMessage::QuickCaptureSave`].
+/// Height of the Quick Capture screen-attachment preview thumbnail.
+pub const QUICK_CAPTURE_THUMB_HEIGHT: f32 = 120.0;
+
+/// Number of segments in the live voice RMS meter.
+pub const RMS_METER_SEGMENTS: usize = 12;
+
+/// Width of one RMS meter segment.
+const RMS_SEGMENT_WIDTH: f32 = 6.0;
+
+/// Height of one RMS meter segment.
+const RMS_SEGMENT_HEIGHT: f32 = 14.0;
+
+/// Lit segment count for a live input RMS level (`0.0..=1.0`). Pure and
+/// total: out-of-range levels clamp, so the meter never over- or under-fills.
+pub fn rms_active_segments(rms: f32, segments: usize) -> usize {
+    (rms.clamp(0.0, 1.0) * segments as f32).ceil() as usize
+}
+
+/// `MM:SS` copy for elapsed recording milliseconds (frames poll live
+/// telemetry, so this reads fresh every rebuild).
+pub fn format_voice_duration(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1000;
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+/// Compact Essential Quick Capture floating bar: an `ESSENTIAL CAPTURE`
+/// header with the gesture hint, a visual context row (in-flight screen
+/// capture copy, crisp screen thumbnail with 1-click `Discard image`, and a
+/// compact `Paste (Ctrl+V)`), then a body that switches on
+/// `quick_capture.voice_mode`: a single auto-focused natural-language input
+/// (bound to the exact field [`AppMessage::QuickCaptureTextChanged`] /
+/// [`AppMessage::QuickCaptureSubmit`] use — the draft `body`) with
+/// `Long voice` / `Cancel` / `Process` in text mode, or a live Essential
+/// Yellow recording strip (badge, `MM:SS` duration, segmented RMS meter,
+/// mode hint, `Stop & Process` / `Discard`) while recording.
 pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let mcp_mode = state.sync_status.connected;
-    let can_write_mcp_todo = !mcp_mode || state.sync_status.capabilities.can_write_todos;
-    let can_save = can_write_mcp_todo
-        && (!state.quick_capture.title.trim().is_empty()
-            || !state.quick_capture.body.trim().is_empty());
 
     let header = Row::with_children(vec![
-        text(if mcp_mode {
-            "NEW ESSENTIAL TODO"
-        } else {
-            "QUICK CAPTURE"
-        })
-        .font(DISPLAY_FONT)
-        .size(typography::MD)
-        .color(parse_hex(tokens.text_display))
-        .into(),
+        text("ESSENTIAL CAPTURE")
+            .font(DISPLAY_FONT)
+            .size(typography::MD)
+            .color(parse_hex(tokens.text_display))
+            .into(),
         Space::new().width(Length::Fill).into(),
+        text("HOLD CTRL+N VOICE · CTRL+SHIFT+R LONG")
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
         modal_close_control(mode).into(),
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
 
-    let inputs = column![
-        container(labeled_input_advanced(
-            mode,
-            "TITLE",
-            "What's on your mind?",
-            &state.quick_capture.title,
-            AppMessage::QuickCaptureTitleChanged,
-            InputExtras {
-                hint: None,
-                mono: false,
-                id: Some(quick_capture_title_id()),
-                on_submit: Some(AppMessage::QuickCaptureSave),
-            },
-        ))
-        .width(Length::Fill),
-        container(labeled_input_advanced(
-            mode,
-            "DETAILS",
-            "Notes, context, links, or next step…",
-            &state.quick_capture.body,
-            AppMessage::QuickCaptureBodyChanged,
-            InputExtras {
-                hint: None,
-                mono: false,
-                id: Some(quick_capture_details_id()),
-                on_submit: None,
-            },
-        ))
-        .width(Length::Fill),
-        container(labeled_input_advanced(
-            mode,
-            "TASK DUE (OPTIONAL)",
-            "e.g. Tomorrow 14:00 — leave blank for note only",
-            &state.quick_capture.due_label,
-            AppMessage::QuickCaptureDueChanged,
-            InputExtras {
-                hint: Some(InputHint {
-                    text: "Adding a due time also creates an open task on For you.",
-                    error: false,
-                }),
-                mono: false,
-                id: Some(quick_capture_due_id()),
-                on_submit: Some(AppMessage::QuickCaptureSave),
-            },
-        ))
-        .width(Length::Fill),
-    ]
-    .spacing(spacing::MD);
-
-    let footer_hint = if !mcp_mode {
-        "CTRL+N · SAVES LOCALLY"
-    } else if can_write_mcp_todo {
-        "CTRL+N · CREATES ESSENTIAL TODO"
-    } else {
-        "READ-ONLY · NEEDS todos_write SCOPE"
-    };
-    let save_label = if mcp_mode {
-        "Create todo"
-    } else {
-        "Save capture"
-    };
-    let actions = Row::with_children(vec![
-        text(footer_hint)
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
+    // Visual context row: honest capture-in-flight copy, the screen
+    // thumbnail (once landed) with a non-destructive one-click discard, and
+    // the compact clipboard paste action (Ctrl+V while open).
+    let mut context_children: Vec<Element<'static, AppMessage>> = Vec::new();
+    if state.quick_capture.screen_capturing {
+        context_children.push(
+            text("Capturing screen…")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .into(),
+        );
+    }
+    if let Some(path) = state.quick_capture.attached_image.as_deref()
+        && let Some(handle) = media::sample_image_handle(path)
+    {
+        context_children.push(
+            Row::with_children(vec![
+                container(
+                    image(handle)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(QUICK_CAPTURE_THUMB_HEIGHT))
+                        .content_fit(ContentFit::Contain),
+                )
+                .width(Length::Fill)
+                .style(styles::media_frame_style(mode))
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Discard image",
+                    Some(AppMessage::QuickCaptureDiscardImage),
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
             .into(),
-        Space::new().width(Length::Fill).into(),
+        );
+    }
+    context_children.push(
         action_button(
             mode,
-            ButtonVariant::Ghost,
-            "Cancel",
-            Some(AppMessage::CloseOverlay),
+            ButtonVariant::Secondary,
+            "Paste (Ctrl+V)",
+            Some(AppMessage::QuickCapturePasteClipboard),
         )
         .into(),
-        action_button(
-            mode,
-            ButtonVariant::Execute,
-            save_label,
-            if can_save {
-                Some(AppMessage::QuickCaptureSave)
-            } else {
-                None
-            },
-        )
-        .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::SM);
+    );
+    let context = column(context_children)
+        .spacing(spacing::SM)
+        .width(Length::Fill);
 
-    column![
-        header,
-        divider_subtle(mode),
-        inputs,
-        divider_subtle(mode),
-        actions,
-    ]
-    .spacing(spacing::MD)
-    .width(Length::Fill)
-    .into()
+    let voice_mode = state.quick_capture.voice_mode;
+    let body: Element<'_, AppMessage> = if voice_mode == VoiceCaptureMode::Idle {
+        // Text mode: one borderless input carrying the draft body — the
+        // exact field QuickCaptureTextChanged/QuickCaptureSubmit read —
+        // keeping the stable TITLE focus Id so `operation::focus` on open
+        // lands the caret here, and Enter submits the draft.
+        let input = container(
+            text_input(
+                "Note or reminder… e.g. 'Remind me about this tomorrow 14:00'",
+                &state.quick_capture.body,
+            )
+            .id(quick_capture_title_id())
+            .on_input(AppMessage::QuickCaptureTextChanged)
+            .on_submit(AppMessage::QuickCaptureSubmit)
+            .font(UI_FONT)
+            .size(typography::MD)
+            .padding([spacing::SM, spacing::MD])
+            .style(styles::borderless_input_style(mode))
+            .width(Length::Fill),
+        )
+        .width(Length::Fill);
+        let footer = Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Long voice",
+                Some(AppMessage::ToggleLongVoice),
+            )
+            .into(),
+            Space::new().width(Length::Fill).into(),
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Cancel",
+                Some(AppMessage::CloseOverlay),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                "Process",
+                Some(AppMessage::QuickCaptureSubmit),
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM);
+        column![input, footer].spacing(spacing::MD).into()
+    } else {
+        // Recording strip: Essential Yellow badge + live MM:SS + segmented
+        // RMS meter (Essential Yellow lit cells over `divider_strong`
+        // inactive cells) + honest per-mode hint + stop/discard.
+        let hold = voice_mode == VoiceCaptureMode::HoldRecording;
+        let strip_label = if hold {
+            "RECORDING · HOLD"
+        } else {
+            "RECORDING · LONG"
+        };
+        let lit = rms_active_segments(state.quick_capture.voice_rms, RMS_METER_SEGMENTS);
+        let meter = Row::with_children(
+            (0..RMS_METER_SEGMENTS)
+                .map(|index| {
+                    container(
+                        Space::new()
+                            .width(Length::Fixed(RMS_SEGMENT_WIDTH))
+                            .height(Length::Fixed(RMS_SEGMENT_HEIGHT)),
+                    )
+                    .style(styles::segment_cell_style(parse_hex(if index < lit {
+                        tokens.essential_yellow
+                    } else {
+                        tokens.divider_strong
+                    })))
+                    .into()
+                })
+                .collect::<Vec<Element<'static, AppMessage>>>(),
+        )
+        .spacing(2)
+        .align_y(Alignment::Center);
+        let hint = if hold {
+            "Release Ctrl+N to finish & process"
+        } else {
+            "Press Ctrl+Shift+R or click Stop when done"
+        };
+        let stop_message = if hold {
+            AppMessage::EssentialKeyHoldVoiceRelease
+        } else {
+            AppMessage::ToggleLongVoice
+        };
+        Row::with_children(vec![
+            ai_processing_badge(mode, strip_label),
+            text(format_voice_duration(state.quick_capture.voice_elapsed_ms))
+                .font(MONO_FONT)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_display))
+                .into(),
+            meter.into(),
+            Space::new().width(Length::Fill).into(),
+            text(hint)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .into(),
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                "Stop & Process",
+                Some(stop_message),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Discard",
+                Some(AppMessage::CloseOverlay),
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into()
+    };
+
+    column![header, divider_subtle(mode), context, body]
+        .spacing(spacing::MD)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Stable [`iced::widget::Id`] for the Spotlight search input. Iced keys
@@ -627,18 +734,29 @@ mod tests {
     }
 
     #[test]
-    fn quick_capture_drawer_constructs_with_draft_text() {
-        let mut state = boot_with_theme(ThemeMode::Light);
-        update(&mut state, AppMessage::ToggleQuickCapture);
-        update(
-            &mut state,
-            AppMessage::QuickCaptureTitleChanged("Idea".to_owned()),
-        );
-        update(
-            &mut state,
-            AppMessage::QuickCaptureBodyChanged("Sketch the launch page.".to_owned()),
-        );
-        let _ = quick_capture_panel(&state);
+    fn quick_capture_bar_constructs_in_text_hold_and_long_modes() {
+        for mode in MODES {
+            // Text mode: fresh Essential tap (auto screen capture in flight).
+            let mut text_mode = boot_with_theme(mode);
+            update(&mut text_mode, AppMessage::EssentialKeyTapText);
+            update(
+                &mut text_mode,
+                AppMessage::QuickCaptureTextChanged("Remind me about this".to_owned()),
+            );
+            let _ = quick_capture_panel(&text_mode);
+            // Hold mode: recording strip with live telemetry + landed image.
+            let mut hold = boot_with_theme(mode);
+            update(&mut hold, AppMessage::EssentialKeyHoldVoiceStart);
+            hold.quick_capture.voice_rms = 0.45;
+            hold.quick_capture.voice_elapsed_ms = 4_200;
+            hold.quick_capture.screen_capturing = false;
+            hold.quick_capture.attached_image = Some("desk_blueprint".to_owned());
+            let _ = quick_capture_panel(&hold);
+            // Long mode.
+            let mut long = boot_with_theme(mode);
+            update(&mut long, AppMessage::ToggleLongVoice);
+            let _ = quick_capture_panel(&long);
+        }
     }
 
     #[test]
@@ -671,23 +789,53 @@ mod tests {
     }
 
     #[test]
-    fn quick_capture_title_field_carries_stable_id_and_enter_submit() {
+    fn quick_capture_single_input_carries_stable_id_and_submit_closes() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(&mut state, AppMessage::EssentialKeyTapText);
         let _ = quick_capture_panel(&state);
         assert_eq!(
             quick_capture_title_id(),
             iced::widget::Id::new(QUICK_CAPTURE_TITLE_ID)
         );
         // Enter on an empty draft submits but app-core ignores the save.
-        update(&mut state, AppMessage::QuickCaptureSave);
+        update(&mut state, AppMessage::QuickCaptureSubmit);
         assert!(state.quick_capture_open);
+        // The single input binds the draft BODY — the exact field
+        // QuickCaptureTextChanged/QuickCaptureSubmit use.
         update(
             &mut state,
-            AppMessage::QuickCaptureTitleChanged("Ship it".to_owned()),
+            AppMessage::QuickCaptureTextChanged("Ship it".to_owned()),
         );
-        update(&mut state, AppMessage::QuickCaptureSave);
+        assert_eq!(state.quick_capture.body, "Ship it");
+        assert_eq!(state.quick_capture.title, "");
+        update(&mut state, AppMessage::QuickCaptureSubmit);
         assert!(!state.quick_capture_open);
+        let submitted = state
+            .captures
+            .last()
+            .expect("submission appended a capture");
+        assert_eq!(submitted.body, "Ship it");
+        assert_eq!(submitted.ai_status, "processing");
+    }
+
+    #[test]
+    fn rms_meter_and_duration_helpers_are_pure_and_clamped() {
+        assert_eq!(rms_active_segments(0.0, RMS_METER_SEGMENTS), 0);
+        assert_eq!(rms_active_segments(0.01, RMS_METER_SEGMENTS), 1);
+        assert_eq!(rms_active_segments(0.5, RMS_METER_SEGMENTS), 6);
+        assert_eq!(
+            rms_active_segments(1.0, RMS_METER_SEGMENTS),
+            RMS_METER_SEGMENTS
+        );
+        assert_eq!(
+            rms_active_segments(1.5, RMS_METER_SEGMENTS),
+            RMS_METER_SEGMENTS
+        );
+        assert_eq!(rms_active_segments(-0.5, RMS_METER_SEGMENTS), 0);
+        assert_eq!(format_voice_duration(0), "00:00");
+        assert_eq!(format_voice_duration(4_200), "00:04");
+        assert_eq!(format_voice_duration(65_000), "01:05");
+        assert_eq!(format_voice_duration(3_600_000), "60:00");
     }
 
     #[test]

@@ -7,10 +7,10 @@
 use std::path::PathBuf;
 
 use crate::services::{
-    CaptureDetailRecord, CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord,
-    ExtractedLinkRecord, McpWorkspaceSnapshot, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus,
-    StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
-    WorkspaceData,
+    AiConfig, AiHealthStatus, CaptureDetailRecord, CapturePipelineOutput, CaptureRecord,
+    ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord, ExtractedTaskSpec,
+    McpWorkspaceSnapshot, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode,
+    SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -108,6 +108,14 @@ pub struct Capture {
     pub image_caption: Option<String>,
     /// Key of a synthetic sample image asset, if any.
     pub image_asset: Option<String>,
+    /// Disk path of recorded audio media, if a recording exists.
+    pub audio_path: Option<String>,
+    /// ASR/vision transcript text, if a pipeline produced one.
+    pub transcript: Option<String>,
+    /// AI pipeline status label; `idle` until a later milestone fills it.
+    pub ai_status: String,
+    /// `true` when an AI pass discarded its image input.
+    pub ai_discarded_image: bool,
     /// Links extracted from the capture.
     pub links: Vec<ExtractedLink>,
     /// Assigned collection identifiers.
@@ -131,6 +139,10 @@ impl From<CaptureRecord> for Capture {
             audio_duration: record.audio_duration,
             image_caption: record.image_caption,
             image_asset: record.image_asset,
+            audio_path: record.audio_path,
+            transcript: record.transcript,
+            ai_status: record.ai_status,
+            ai_discarded_image: record.ai_discarded_image,
             links: record.links.into_iter().map(ExtractedLink::from).collect(),
             collection_ids: record.collection_ids,
             related_ids: record.related_ids,
@@ -267,8 +279,12 @@ impl From<ClipboardRecord> for ClipboardPreview {
     }
 }
 
-/// Draft body for a quick capture (with optional task due label).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Draft body for a quick capture (with optional task due label and the
+/// media-capture state driven by the Essential key / media runtime).
+///
+/// `voice_rms` is an `f32`, so this struct is `PartialEq` only — the app
+/// state that embeds it drops `Eq` accordingly.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuickCaptureDraft {
     /// Draft title text.
     pub title: String,
@@ -276,6 +292,184 @@ pub struct QuickCaptureDraft {
     pub body: String,
     /// Optional due label — when non-empty, also creates a linked task.
     pub due_label: String,
+    /// Path of the attached screenshot (screen capture or clipboard image).
+    pub attached_image: Option<String>,
+    /// `true` while a screen capture request is in flight.
+    pub screen_capturing: bool,
+    /// Voice capture lifecycle of the open draft.
+    pub voice_mode: VoiceCaptureMode,
+    /// Milliseconds elapsed on the active recording (telemetry).
+    pub voice_elapsed_ms: u64,
+    /// Live input RMS level `0.0..=1.0` of the active recording.
+    pub voice_rms: f32,
+}
+
+/// Voice capture lifecycle of the Quick Capture draft.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceCaptureMode {
+    /// No recording active.
+    #[default]
+    Idle,
+    /// Recording held via the Essential key hold gesture until release.
+    HoldRecording,
+    /// Tap-to-toggle long recording.
+    LongRecording,
+}
+
+/// Clipboard media attached to the Quick Capture draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardAttach {
+    /// Path of the clipboard image PNG in the media directory.
+    Image(String),
+    /// Plain clipboard text (appended to the draft body).
+    Text(String),
+}
+
+/// A finished voice recording kept after Quick Capture released/stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedVoiceClip {
+    /// Path of the WAV file inside the media directory.
+    pub path: String,
+    /// Recording length in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// App-domain Local AI endpoint configuration (mirrors the service
+/// [`AiConfig`] without exposing service/integration types to Layer 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiConfigData {
+    /// OpenAI-compatible base URL for the local vision+text LLM.
+    pub llm_base_url: String,
+    /// Model name sent to the local LLM.
+    pub llm_model: String,
+    /// OpenAI-compatible base URL for the local Whisper ASR server.
+    pub whisper_base_url: String,
+    /// Model name sent to the Whisper server.
+    pub whisper_model: String,
+    /// Optional `whisper-cli` binary used when the ASR server is off.
+    pub whisper_cli_path: Option<String>,
+}
+
+impl Default for AiConfigData {
+    fn default() -> Self {
+        AiConfig::default().into()
+    }
+}
+
+impl From<&AiConfigData> for AiConfig {
+    fn from(config: &AiConfigData) -> Self {
+        AiConfig {
+            llm_base_url: config.llm_base_url.clone(),
+            llm_model: config.llm_model.clone(),
+            whisper_base_url: config.whisper_base_url.clone(),
+            whisper_model: config.whisper_model.clone(),
+            whisper_cli_path: config.whisper_cli_path.clone(),
+        }
+    }
+}
+
+impl From<AiConfig> for AiConfigData {
+    fn from(config: AiConfig) -> Self {
+        AiConfigData {
+            llm_base_url: config.llm_base_url,
+            llm_model: config.llm_model,
+            whisper_base_url: config.whisper_base_url,
+            whisper_model: config.whisper_model,
+            whisper_cli_path: config.whisper_cli_path,
+        }
+    }
+}
+
+/// App-domain Local AI health readout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiHealthData {
+    /// `true` when the LLM `/models` endpoint answered.
+    pub llm_ok: bool,
+    /// Detail line for the LLM probe.
+    pub llm_detail: String,
+    /// `true` when the Whisper health endpoint answered.
+    pub whisper_ok: bool,
+    /// Detail line for the Whisper probe.
+    pub whisper_detail: String,
+}
+
+impl From<AiHealthStatus> for AiHealthData {
+    fn from(status: AiHealthStatus) -> Self {
+        AiHealthData {
+            llm_ok: status.llm_ok,
+            llm_detail: status.llm_detail,
+            whisper_ok: status.whisper_ok,
+            whisper_detail: status.whisper_detail,
+        }
+    }
+}
+
+/// A task candidate extracted by the Local AI capture pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiExtractedTask {
+    /// Task title.
+    pub title: String,
+    /// Relative due label, raw hint, or the no-due label.
+    pub due_label: String,
+    /// Structured floating-local due timestamp, when resolvable.
+    pub due_at: Option<String>,
+    /// Upcoming/overdue status evaluated at processing time.
+    pub status: TaskStatus,
+}
+
+impl From<ExtractedTaskSpec> for AiExtractedTask {
+    fn from(spec: ExtractedTaskSpec) -> Self {
+        AiExtractedTask {
+            title: spec.title,
+            due_label: spec.due_label,
+            due_at: spec.due_at,
+            status: TaskStatus::from(spec.status),
+        }
+    }
+}
+
+/// App-domain payload of a fully processed capture (mapped from the
+/// service-layer [`CapturePipelineOutput`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiProcessedCapture {
+    /// Capture identifier this output belongs to.
+    pub capture_id: String,
+    /// Clean display title.
+    pub title: String,
+    /// Summary line.
+    pub summary: String,
+    /// Full body (user text plus transcript when present).
+    pub body: String,
+    /// Whisper transcript when audio was transcribed.
+    pub transcript: Option<String>,
+    /// Kept screenshot path; `None` when the image was discarded.
+    pub image_asset: Option<String>,
+    /// Pipeline status (`completed` or `fallback`).
+    pub ai_status: String,
+    /// `true` when the pipeline deleted an irrelevant screenshot.
+    pub ai_discarded_image: bool,
+    /// Structured task candidates with resolved due dates.
+    pub extracted_tasks: Vec<AiExtractedTask>,
+}
+
+impl From<CapturePipelineOutput> for AiProcessedCapture {
+    fn from(output: CapturePipelineOutput) -> Self {
+        AiProcessedCapture {
+            capture_id: output.capture_id,
+            title: output.title,
+            summary: output.summary,
+            body: output.body,
+            transcript: output.transcript,
+            image_asset: output.image_asset,
+            ai_status: output.ai_status,
+            ai_discarded_image: output.ai_discarded_image,
+            extracted_tasks: output
+                .extracted_tasks
+                .into_iter()
+                .map(AiExtractedTask::from)
+                .collect(),
+        }
+    }
 }
 
 /// Honest MCP sync status held in app state.
@@ -486,6 +680,8 @@ pub struct LocalWorkspaceData {
     pub sidebar_mode: SidebarMode,
     /// Persisted reduced-motion preference.
     pub reduced_motion: bool,
+    /// Persisted Local AI endpoint configuration.
+    pub ai_config: AiConfigData,
     /// Human-readable database location (`<path>` or `"in-memory"`).
     pub db_location: String,
 }
@@ -504,6 +700,13 @@ impl LocalWorkspaceData {
             extra_dark_preferred: data.preferences.extra_dark,
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
+            ai_config: AiConfigData {
+                llm_base_url: data.preferences.ai_llm_base_url,
+                llm_model: data.preferences.ai_llm_model,
+                whisper_base_url: data.preferences.ai_whisper_base_url,
+                whisper_model: data.preferences.ai_whisper_model,
+                whisper_cli_path: data.preferences.ai_whisper_cli_path,
+            },
             db_location,
         }
     }
@@ -522,6 +725,10 @@ impl From<&Capture> for CaptureRecord {
             audio_duration: capture.audio_duration.clone(),
             image_caption: capture.image_caption.clone(),
             image_asset: capture.image_asset.clone(),
+            audio_path: capture.audio_path.clone(),
+            transcript: capture.transcript.clone(),
+            ai_status: capture.ai_status.clone(),
+            ai_discarded_image: capture.ai_discarded_image,
             links: capture
                 .links
                 .iter()
@@ -718,6 +925,7 @@ mod tests {
             title: "Sample".to_owned(),
             body: "Generic body".to_owned(),
             due_label: "Tomorrow 14:00".to_owned(),
+            ..QuickCaptureDraft::default()
         };
         assert_eq!(draft.clone(), draft);
         assert_eq!(WorkspaceView::Settings, WorkspaceView::Settings);

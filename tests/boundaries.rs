@@ -100,6 +100,7 @@ fn app_layer_stays_pure_rust() {
         "src/app/domain.rs",
         "src/app/mcp_runtime.rs",
         "src/app/store_runtime.rs",
+        "src/app/ai_runtime.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(
@@ -113,6 +114,10 @@ fn app_layer_stays_pure_rust() {
         assert!(
             !source.contains("crate::database"),
             "{rel} must not import the database layer"
+        );
+        assert!(
+            !source.contains("crate::platform"),
+            "{rel} must not import the platform layer (media goes through crate::services)"
         );
         assert!(
             !source.contains("crate::ui"),
@@ -160,37 +165,46 @@ fn database_layer_never_imports_upper_layers() {
 
 #[test]
 fn platform_layer_never_imports_upper_layers() {
-    let source = strip_comment_lines(&read_source("src/platform/mod.rs"));
-    assert!(
-        !source.contains("use iced") && !source.contains("iced::"),
-        "src/platform/mod.rs must not import iced"
-    );
-    assert!(
-        !source.contains("crate::ui"),
-        "src/platform/mod.rs must not import the UI layer"
-    );
-    assert!(
-        !source.contains("crate::app"),
-        "src/platform/mod.rs must not import the app layer"
-    );
-    assert!(
-        !source.contains("crate::services"),
-        "src/platform/mod.rs must not import the services layer"
-    );
-    assert!(
-        !source.contains("crate::database"),
-        "src/platform/mod.rs must not import the database layer"
-    );
-    assert!(
-        !source.contains("crate::integrations"),
-        "src/platform/mod.rs must not import the integrations layer"
-    );
+    for rel in [
+        "src/platform/mod.rs",
+        "src/platform/screenshot.rs",
+        "src/platform/audio.rs",
+        "src/platform/clipboard.rs",
+    ] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(
+            !source.contains("use iced") && !source.contains("iced::"),
+            "{rel} must not import iced"
+        );
+        assert!(
+            !source.contains("crate::ui"),
+            "{rel} must not import the UI layer"
+        );
+        assert!(
+            !source.contains("crate::app"),
+            "{rel} must not import the app layer"
+        );
+        assert!(
+            !source.contains("crate::services"),
+            "{rel} must not import the services layer"
+        );
+        assert!(
+            !source.contains("crate::database"),
+            "{rel} must not import the database layer"
+        );
+        assert!(
+            !source.contains("crate::integrations"),
+            "{rel} must not import the integrations layer"
+        );
+    }
 }
 
 #[test]
 fn services_and_integrations_layers_stay_one_way() {
     for rel in [
         "src/services/mod.rs",
+        "src/services/ai.rs",
+        "src/services/media.rs",
         "src/services/mcp.rs",
         "src/services/store.rs",
         "src/services/datetime.rs",
@@ -205,10 +219,25 @@ fn services_and_integrations_layers_stay_one_way() {
         services_root.contains("crate::integrations"),
         "services may delegate downward to integrations"
     );
+    // The Layer-3 media facade delegates screen/clipboard/audio capture down
+    // to crate::platform — the app layer only ever reaches media through the
+    // opaque AiRuntime, never platform directly.
+    let media_facade = strip_comment_lines(&read_source("src/services/media.rs"));
+    assert!(
+        media_facade.contains("crate::platform"),
+        "services/media.rs must delegate capture to the platform layer"
+    );
+    assert!(
+        !media_facade.contains("crate::database") && !media_facade.contains("crate::integrations"),
+        "services/media.rs may import ONLY crate::platform"
+    );
 
     for rel in [
         "src/integrations/mod.rs",
         "src/integrations/mock.rs",
+        "src/integrations/ai/mod.rs",
+        "src/integrations/ai/whisper.rs",
+        "src/integrations/ai/llm.rs",
         "src/integrations/mcp/mod.rs",
         "src/integrations/mcp/types.rs",
         "src/integrations/mcp/keyring.rs",

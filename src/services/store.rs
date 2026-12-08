@@ -27,6 +27,7 @@ pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 use crate::integrations::mock;
 use crate::platform::default_db_path;
 
+use super::ai::AiConfig;
 use super::datetime;
 use super::{
     CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
@@ -41,8 +42,19 @@ pub const SETTING_THEME: &str = "theme";
 pub const SETTING_SIDEBAR_MODE: &str = "sidebar_mode";
 /// Settings key for the persisted reduced-motion flag.
 pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
-/// Settings key for the persisted Extra Dark (OLED) preference.
+/// Settings key for the nested Extra Dark (OLED) preference.
 pub const SETTING_EXTRA_DARK: &str = "extra_dark";
+/// Settings key for the Local AI LLM base URL (includes `/v1`).
+pub const SETTING_AI_LLM_BASE_URL: &str = "ai_llm_base_url";
+/// Settings key for the Local AI LLM model name.
+pub const SETTING_AI_LLM_MODEL: &str = "ai_llm_model";
+/// Settings key for the Local AI Whisper base URL (includes `/v1`).
+pub const SETTING_AI_WHISPER_BASE_URL: &str = "ai_whisper_base_url";
+/// Settings key for the Local AI Whisper model name.
+pub const SETTING_AI_WHISPER_MODEL: &str = "ai_whisper_model";
+/// Settings key for the optional `whisper-cli` fallback binary path
+/// (an empty string means "unset").
+pub const SETTING_AI_WHISPER_CLI_PATH: &str = "ai_whisper_cli_path";
 
 /// Default theme label when no setting exists.
 pub const DEFAULT_THEME: &str = "light";
@@ -89,15 +101,31 @@ pub struct WorkspacePreferences {
     pub sidebar_mode: String,
     /// `true` when motion reduction is on.
     pub reduced_motion: bool,
+    /// OpenAI-compatible base URL for the local vision+text LLM.
+    pub ai_llm_base_url: String,
+    /// Model name sent to the local LLM (Gemma 4 E2B by default).
+    pub ai_llm_model: String,
+    /// OpenAI-compatible base URL for the local Whisper ASR server.
+    pub ai_whisper_base_url: String,
+    /// Model name sent to the Whisper server (large-v3-turbo by default).
+    pub ai_whisper_model: String,
+    /// Optional `whisper-cli` binary used when the ASR HTTP server is off.
+    pub ai_whisper_cli_path: Option<String>,
 }
 
 impl Default for WorkspacePreferences {
     fn default() -> Self {
+        let ai = AiConfig::default();
         Self {
             theme: DEFAULT_THEME.to_owned(),
             extra_dark: false,
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
+            ai_llm_base_url: ai.llm_base_url,
+            ai_llm_model: ai.llm_model,
+            ai_whisper_base_url: ai.whisper_base_url,
+            ai_whisper_model: ai.whisper_model,
+            ai_whisper_cli_path: ai.whisper_cli_path,
         }
     }
 }
@@ -306,6 +334,10 @@ impl SpaceStore {
                 audio_duration: db_capture.audio_duration,
                 image_caption: db_capture.image_caption,
                 image_asset: db_capture.image_asset,
+                audio_path: db_capture.audio_path,
+                transcript: db_capture.transcript,
+                ai_status: db_capture.ai_status,
+                ai_discarded_image: db_capture.ai_discarded_image,
                 links: db_capture
                     .links
                     .into_iter()
@@ -736,6 +768,29 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist all five Local AI settings rows; an unset `whisper-cli` path
+    /// is stored as the empty string and reads back as `None`.
+    pub async fn save_ai_config(&self, config: &AiConfig) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_AI_LLM_BASE_URL, &config.llm_base_url)
+            .await?;
+        self.db
+            .set_setting(SETTING_AI_LLM_MODEL, &config.llm_model)
+            .await?;
+        self.db
+            .set_setting(SETTING_AI_WHISPER_BASE_URL, &config.whisper_base_url)
+            .await?;
+        self.db
+            .set_setting(SETTING_AI_WHISPER_MODEL, &config.whisper_model)
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_WHISPER_CLI_PATH,
+                config.whisper_cli_path.as_deref().unwrap_or(""),
+            )
+            .await
+    }
+
     /// Read persisted preferences, falling back to Phase 4 defaults.
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, DbError> {
         let defaults = WorkspacePreferences::default();
@@ -757,6 +812,31 @@ impl SpaceStore {
                 .await?
                 .as_deref()
                 == Some("1"),
+            ai_llm_base_url: self
+                .db
+                .get_setting(SETTING_AI_LLM_BASE_URL)
+                .await?
+                .unwrap_or(defaults.ai_llm_base_url),
+            ai_llm_model: self
+                .db
+                .get_setting(SETTING_AI_LLM_MODEL)
+                .await?
+                .unwrap_or(defaults.ai_llm_model),
+            ai_whisper_base_url: self
+                .db
+                .get_setting(SETTING_AI_WHISPER_BASE_URL)
+                .await?
+                .unwrap_or(defaults.ai_whisper_base_url),
+            ai_whisper_model: self
+                .db
+                .get_setting(SETTING_AI_WHISPER_MODEL)
+                .await?
+                .unwrap_or(defaults.ai_whisper_model),
+            ai_whisper_cli_path: self
+                .db
+                .get_setting(SETTING_AI_WHISPER_CLI_PATH)
+                .await?
+                .filter(|value| !value.is_empty()),
         })
     }
 
@@ -866,6 +946,10 @@ fn new_capture(source_id: &str, record: &CaptureRecord, sync_state: &str) -> New
         audio_duration: record.audio_duration.clone(),
         image_caption: record.image_caption.clone(),
         image_asset: record.image_asset.clone(),
+        audio_path: record.audio_path.clone(),
+        transcript: record.transcript.clone(),
+        ai_status: record.ai_status.clone(),
+        ai_discarded_image: record.ai_discarded_image,
         created_label: record.created_label.clone(),
         created_at: record.created_at.clone(),
         remote_id: None,
@@ -974,6 +1058,10 @@ mod tests {
             audio_duration: None,
             image_caption: None,
             image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
@@ -1625,6 +1713,10 @@ mod tests {
             audio_duration: Some("00:30".to_owned()),
             image_caption: None,
             image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
             links: vec![ExtractedLinkRecord {
                 url: "https://example.com/new".to_owned(),
                 title: "New link".to_owned(),

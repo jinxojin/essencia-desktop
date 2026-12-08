@@ -8,10 +8,18 @@
 use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
+pub mod ai;
 pub mod datetime;
 pub mod mcp;
+pub mod media;
 pub mod store;
 
+pub use ai::{
+    AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
+    CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
+    LocalAiProcessor, McpUploadSlot, check_ai_health, discard_unneeded_image, fallback_process,
+    tasks_from_candidates,
+};
 pub use datetime::{
     format_created_label, format_local_iso, format_relative_label, is_overdue, normalize_timestamp,
     now_local, parse_due_input, parse_local_iso,
@@ -20,6 +28,10 @@ pub use mcp::{
     CaptureDetailRecord, MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, McpOAuthPrompt,
     McpSearchPayload, McpWorkspaceService, McpWorkspaceSnapshot, TodoSuggestionRecord,
     TranscriptChunkRecord,
+};
+pub use media::{
+    ClipboardMediaPayload, RecordedVoiceData, VoiceRecorderHandle, capture_screen_file,
+    read_clipboard_media,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
@@ -61,6 +73,14 @@ pub struct ExtractedLinkRecord {
     pub domain: String,
 }
 
+/// Default AI pipeline status for fresh captures (mirrors the SQL default
+/// from migration 0003).
+pub const DEFAULT_AI_STATUS: &str = crate::database::AI_STATUS_IDLE;
+
+fn default_ai_status_string() -> String {
+    DEFAULT_AI_STATUS.to_owned()
+}
+
 /// Service-level capture record handed to the app layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRecord {
@@ -80,6 +100,18 @@ pub struct CaptureRecord {
     pub image_caption: Option<String>,
     /// Key of a synthetic sample image asset, if any.
     pub image_asset: Option<String>,
+    /// Disk path of recorded audio media, if a recording exists.
+    #[serde(default)]
+    pub audio_path: Option<String>,
+    /// ASR/vision transcript text, if a pipeline produced one.
+    #[serde(default)]
+    pub transcript: Option<String>,
+    /// AI pipeline status label; `idle` until a later milestone fills it.
+    #[serde(default = "default_ai_status_string")]
+    pub ai_status: String,
+    /// `true` when an AI pass discarded its image input.
+    #[serde(default)]
+    pub ai_discarded_image: bool,
     /// Links extracted from the capture.
     pub links: Vec<ExtractedLinkRecord>,
     /// Assigned collection identifiers.
@@ -409,6 +441,10 @@ impl SpaceService {
             audio_duration: capture.audio_duration.clone(),
             image_caption: capture.image_caption.clone(),
             image_asset: capture.image_asset.clone(),
+            audio_path: None,
+            transcript: None,
+            ai_status: DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
             links: capture
                 .links
                 .into_iter()

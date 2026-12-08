@@ -20,12 +20,14 @@ use iced::{Alignment, Element, Length, Padding};
 use crate::app::{
     AppMessage, AppState, Capture, CaptureKind, SidebarMode, ViewLoadState, WorkspaceView,
 };
-use crate::ui::components::feedback::{empty_state, error_banner, loading_state};
+use crate::ui::components::feedback::{
+    ai_processing_badge, empty_state, error_banner, loading_state,
+};
 pub use crate::ui::components::{
     ModalAnchor, card_button, checkbox_glyph, list_row_button, modal_overlay,
 };
 use crate::ui::components::{modal_overlay_animated, sidebar_overlay_drawer};
-use crate::ui::motion::MotionState;
+use crate::ui::motion::{AI_PROCESSING_STATUS, MotionState};
 use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 pub use modals::{
@@ -358,6 +360,9 @@ pub fn capture_card(
             .color(parse_hex(tokens.text_secondary))
             .width(Length::Fill),
     );
+    if capture.ai_status == AI_PROCESSING_STATUS {
+        card = card.push(ai_processing_badge(mode, "AI PROCESSING"));
+    }
     card_button(
         mode,
         selected,
@@ -568,6 +573,29 @@ mod tests {
             update(&mut state, AppMessage::DismissPersistenceError);
             assert!(state.persistence_error.is_none());
             let _element: Element<'_, AppMessage> = root(&state);
+        }
+    }
+
+    #[test]
+    fn capture_card_surfaces_the_ai_processing_badge() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        // Fresh submissions queue the Local AI pipeline with ai_status
+        // "processing" — exactly what the card must surface.
+        update(&mut state, AppMessage::EssentialKeyTapText);
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTextChanged("processing probe".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSubmit);
+        assert!(!state.quick_capture_open);
+        let processing = state
+            .captures
+            .last()
+            .expect("submission appended a capture");
+        assert_eq!(processing.ai_status, AI_PROCESSING_STATUS);
+        for mode in MODES {
+            let _ = capture_card(mode, processing, true);
+            let _ = capture_card(mode, &state.captures[0], false);
         }
     }
 

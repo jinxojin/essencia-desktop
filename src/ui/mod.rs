@@ -10,14 +10,14 @@ pub mod theme;
 pub mod views;
 
 use crate::app::{
-    self, APP_TITLE, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField, SidebarMode,
-    StoreOpenTarget, StoreRuntime, ThemeMode, WorkspaceView,
+    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField,
+    SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode, VoiceCaptureMode, WorkspaceView,
 };
 use crate::ui::keyboard::keyboard_event_to_message;
-use crate::ui::motion::MotionState;
+use crate::ui::motion::{MotionState, is_active_pulse};
 use iced::Element;
 use iced::Task;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Parsed command-line launch options for the desktop shell.
 ///
@@ -348,10 +348,23 @@ pub struct ShellState {
     /// Optional opaque local SQLite + FTS5 runtime (`None` in pure unit
     /// tests, so [`ShellState::new`] stays zero-IO).
     store: Option<StoreRuntime>,
+    /// Opaque Local AI + media runtime (screen capture, voice recorder,
+    /// capture pipeline). Zero-IO on construction; never `None`.
+    pub ai_runtime: AiRuntime,
     /// Session-only launch overrides re-applied after every
     /// [`AppMessage::WorkspaceLoaded`], so `--dark`/`--no-motion` beat the
     /// persisted preferences without ever writing them back.
     cli: LaunchOptions,
+    /// Monotonic sequence stamping each Essential Key press: a hold-threshold
+    /// reply carrying a stale sequence is dropped (the key was released or
+    /// re-pressed since the timer was armed).
+    essential_hold_seq: u64,
+    /// `true` while the Essential Key is physically held down.
+    essential_key_down: bool,
+    /// `true` once the 300 ms threshold promoted this press into a
+    /// hold-recording, so the release resolves as stop-and-process instead of
+    /// a text tap.
+    essential_promoted_to_hold: bool,
 }
 
 impl ShellState {
@@ -365,7 +378,11 @@ impl ShellState {
             motion,
             mcp: None,
             store: None,
+            ai_runtime: AiRuntime::new(),
             cli: LaunchOptions::default(),
+            essential_hold_seq: 0,
+            essential_key_down: false,
+            essential_promoted_to_hold: false,
         }
     }
 
@@ -411,9 +428,29 @@ pub enum UiMessage {
     PointerMoved(f32),
     /// The cursor left the window while undocked; hides a peeking drawer.
     PointerLeft,
+    /// Essential Key (`Ctrl/Cmd+N`) press: arms the hold timer and resolves
+    /// into a tap or a promoted hold on release.
+    EssentialKeyPressed,
+    /// Essential Key release: tap (< threshold) opens the text capture bar,
+    /// hold (>= threshold) finishes the hold recording.
+    EssentialKeyReleased,
+    /// The hold threshold elapsed for `seq`; a stale `seq` (the key was
+    /// released or re-pressed meanwhile) is dropped.
+    EssentialKeyHoldThreshold(u64),
+    /// The window lost focus: aborts an armed press or an in-flight hold
+    /// recording so a stray capture never dangles.
+    WindowUnfocused,
+    /// `Ctrl/Cmd+V`: dispatches `QuickCapturePasteClipboard` only while the
+    /// Essential Quick Capture bar is open — dropped otherwise so normal
+    /// text-input paste keeps working.
+    ClipboardPasteHotkey,
     /// Completed background task that had no message to emit.
     Noop,
 }
+
+/// Hold duration (ms) after which an Essential Key press promotes from tap
+/// to hold-recording voice capture.
+pub const ESSENTIAL_HOLD_THRESHOLD_MS: u64 = 300;
 
 /// True exactly while the shell must subscribe to `iced::event::listen()`
 /// mouse events: the sidebar is NOT Docked. While Docked the layout is
@@ -476,17 +513,28 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
     batch_effects(
         shell.mcp.as_ref(),
         shell.store.as_ref(),
+        &shell.ai_runtime,
         ui_task.map(UiMessage::App),
         effects,
         false,
     )
 }
 
+/// Dispatches a single [`AppMessage`] through the same shell transition path
+/// as hover dispatch (spring resync + effect batching): used by the Essential
+/// Key gesture handlers so tap/hold/abort transitions animate and dispatch
+/// media effects exactly like a keyboard-driven app message.
+fn dispatch_app(shell: &mut ShellState, message: AppMessage) -> Task<UiMessage> {
+    dispatch_hover(shell, Some(message))
+}
+
 /// True exactly while the shell must subscribe to `iced::window::frames()`:
-/// a spring is still converging AND reduced motion is off. Settled or
-/// reduced-motion shells subscribe to nothing but the keyboard (0% idle CPU).
+/// a spring is still converging OR a live pulse needs per-frame polling
+/// (voice recording telemetry / AI-processing cue) AND reduced motion is
+/// off. Settled, pulse-idle or reduced-motion shells subscribe to nothing
+/// but the keyboard (0% idle CPU).
 pub fn should_request_frames(shell: &ShellState) -> bool {
-    shell.motion.is_animating() && !shell.app.reduced_motion
+    (shell.motion.is_animating() || is_active_pulse(&shell.app)) && !shell.app.reduced_motion
 }
 
 /// Runs the Iced application with default launch options (Light theme,
@@ -536,21 +584,24 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
     app.default_font(theme::fonts::UI_FONT).run()
 }
 
-/// Global keyboard shortcuts, conditional spring frames, and conditional
-/// mouse tracking: `Esc` closes active overlays (including on the first press
-/// while a modal `text_input` is focused), `Ctrl/Cmd+K` toggles Search,
-/// `Ctrl/Cmd+N` toggles Quick Capture, `Ctrl/Cmd+B` flips the sidebar
-/// Dock/Undock state, `Ctrl/Cmd+1/2/3` navigate For you/Library/Collections,
-/// and `Ctrl/Cmd+,` opens Settings. While Search is open, `↑`/`↓`/`Enter`
-/// drive the result cursor ([`search_nav_message`]); while it is closed those
-/// keys flow through untouched. `Tab`/`Shift+Tab` map to the Quick Capture
-/// field cycle ([`quick_capture_tab_message`]) — dropped in [`update`] unless
-/// Quick Capture is open, so native focus traversal is never hijacked
-/// elsewhere. `iced::window::frames()` is batched in ONLY while
-/// [`should_request_frames`] holds, and `iced::event::listen()` mouse
-/// CursorMoved/CursorLeft events are batched in ONLY while
-/// [`should_track_sidebar_hover`] holds, so a settled Docked shell draws no
-/// frame stream and no mouse stream at all.
+/// Global keyboard shortcuts, conditional spring/pulse frames, and
+/// conditional mouse tracking: `Esc` closes active overlays (including on the
+/// first press while a modal `text_input` is focused), `Ctrl/Cmd+K` toggles
+/// Search, `Ctrl/Cmd+N` is the Essential Key (tap = text capture, hold =
+/// hold-recording voice capture), `Ctrl/Cmd+Shift+R` toggles long voice,
+/// `Ctrl/Cmd+V` pastes the clipboard into the open Essential bar,
+/// `Ctrl/Cmd+B` flips the sidebar Dock/Undock state, `Ctrl/Cmd+1/2/3`
+/// navigate For you/Library/Collections, and `Ctrl/Cmd+,` opens Settings.
+/// While Search is open, `↑`/`↓`/`Enter` drive the result cursor
+/// ([`search_nav_message`]); while it is closed those keys flow through
+/// untouched. `Tab`/`Shift+Tab` map to the Quick Capture field cycle
+/// ([`quick_capture_tab_message`]) — dropped in [`update`] unless Quick
+/// Capture is open, so native focus traversal is never hijacked elsewhere.
+/// `iced::window::frames()` is batched in ONLY while [`should_request_frames`]
+/// holds (springs animating, voice telemetry live, or an AI-processing pulse),
+/// and `iced::event::listen()` mouse CursorMoved/CursorLeft events are
+/// batched in ONLY while [`should_track_sidebar_hover`] holds, so a settled
+/// Docked shell draws no frame stream and no mouse stream at all.
 fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     let keyboard = iced::event::listen_with(keyboard_event_to_message);
     let mut subscriptions = vec![keyboard];
@@ -629,6 +680,7 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
 fn batch_effects(
     mcp: Option<&McpRuntime>,
     store: Option<&StoreRuntime>,
+    ai: &AiRuntime,
     ui_task: Task<UiMessage>,
     effects: Vec<AppEffect>,
     start_loopback: bool,
@@ -660,6 +712,22 @@ fn batch_effects(
         }
         tasks.push(store_chain);
     }
+    // Media effects (screen capture, clipboard paste, voice start/stop) and
+    // Local AI effects (pipeline + health probe) run through the opaque
+    // AiRuntime; independent captures may race freely, so they batch instead
+    // of chaining.
+    for effect in effects.iter().filter(|effect| effect.is_media()) {
+        let rt = ai.clone();
+        tasks.push(Task::perform(rt.execute_media(effect.clone()), |opt| {
+            opt.map_or(UiMessage::Noop, UiMessage::App)
+        }));
+    }
+    for effect in effects.iter().filter(|effect| effect.is_ai()) {
+        let rt = ai.clone();
+        tasks.push(Task::perform(rt.execute_ai(effect.clone()), |opt| {
+            opt.map_or(UiMessage::Noop, UiMessage::App)
+        }));
+    }
     Task::batch(tasks)
 }
 
@@ -676,6 +744,14 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         UiMessage::Noop => Task::none(),
         UiMessage::Frame(now) => {
             shell.motion.tick(now);
+            // Poll the live voice recorder while a capture is recording so
+            // the waveform telemetry (RMS + elapsed) stays fresh per frame.
+            if shell.app.quick_capture.voice_mode != VoiceCaptureMode::Idle
+                && let Some((rms, elapsed_ms)) = shell.ai_runtime.live_voice_telemetry()
+            {
+                shell.app.quick_capture.voice_rms = rms;
+                shell.app.quick_capture.voice_elapsed_ms = elapsed_ms;
+            }
             Task::none()
         }
         UiMessage::PointerMoved(x) => {
@@ -685,6 +761,73 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         UiMessage::PointerLeft => {
             let target = sidebar_hover_transition(&shell.app, f32::INFINITY);
             dispatch_hover(shell, target)
+        }
+        UiMessage::EssentialKeyPressed => {
+            // Arm the hold timer for THIS press; the release resolves the
+            // gesture either way, and the threshold only promotes while the
+            // same press is still held (`seq` guards stale timer replies).
+            shell.essential_key_down = true;
+            shell.essential_promoted_to_hold = false;
+            shell.essential_hold_seq += 1;
+            let seq = shell.essential_hold_seq;
+            // The sleep is created INSIDE the async block (deferred): calling
+            // `tokio::time::sleep` eagerly would need a live reactor and panic
+            // in headless unit tests — polled by Iced's tokio runtime in the
+            // real shell.
+            Task::perform(
+                async move {
+                    tokio::time::sleep(Duration::from_millis(ESSENTIAL_HOLD_THRESHOLD_MS)).await;
+                    UiMessage::EssentialKeyHoldThreshold(seq)
+                },
+                |message| message,
+            )
+        }
+        UiMessage::EssentialKeyHoldThreshold(seq) => {
+            if shell.essential_key_down
+                && seq == shell.essential_hold_seq
+                && !shell.essential_promoted_to_hold
+            {
+                shell.essential_promoted_to_hold = true;
+                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceStart)
+            } else {
+                Task::none()
+            }
+        }
+        UiMessage::EssentialKeyReleased => {
+            if !shell.essential_key_down {
+                // Plain `n` typed into an input: no gesture was armed.
+                return Task::none();
+            }
+            shell.essential_key_down = false;
+            if shell.essential_promoted_to_hold {
+                shell.essential_promoted_to_hold = false;
+                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+            } else if shell.app.quick_capture_open
+                && shell.app.quick_capture.voice_mode == VoiceCaptureMode::Idle
+            {
+                // Tap toggle: a second tap closes an open Idle text bar.
+                dispatch_app(shell, AppMessage::CloseOverlay)
+            } else {
+                dispatch_app(shell, AppMessage::EssentialKeyTapText)
+            }
+        }
+        UiMessage::WindowUnfocused => {
+            if shell.essential_key_down
+                || shell.app.quick_capture.voice_mode == VoiceCaptureMode::HoldRecording
+            {
+                shell.essential_key_down = false;
+                shell.essential_promoted_to_hold = false;
+                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+            } else {
+                Task::none()
+            }
+        }
+        UiMessage::ClipboardPasteHotkey => {
+            if shell.app.quick_capture_open {
+                dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
+            } else {
+                Task::none()
+            }
         }
         UiMessage::App(message) => {
             let start_loopback = matches!(
@@ -712,6 +855,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             batch_effects(
                 shell.mcp.as_ref(),
                 shell.store.as_ref(),
+                &shell.ai_runtime,
                 ui_task.map(UiMessage::App),
                 effects,
                 start_loopback,
@@ -1364,6 +1508,173 @@ mod tests {
         assert!(shell.mcp.is_none(), "new() must not build the MCP runtime");
         assert!(shell.store.is_none(), "new() must not open the store");
         assert_eq!(shell.cli, LaunchOptions::default());
+        assert_eq!(shell.essential_hold_seq, 0);
+        assert!(!shell.essential_key_down);
+        assert!(!shell.essential_promoted_to_hold);
+    }
+
+    #[test]
+    fn essential_key_tap_opens_the_capture_bar_and_second_tap_closes_it() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        assert!(shell.essential_key_down, "press arms the gesture");
+        assert_eq!(shell.essential_hold_seq, 1, "press stamps a fresh sequence");
+        assert!(!shell.essential_promoted_to_hold);
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(!shell.essential_key_down);
+        assert!(shell.app.quick_capture_open, "tap opens the Essential bar");
+        assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+        assert!(
+            shell.app.quick_capture.screen_capturing,
+            "tap auto-captures the screen"
+        );
+        // Second tap toggles the open Idle text bar cleanly closed.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(!shell.app.quick_capture_open);
+        // A release with no armed press (plain `n` typed in an input) is a
+        // no-op that touches nothing.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(!shell.app.quick_capture_open);
+    }
+
+    #[test]
+    fn essential_key_hold_promotes_at_threshold_and_release_finishes() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let seq = shell.essential_hold_seq;
+        // A stale threshold must never promote the current press.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyHoldThreshold(seq - 1));
+        assert!(!shell.essential_promoted_to_hold);
+        // Releasing before the threshold stays a tap, not a hold.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(!shell.essential_promoted_to_hold);
+        // Press-and-hold past the threshold promotes into HoldRecording.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let seq = shell.essential_hold_seq;
+        assert_eq!(seq, 2, "every press bumps the sequence");
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyHoldThreshold(seq));
+        assert!(shell.essential_promoted_to_hold);
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording
+        );
+        // A duplicate threshold never re-promotes (no double screen capture).
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyHoldThreshold(seq));
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording
+        );
+        // Release resolves the hold as stop-and-process, back to text Idle.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(!shell.essential_promoted_to_hold);
+        assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+        assert!(
+            shell.app.quick_capture_open,
+            "the released hold stays open for processing"
+        );
+    }
+
+    #[test]
+    fn window_unfocus_aborts_armed_and_promoted_holds() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        // Armed press without promotion: focus loss just disarms.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let _ = update_shell(&mut shell, UiMessage::WindowUnfocused);
+        assert!(!shell.essential_key_down);
+        assert!(!shell.app.quick_capture_open);
+        // Promoted hold: focus loss must stop the recording safely.
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let seq = shell.essential_hold_seq;
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyHoldThreshold(seq));
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording
+        );
+        let _ = update_shell(&mut shell, UiMessage::WindowUnfocused);
+        assert!(!shell.essential_key_down);
+        assert!(!shell.essential_promoted_to_hold);
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::Idle,
+            "focus loss must not leave a dangling hold recording"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_hotkey_is_gated_to_the_open_capture_bar() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let seq_before = shell.app.media_request_seq;
+        let _ = update_shell(&mut shell, UiMessage::ClipboardPasteHotkey);
+        assert_eq!(
+            shell.app.media_request_seq, seq_before,
+            "closed bar: paste drops and normal input paste is untouched"
+        );
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyPressed);
+        let _ = update_shell(&mut shell, UiMessage::EssentialKeyReleased);
+        assert!(shell.app.quick_capture_open);
+        // The tap already bumped the seq for its screen capture: measure the
+        // paste delta from the open state.
+        let open_seq = shell.app.media_request_seq;
+        assert_eq!(open_seq, seq_before + 1, "tap armed a screen-capture seq");
+        let _ = update_shell(&mut shell, UiMessage::ClipboardPasteHotkey);
+        assert_eq!(
+            shell.app.media_request_seq,
+            open_seq + 1,
+            "open bar: paste dispatches a media request"
+        );
+    }
+
+    #[test]
+    fn long_voice_toggle_alternates_through_the_shell() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::LongRecording
+        );
+        assert!(shell.app.quick_capture_open);
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    }
+
+    #[test]
+    fn frames_run_only_for_animation_voice_telemetry_or_ai_processing_pulse() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(
+            !should_request_frames(&shell),
+            "settled boot with no pulse subscribes no frames"
+        );
+        // Voice recording keeps the frame stream alive for telemetry polling.
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        assert!(is_active_pulse(&shell.app));
+        assert!(should_request_frames(&shell));
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        assert!(!is_active_pulse(&shell.app));
+        // An AI-processing capture drives the Essential Yellow pulse cue.
+        let original = shell.app.captures[0].ai_status.clone();
+        shell.app.captures[0].ai_status = "processing".to_owned();
+        assert!(is_active_pulse(&shell.app));
+        assert!(should_request_frames(&shell));
+        // A frame while recording polls telemetry without panicking even
+        // with no live recorder (headless tests).
+        shell.app.quick_capture.voice_mode = VoiceCaptureMode::LongRecording;
+        let _ = update_shell(&mut shell, UiMessage::Frame(Instant::now()));
+        shell.app.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+        shell.app.captures[0].ai_status = original;
+        // Let the springs the toggles moved settle, so "settled" is exact.
+        for _ in 0..600 {
+            shell.motion.tick_dt(1.0 / 60.0);
+        }
+        assert!(!shell.motion.is_animating());
+        assert!(
+            !should_request_frames(&shell),
+            "settled + idle pulse self-releases the frame subscription"
+        );
+        // Reduced motion never subscribes to frames, pulse or not.
+        shell.app.captures[0].ai_status = "processing".to_owned();
+        shell.app.reduced_motion = true;
+        assert!(!should_request_frames(&shell));
     }
 
     fn sample_store_data(
@@ -1384,6 +1695,7 @@ mod tests {
             extra_dark_preferred: theme == ThemeMode::ExtraDark,
             sidebar_mode,
             reduced_motion,
+            ai_config: crate::app::AiConfigData::default(),
             db_location: "in-memory".to_owned(),
         })
     }

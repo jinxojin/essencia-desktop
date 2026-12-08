@@ -38,6 +38,9 @@ pub const SYNC_STATE_CONFLICT: &str = "conflict";
 /// Deleted locally; tombstone kept until the remote deletion syncs.
 pub const SYNC_STATE_DELETED: &str = "deleted";
 
+/// Default AI pipeline status for captures that no AI pass has touched.
+pub const AI_STATUS_IDLE: &str = "idle";
+
 /// Busy timeout applied to every pooled connection.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,6 +51,11 @@ const MIGRATION_0001_SQL: sqlx::SqlStr =
 /// Migration 0002 SQL embedded at compile time from `migrations/`.
 const MIGRATION_0002_SQL: sqlx::SqlStr =
     sqlx::SqlStr::from_static(include_str!("../../migrations/0002_timestamps.sql"));
+
+/// Migration 0003 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0003_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
+    "../../migrations/0003_capture_media_and_ai.sql"
+));
 
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
@@ -67,6 +75,13 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0002_timestamps"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0002_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                3,
+                std::borrow::Cow::Borrowed("0003_capture_media_and_ai"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0003_SQL.clone(),
                 false,
             ),
         ])

@@ -1,5 +1,10 @@
-//! Cross-cutting platform utilities — OS target detection and native
-//! app-data path resolution (pure `std`, imported by `services` only).
+//! Cross-cutting platform utilities — OS target detection, native app-data
+//! path resolution, and the media capture adapters (screenshot, audio,
+//! clipboard). Pure `std`/cpal/arboard/tokio; imported by `services` only.
+
+pub mod audio;
+pub mod clipboard;
+pub mod screenshot;
 
 use std::path::PathBuf;
 
@@ -8,6 +13,9 @@ pub const APP_DATA_DIR_NAME: &str = "open-essential";
 
 /// Default SQLite database filename inside the application data directory.
 pub const DEFAULT_DB_FILENAME: &str = "open-essential.db";
+
+/// Subdirectory of the application data directory holding captured media.
+pub const MEDIA_DIR_NAME: &str = "media";
 
 /// The detected platform target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +56,12 @@ pub fn default_data_dir() -> PathBuf {
 /// Resolve the default SQLite database file path inside [`default_data_dir`].
 pub fn default_db_path() -> PathBuf {
     default_data_dir().join(DEFAULT_DB_FILENAME)
+}
+
+/// Resolve the default captured-media directory (`<data dir>/media`) where
+/// screenshots, recordings, and clipboard images are written.
+pub fn default_media_dir() -> PathBuf {
+    default_data_dir().join(MEDIA_DIR_NAME)
 }
 
 /// Pure, unit-testable path resolver parameterized by OS and environment values.
@@ -170,5 +184,12 @@ mod tests {
             PathBuf::from("open-essential-data")
         );
         assert!(default_db_path().ends_with(DEFAULT_DB_FILENAME));
+    }
+
+    #[test]
+    fn default_media_dir_is_the_media_subdirectory_of_the_data_dir() {
+        let media = default_media_dir();
+        assert!(media.starts_with(default_data_dir()));
+        assert!(media.ends_with(MEDIA_DIR_NAME));
     }
 }

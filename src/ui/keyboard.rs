@@ -58,10 +58,12 @@ pub(super) fn quick_capture_tab_message(
 }
 
 /// Global shell shortcuts under the platform command modifier
-/// (`Ctrl` on Linux/Windows, `Cmd` on macOS): `K` toggles Search, `N`
-/// toggles Quick Capture, `B` cycles the sidebar layout, and `1`/`2`/`3`
-/// navigate the Essential Space destinations while `,` opens Settings.
-/// Non-command keys return `None`.
+/// (`Ctrl` on Linux/Windows, `Cmd` on macOS): `K` toggles Search, `B`
+/// cycles the sidebar layout, and `1`/`2`/`3` navigate the Essential
+/// Space destinations while `,` opens Settings. `N` is deliberately NOT
+/// mapped here — it is the Essential Key gesture (see
+/// [`essential_gesture_message`]), which bypasses the focus gate and
+/// resolves tap vs hold in the shell. Non-command keys return `None`.
 pub(super) fn workspace_shortcut_message(
     key: Key<&str>,
     modifiers: Modifiers,
@@ -71,12 +73,46 @@ pub(super) fn workspace_shortcut_message(
     }
     match key {
         Key::Character("k") => Some(AppMessage::ToggleSearch),
-        Key::Character("n") => Some(AppMessage::ToggleQuickCapture),
         Key::Character("b") => Some(AppMessage::ToggleSidebar),
         Key::Character("1") => Some(AppMessage::SelectNav(WorkspaceView::ForYou)),
         Key::Character("2") => Some(AppMessage::SelectNav(WorkspaceView::Library)),
         Key::Character("3") => Some(AppMessage::SelectNav(WorkspaceView::Collections)),
         Key::Character(",") => Some(AppMessage::SelectNav(WorkspaceView::Settings)),
+        _ => None,
+    }
+}
+
+/// Maps the Essential Key command-modifier gestures (state-independent —
+/// Iced 0.14 requires subscription closures to be non-capturing):
+/// `Ctrl/Cmd+N` without `Shift` → [`UiMessage::EssentialKeyPressed`],
+/// `Ctrl/Cmd+Shift+R` → [`AppMessage::ToggleLongVoice`], and
+/// `Ctrl/Cmd+V` without `Shift` → [`UiMessage::ClipboardPasteHotkey`].
+/// These bypass the `Status::Ignored` gate in
+/// [`keyboard_event_to_message`] so the capture gestures fire even while a
+/// `text_input` holds focus; the paste message is dropped in
+/// [`crate::ui::update_shell`] unless Quick Capture is open, so normal
+/// text-input paste keeps working inside Settings and Search.
+pub(super) fn essential_gesture_message(key: Key<&str>, modifiers: Modifiers) -> Option<UiMessage> {
+    if !modifiers.command() {
+        return None;
+    }
+    match key {
+        Key::Character("n") if !modifiers.shift() => Some(UiMessage::EssentialKeyPressed),
+        Key::Character("r") if modifiers.shift() => {
+            Some(UiMessage::App(AppMessage::ToggleLongVoice))
+        }
+        Key::Character("v") if !modifiers.shift() => Some(UiMessage::ClipboardPasteHotkey),
+        _ => None,
+    }
+}
+
+/// Maps `KeyReleased` of the Essential Key (`Ctrl/Cmd+N` lift) to
+/// [`UiMessage::EssentialKeyReleased`]. The shell gates the message on its
+/// own `essential_key_down` flag, so a plain `n` typed into an input is a
+/// downstream no-op.
+pub(super) fn essential_key_release_message(key: Key<&str>) -> Option<UiMessage> {
+    match key {
+        Key::Character("n") => Some(UiMessage::EssentialKeyReleased),
         _ => None,
     }
 }
@@ -87,20 +123,33 @@ pub(super) fn workspace_shortcut_message(
 /// closes an open Search or Quick Capture modal immediately even while a
 /// `text_input` holds focus (Iced's `text_input` captures `Esc` to unfocus
 /// itself, which would otherwise swallow the first press under
-/// `iced::keyboard::listen()`). All other shortcuts still require
-/// [`iced::event::Status::Ignored`] so focused inputs keep normal editing.
+/// `iced::keyboard::listen()`). The Essential Key gestures (`Ctrl+N`
+/// press/release, `Ctrl+Shift+R`, `Ctrl+V`) likewise bypass the gate —
+/// the capture hotkeys must fire even while an input is focused, and the
+/// paste/tap semantics are gated in [`crate::ui::update_shell`] instead.
+/// All other shortcuts still require [`iced::event::Status::Ignored`] so
+/// focused inputs keep normal editing.
+///
+/// Window focus loss maps to [`UiMessage::WindowUnfocused`] so the shell can
+/// abort an in-flight Essential Key hold recording.
 ///
 /// Auto-repeat events (`repeat == true`) never re-fire toggle-style routing:
-/// repeated command-modifier shortcuts and repeated `Esc` map to `None` so
-/// holding a key down cannot repeatedly open/close a modal or re-cycle the
-/// sidebar. Search cursor navigation and the Quick Capture Tab cycle stay
-/// repeatable so holding `↑`/`↓`/`Tab` scrolls through results and fields
-/// smoothly.
+/// repeated command-modifier shortcuts, repeated Essential Key presses, and
+/// repeated `Esc` map to `None` so holding a key down cannot repeatedly open/
+/// close a modal, re-cycle the sidebar, or restart the hold timer. Search
+/// cursor navigation and the Quick Capture Tab cycle stay repeatable so
+/// holding `↑`/`↓`/`Tab` scrolls through results and fields smoothly.
 pub(super) fn keyboard_event_to_message(
     event: iced::Event,
     status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<UiMessage> {
+    if matches!(event, iced::Event::Window(iced::window::Event::Unfocused)) {
+        return Some(UiMessage::WindowUnfocused);
+    }
+    if let iced::Event::Keyboard(iced::keyboard::Event::KeyReleased { key, .. }) = &event {
+        return essential_key_release_message(key.as_ref());
+    }
     let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
         key,
         modifiers,
@@ -115,6 +164,12 @@ pub(super) fn keyboard_event_to_message(
             return None;
         }
         return Some(UiMessage::App(AppMessage::CloseOverlay));
+    }
+    if !repeat {
+        // Essential Key gestures bypass the focus gate (gated in update_shell).
+        if let Some(message) = essential_gesture_message(key.as_ref(), modifiers) {
+            return Some(message);
+        }
     }
     if status != iced::event::Status::Ignored {
         return None;
@@ -197,13 +252,135 @@ mod tests {
             workspace_shortcut_message(Key::Character("k"), command),
             Some(AppMessage::ToggleSearch)
         );
+        // Ctrl+N is now the Essential Key gesture, not a modal toggle:
+        // workspace routing yields None and the essential mapper owns it.
         assert_eq!(
             workspace_shortcut_message(Key::Character("n"), command),
-            Some(AppMessage::ToggleQuickCapture)
+            None
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("n"), command),
+            Some(UiMessage::EssentialKeyPressed)
         );
         assert_eq!(
             workspace_shortcut_message(Key::Character("9"), command),
             None
+        );
+    }
+
+    #[test]
+    fn essential_gestures_map_press_long_voice_and_paste_but_never_plain_keys() {
+        let command = Modifiers::COMMAND;
+        let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(
+            essential_gesture_message(Key::Character("n"), command),
+            Some(UiMessage::EssentialKeyPressed)
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("n"), command_shift),
+            None
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("n"), Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("r"), command_shift),
+            Some(UiMessage::App(AppMessage::ToggleLongVoice))
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("r"), command),
+            None
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("v"), command),
+            Some(UiMessage::ClipboardPasteHotkey)
+        );
+        assert_eq!(
+            essential_gesture_message(Key::Character("v"), command_shift),
+            None
+        );
+        // Essential release mapping covers only `n`.
+        assert_eq!(
+            essential_key_release_message(Key::Character("n")),
+            Some(UiMessage::EssentialKeyReleased)
+        );
+        assert_eq!(essential_key_release_message(Key::Character("x")), None);
+
+        // End-to-end through the same routing the subscription uses: the
+        // Essential gestures fire even while a widget CAPTURES the key, and
+        // auto-repeat never re-arms the hold timer.
+        let window = iced::window::Id::unique();
+        let make_key_press = |key: Key, modifiers: Modifiers, repeat: bool| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        assert_eq!(
+            keyboard_event_to_message(
+                make_key_press(Key::Character("n".to_owned().into()), command, false),
+                iced::event::Status::Captured,
+                window,
+            ),
+            Some(UiMessage::EssentialKeyPressed),
+            "Ctrl+N must work even while a text_input holds focus"
+        );
+        assert_eq!(
+            keyboard_event_to_message(
+                make_key_press(Key::Character("n".to_owned().into()), command, true),
+                iced::event::Status::Ignored,
+                window,
+            ),
+            None,
+            "auto-repeat Ctrl+N must not re-arm the hold timer"
+        );
+        assert_eq!(
+            keyboard_event_to_message(
+                make_key_press(Key::Character("v".to_owned().into()), command, false),
+                iced::event::Status::Captured,
+                window,
+            ),
+            Some(UiMessage::ClipboardPasteHotkey),
+            "the shell (not this mapper) decides whether paste applies"
+        );
+
+        // KeyReleased of Ctrl+N (modifiers irrelevant on lift) maps the release.
+        let make_key_release = |key: Key| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: command,
+            })
+        };
+        assert_eq!(
+            keyboard_event_to_message(
+                make_key_release(Key::Character("n".to_owned().into())),
+                iced::event::Status::Captured,
+                window,
+            ),
+            Some(UiMessage::EssentialKeyReleased)
+        );
+
+        // Window focus loss maps to the abort message.
+        assert_eq!(
+            keyboard_event_to_message(
+                iced::Event::Window(iced::window::Event::Unfocused),
+                iced::event::Status::Ignored,
+                window,
+            ),
+            Some(UiMessage::WindowUnfocused)
         );
     }
 

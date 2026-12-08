@@ -14,8 +14,8 @@ use tokio::sync::{Mutex, OnceCell};
 use tracing::debug;
 
 use crate::services::{
-    CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ServiceTaskStatus, SpaceStore, StoreOpenMode,
-    TaskRecord,
+    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ServiceTaskStatus, SpaceStore,
+    StoreOpenMode, TaskRecord,
 };
 
 use super::domain::{LocalSearchHits, LocalWorkspaceData, StoreOpenTarget};
@@ -208,6 +208,13 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save reduced motion",
             ),
+            AppEffect::StoreSaveAiConfig { config } => quiet(
+                store
+                    .save_ai_config(&AiConfig::from(&*config))
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save local AI config",
+            ),
             AppEffect::StoreClearWorkspace => {
                 match store.clear_workspace().await.map_err(|err| err.to_string()) {
                     Ok(()) => Some(self.reload_unlocked().await),
@@ -244,7 +251,13 @@ impl StoreRuntime {
             | AppEffect::McpCreateTodo { .. }
             | AppEffect::McpToggleTodo { .. }
             | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. } => {
+            | AppEffect::McpDeleteTodo { .. }
+            | AppEffect::MediaCaptureScreen { .. }
+            | AppEffect::MediaPasteClipboard { .. }
+            | AppEffect::MediaStartVoice { .. }
+            | AppEffect::MediaStopVoice { .. }
+            | AppEffect::AiProcessCapture { .. }
+            | AppEffect::AiCheckHealth { .. } => {
                 unreachable!("checked by EffectFamily::Store")
             }
         }
@@ -283,6 +296,10 @@ mod tests {
             audio_duration: None,
             image_caption: None,
             image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
