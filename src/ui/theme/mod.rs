@@ -32,6 +32,10 @@ pub struct ColorTokens {
     pub success: &'static str,
     pub warning: &'static str,
     pub error: &'static str,
+    pub essential_yellow: &'static str,
+    pub essential_yellow_ink: &'static str,
+    pub essential_yellow_text: &'static str,
+    pub essential_yellow_surface: &'static str,
 }
 
 /// Light-mode tokens — mirror of `[colors.light]` in design/TOKENS.toml.
@@ -52,10 +56,40 @@ pub const LIGHT_TOKENS: ColorTokens = ColorTokens {
     success: "#15803D",
     warning: "#B45309",
     error: "#C2141C",
+    essential_yellow: "#F5C400",
+    essential_yellow_ink: "#111111",
+    essential_yellow_text: "#9A7200",
+    essential_yellow_surface: "#FDF6D8",
 };
 
-/// Dark-mode tokens — mirror of `[colors.dark]` in design/TOKENS.toml.
+/// Dark-mode tokens — mirror of `[colors.dark]` in design/TOKENS.toml:
+/// Nothing's layered neutral dark grays (Milestone A1).
 pub const DARK_TOKENS: ColorTokens = ColorTokens {
+    background: "#111111",
+    surface: "#1A1A1A",
+    surface_raised: "#242424",
+    text_display: "#FFFFFF",
+    text_primary: "#EDEDED",
+    text_secondary: "#9A9A9A",
+    text_muted: "#6B6B6B",
+    divider_subtle: "#2A2A2A",
+    divider_strong: "#3D3D3D",
+    accent: "#D71921",
+    accent_text: "#FF4438",
+    accent_ink: "#FFFFFF",
+    focus_ring: "#3B82F6",
+    success: "#22C55E",
+    warning: "#F59E0B",
+    error: "#FF4438",
+    essential_yellow: "#FFD400",
+    essential_yellow_ink: "#111111",
+    essential_yellow_text: "#FFD400",
+    essential_yellow_surface: "#2B2510",
+};
+
+/// Extra Dark (OLED) tokens — mirror of `[colors.extra_dark]` in
+/// design/TOKENS.toml: pure black base for OLED displays.
+pub const EXTRA_DARK_TOKENS: ColorTokens = ColorTokens {
     background: "#000000",
     surface: "#0E0E0E",
     surface_raised: "#171717",
@@ -72,6 +106,10 @@ pub const DARK_TOKENS: ColorTokens = ColorTokens {
     success: "#22C55E",
     warning: "#F59E0B",
     error: "#FF4438",
+    essential_yellow: "#FFD400",
+    essential_yellow_ink: "#111111",
+    essential_yellow_text: "#FFD400",
+    essential_yellow_surface: "#221D0A",
 };
 
 /// Spacing scale (px) — mirror of `[spacing]` in design/TOKENS.toml.
@@ -210,6 +248,7 @@ pub fn tokens_for(mode: ThemeMode) -> ColorTokens {
     match mode {
         ThemeMode::Light => LIGHT_TOKENS,
         ThemeMode::Dark => DARK_TOKENS,
+        ThemeMode::ExtraDark => EXTRA_DARK_TOKENS,
     }
 }
 
@@ -218,6 +257,7 @@ pub fn theme_for(mode: ThemeMode) -> Theme {
     let name = match mode {
         ThemeMode::Light => "Open Essential Light",
         ThemeMode::Dark => "Open Essential Dark",
+        ThemeMode::ExtraDark => "Open Essential Extra Dark",
     };
     Theme::custom(name, palette_for(mode))
 }
@@ -253,19 +293,24 @@ mod tests {
         assert_eq!(LIGHT_TOKENS.success, "#15803D");
         assert_eq!(LIGHT_TOKENS.warning, "#B45309");
         assert_eq!(LIGHT_TOKENS.error, "#C2141C");
+        assert_eq!(LIGHT_TOKENS.essential_yellow, "#F5C400");
+        assert_eq!(LIGHT_TOKENS.essential_yellow_ink, "#111111");
+        assert_eq!(LIGHT_TOKENS.essential_yellow_text, "#9A7200");
+        assert_eq!(LIGHT_TOKENS.essential_yellow_surface, "#FDF6D8");
     }
 
     #[test]
     fn dark_tokens_match_design_spec() {
-        assert_eq!(DARK_TOKENS.background, "#000000");
-        assert_eq!(DARK_TOKENS.surface, "#0E0E0E");
-        assert_eq!(DARK_TOKENS.surface_raised, "#171717");
+        // Nothing's layered neutral dark grays (Milestone A1).
+        assert_eq!(DARK_TOKENS.background, "#111111");
+        assert_eq!(DARK_TOKENS.surface, "#1A1A1A");
+        assert_eq!(DARK_TOKENS.surface_raised, "#242424");
         assert_eq!(DARK_TOKENS.text_display, "#FFFFFF");
         assert_eq!(DARK_TOKENS.text_primary, "#EDEDED");
-        assert_eq!(DARK_TOKENS.text_secondary, "#8C8C8C");
-        assert_eq!(DARK_TOKENS.text_muted, "#5A5A5A");
-        assert_eq!(DARK_TOKENS.divider_subtle, "#222222");
-        assert_eq!(DARK_TOKENS.divider_strong, "#333333");
+        assert_eq!(DARK_TOKENS.text_secondary, "#9A9A9A");
+        assert_eq!(DARK_TOKENS.text_muted, "#6B6B6B");
+        assert_eq!(DARK_TOKENS.divider_subtle, "#2A2A2A");
+        assert_eq!(DARK_TOKENS.divider_strong, "#3D3D3D");
         assert_eq!(DARK_TOKENS.accent, "#D71921");
         assert_eq!(DARK_TOKENS.accent_text, "#FF4438");
         assert_eq!(DARK_TOKENS.accent_ink, "#FFFFFF");
@@ -273,13 +318,128 @@ mod tests {
         assert_eq!(DARK_TOKENS.success, "#22C55E");
         assert_eq!(DARK_TOKENS.warning, "#F59E0B");
         assert_eq!(DARK_TOKENS.error, "#FF4438");
+        assert_eq!(DARK_TOKENS.essential_yellow, "#FFD400");
+        assert_eq!(DARK_TOKENS.essential_yellow_ink, "#111111");
+        assert_eq!(DARK_TOKENS.essential_yellow_text, "#FFD400");
+        assert_eq!(DARK_TOKENS.essential_yellow_surface, "#2B2510");
+    }
+
+    #[test]
+    fn extra_dark_tokens_match_design_spec() {
+        // Pure OLED black tier nested under Dark mode.
+        assert_eq!(EXTRA_DARK_TOKENS.background, "#000000");
+        assert_eq!(EXTRA_DARK_TOKENS.surface, "#0E0E0E");
+        assert_eq!(EXTRA_DARK_TOKENS.surface_raised, "#171717");
+        assert_eq!(EXTRA_DARK_TOKENS.text_display, "#FFFFFF");
+        assert_eq!(EXTRA_DARK_TOKENS.text_primary, "#EDEDED");
+        assert_eq!(EXTRA_DARK_TOKENS.text_secondary, "#8C8C8C");
+        assert_eq!(EXTRA_DARK_TOKENS.text_muted, "#5A5A5A");
+        assert_eq!(EXTRA_DARK_TOKENS.divider_subtle, "#222222");
+        assert_eq!(EXTRA_DARK_TOKENS.divider_strong, "#333333");
+        assert_eq!(EXTRA_DARK_TOKENS.accent, "#D71921");
+        assert_eq!(EXTRA_DARK_TOKENS.accent_text, "#FF4438");
+        assert_eq!(EXTRA_DARK_TOKENS.accent_ink, "#FFFFFF");
+        assert_eq!(EXTRA_DARK_TOKENS.focus_ring, "#3B82F6");
+        assert_eq!(EXTRA_DARK_TOKENS.success, "#22C55E");
+        assert_eq!(EXTRA_DARK_TOKENS.warning, "#F59E0B");
+        assert_eq!(EXTRA_DARK_TOKENS.error, "#FF4438");
+        assert_eq!(EXTRA_DARK_TOKENS.essential_yellow, "#FFD400");
+        assert_eq!(EXTRA_DARK_TOKENS.essential_yellow_ink, "#111111");
+        assert_eq!(EXTRA_DARK_TOKENS.essential_yellow_text, "#FFD400");
+        assert_eq!(EXTRA_DARK_TOKENS.essential_yellow_surface, "#221D0A");
+    }
+
+    #[test]
+    fn essential_yellow_is_defined_in_all_three_palettes() {
+        assert!(!LIGHT_TOKENS.essential_yellow.is_empty());
+        assert!(!DARK_TOKENS.essential_yellow.is_empty());
+        assert!(!EXTRA_DARK_TOKENS.essential_yellow.is_empty());
+        // The dark tiers share the identical yellow signal pair.
+        assert_eq!(
+            DARK_TOKENS.essential_yellow,
+            EXTRA_DARK_TOKENS.essential_yellow
+        );
+        assert_eq!(
+            DARK_TOKENS.essential_yellow_ink,
+            EXTRA_DARK_TOKENS.essential_yellow_ink
+        );
+        assert_eq!(
+            DARK_TOKENS.essential_yellow_text,
+            EXTRA_DARK_TOKENS.essential_yellow_text
+        );
+    }
+
+    #[test]
+    fn tokens_toml_mirrors_the_rust_token_structs() {
+        // design/TOKENS.toml is the source of truth: every color key in each
+        // palette section must equal the matching Rust constant exactly.
+        let toml_src = include_str!("../../../design/TOKENS.toml");
+        let palettes: [(&str, ColorTokens); 3] = [
+            ("[colors.light]", LIGHT_TOKENS),
+            ("[colors.dark]", DARK_TOKENS),
+            ("[colors.extra_dark]", EXTRA_DARK_TOKENS),
+        ];
+        for (section, tokens) in palettes {
+            let mut in_section = false;
+            let mut checked = 0usize;
+            for line in toml_src.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    in_section = line == section;
+                    continue;
+                }
+                if !in_section {
+                    continue;
+                }
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                let value = value.trim().trim_matches('"');
+                let rust: &'static str = match key {
+                    "background" => tokens.background,
+                    "surface" => tokens.surface,
+                    "surface_raised" => tokens.surface_raised,
+                    "text_display" => tokens.text_display,
+                    "text_primary" => tokens.text_primary,
+                    "text_secondary" => tokens.text_secondary,
+                    "text_muted" => tokens.text_muted,
+                    "divider_subtle" => tokens.divider_subtle,
+                    "divider_strong" => tokens.divider_strong,
+                    "accent" => tokens.accent,
+                    "accent_text" => tokens.accent_text,
+                    "accent_ink" => tokens.accent_ink,
+                    "focus_ring" => tokens.focus_ring,
+                    "success" => tokens.success,
+                    "warning" => tokens.warning,
+                    "error" => tokens.error,
+                    "essential_yellow" => tokens.essential_yellow,
+                    "essential_yellow_ink" => tokens.essential_yellow_ink,
+                    "essential_yellow_text" => tokens.essential_yellow_text,
+                    "essential_yellow_surface" => tokens.essential_yellow_surface,
+                    other => panic!("non-canonical color key in {section}: {other}"),
+                };
+                assert_eq!(rust, value, "{section}.{key} mismatch");
+                checked += 1;
+            }
+            assert_eq!(checked, 20, "section {section} must define 20 color tokens");
+        }
     }
 
     #[test]
     fn shared_tokens_are_identical_across_modes() {
         // The signal accent and the ink on it do not change between modes.
         assert_eq!(LIGHT_TOKENS.accent, DARK_TOKENS.accent);
+        assert_eq!(LIGHT_TOKENS.accent, EXTRA_DARK_TOKENS.accent);
         assert_eq!(LIGHT_TOKENS.accent_ink, DARK_TOKENS.accent_ink);
+        assert_eq!(LIGHT_TOKENS.accent_ink, EXTRA_DARK_TOKENS.accent_ink);
+        // Dark and Extra Dark share display/primary text and the red text tier.
+        assert_eq!(DARK_TOKENS.text_display, EXTRA_DARK_TOKENS.text_display);
+        assert_eq!(DARK_TOKENS.text_primary, EXTRA_DARK_TOKENS.text_primary);
+        assert_eq!(DARK_TOKENS.accent_text, EXTRA_DARK_TOKENS.accent_text);
     }
 
     #[test]
@@ -384,12 +544,20 @@ mod tests {
         assert_eq!(light.danger, color(0xC2141C));
 
         let dark = palette_for(ThemeMode::Dark);
-        assert_eq!(dark.background, color(0x000000));
+        assert_eq!(dark.background, color(0x111111));
         assert_eq!(dark.text, color(0xEDEDED));
         assert_eq!(dark.primary, color(0xD71921));
         assert_eq!(dark.success, color(0x22C55E));
         assert_eq!(dark.warning, color(0xF59E0B));
         assert_eq!(dark.danger, color(0xFF4438));
+
+        let extra_dark = palette_for(ThemeMode::ExtraDark);
+        assert_eq!(extra_dark.background, color(0x000000));
+        assert_eq!(extra_dark.text, color(0xEDEDED));
+        assert_eq!(extra_dark.primary, color(0xD71921));
+        assert_eq!(extra_dark.success, color(0x22C55E));
+        assert_eq!(extra_dark.warning, color(0xF59E0B));
+        assert_eq!(extra_dark.danger, color(0xFF4438));
     }
 
     #[test]
@@ -402,9 +570,17 @@ mod tests {
             theme_for(ThemeMode::Dark).palette(),
             palette_for(ThemeMode::Dark)
         );
+        assert_eq!(
+            theme_for(ThemeMode::ExtraDark).palette(),
+            palette_for(ThemeMode::ExtraDark)
+        );
         assert_ne!(
             theme_for(ThemeMode::Light).palette(),
             theme_for(ThemeMode::Dark).palette()
+        );
+        assert_ne!(
+            theme_for(ThemeMode::Dark).palette(),
+            theme_for(ThemeMode::ExtraDark).palette()
         );
     }
 }

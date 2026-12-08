@@ -28,8 +28,9 @@ pub use controls::{
     sidebar_dock_icon, sidebar_icon_button, sidebar_panel_icon, toggle_appearance, toggle_switch,
 };
 pub use feedback::{
-    METRIC_SIZE, SegmentState, empty_state, error_banner, error_banner_style, inline_status_badge,
-    loading_state, metric_display, segment_color, segment_states, segmented_bar, status_indicator,
+    AI_DOT_SIZE, METRIC_SIZE, SegmentState, ai_processing_badge, empty_state, error_banner,
+    error_banner_style, inline_status_badge, loading_state, metric_display, segment_color,
+    segment_states, segmented_bar, status_indicator,
 };
 pub use state::{ComponentState, state_badge};
 pub use surfaces::{
@@ -39,11 +40,12 @@ pub use surfaces::{
     surface_raised_panel as raised_panel,
 };
 
-/// The Light/Dark theme toggle button.
+/// The theme toggle button (Light / Dark / Extra Dark OLED tiers).
 pub fn theme_toggle(mode: ThemeMode) -> Button<'static, AppMessage> {
     let label = match mode {
         ThemeMode::Light => "Theme: Light",
         ThemeMode::Dark => "Theme: Dark",
+        ThemeMode::ExtraDark => "Theme: Extra Dark",
     };
     Button::new(label).on_press(AppMessage::ToggleTheme)
 }

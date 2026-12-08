@@ -41,6 +41,8 @@ pub const SETTING_THEME: &str = "theme";
 pub const SETTING_SIDEBAR_MODE: &str = "sidebar_mode";
 /// Settings key for the persisted reduced-motion flag.
 pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
+/// Settings key for the persisted Extra Dark (OLED) preference.
+pub const SETTING_EXTRA_DARK: &str = "extra_dark";
 
 /// Default theme label when no setting exists.
 pub const DEFAULT_THEME: &str = "light";
@@ -79,8 +81,10 @@ pub enum StoreOpenMode {
 /// Persisted UI preferences stored as `settings` rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspacePreferences {
-    /// Theme label, e.g. `"light"` or `"dark"`.
+    /// Theme label, e.g. `"light"`, `"dark"`, or `"extra_dark"`.
     pub theme: String,
+    /// Nested Extra Dark (OLED) preference (`true` = OLED tier selected).
+    pub extra_dark: bool,
     /// Sidebar layout label; `"overlay"` is collapsed to `"hidden"`.
     pub sidebar_mode: String,
     /// `true` when motion reduction is on.
@@ -91,6 +95,7 @@ impl Default for WorkspacePreferences {
     fn default() -> Self {
         Self {
             theme: DEFAULT_THEME.to_owned(),
+            extra_dark: false,
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
         }
@@ -696,6 +701,13 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist the nested Extra Dark (OLED) preference.
+    pub async fn save_extra_dark(&self, on: bool) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_EXTRA_DARK, if on { "1" } else { "0" })
+            .await
+    }
+
     /// Read persisted preferences, falling back to Phase 4 defaults.
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, DbError> {
         let defaults = WorkspacePreferences::default();
@@ -705,6 +717,7 @@ impl SpaceStore {
                 .get_setting(SETTING_THEME)
                 .await?
                 .unwrap_or(defaults.theme),
+            extra_dark: self.db.get_setting(SETTING_EXTRA_DARK).await?.as_deref() == Some("1"),
             sidebar_mode: self
                 .db
                 .get_setting(SETTING_SIDEBAR_MODE)
@@ -1272,8 +1285,10 @@ mod tests {
         store.save_theme("dark").await.unwrap();
         store.save_sidebar_mode(SIDEBAR_MODE_OVERLAY).await.unwrap();
         store.save_reduced_motion(true).await.unwrap();
+        store.save_extra_dark(true).await.unwrap();
         let prefs = store.load_preferences().await.unwrap();
         assert_eq!(prefs.theme, "dark");
+        assert!(prefs.extra_dark);
         assert_eq!(prefs.sidebar_mode, SIDEBAR_MODE_HIDDEN);
         assert!(prefs.reduced_motion);
         store.close().await;
@@ -1283,6 +1298,7 @@ mod tests {
             .unwrap();
         let prefs = reopened.load_preferences().await.unwrap();
         assert_eq!(prefs.theme, "dark");
+        assert!(prefs.extra_dark);
         assert_eq!(prefs.sidebar_mode, SIDEBAR_MODE_HIDDEN);
         assert!(prefs.reduced_motion);
         assert_eq!(reopened.load_workspace().await.unwrap().captures.len(), 28);
@@ -1372,8 +1388,16 @@ mod tests {
     async fn overdue_and_due_labels_evaluated_dynamically_on_load() {
         let store = mem_store().await;
         let now = datetime::now_local();
-        let past = datetime::format_local_iso(now - chrono::Duration::hours(26));
-        let future = datetime::format_local_iso(now + chrono::Duration::hours(26));
+        let past = datetime::format_local_iso(
+            (now.date() - chrono::Duration::days(1))
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
+        let future = datetime::format_local_iso(
+            (now.date() + chrono::Duration::days(1))
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
         store
             .save_task(
                 LOCAL_SOURCE_ID,

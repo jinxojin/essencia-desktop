@@ -138,11 +138,13 @@ fn boot() -> Showcase {
     }
 }
 
-/// Pure Light/Dark transition (unit-tested below).
+/// Pure three-tier cycle Light -> Dark -> Extra Dark -> Light
+/// (unit-tested below).
 fn next_theme(mode: ThemeMode) -> ThemeMode {
     match mode {
         ThemeMode::Light => ThemeMode::Dark,
-        ThemeMode::Dark => ThemeMode::Light,
+        ThemeMode::Dark => ThemeMode::ExtraDark,
+        ThemeMode::ExtraDark => ThemeMode::Light,
     }
 }
 
@@ -538,7 +540,8 @@ fn view(model: &Showcase) -> Element<'_, ShowcaseMessage> {
             ButtonVariant::Secondary,
             match mode {
                 ThemeMode::Light => "Switch to Dark",
-                ThemeMode::Dark => "Switch to Light",
+                ThemeMode::Dark => "Switch to Extra Dark",
+                ThemeMode::ExtraDark => "Switch to Light",
             },
             Some(ShowcaseMessage::ToggleTheme),
         ),
@@ -641,7 +644,23 @@ mod tests {
     #[test]
     fn theme_toggle_flips_both_ways() {
         assert_eq!(next_theme(ThemeMode::Light), ThemeMode::Dark);
-        assert_eq!(next_theme(ThemeMode::Dark), ThemeMode::Light);
+        assert_eq!(next_theme(ThemeMode::Dark), ThemeMode::ExtraDark);
+        assert_eq!(next_theme(ThemeMode::ExtraDark), ThemeMode::Light);
+    }
+
+    #[test]
+    fn theme_cycle_walks_all_three_tiers_and_returns_to_light() {
+        let mut mode = ThemeMode::Light;
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            mode = next_theme(mode);
+            visited.push(mode);
+        }
+        assert_eq!(mode, ThemeMode::Light);
+        assert_eq!(
+            visited,
+            vec![ThemeMode::Dark, ThemeMode::ExtraDark, ThemeMode::Light]
+        );
     }
 
     #[test]

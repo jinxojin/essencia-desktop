@@ -39,7 +39,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
         .into(),
         action_button(
             mode,
-            ButtonVariant::Primary,
+            ButtonVariant::Execute,
             "Create",
             Some(AppMessage::SubmitCollectionDraft),
         )

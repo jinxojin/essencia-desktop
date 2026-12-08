@@ -185,8 +185,10 @@ pub struct MotionState {
     pub search_results: Spring,
     /// Quick Capture modal drawer visibility.
     pub quick_capture_modal: Spring,
-    /// Theme switch progress (`1.0` = Dark).
+    /// Theme switch progress (`1.0` = either dark tier).
     pub theme_toggle: Spring,
+    /// Nested Extra Dark (OLED) switch progress (`1.0` = OLED preferred).
+    pub extra_dark_toggle: Spring,
     /// Reduced-motion switch progress.
     pub reduced_motion_toggle: Spring,
     /// Per-task completion check progress, keyed by task id.
@@ -214,6 +216,7 @@ impl MotionState {
             search_results: Spring::new(springs::SNAPPY, search_results_target(state)),
             quick_capture_modal: Spring::new(springs::MODAL, flag(state.quick_capture_open)),
             theme_toggle: Spring::new(springs::SNAPPY, theme_toggle_target(state)),
+            extra_dark_toggle: Spring::new(springs::SNAPPY, extra_dark_toggle_target(state)),
             reduced_motion_toggle: Spring::new(springs::SNAPPY, flag(state.reduced_motion)),
             task_checks: HashMap::new(),
             reduced_motion: state.reduced_motion,
@@ -247,6 +250,8 @@ impl MotionState {
         self.quick_capture_modal
             .set_target(flag(state.quick_capture_open));
         self.theme_toggle.set_target(theme_toggle_target(state));
+        self.extra_dark_toggle
+            .set_target(extra_dark_toggle_target(state));
         self.reduced_motion_toggle
             .set_target(flag(state.reduced_motion));
 
@@ -325,6 +330,7 @@ impl MotionState {
         self.search_results.tick_dt(dt);
         self.quick_capture_modal.tick_dt(dt);
         self.theme_toggle.tick_dt(dt);
+        self.extra_dark_toggle.tick_dt(dt);
         self.reduced_motion_toggle.tick_dt(dt);
         for spring in self.task_checks.values_mut() {
             spring.tick_dt(dt);
@@ -344,6 +350,7 @@ impl MotionState {
             || self.search_results.is_animating()
             || self.quick_capture_modal.is_animating()
             || self.theme_toggle.is_animating()
+            || self.extra_dark_toggle.is_animating()
             || self.reduced_motion_toggle.is_animating()
             || self.task_checks.values().any(Spring::is_animating)
     }
@@ -378,6 +385,7 @@ impl MotionState {
         self.search_results.snap_to_target();
         self.quick_capture_modal.snap_to_target();
         self.theme_toggle.snap_to_target();
+        self.extra_dark_toggle.snap_to_target();
         self.reduced_motion_toggle.snap_to_target();
         for spring in self.task_checks.values_mut() {
             spring.snap_to_target();
@@ -413,7 +421,11 @@ fn search_results_target(state: &AppState) -> f32 {
 }
 
 fn theme_toggle_target(state: &AppState) -> f32 {
-    flag(state.theme == crate::app::ThemeMode::Dark)
+    flag(state.theme.is_dark())
+}
+
+fn extra_dark_toggle_target(state: &AppState) -> f32 {
+    flag(state.extra_dark_preferred)
 }
 
 fn task_target(task: &crate::app::SpaceTask) -> f32 {
@@ -625,6 +637,7 @@ mod tests {
         assert_eq!(motion.search_modal.value(), 0.0);
         assert_eq!(motion.quick_capture_modal.value(), 0.0);
         assert_eq!(motion.theme_toggle.value(), 0.0);
+        assert_eq!(motion.extra_dark_toggle.value(), 0.0);
         assert_eq!(motion.reduced_motion_toggle.value(), 0.0);
         for task in &state.tasks {
             assert_eq!(
@@ -667,6 +680,33 @@ mod tests {
         assert_eq!(motion.theme_toggle.value(), 1.0);
         assert_eq!(motion.sidebar_docked.value(), 0.0);
         assert_eq!(motion.sidebar_overlay.value(), 1.0);
+    }
+
+    #[test]
+    fn extra_dark_toggle_drives_its_own_spring_under_dark() {
+        let mut state = boot();
+        let mut motion = MotionState::from_state(&state);
+        assert_eq!(motion.extra_dark_toggle.value(), 0.0);
+
+        update(&mut state, AppMessage::ToggleTheme); // Light -> Dark
+        update(&mut state, AppMessage::ToggleExtraDark); // Dark -> Extra Dark
+        motion.sync_targets(&state);
+        assert_eq!(motion.theme_toggle.target(), 1.0, "still a dark tier");
+        assert_eq!(motion.extra_dark_toggle.target(), 1.0);
+        assert!(motion.is_animating());
+        motion.tick_dt(FRAME);
+        assert!(motion.extra_dark_toggle.value() > 0.0);
+        for _ in 0..60 {
+            motion.tick_dt(FRAME);
+        }
+        assert_eq!(motion.extra_dark_toggle.value(), 1.0);
+
+        // Reduced motion snaps the tier switch instantly.
+        update(&mut state, AppMessage::ToggleReducedMotion);
+        update(&mut state, AppMessage::ToggleExtraDark); // Extra Dark -> Dark
+        motion.sync_targets(&state);
+        assert!(!motion.is_animating());
+        assert_eq!(motion.extra_dark_toggle.value(), 0.0);
     }
 
     #[test]

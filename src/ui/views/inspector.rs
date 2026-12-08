@@ -14,6 +14,7 @@ use crate::app::{self, AppMessage, AppState, Capture, CaptureKind, TaskStatus};
 use crate::ui::components::controls::{
     ButtonVariant, action_button, checkbox_glyph_animated, icon_button, toggle_switch,
 };
+use crate::ui::components::feedback::ai_processing_badge;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -387,8 +388,15 @@ pub fn inspector_with_motion(
         }
         if !detail.todo_suggestions.is_empty() {
             let can_write = state.sync_status.capabilities.can_write_todos;
-            let mut items: Vec<Element<'static, AppMessage>> =
-                vec![section_label(mode, "AI SUGGESTED TODOS")];
+            let mut items: Vec<Element<'static, AppMessage>> = vec![
+                Row::with_children(vec![
+                    section_label(mode, "AI SUGGESTED TODOS"),
+                    ai_processing_badge(mode, "AI SUGGESTED"),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+            ];
             for sug in &detail.todo_suggestions {
                 let row = Row::with_children(vec![
                     column![
@@ -407,7 +415,7 @@ pub fn inspector_with_motion(
                     .into(),
                     action_button(
                         mode,
-                        ButtonVariant::Secondary,
+                        ButtonVariant::Execute,
                         "Accept",
                         if can_write {
                             Some(AppMessage::McpAcceptTodoSuggestion {

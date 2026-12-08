@@ -174,6 +174,13 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save theme",
             ),
+            AppEffect::StoreSaveExtraDark { on } => quiet(
+                store
+                    .save_extra_dark(on)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save extra dark",
+            ),
             AppEffect::StoreSaveSidebarMode { mode } => quiet(
                 store
                     .save_sidebar_mode(mode.label())
@@ -431,10 +438,31 @@ mod tests {
                 .await,
             None
         );
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreSaveExtraDark { on: true })
+                .await,
+            None
+        );
         let data = loaded(runtime.clone().boot_load().await);
         assert_eq!(data.theme, ThemeMode::Dark);
+        assert!(data.extra_dark_preferred);
         assert_eq!(data.sidebar_mode, SidebarMode::Hidden);
         assert!(data.reduced_motion);
+        // The extra_dark label survives the theme round trip too.
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreSaveTheme {
+                    theme: ThemeMode::ExtraDark
+                })
+                .await,
+            None
+        );
+        let data = loaded(runtime.clone().boot_load().await);
+        assert_eq!(data.theme, ThemeMode::ExtraDark);
+        assert!(data.extra_dark_preferred);
         // Overlay is a hover peek: the store collapses it back to hidden.
         assert_eq!(
             runtime

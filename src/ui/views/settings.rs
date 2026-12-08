@@ -4,20 +4,22 @@
 //! quiet dev load-state previews, and the about note. All load-state preview
 //! controls live here — never in the headers of the main views. Styling is
 //! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
-//! The Dark mode and Reduce motion switches are spring-animated pills driven
-//! by `MotionState::theme_toggle` / `reduced_motion_toggle`.
+//! The Dark mode and nested Extra Dark (OLED) switches and the Reduce motion
+//! switch are spring-animated pills driven by `MotionState::theme_toggle` /
+//! `extra_dark_toggle` / `reduced_motion_toggle`.
 
 use crate::app::{AppMessage, AppState, McpAuthState, ThemeMode, ViewLoadState};
 use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, action_button, animated_toggle_switch, labeled_input_advanced,
+    ButtonVariant, InputExtras, action_button, animated_toggle_switch,
+    animated_toggle_switch_inert, labeled_input_advanced,
 };
-use crate::ui::components::feedback::error_banner;
+use crate::ui::components::feedback::{ai_processing_badge, error_banner};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{Column, Row, column, container, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 
 use super::{meta_pair, scroll_body, section_label};
 
@@ -109,7 +111,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Primary,
+                        ButtonVariant::Execute,
                         "Connect Essential MCP",
                         Some(AppMessage::McpConnectBrowser),
                     )
@@ -262,7 +264,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Primary,
+                        ButtonVariant::Execute,
                         "Complete sign-in",
                         if state.mcp_callback_draft.trim().is_empty() {
                             None
@@ -285,6 +287,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             );
         }
         McpAuthState::ExchangingCode => {
+            body.push(ai_processing_badge(mode, "EXCHANGING CODE"));
             body.push(
                 text("Exchanging OAuth code, saving tokens to OS keyring, and syncing Essential Space…")
                     .font(MONO_FONT)
@@ -295,6 +298,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             );
         }
         McpAuthState::Syncing => {
+            body.push(ai_processing_badge(mode, "SYNCING"));
             body.push(
                 text("Syncing live recordings, notes, and confirmed todos from Essential MCP…")
                     .font(MONO_FONT)
@@ -350,7 +354,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Primary,
+                        ButtonVariant::Execute,
                         "Sync now",
                         Some(AppMessage::McpSyncRequested),
                     )
@@ -411,15 +415,59 @@ fn animated_switch_row<'a>(
 }
 
 /// Settings with spring-animated appearance switches: the Dark mode pill
-/// tracks `motion.theme_toggle` and the Reduce motion pill tracks
-/// `motion.reduced_motion_toggle`, both dispatching the exact same app-core
-/// messages as before.
+/// tracks `motion.theme_toggle`, the nested Extra Dark (OLED) pill tracks
+/// `motion.extra_dark_toggle` (interactive under Dark mode, dimmed under
+/// Light mode), and the Reduce motion pill tracks `motion.reduced_motion_toggle`,
+/// all dispatching the exact same app-core messages as before.
 pub fn settings_with_motion<'a>(
     state: &'a AppState,
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
+
+    // Nested under Dark mode: interactive while a dark tier is active;
+    // while Light mode is on the row is inert — the switch renders disabled
+    // (0.5 alpha, no press handler) and ToggleExtraDark is never dispatched.
+    let extra_switch: Element<'a, AppMessage> = if state.theme.is_dark() {
+        animated_toggle_switch(
+            mode,
+            state.extra_dark_preferred,
+            motion.extra_dark_toggle.clamped(),
+            |_| AppMessage::ToggleExtraDark,
+        )
+    } else {
+        animated_toggle_switch_inert(
+            mode,
+            state.extra_dark_preferred,
+            motion.extra_dark_toggle.clamped(),
+        )
+    };
+    let extra_label_color = if state.theme.is_dark() {
+        parse_hex(tokens.text_primary)
+    } else {
+        styles::with_alpha(parse_hex(tokens.text_primary), 0.5)
+    };
+    let extra_dark_slot: Element<'a, AppMessage> = container(
+        Row::with_children(vec![
+            text("Extra Dark (OLED)")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(extra_label_color)
+                .width(Length::Fill)
+                .into(),
+            extra_switch,
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: spacing::MD,
+    })
+    .into();
 
     let appearance = surface_panel(
         mode,
@@ -428,10 +476,11 @@ pub fn settings_with_motion<'a>(
             animated_switch_row(
                 mode,
                 "Dark mode",
-                mode == ThemeMode::Dark,
+                state.theme.is_dark(),
                 motion.theme_toggle.clamped(),
                 |_| AppMessage::ToggleTheme,
             ),
+            extra_dark_slot,
             animated_switch_row(
                 mode,
                 "Reduce motion",
@@ -441,10 +490,10 @@ pub fn settings_with_motion<'a>(
             ),
             text(format!(
                 "Current theme: {} · {}",
-                if state.theme == ThemeMode::Dark {
-                    "Dark"
-                } else {
-                    "Light"
+                match state.theme {
+                    ThemeMode::Light => "Light",
+                    ThemeMode::Dark => "Dark",
+                    ThemeMode::ExtraDark => "Extra Dark (OLED)",
                 },
                 state.status
             ))
@@ -643,8 +692,38 @@ mod tests {
     }
 
     #[test]
+    fn nested_extra_dark_switch_is_spring_animated_and_inert_in_light() {
+        // Under Dark mode the nested switch drives its own spring.
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        let mut motion = MotionState::from_state(&state);
+        let _ = settings_with_motion(&state, &motion);
+        update(&mut state, AppMessage::ToggleExtraDark);
+        motion.sync_targets(&state);
+        assert_eq!(state.theme, ThemeMode::ExtraDark);
+        assert_eq!(motion.theme_toggle.target(), 1.0);
+        assert_eq!(motion.extra_dark_toggle.target(), 1.0);
+        motion.tick_dt(1.0 / 60.0);
+        assert!(motion.extra_dark_toggle.is_animating());
+        let _ = settings_with_motion(&state, &motion);
+        for _ in 0..600 {
+            motion.tick_dt(1.0 / 60.0);
+        }
+        assert_eq!(motion.extra_dark_toggle.value(), 1.0);
+
+        // Under Light mode the row is inert: the preference moves, the
+        // theme never flips dark, and the view still constructs dimmed.
+        let mut light = boot_with_theme(ThemeMode::Light);
+        let mut light_motion = MotionState::from_state(&light);
+        update(&mut light, AppMessage::ToggleExtraDark);
+        light_motion.sync_targets(&light);
+        assert_eq!(light.theme, ThemeMode::Light);
+        assert!(light.extra_dark_preferred);
+        let _ = settings_with_motion(&light, &light_motion);
+    }
+
+    #[test]
     fn settings_constructs_across_all_mcp_auth_states() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
             for auth in [
                 McpAuthState::Disconnected,

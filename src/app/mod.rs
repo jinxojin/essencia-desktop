@@ -29,19 +29,30 @@ use crate::services::{
     format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
 };
 
-/// Presentation mode toggled by the user (Light / Dark).
+/// Presentation mode toggled by the user (Light / Dark / Extra Dark OLED).
+///
+/// Dark is Nothing's layered neutral gray tier; Extra Dark is the pure OLED
+/// black tier persisted as a nested preference under Dark mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Light,
     Dark,
+    /// Pure-black OLED tier, nested under Dark mode.
+    ExtraDark,
 }
 
 impl ThemeMode {
-    /// The opposite of the current mode.
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
+    /// `true` for either dark tier (Dark or Extra Dark OLED).
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::ExtraDark)
+    }
+
+    /// The dark tier selected by the persisted extra-dark preference.
+    pub fn dark_tier(extra_dark_preferred: bool) -> Self {
+        if extra_dark_preferred {
+            Self::ExtraDark
+        } else {
+            Self::Dark
         }
     }
 
@@ -50,15 +61,16 @@ impl ThemeMode {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
+            Self::ExtraDark => "extra_dark",
         }
     }
 
     /// Parse a persisted settings label (unknown values fall back to light).
     pub fn from_label(label: &str) -> Self {
-        if label == "dark" {
-            Self::Dark
-        } else {
-            Self::Light
+        match label {
+            "dark" => Self::Dark,
+            "extra_dark" => Self::ExtraDark,
+            _ => Self::Light,
         }
     }
 }
@@ -129,6 +141,10 @@ pub enum QuickCaptureField {
 pub enum AppMessage {
     /// Switch between light and dark themes.
     ToggleTheme,
+    /// Toggle the nested Extra Dark (OLED) tier: switches between Dark and
+    /// Extra Dark while a dark tier is active, and only moves the persisted
+    /// preference while Light mode is active.
+    ToggleExtraDark,
     /// Switch the top-level navigation view.
     SelectNav(WorkspaceView),
     /// Edit the quick-capture draft title.
@@ -415,6 +431,11 @@ pub enum AppEffect {
         /// Current theme mode.
         theme: ThemeMode,
     },
+    /// Persist the Extra Dark (OLED) preference.
+    StoreSaveExtraDark {
+        /// `true` when the OLED tier is preferred under Dark mode.
+        on: bool,
+    },
     /// Persist the sidebar dock/hidden preference (Overlay hover peeks
     /// are never persisted).
     StoreSaveSidebarMode {
@@ -466,6 +487,9 @@ impl AppEffect {
 pub struct AppState {
     /// Current presentation mode.
     pub theme: ThemeMode,
+    /// Nested Extra Dark (OLED) preference, persisted in SQLite; it selects
+    /// the dark tier and only takes visible effect while a dark tier is on.
+    pub extra_dark_preferred: bool,
     /// Honest status line shown in the shell.
     pub status: String,
     /// Currently selected navigation view.
@@ -584,6 +608,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
     let service = SpaceService::new();
     AppState {
         theme,
+        extra_dark_preferred: theme == ThemeMode::ExtraDark,
         status: INITIAL_STATUS.to_owned(),
         view: WorkspaceView::ForYou,
         load_state: ViewLoadState::Ready,
@@ -636,9 +661,27 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
     let mut effects = Vec::new();
     match message {
         AppMessage::ToggleTheme => {
-            state.theme = state.theme.toggled();
+            state.theme = if state.theme.is_dark() {
+                ThemeMode::Light
+            } else {
+                ThemeMode::dark_tier(state.extra_dark_preferred)
+            };
             debug!(theme = ?state.theme, "theme toggled");
             effects.push(AppEffect::StoreSaveTheme { theme: state.theme });
+        }
+        AppMessage::ToggleExtraDark => {
+            state.extra_dark_preferred = !state.extra_dark_preferred;
+            if state.theme.is_dark() {
+                state.theme = ThemeMode::dark_tier(state.extra_dark_preferred);
+                effects.push(AppEffect::StoreSaveTheme { theme: state.theme });
+            }
+            debug!(
+                extra_dark = state.extra_dark_preferred,
+                "extra-dark preference toggled"
+            );
+            effects.push(AppEffect::StoreSaveExtraDark {
+                on: state.extra_dark_preferred,
+            });
         }
         AppMessage::SelectNav(view) => {
             state.view = view;
@@ -1010,16 +1053,19 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.quick_capture_field = QuickCaptureField::Title;
         }
         AppMessage::ToggleSearch => {
-            state.search_open = !state.search_open;
             if state.search_open {
+                // Closing Search always resets it to the clean idle state.
+                close_search(state);
+            } else {
+                state.search_open = true;
                 state.quick_capture_open = false;
                 // Same auto-hide rule as Quick Capture: the peeking floating
                 // sidebar never overlaps a freshly opened modal.
                 if state.sidebar_mode == SidebarMode::Overlay {
                     state.sidebar_mode = SidebarMode::Hidden;
                 }
+                state.search_selected_index = 0;
             }
-            state.search_selected_index = 0;
         }
         AppMessage::CloseOverlay => {
             state.search_selected_index = 0;
@@ -1028,7 +1074,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 // First Esc tier: dismiss whichever modal is open, leaving
                 // the sidebar layout and inspector selection untouched.
                 state.quick_capture_open = false;
-                state.search_open = false;
+                if state.search_open {
+                    close_search(state);
+                }
             } else if state.sidebar_mode == SidebarMode::Overlay {
                 // Second Esc tier: no modal is open, so collapse the
                 // floating sidebar overlay back to the hidden edge strip.
@@ -1133,10 +1181,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             };
             match activation {
                 Some(message) => {
-                    if matches!(message, AppMessage::ToggleTaskComplete(_)) {
-                        state.search_open = false;
-                        state.search_selected_index = 0;
-                    }
+                    // Activating a row always closes Search and resets it.
+                    close_search(state);
                     effects.extend(update_with_effects(state, message));
                 }
                 None => {
@@ -1145,18 +1191,22 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::OpenSearchResult(id) => {
-            state.search_selected_index = 0;
-            if !state.captures.iter().any(|c| c.id == id)
-                && let Some(hit) = state
+            // Materialise a remote hit into the library BEFORE the reset
+            // below clears Search's cached hits.
+            let remote_hit = if state.captures.iter().any(|c| c.id == id) {
+                None
+            } else {
+                state
                     .mcp_search_captures
                     .as_ref()
                     .and_then(|list| list.iter().find(|c| c.id == id))
                     .cloned()
-            {
+            };
+            close_search(state);
+            if let Some(hit) = remote_hit {
                 state.captures.insert(0, hit);
             }
             if state.captures.iter().any(|c| c.id == id) {
-                state.search_open = false;
                 if matches!(state.view, WorkspaceView::Settings | WorkspaceView::Search) {
                     state.view = WorkspaceView::Library;
                 }
@@ -1316,11 +1366,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             };
             state.quick_capture = QuickCaptureDraft::default();
             state.quick_capture_field = QuickCaptureField::Title;
-            state.search_query = String::new();
-            state.search_selected_index = 0;
+            close_search(state);
             state.library_filter = None;
             state.quick_capture_open = false;
-            state.search_open = false;
             if !store_backed {
                 // Sample mode resets to pristine defaults. Store-backed mode
                 // only restores workspace rows: the user's persisted prefs
@@ -1675,6 +1723,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.collections = data.collections;
                 state.clipboard_preview = data.clipboard_preview;
                 state.theme = data.theme;
+                state.extra_dark_preferred = data.extra_dark_preferred;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
                 state.db_location = data.db_location;
@@ -1945,6 +1994,20 @@ fn smart_rule_matches(rule: &str, capture: &Capture, all: &[Capture]) -> bool {
     false
 }
 
+/// Closes the Search overlay and wipes it back to the clean idle Spotlight
+/// state: empty query, zero highlight, and no cached local or remote hits.
+/// Any in-flight async search reply is dropped later because its query no
+/// longer matches the (now empty) live query.
+fn close_search(state: &mut AppState) {
+    state.search_open = false;
+    state.search_query.clear();
+    state.search_selected_index = 0;
+    state.local_search_capture_ids = None;
+    state.local_search_task_ids = None;
+    state.mcp_search_captures = None;
+    state.mcp_search_tasks = None;
+}
+
 /// Captures matching the query: live Essential MCP remote hits when
 /// connected, local FTS5 BM25-ordered hits when the store has answered, and
 /// the substring filter as the fallback before the store replies.
@@ -2048,6 +2111,63 @@ mod tests {
         update(&mut state, AppMessage::QuickCaptureSave);
         assert_eq!(state.theme, ThemeMode::Dark);
         assert_eq!(state.status, INITIAL_STATUS);
+    }
+
+    #[test]
+    fn theme_labels_round_trip_and_is_dark_covers_both_tiers() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            assert_eq!(ThemeMode::from_label(mode.label()), mode);
+        }
+        assert_eq!(ThemeMode::from_label("nonsense"), ThemeMode::Light);
+        assert!(!ThemeMode::Light.is_dark());
+        assert!(ThemeMode::Dark.is_dark());
+        assert!(ThemeMode::ExtraDark.is_dark());
+        assert_eq!(ThemeMode::dark_tier(true), ThemeMode::ExtraDark);
+        assert_eq!(ThemeMode::dark_tier(false), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn extra_dark_tier_switches_under_dark_and_persists_both() {
+        let mut state = boot();
+        update(&mut state, AppMessage::ToggleTheme);
+        assert_eq!(state.theme, ThemeMode::Dark);
+
+        let effects = update_with_effects(&mut state, AppMessage::ToggleExtraDark);
+        assert!(state.extra_dark_preferred);
+        assert_eq!(state.theme, ThemeMode::ExtraDark);
+        assert!(effects.contains(&AppEffect::StoreSaveTheme {
+            theme: ThemeMode::ExtraDark
+        }));
+        assert!(effects.contains(&AppEffect::StoreSaveExtraDark { on: true }));
+
+        let effects = update_with_effects(&mut state, AppMessage::ToggleExtraDark);
+        assert!(!state.extra_dark_preferred);
+        assert_eq!(state.theme, ThemeMode::Dark);
+        assert!(effects.contains(&AppEffect::StoreSaveExtraDark { on: false }));
+    }
+
+    #[test]
+    fn extra_dark_in_light_mode_moves_only_the_preference() {
+        let mut state = boot();
+        let effects = update_with_effects(&mut state, AppMessage::ToggleExtraDark);
+        assert_eq!(state.theme, ThemeMode::Light, "light must not flip dark");
+        assert!(state.extra_dark_preferred);
+        assert_eq!(effects, vec![AppEffect::StoreSaveExtraDark { on: true }]);
+
+        // Re-entering dark from light honours the persisted tier selection.
+        update(&mut state, AppMessage::ToggleTheme);
+        assert_eq!(state.theme, ThemeMode::ExtraDark);
+    }
+
+    #[test]
+    fn toggle_theme_from_light_respects_extra_dark_preference() {
+        let mut state = boot();
+        state.extra_dark_preferred = true;
+        update(&mut state, AppMessage::ToggleTheme);
+        assert_eq!(state.theme, ThemeMode::ExtraDark);
+        update(&mut state, AppMessage::ToggleTheme);
+        assert_eq!(state.theme, ThemeMode::Light);
+        assert!(state.extra_dark_preferred, "preference survives light mode");
     }
 
     #[test]
@@ -2551,6 +2671,74 @@ mod tests {
         update(&mut state, AppMessage::ResetMockData);
         assert_eq!(state.search_selected_index, 0);
         assert_eq!(state, boot());
+    }
+
+    #[test]
+    fn search_close_paths_reset_query_selection_and_cached_hits() {
+        let mut state = boot();
+
+        // Seed an open Search with a query, a highlight, and cached hits.
+        update(&mut state, AppMessage::ToggleSearch);
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        update(&mut state, AppMessage::SearchMoveSelection(2));
+        state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+        state.local_search_task_ids = Some(vec!["task-1".to_owned()]);
+        state.mcp_search_captures = Some(Vec::new());
+        state.mcp_search_tasks = Some(Vec::new());
+
+        // ToggleSearch (close) wipes everything back to the idle state.
+        update(&mut state, AppMessage::ToggleSearch);
+        assert!(!state.search_open);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.search_selected_index, 0);
+        assert!(state.local_search_capture_ids.is_none());
+        assert!(state.local_search_task_ids.is_none());
+        assert!(state.mcp_search_captures.is_none());
+        assert!(state.mcp_search_tasks.is_none());
+
+        // CloseOverlay wipes the same state.
+        update(&mut state, AppMessage::ToggleSearch);
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        update(&mut state, AppMessage::SearchMoveSelection(1));
+        state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(!state.search_open);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.search_selected_index, 0);
+        assert!(state.local_search_capture_ids.is_none());
+
+        // OpenSearchResult wipes it too, while still materialising the
+        // remote hit into the library before the cache clears.
+        update(&mut state, AppMessage::ToggleSearch);
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        let remote = state.captures[0].clone();
+        state.mcp_search_captures = Some(vec![remote.clone()]);
+        update(&mut state, AppMessage::OpenSearchResult(remote.id.clone()));
+        assert!(!state.search_open);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.search_selected_index, 0);
+        assert!(state.mcp_search_captures.is_none());
+        assert!(state.captures.iter().any(|c| c.id == remote.id));
+
+        // SearchActivateSelected (Enter on the highlighted row) wipes it too.
+        update(&mut state, AppMessage::ToggleSearch);
+        update(
+            &mut state,
+            AppMessage::SearchQueryChanged("sample".to_owned()),
+        );
+        update(&mut state, AppMessage::SearchActivateSelected);
+        assert!(!state.search_open);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.search_selected_index, 0);
     }
 
     #[test]
@@ -3111,6 +3299,7 @@ mod tests {
                 source_label: "Clipboard · disk".to_owned(),
             }),
             theme: ThemeMode::Dark,
+            extra_dark_preferred: false,
             sidebar_mode: SidebarMode::Hidden,
             reduced_motion: true,
             db_location: "in-memory".to_owned(),

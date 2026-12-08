@@ -14,7 +14,9 @@ use open_essential::platform::PlatformTarget;
 use open_essential::services::{
     OfflineMcpAdapter, ServiceRegistry, ServiceTaskStatus, SpaceService, SyncAdapter,
 };
-use open_essential::ui::theme::{DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for};
+use open_essential::ui::theme::{
+    DARK_TOKENS, EXTRA_DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for,
+};
 
 #[test]
 fn app_state_transitions_drive_theme_selection() {
@@ -31,6 +33,14 @@ fn app_state_transitions_drive_theme_selection() {
         palette_for(ThemeMode::Dark)
     );
 
+    // Nested Extra Dark tier under Dark mode.
+    update(&mut state, AppMessage::ToggleExtraDark);
+    assert_eq!(state.theme, ThemeMode::ExtraDark);
+    assert_eq!(
+        theme_for(state.theme).palette(),
+        palette_for(ThemeMode::ExtraDark)
+    );
+
     assert_eq!(
         theme_for(ThemeMode::Light).palette().primary,
         open_essential::ui::theme::parse_hex(LIGHT_TOKENS.accent)
@@ -39,6 +49,24 @@ fn app_state_transitions_drive_theme_selection() {
         theme_for(ThemeMode::Dark).palette().primary,
         open_essential::ui::theme::parse_hex(DARK_TOKENS.accent)
     );
+    assert_eq!(
+        theme_for(ThemeMode::ExtraDark).palette().primary,
+        open_essential::ui::theme::parse_hex(EXTRA_DARK_TOKENS.accent)
+    );
+}
+
+#[test]
+fn extra_dark_preference_selects_the_dark_tier_from_light() {
+    let mut state = boot();
+    state.extra_dark_preferred = true;
+    update(&mut state, AppMessage::ToggleTheme);
+    assert_eq!(state.theme, ThemeMode::ExtraDark);
+    // The OLED tier keeps the shared signal accent and defines the
+    // Essential Yellow tokens like every other palette.
+    assert_eq!(EXTRA_DARK_TOKENS.accent, LIGHT_TOKENS.accent);
+    assert!(!EXTRA_DARK_TOKENS.essential_yellow.is_empty());
+    assert!(!DARK_TOKENS.essential_yellow.is_empty());
+    assert!(!LIGHT_TOKENS.essential_yellow.is_empty());
 }
 
 #[test]

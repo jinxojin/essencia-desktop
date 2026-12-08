@@ -480,6 +480,8 @@ pub struct LocalWorkspaceData {
     pub clipboard_preview: Option<ClipboardPreview>,
     /// Persisted theme.
     pub theme: ThemeMode,
+    /// Persisted nested Extra Dark (OLED) preference.
+    pub extra_dark_preferred: bool,
     /// Persisted sidebar layout (never `Overlay` — hover peeks are not stored).
     pub sidebar_mode: SidebarMode,
     /// Persisted reduced-motion preference.
@@ -499,6 +501,7 @@ impl LocalWorkspaceData {
             collections: data.collections.into_iter().map(Collection::from).collect(),
             clipboard_preview: data.clipboard.map(ClipboardPreview::from),
             theme: ThemeMode::from_label(&data.preferences.theme),
+            extra_dark_preferred: data.preferences.extra_dark,
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
             db_location,

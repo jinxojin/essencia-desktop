@@ -95,7 +95,7 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
                     Row::with_children(vec![
                         action_button(
                             mode,
-                            ButtonVariant::Primary,
+                            ButtonVariant::Execute,
                             "Capture to library",
                             Some(AppMessage::CaptureClipboard),
                         )

@@ -97,7 +97,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     .width(Length::Fill)
     .height(ACTION_ROW_HEIGHT)
     .padding([0.0, spacing::MD])
-    .style(ButtonVariant::Primary.style_fn(mode))
+    .style(ButtonVariant::Execute.style_fn(mode))
     .on_press(AppMessage::ToggleQuickCapture);
 
     let action_row = row![
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn sidebar_constructs_for_both_themes_and_active_states() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let state = boot_with_theme(mode);
             let _element: Element<'static, AppMessage> = sidebar(&state).into();
             let mut switched = boot_with_theme(mode);
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn sidebar_header_shows_a_single_dock_undock_button_in_every_mode() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             // Docked: one filled-pane Dock/Undock button.
             let docked = boot_with_theme(mode);
             assert_eq!(docked.sidebar_mode, SidebarMode::Docked);

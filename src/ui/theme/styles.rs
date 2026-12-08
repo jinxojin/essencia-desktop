@@ -215,6 +215,68 @@ pub fn destructive_button(
     }
 }
 
+/// Execute button: the Essential Yellow action fill with `essential_yellow_ink`
+/// (#111111) text and a matching 1px border at the same emphasized fill color.
+/// Hover emphasis 0.8, disabled 0.5 alpha, radius `SMALL`, zero shadow — the
+/// shared control rule applied to the single accent fill in the palette.
+pub fn execute_button(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let base = parse_hex(tokens.essential_yellow);
+    let label = parse_hex(tokens.essential_yellow_ink);
+    move |_, status| {
+        let emphasis = status_emphasis(status);
+        let fill = with_alpha(base, emphasis);
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color: with_alpha(label, emphasis),
+            border: Border {
+                color: fill,
+                width: 1.0,
+                radius: radius::SMALL.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// AI-processing pill badge: the tinted `essential_yellow_surface` fill, a
+/// 1px `essential_yellow_text` hairline, `essential_yellow_text` label color,
+/// radius `PILL`, zero shadow.
+pub fn ai_badge_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| container::Style {
+        text_color: Some(parse_hex(tokens.essential_yellow_text)),
+        background: Some(Background::Color(parse_hex(
+            tokens.essential_yellow_surface,
+        ))),
+        border: token_border(tokens.essential_yellow_text, 1.0, radius::PILL),
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// The indicator dot inside [`crate::ui::components::feedback::ai_processing_badge`]:
+/// a solid `essential_yellow` fill, borderless, radius `PILL` (a round dot),
+/// zero shadow.
+pub fn ai_dot_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let dot = parse_hex(tokens.essential_yellow);
+    move |_| container::Style {
+        text_color: Some(dot),
+        background: Some(Background::Color(dot)),
+        border: Border {
+            color: dot,
+            width: 0.0,
+            radius: radius::PILL.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
 /// Chip / pill: `surface_raised` fill, subtle hairline, full-round radius.
 pub fn chip_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
@@ -707,14 +769,15 @@ pub fn modal_scrim_alpha_style(
 }
 
 /// The floating overlay drawer panel (sidebar overlay, animated drawers):
-/// `surface_raised` fill — the raised tier reads as floating above the
-/// shell — `divider_strong` hairline, radius `MEDIUM`, no shadow.
+/// a `surface` fill — kept deliberately below the `surface_raised` tier so
+/// hovered nav items inside the drawer still lift visibly against it — a
+/// `divider_strong` hairline, radius `MEDIUM`, no shadow.
 pub fn overlay_drawer_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let (bg, border, ink) = (
-        parse_hex(tokens.surface_raised),
+        parse_hex(tokens.surface),
         parse_hex(tokens.divider_strong),
         parse_hex(tokens.text_primary),
     );
@@ -911,6 +974,54 @@ pub fn animated_toggle_knob_style(
     }
 }
 
+/// Shared disabled alpha for inert controls (the disabled-control rule:
+/// 0.5 alpha, no hover emphasis).
+const DISABLED_ALPHA: f32 = 0.5;
+
+/// Dims an already-built container style to the shared disabled alpha.
+fn dimmed_container_style(style: iced::widget::container::Style) -> iced::widget::container::Style {
+    let iced::widget::container::Style {
+        text_color,
+        background,
+        border,
+        shadow,
+        snap,
+    } = style;
+    iced::widget::container::Style {
+        text_color: text_color.map(|color| with_alpha(color, DISABLED_ALPHA)),
+        background: background.map(|background| match background {
+            Background::Color(color) => Background::Color(with_alpha(color, DISABLED_ALPHA)),
+            other => other,
+        }),
+        border: Border {
+            color: with_alpha(border.color, DISABLED_ALPHA),
+            ..border
+        },
+        shadow,
+        snap,
+    }
+}
+
+/// The inert variant of [`animated_toggle_track_style`]: identical colors at
+/// the shared 0.5 disabled alpha.
+pub fn animated_toggle_track_dimmed_style(
+    mode: ThemeMode,
+    progress: f32,
+) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
+    let base = animated_toggle_track_style(mode, progress);
+    move |theme| dimmed_container_style(base(theme))
+}
+
+/// The inert variant of [`animated_toggle_knob_style`]: identical colors at
+/// the shared 0.5 disabled alpha.
+pub fn animated_toggle_knob_dimmed_style(
+    mode: ThemeMode,
+    progress: f32,
+) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
+    let base = animated_toggle_knob_style(mode, progress);
+    move |theme| dimmed_container_style(base(theme))
+}
+
 /// Sleek 6px monochrome scrollbar geometry shared across workspace views,
 /// the Detail Inspector, and the Spotlight results list.
 pub fn thin_scrollbar() -> Scrollbar {
@@ -1037,8 +1148,8 @@ mod tests {
         assert_eq!(panel.border.width, 1.0);
 
         let raised = surface_raised_panel(ThemeMode::Dark)(&theme_for(ThemeMode::Dark));
-        assert_eq!(raised.background, Some(Background::Color(hex("#171717"))));
-        assert_eq!(raised.border.color, hex("#333333"));
+        assert_eq!(raised.background, Some(Background::Color(hex("#242424"))));
+        assert_eq!(raised.border.color, hex("#3D3D3D"));
     }
 
     #[test]
@@ -1059,7 +1170,7 @@ mod tests {
             dark_primary.background,
             Some(Background::Color(hex("#EDEDED")))
         );
-        assert_eq!(dark_primary.text_color, hex("#000000"));
+        assert_eq!(dark_primary.text_color, hex("#111111"));
 
         let hovered = primary_button(ThemeMode::Light)(&light, ButtonStatus::Hovered);
         let base = hex("#1C1C1C");
@@ -1178,7 +1289,7 @@ mod tests {
         );
         assert_eq!(
             divider_subtle_style(ThemeMode::Dark)(&theme_for(ThemeMode::Dark)).color,
-            hex("#222222")
+            hex("#2A2A2A")
         );
     }
 
@@ -1485,15 +1596,23 @@ mod tests {
 
     #[test]
     fn overlay_drawer_and_icon_styles_are_token_derived_and_shadowless() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let theme = theme_for(mode);
             let tokens = tokens_for(mode);
             let drawer = overlay_drawer_style(mode)(&theme);
             assert_eq!(
                 drawer.background,
+                Some(Background::Color(hex(tokens.surface)))
+            );
+            // Hovered nav items lift to `surface_raised` inside the drawer, so
+            // the drawer fill must stay on the lower `surface` tier: identical
+            // fills would make the hover semi-highlight invisible when undocked.
+            assert_ne!(
+                drawer.background,
                 Some(Background::Color(hex(tokens.surface_raised)))
             );
             assert_eq!(drawer.border.color, hex(tokens.divider_strong));
+            assert_eq!(drawer.border.width, 1.0);
             assert_eq!(drawer.border.radius, radius::MEDIUM.into());
             assert_eq!(drawer.shadow, no_shadow());
 
@@ -1522,6 +1641,68 @@ mod tests {
                 assert_eq!(style.shadow, no_shadow());
                 assert_ne!(style.background, Some(Background::Color(hex(tokens.error))));
             }
+        }
+    }
+
+    #[test]
+    fn execute_button_is_essential_yellow_across_all_modes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let active = execute_button(mode)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                active.background,
+                Some(Background::Color(hex(tokens.essential_yellow)))
+            );
+            assert_eq!(active.text_color, hex(tokens.essential_yellow_ink));
+            assert_eq!(active.border.color, hex(tokens.essential_yellow));
+            assert_eq!(active.border.width, 1.0);
+            assert_eq!(active.border.radius, radius::SMALL.into());
+            assert_eq!(active.shadow, no_shadow());
+
+            // Hover fades fill, text, and matched border to the shared 0.8
+            // emphasis; disabled renders at 0.5 alpha with zero shadow.
+            let hovered = execute_button(mode)(&theme, ButtonStatus::Hovered);
+            let Background::Color(hover_fill) = hovered.background.unwrap() else {
+                unreachable!()
+            };
+            assert!((hover_fill.a - motion::HOVER_OPACITY).abs() < 1e-6);
+            assert_eq!(hovered.border.color, hover_fill);
+            assert!((hovered.text_color.a - motion::HOVER_OPACITY).abs() < 1e-6);
+
+            let disabled = execute_button(mode)(&theme, ButtonStatus::Disabled);
+            let Background::Color(disabled_fill) = disabled.background.unwrap() else {
+                unreachable!()
+            };
+            assert!((disabled_fill.a - 0.5).abs() < 1e-6);
+            assert_eq!(disabled.shadow, no_shadow());
+        }
+    }
+
+    #[test]
+    fn ai_badge_and_dot_styles_use_the_essential_yellow_tiers() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let badge = ai_badge_style(mode)(&theme);
+            assert_eq!(
+                badge.background,
+                Some(Background::Color(hex(tokens.essential_yellow_surface)))
+            );
+            assert_eq!(badge.border.color, hex(tokens.essential_yellow_text));
+            assert_eq!(badge.border.width, 1.0);
+            assert_eq!(badge.border.radius, radius::PILL.into());
+            assert_eq!(badge.text_color, Some(hex(tokens.essential_yellow_text)));
+            assert_eq!(badge.shadow, no_shadow());
+
+            let dot = ai_dot_style(mode)(&theme);
+            assert_eq!(
+                dot.background,
+                Some(Background::Color(hex(tokens.essential_yellow)))
+            );
+            assert_eq!(dot.border.width, 0.0);
+            assert_eq!(dot.border.radius, radius::PILL.into());
+            assert_eq!(dot.shadow, no_shadow());
         }
     }
 

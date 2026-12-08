@@ -7,10 +7,10 @@
 
 use crate::app::ThemeMode;
 use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::no_shadow;
+use crate::ui::theme::styles::{ai_badge_style, ai_dot_style, no_shadow};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
-use iced::widget::{column, container, row, text};
+use iced::widget::{Space, column, container, row, text};
 use iced::{Background, Border, Color, Element, Pixels, Theme};
 
 use super::state::{ComponentState, state_badge};
@@ -226,13 +226,75 @@ pub fn error_banner<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Indicator-dot footprint inside [`ai_processing_badge`].
+pub const AI_DOT_SIZE: f32 = 6.0;
+
+/// The Essential Yellow "AI is working" pill badge: a tinted
+/// `essential_yellow_surface` fill, `essential_yellow_text` hairline and
+/// label, and a solid `essential_yellow` dot as the activity indicator.
+/// Built purely from [`crate::ui::theme::styles::ai_badge_style`] /
+/// [`crate::ui::theme::styles::ai_dot_style`] — no hex literals, no shadow,
+/// radius `PILL`.
+pub fn ai_processing_badge<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    label: &'a str,
+) -> Element<'a, Message> {
+    container(
+        row![
+            container(Space::new().width(AI_DOT_SIZE).height(AI_DOT_SIZE))
+                .style(ai_dot_style(mode)),
+            text(label).font(UI_FONT_SEMIBOLD).size(typography::CAPTION),
+        ]
+        .spacing(spacing::SM)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([spacing::XS, spacing::SMD])
+    .style(ai_badge_style(mode))
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::AppMessage;
     use crate::ui::theme::theme_for;
 
-    const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+    const MODES: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
+
+    #[test]
+    fn ai_processing_badge_is_essential_yellow_and_shadowless_in_all_modes() {
+        for mode in MODES {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let _badge: Element<'static, AppMessage> = ai_processing_badge(mode, "Summarizing…");
+
+            let badge_style = ai_badge_style(mode)(&theme);
+            assert_eq!(
+                badge_style.background,
+                Some(Background::Color(parse_hex(
+                    tokens.essential_yellow_surface
+                )))
+            );
+            assert_eq!(
+                badge_style.border.color,
+                parse_hex(tokens.essential_yellow_text)
+            );
+            assert_eq!(
+                badge_style.text_color,
+                Some(parse_hex(tokens.essential_yellow_text))
+            );
+            assert_eq!(badge_style.border.radius, radius::PILL.into());
+            assert_eq!(badge_style.shadow, no_shadow());
+
+            let dot_style = ai_dot_style(mode)(&theme);
+            assert_eq!(
+                dot_style.background,
+                Some(Background::Color(parse_hex(tokens.essential_yellow)))
+            );
+            assert_eq!(dot_style.shadow, no_shadow());
+            assert_eq!(AI_DOT_SIZE, 6.0);
+        }
+    }
 
     #[test]
     fn segment_states_partitions_correctly() {

@@ -4,7 +4,8 @@
 # Architectural decisions resolved in Task 2A/2B (Neon).
 
 # ---------------------------------------------------------------------------
-# Colors — two full palettes, light and dark, with identical token names.
+# Colors — three full palettes (light, dark, extra dark OLED), with
+# identical token names.
 # Red is a SIGNAL color only: status/error/focus of consequence. Active
 # controls use monochrome inversion, never decorative red.
 # ---------------------------------------------------------------------------
@@ -26,8 +27,38 @@ focus_ring = "#2563EB"
 success = "#15803D"
 warning = "#B45309"
 error = "#C2141C"
+essential_yellow = "#F5C400"
+essential_yellow_ink = "#111111"
+essential_yellow_text = "#9A7200"
+essential_yellow_surface = "#FDF6D8"
 
+# Dark — Nothing's layered neutral grays (Milestone A1). Pure OLED black
+# moved to [colors.extra_dark], a nested toggle under Dark mode.
 [colors.dark]
+background = "#111111"
+surface = "#1A1A1A"
+surface_raised = "#242424"
+text_display = "#FFFFFF"
+text_primary = "#EDEDED"
+text_secondary = "#9A9A9A"
+text_muted = "#6B6B6B"
+divider_subtle = "#2A2A2A"
+divider_strong = "#3D3D3D"
+accent = "#D71921"
+accent_text = "#FF4438"
+accent_ink = "#FFFFFF"
+focus_ring = "#3B82F6"
+success = "#22C55E"
+warning = "#F59E0B"
+error = "#FF4438"
+essential_yellow = "#FFD400"
+essential_yellow_ink = "#111111"
+essential_yellow_text = "#FFD400"
+essential_yellow_surface = "#2B2510"
+
+# Extra Dark (OLED) — pure black base for OLED displays, persisted as a
+# nested preference under Dark mode (Settings -> Appearance).
+[colors.extra_dark]
 background = "#000000"
 surface = "#0E0E0E"
 surface_raised = "#171717"
@@ -44,6 +75,10 @@ focus_ring = "#3B82F6"
 success = "#22C55E"
 warning = "#F59E0B"
 error = "#FF4438"
+essential_yellow = "#FFD400"
+essential_yellow_ink = "#111111"
+essential_yellow_text = "#FFD400"
+essential_yellow_surface = "#221D0A"
 
 # ---------------------------------------------------------------------------
 # Typography — role-based families + desktop scale.

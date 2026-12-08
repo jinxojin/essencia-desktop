@@ -789,7 +789,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 // Session-only CLI overrides beat the persisted preferences
                 // loaded from the store, without touching what is saved.
                 if shell.cli.dark {
-                    shell.app.theme = ThemeMode::Dark;
+                    shell.app.theme = ThemeMode::dark_tier(shell.app.extra_dark_preferred);
                 }
                 if shell.cli.no_motion {
                     shell.app.reduced_motion = true;
@@ -1236,9 +1236,9 @@ mod tests {
     }
 
     #[test]
-    fn quiet_clear_button_is_muted_and_constructs_in_both_modes() {
+    fn quiet_clear_button_is_muted_and_constructs_in_all_modes() {
         use iced::widget::button::Status as ButtonStatus;
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let theme = theme::theme_for(mode);
             let tokens = theme::tokens_for(mode);
             let idle = theme::styles::quiet_button(mode)(&theme, ButtonStatus::Active);
@@ -1672,6 +1672,7 @@ mod tests {
                 source_label: "Clipboard · store".to_owned(),
             }),
             theme,
+            extra_dark_preferred: theme == ThemeMode::ExtraDark,
             sidebar_mode,
             reduced_motion,
             db_location: "in-memory".to_owned(),

@@ -22,7 +22,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme
 
 use std::borrow::Cow;
 
-/// Which of the four token button roles a control uses.
+/// Which of the five token button roles a control uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     /// Monochrome inversion: fill `text_primary`, label `background`.
@@ -33,6 +33,8 @@ pub enum ButtonVariant {
     Ghost,
     /// Red signal fill for confirmations with consequences — never decoration.
     Destructive,
+    /// Essential Yellow execution fill: label `essential_yellow_ink`.
+    Execute,
 }
 
 impl ButtonVariant {
@@ -46,6 +48,7 @@ impl ButtonVariant {
             Self::Secondary => styles::secondary_button(mode)(theme, status),
             Self::Ghost => styles::ghost_button(mode)(theme, status),
             Self::Destructive => styles::destructive_button(mode)(theme, status),
+            Self::Execute => styles::execute_button(mode)(theme, status),
         }
     }
 }
@@ -391,23 +394,28 @@ pub const SEARCH_ACTION_SIZE: f32 = 36.0;
 /// so the glyph hugs the `ESC` keycap in modal headers.
 pub const COMPACT_CLOSE_SIZE: f32 = 28.0;
 
+/// Fixed square footprint for [`search_icon`] — the icon's own bounding box
+/// inside [`search_icon_button`].
+pub const SEARCH_ICON_BOX_SIZE: f32 = 16.0;
+
+/// Exact visual span of the magnifying-glass glyph: the 10x10 lens sits at the
+/// stack origin `(0, 0)` and the last handle dot ends at
+/// `(11.5 + 2.0, 11.5 + 2.0) = (13.5, 13.5)`, so centering the glyph inside
+/// [`SEARCH_ICON_BOX_SIZE`] leaves a symmetric `1.25px` margin on every side.
+pub const SEARCH_ICON_GLYPH_SIZE: f32 = 13.5;
+
 /// Crisp 16x16 geometric magnifying-glass icon built purely from standard
 /// Iced containers (circle lens + 3-dot stepped 45-degree handle) so it
 /// renders identically on every platform without missing font glyphs or
-/// extra features.
+/// extra features. The glyph stack is centered inside the 16x16 box on both
+/// axes, keeping the icon optically dead-center in [`search_icon_button`].
 pub fn search_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
     let lens = container(
         container(Space::new())
-            .width(10.5)
-            .height(10.5)
+            .width(10.0)
+            .height(10.0)
             .style(styles::search_ring_style(ink)),
-    )
-    .padding(Padding {
-        top: 1.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 1.0,
-    });
+    );
 
     let handle_dot = |x: f32, y: f32| -> Element<'a, Message> {
         container(
@@ -425,15 +433,21 @@ pub fn search_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
         .into()
     };
 
-    container(stack![
+    let glyph = stack![
         lens,
-        handle_dot(9.5, 9.5),
-        handle_dot(11.0, 11.0),
-        handle_dot(12.5, 12.5),
-    ])
-    .width(16.0)
-    .height(16.0)
-    .into()
+        handle_dot(8.5, 8.5),
+        handle_dot(10.0, 10.0),
+        handle_dot(11.5, 11.5),
+    ]
+    .width(SEARCH_ICON_GLYPH_SIZE)
+    .height(SEARCH_ICON_GLYPH_SIZE);
+
+    container(glyph)
+        .width(SEARCH_ICON_BOX_SIZE)
+        .height(SEARCH_ICON_BOX_SIZE)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// Pure-Iced 16x16 geometric checkbox: unchecked is a transparent box with a
@@ -760,19 +774,91 @@ pub fn animated_toggle_switch<'a, Message: Clone + 'a>(
     mouse_area(track).on_press(on_toggle(!is_on)).into()
 }
 
+/// The inert (disabled) variant of [`animated_toggle_switch`]: identical
+/// visuals at the shared 0.5 disabled alpha, with no press handler. Used for
+/// nested preferences that are only actionable in a parent mode (e.g.
+/// Extra Dark (OLED) while Light mode is active).
+pub fn animated_toggle_switch_inert<Message: 'static>(
+    mode: ThemeMode,
+    _is_on: bool,
+    progress: f32,
+) -> Element<'static, Message> {
+    let p = styles::progress_clamped(progress);
+    let travel = ANIMATED_TOGGLE_TRACK_WIDTH
+        - ANIMATED_TOGGLE_KNOB_SIZE
+        - 2.0 * ANIMATED_TOGGLE_TRACK_PADDING;
+    let knob = container(
+        container(Space::new())
+            .width(ANIMATED_TOGGLE_KNOB_SIZE)
+            .height(ANIMATED_TOGGLE_KNOB_SIZE)
+            .style(styles::animated_toggle_knob_dimmed_style(mode, p)),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: travel * p,
+    });
+    container(knob)
+        .width(ANIMATED_TOGGLE_TRACK_WIDTH)
+        .height(ANIMATED_TOGGLE_TRACK_HEIGHT)
+        .align_y(Alignment::Center)
+        .padding(ANIMATED_TOGGLE_TRACK_PADDING)
+        .style(styles::animated_toggle_track_dimmed_style(mode, p))
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::AppMessage;
     use crate::ui::theme::theme_for;
 
-    const VARIANTS: [ButtonVariant; 4] = [
+    const VARIANTS: [ButtonVariant; 5] = [
         ButtonVariant::Primary,
         ButtonVariant::Secondary,
         ButtonVariant::Ghost,
         ButtonVariant::Destructive,
+        ButtonVariant::Execute,
     ];
-    const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+    const MODES: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
+
+    #[test]
+    fn execute_variant_dispatches_to_the_essential_yellow_style() {
+        for mode in MODES {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let active = ButtonVariant::Execute.style_fn(mode)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                active.background,
+                Some(Background::Color(parse_hex(tokens.essential_yellow)))
+            );
+            assert_eq!(active.text_color, parse_hex(tokens.essential_yellow_ink));
+            assert_eq!(active.shadow, no_shadow());
+            // Execution is never the red signal fill.
+            assert_ne!(
+                active.background,
+                Some(Background::Color(parse_hex(tokens.error)))
+            );
+        }
+    }
+
+    #[test]
+    fn search_icon_glyph_is_symmetrically_centered_in_its_box() {
+        // The glyph spans exactly 13.5px inside the 16px box, so the lens at
+        // `(0, 0)` and the last dot ending at `(13.5, 13.5)` leave a symmetric
+        // 1.25px margin on every side — no up-left drift inside the 36x36
+        // [`search_icon_button`].
+        assert_eq!(SEARCH_ICON_BOX_SIZE, 16.0);
+        assert_eq!(SEARCH_ICON_GLYPH_SIZE, 13.5);
+        let margin = (SEARCH_ICON_BOX_SIZE - SEARCH_ICON_GLYPH_SIZE) / 2.0;
+        assert!((margin - 1.25).abs() < 1e-6);
+        for mode in MODES {
+            let _icon: Element<'static, AppMessage> =
+                search_icon(parse_hex(tokens_for(mode).text_secondary));
+            let _button: Element<'static, AppMessage> = search_icon_button(mode, false);
+        }
+    }
 
     #[test]
     fn action_button_constructs_enabled_and_disabled_in_both_modes() {

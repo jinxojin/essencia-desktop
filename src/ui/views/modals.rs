@@ -242,7 +242,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         .into(),
         action_button(
             mode,
-            ButtonVariant::Primary,
+            ButtonVariant::Execute,
             save_label,
             if can_save {
                 Some(AppMessage::QuickCaptureSave)
@@ -295,6 +295,15 @@ pub fn search_results_scroll_id() -> iced::widget::Id {
 /// Maximum height of the Spotlight results scrollable before it scrolls —
 /// the spring-animated expansion target (`motion.search_results` × this).
 pub const SEARCH_RESULTS_MAX_HEIGHT: f32 = 320.0;
+
+/// Height cap for the spring-animated results slot: the slot grows toward
+/// [`SEARCH_RESULTS_MAX_HEIGHT`] along the spring but as a `max_height`, so
+/// a shorter result list stops at its own content height instead of forcing
+/// a tall fixed box that snaps down when the spring settles (never below
+/// 1px while animating).
+pub fn results_slot_max_height(results_progress: f32) -> f32 {
+    (SEARCH_RESULTS_MAX_HEIGHT * results_progress).max(1.0)
+}
 
 /// Spotlight / Zen-style floating search bar with ONE unified widget tree in
 /// both idle and active states: a constant 4-slot bar Row (icon · input ·
@@ -542,7 +551,7 @@ pub fn search_dialog_with_motion<'a>(
             })
     } else {
         container(results_content)
-            .height(Length::Fixed(SEARCH_RESULTS_MAX_HEIGHT * results_progress))
+            .max_height(results_slot_max_height(results_progress))
             .width(Length::Fill)
             .padding(Padding {
                 top: spacing::SM * results_progress,
@@ -749,6 +758,27 @@ mod tests {
 
             // Bar invariant: the constant 36.0 height survives every phase.
             assert_eq!(SEARCH_BAR_HEIGHT, 36.0);
+        }
+    }
+
+    #[test]
+    fn animated_results_slot_never_overshoots_its_content_height() {
+        // The animating slot is capped via max_height, so a short result
+        // list stops at its own height instead of snapping down from a
+        // fixed 320px box once the spring settles.
+        assert_eq!(results_slot_max_height(0.0), 1.0);
+        assert_eq!(
+            results_slot_max_height(0.5),
+            SEARCH_RESULTS_MAX_HEIGHT * 0.5
+        );
+        assert_eq!(results_slot_max_height(1.0), SEARCH_RESULTS_MAX_HEIGHT);
+        for progress in [0.0, 0.1, 0.25, 0.5, 0.75, 0.99, 1.0] {
+            let cap = results_slot_max_height(progress);
+            assert!(cap >= 1.0, "slot stays visible while animating");
+            assert!(
+                cap <= SEARCH_RESULTS_MAX_HEIGHT,
+                "slot never overshoots the cap at progress {progress}"
+            );
         }
     }
 }
