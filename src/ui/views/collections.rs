@@ -2,13 +2,13 @@
 //! create a collection, pick one, browse its members. All styling is
 //! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
 
-use crate::app::{self, AppMessage, AppState};
+use crate::app::{self, AppMessage, AppState, ContextMenuTarget};
 use crate::ui::components::controls::{ButtonVariant, action_button, icon_button, labeled_input};
 use crate::ui::components::feedback::empty_state;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use iced::widget::{Column, Row, column, container, text};
+use iced::widget::{Column, Row, column, container, mouse_area, text};
 use iced::{Alignment, Element, Length};
 
 use super::{capture_card, list_row_button, owned_row, scroll_body, section_label};
@@ -17,6 +17,20 @@ use super::{capture_card, list_row_button, owned_row, scroll_body, section_label
 /// is connected, where the app layer rejects `AppMessage::DeleteCollection`.
 fn allows_collection_delete(state: &AppState) -> bool {
     !state.sync_status.connected
+}
+
+/// Wraps a collection row in a right-press hotspot that raises the context
+/// menu (Share → Copy as Plaintext / Markdown, Delete collection). Left
+/// presses keep selecting the collection through the inner list-row button.
+fn wrap_collection_right_press(
+    row: Element<'static, AppMessage>,
+    collection_id: String,
+) -> Element<'static, AppMessage> {
+    mouse_area(row)
+        .on_right_press(AppMessage::OpenContextMenu(ContextMenuTarget::Collection(
+            collection_id,
+        )))
+        .into()
 }
 
 /// Collections: create a collection, pick one, browse its members.
@@ -39,7 +53,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
         .into(),
         action_button(
             mode,
-            ButtonVariant::Execute,
+            ButtonVariant::Primary,
             "Create",
             Some(AppMessage::SubmitCollectionDraft),
         )
@@ -121,12 +135,13 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                     } else {
                         owned_row(vec![row])
                     };
+                    let row = wrap_collection_right_press(row.into(), collection.id.clone());
                     if index > 0 {
                         column![divider_subtle(mode), row]
                             .spacing(spacing::XS)
                             .into()
                     } else {
-                        row.into()
+                        row
                     }
                 }),
         );

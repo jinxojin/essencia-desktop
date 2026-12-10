@@ -4,18 +4,23 @@
 //! (`components::modal_close_control`, `components::search_icon`) and
 //! `styles::borderless_input_style` — no inline style closures.
 
-use crate::app::{self, AppMessage, AppState, Capture, SpaceTask, TaskStatus, VoiceCaptureMode};
+use crate::app::{
+    self, AppMessage, AppState, Capture, ImageLightboxState, SpaceTask, TaskStatus,
+    VoiceCaptureMode,
+};
 use crate::ui::components::controls::{
-    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, labeled_input,
+    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, icon_button, labeled_input,
     modal_close_control, quiet_text_button, search_icon,
 };
 use crate::ui::components::feedback::{ai_processing_badge, empty_state};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::scrollable::Direction as ScrollDirection;
-use iced::widget::{Column, Row, Space, column, container, image, scrollable, text, text_input};
+use iced::widget::{
+    Column, Row, Space, column, container, image, mouse_area, opaque, scrollable, text, text_input,
+};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use super::media;
@@ -178,7 +183,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
 
     let header = Row::with_children(vec![
         text("ESSENTIAL CAPTURE")
-            .font(DISPLAY_FONT)
+            .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
             .into(),
@@ -322,7 +327,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 })
                 .collect::<Vec<Element<'static, AppMessage>>>(),
         )
-        .spacing(2)
+        .spacing(spacing::XS)
         .align_y(Alignment::Center);
         let hint = if hold {
             "Release Ctrl+N to finish & process"
@@ -707,12 +712,149 @@ pub fn search_dialog_with_motion<'a>(
         .into()
 }
 
+/// Width ceiling for the Slice 2B image lightbox card — the card fills the
+/// window up to this width so large screenshots view full-size.
+pub const IMAGE_LIGHTBOX_MAX_WIDTH: f32 = 1_100.0;
+
+/// Slice 2B: centered dark-scrim image lightbox layer. Returns the overlay
+/// element (scrim + centered card) meant to be stacked ABOVE the base shell
+/// and every other modal. Backdrop clicks anywhere outside the card and the
+/// header `×` dispatch `AppMessage::CloseImageLightbox`; `Esc` reaches the
+/// same transition through the app-layer `CloseOverlay` top tier. The image
+/// renders fit-to-window with `ContentFit::Contain`; an unresolvable path
+/// degrades to the honest empty state instead of fabricated pixels. The
+/// footer bar carries the caption (when present) above the filename
+/// basename. Zero inline Style closures — chrome comes from
+/// `styles::modal_scrim_style`, `styles::modal_card_style`, and
+/// `styles::media_frame_style`.
+pub fn image_lightbox_modal<'a>(
+    state: &'a AppState,
+    lightbox: &ImageLightboxState,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+
+    let header = Row::with_children(vec![
+        text(lightbox.title.clone())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::MD)
+            .color(parse_hex(tokens.text_display))
+            .width(Length::Fill)
+            .into(),
+        icon_button(
+            mode,
+            ButtonVariant::Ghost,
+            "×",
+            "Close (Esc)",
+            Some(AppMessage::CloseImageLightbox),
+        ),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    let image_slot: Element<'a, AppMessage> = match media::sample_image_handle(&lightbox.path) {
+        Some(handle) => container(
+            image(handle)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Contain),
+        )
+        .style(styles::media_frame_style(mode))
+        .into(),
+        None => empty_state(
+            mode,
+            "Image unavailable",
+            "The captured file could not be read from the media directory.",
+        ),
+    };
+
+    let filename = std::path::Path::new(&lightbox.path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| lightbox.path.clone());
+    let mut footer: Column<'a, AppMessage> = Column::new().spacing(spacing::XS);
+    if let Some(caption) = &lightbox.caption {
+        footer = footer.push(
+            text(caption.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        );
+    }
+    footer = footer.push(
+        text(filename)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill),
+    );
+
+    let card = container(
+        column![header, image_slot, footer]
+            .spacing(spacing::MD)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .max_width(IMAGE_LIGHTBOX_MAX_WIDTH)
+    .height(Length::Fill)
+    .padding(spacing::MD)
+    .style(styles::modal_card_style(mode));
+
+    // `opaque()` wraps only the card: a click anywhere else on the scrim —
+    // including the margins around the centered card — closes the lightbox.
+    mouse_area(
+        container(opaque(card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(spacing::LG)
+            .style(styles::modal_scrim_style(mode)),
+    )
+    .on_press(AppMessage::CloseImageLightbox)
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::{ThemeMode, boot_with_theme, update};
 
     const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+
+    #[test]
+    fn image_lightbox_modal_constructs_in_all_three_theme_tiers() {
+        const TIERS: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
+        for mode in TIERS {
+            // Embedded sample key resolves to a cached handle: full
+            // fit-to-window image + caption + filename bar renders.
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::OpenImageLightbox {
+                    path: "desk_blueprint".to_owned(),
+                    title: "Sample screenshot".to_owned(),
+                    caption: Some("Placeholder UI capture (synthetic)".to_owned()),
+                },
+            );
+            let lightbox = state.image_lightbox.clone().expect("lightbox open");
+            let _ = image_lightbox_modal(&state, &lightbox);
+            // Unresolvable path degrades to the honest empty state, never
+            // fabricated pixels.
+            update(&mut state, AppMessage::CloseImageLightbox);
+            update(
+                &mut state,
+                AppMessage::OpenImageLightbox {
+                    path: "/nonexistent/media/capture.png".to_owned(),
+                    title: "Missing capture".to_owned(),
+                    caption: None,
+                },
+            );
+            let missing = state.image_lightbox.clone().expect("lightbox open");
+            let _ = image_lightbox_modal(&state, &missing);
+        }
+    }
 
     #[test]
     fn search_constructs_for_idle_typing_and_no_match() {

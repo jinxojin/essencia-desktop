@@ -25,7 +25,8 @@ pub async fn transcribe_wav(config: &AiConfig, wav_path: &Path) -> Result<String
         Ok(text) => Ok(text),
         Err(http_err) => {
             if let Some(cli) = config.whisper_cli_path.as_deref() {
-                return transcribe_via_cli(cli, wav_path).await.map_err(|cli_err| {
+                let model = cli_model_argument(&config.whisper_model);
+                return transcribe_via_cli(cli, model, wav_path).await.map_err(|cli_err| {
                     AiError::Unavailable(format!(
                         "Whisper HTTP failed ({http_err}); whisper-cli fallback failed ({cli_err})"
                     ))
@@ -75,39 +76,87 @@ fn parse_transcript_body(body: &str) -> Result<String, AiError> {
         let text = value
             .get("text")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if text.is_empty() {
-            return Err(AiError::Unavailable(
-                "Whisper JSON response carried no \"text\" transcript".to_owned(),
-            ));
-        }
-        return Ok(text.to_owned());
+            .unwrap_or("");
+        return normalize_transcript(text).ok_or_else(|| {
+            AiError::Unavailable("Whisper reported blank audio — no speech detected".to_owned())
+        });
     }
-    if trimmed.is_empty() {
-        return Err(AiError::Unavailable(
-            "Whisper response was empty".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
+    normalize_transcript(trimmed).ok_or_else(|| {
+        AiError::Unavailable("Whisper response was empty or reported blank audio".to_owned())
+    })
 }
 
-async fn transcribe_via_cli(cli: &str, wav_path: &Path) -> Result<String, AiError> {
+async fn transcribe_via_cli(
+    cli: &str,
+    model: Option<&str>,
+    wav_path: &Path,
+) -> Result<String, AiError> {
+    let args = whisper_cli_args(model, wav_path);
     let output = tokio::process::Command::new(cli)
-        .arg("-f")
-        .arg(wav_path)
-        .arg("--no-timestamps")
+        .args(&args)
         .output()
         .await
         .map_err(AiError::Io)?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if output.status.success() && !stdout.is_empty() {
-        return Ok(stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if output.status.success() {
+        if let Some(text) = normalize_transcript(&stdout) {
+            return Ok(text);
+        }
+        return Err(AiError::Unavailable(format!(
+            "whisper-cli '{cli}' reported blank audio — no speech detected"
+        )));
     }
     Err(AiError::Unavailable(format!(
         "whisper-cli '{cli}' produced no usable transcript (exit {:?})",
         output.status.code()
     )))
+}
+
+/// Build the `whisper-cli` argument vector (pure). `-m` is only passed
+/// when the config carries a concrete model file; without it whisper-cli
+/// would hunt for a default model and fail offline.
+fn whisper_cli_args(model: Option<&str>, wav_path: &Path) -> Vec<String> {
+    let mut args = vec!["-f".to_owned(), wav_path.display().to_string()];
+    if let Some(model) = model {
+        args.push("-m".to_owned());
+        args.push(model.to_owned());
+    }
+    args.push("--no-timestamps".to_owned());
+    args
+}
+
+/// `Some(model)` when `whisper_model` names a concrete model file (a path
+/// or a `.bin` filename) rather than a bare server-side model name (pure).
+fn cli_model_argument(model: &str) -> Option<&str> {
+    (model.ends_with(".bin") || model.contains('/')).then_some(model)
+}
+
+/// Whisper emits bracket/paren sentinel tokens (`[BLANK_AUDIO]`,
+/// `(silence)`, `[Silence]`, ...) on silent or non-speech audio. Drop
+/// those tokens; `None` when nothing real remains, so blank recordings
+/// normalize to no transcript instead of bogus text.
+pub fn normalize_transcript(text: &str) -> Option<String> {
+    const SENTINELS: &[&str] = &[
+        "blank_audio",
+        "silence",
+        "music",
+        "noise",
+        "sound",
+        "no_speech",
+        "nospeech",
+    ];
+    let kept: Vec<&str> = text
+        .split_whitespace()
+        .filter(|word| {
+            let wrapped = word.starts_with(['[', '(']) && word.ends_with([']', ')']);
+            if !wrapped {
+                return true;
+            }
+            let core = word[1..word.len() - 1].trim().to_lowercase();
+            !SENTINELS.contains(&core.as_str())
+        })
+        .collect();
+    (!kept.is_empty()).then_some(kept.join(" "))
 }
 
 /// `true` when the local Whisper server answers within 2s at `/health`
@@ -165,6 +214,56 @@ mod tests {
             parse_transcript_body(r#"{"language": "en"}"#),
             Err(AiError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn blank_audio_sentinels_normalize_to_no_transcript() {
+        assert_eq!(normalize_transcript("[BLANK_AUDIO]"), None);
+        assert_eq!(normalize_transcript("  (silence)  "), None);
+        assert_eq!(normalize_transcript("[Silence] [BLANK_AUDIO]"), None);
+        assert_eq!(
+            normalize_transcript("buy coffee [silence]"),
+            Some("buy coffee".to_owned()),
+            "real speech survives with only the sentinel dropped"
+        );
+        assert_eq!(
+            normalize_transcript("silence is golden"),
+            Some("silence is golden".to_owned()),
+            "unwrapped words are never treated as sentinels"
+        );
+        assert!(matches!(
+            parse_transcript_body(r#"{"text": "[BLANK_AUDIO]"}"#),
+            Err(AiError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn cli_args_pass_the_model_file_only_when_it_is_a_path() {
+        let args = whisper_cli_args(
+            Some("/home/tester/.local/share/open-essential/models/ggml-base-q5_1.bin"),
+            Path::new("/tmp/capture.wav"),
+        );
+        assert_eq!(
+            args,
+            [
+                "-f",
+                "/tmp/capture.wav",
+                "-m",
+                "/home/tester/.local/share/open-essential/models/ggml-base-q5_1.bin",
+                "--no-timestamps",
+            ]
+        );
+        let bare = whisper_cli_args(None, Path::new("/tmp/capture.wav"));
+        assert!(!bare.iter().any(|arg| arg == "-m"));
+        assert_eq!(
+            cli_model_argument("/models/ggml-base-q5_1.bin"),
+            Some("/models/ggml-base-q5_1.bin")
+        );
+        assert_eq!(
+            cli_model_argument("ggml-base-q5_1.bin"),
+            Some("ggml-base-q5_1.bin")
+        );
+        assert_eq!(cli_model_argument("whisper-large-v3-turbo"), None);
     }
 
     #[tokio::test]

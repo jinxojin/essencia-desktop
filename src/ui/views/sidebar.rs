@@ -1,9 +1,10 @@
 //! Left sidebar: calm brand header with the single Dock/Undock layout
 //! control, `[ + Quick capture ] [ Search ]` action row, the three core
-//! Essential Space destinations (`For you`, `Library`, `Collections`), and
-//! an ultra-minimal bottom utility footer (`Settings` + pending-change
-//! count). The `Dark mode` switch lives solely in Settings → APPEARANCE —
-//! never duplicated here.
+//! Essential Space destinations (`For you`, `Library`, `Collections`) with
+//! `Trash` grouped in the same nav column directly under `Collections`
+//! (in-box count badge when non-empty), and an ultra-minimal bottom utility
+//! footer (`Settings` + pending-change count). The `Dark mode` switch
+//! lives solely in Settings → APPEARANCE — never duplicated here.
 //!
 //! Layout controls (Round 4N wiring): the header shows exactly ONE Dock/
 //! Undock button in every sidebar mode — filled left pane when Docked,
@@ -12,13 +13,17 @@
 //! sidebar as a scrim-free floating drawer on left-edge cursor hover
 //! (see `crate::ui::sidebar_hover_transition`).
 
-use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::widget::{Column, Row, Space, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{AppMessage, AppState, SidebarMode, ThemeMode, WorkspaceView};
-use crate::ui::components::controls::{ButtonVariant, search_icon_button, sidebar_dock_button};
-use crate::ui::components::surfaces::{divider_subtle, sidebar_nav_item};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::components::controls::{
+    ButtonVariant, action_button, search_icon_button, sidebar_dock_button,
+};
+use crate::ui::components::surfaces::{
+    divider_subtle, sidebar_nav_item, sidebar_nav_item_with_badge,
+};
+use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use super::{SIDEBAR_VIEWS, view_label, wordmark};
@@ -59,6 +64,34 @@ fn footer_note(state: &AppState) -> String {
     }
 }
 
+/// Mono count badge beside the `Trash` nav item — `None` when Trash is empty
+/// so the footer stays quiet until something is actually waiting to purge.
+pub fn trash_count_badge(mode: ThemeMode, count: usize) -> Option<Element<'static, AppMessage>> {
+    if count == 0 {
+        return None;
+    }
+    let tokens = tokens_for(mode);
+    Some(
+        text(count.to_string())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
+    )
+}
+
+/// The main nav group's labels in render order: the three core Essential
+/// Space destinations plus `Trash` grouped directly under them (Settings
+/// stays in the bottom utility footer, never in this group).
+#[cfg(test)]
+fn main_nav_labels() -> Vec<&'static str> {
+    SIDEBAR_VIEWS
+        .iter()
+        .map(|view| view_label(*view))
+        .chain(std::iter::once(view_label(WorkspaceView::Trash)))
+        .collect()
+}
+
 /// The sidebar column (root applies the animated width and vertical hairline).
 pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     let mode = state.theme;
@@ -82,23 +115,17 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     ]
     .spacing(spacing::XS);
 
-    let capture_button = button(
-        container(
-            text("+ Quick capture")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
+    // The single Execute fill of the shell, built with the shared
+    // `action_button` geometry (COMPONENTS Button spec) — no hand-rolled
+    // button and no raw padding.
+    let capture_button = action_button(
+        mode,
+        ButtonVariant::Execute,
+        "+ Quick capture",
+        Some(AppMessage::EssentialKeyTapText),
     )
     .width(Length::Fill)
-    .height(ACTION_ROW_HEIGHT)
-    .padding([0.0, spacing::MD])
-    .style(ButtonVariant::Execute.style_fn(mode))
-    .on_press(AppMessage::EssentialKeyTapText);
+    .height(ACTION_ROW_HEIGHT);
 
     let action_row = row![
         capture_button,
@@ -110,22 +137,35 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     .spacing(spacing::SM)
     .align_y(Alignment::Center);
 
-    let nav = Column::with_children(
-        SIDEBAR_VIEWS
-            .iter()
-            .map(|view| {
-                sidebar_nav_item(
-                    mode,
-                    view_label(*view),
-                    state.view == *view,
-                    Some(AppMessage::SelectNav(*view)),
-                )
-                .width(Length::Fill)
-                .into()
-            })
-            .collect::<Vec<Element<AppMessage>>>(),
-    )
-    .spacing(spacing::XS);
+    // The main destinations group: the three core views, then `Trash`
+    // directly under `Collections` — still above the Fill spacer and the
+    // Settings footer. The badge renders INSIDE the nav item box via
+    // `sidebar_nav_item_with_badge` (right-aligned row child).
+    let mut nav_children: Vec<Element<'static, AppMessage>> = SIDEBAR_VIEWS
+        .iter()
+        .map(|view| {
+            sidebar_nav_item(
+                mode,
+                view_label(*view),
+                state.view == *view,
+                Some(AppMessage::SelectNav(*view)),
+            )
+            .width(Length::Fill)
+            .into()
+        })
+        .collect();
+    nav_children.push(
+        sidebar_nav_item_with_badge(
+            mode,
+            view_label(WorkspaceView::Trash),
+            state.view == WorkspaceView::Trash,
+            Some(AppMessage::SelectNav(WorkspaceView::Trash)),
+            trash_count_badge(mode, state.trashed_captures.len()),
+        )
+        .width(Length::Fill)
+        .into(),
+    );
+    let nav = Column::with_children(nav_children).spacing(spacing::XS);
 
     let settings_item = sidebar_nav_item(
         mode,
@@ -227,5 +267,42 @@ mod tests {
         let quiet = footer_note(&store);
         assert!(!quiet.contains("pending"), "quiet footer: {quiet}");
         let _element: Element<'static, AppMessage> = sidebar(&store).into();
+    }
+
+    #[test]
+    fn trash_nav_item_badges_only_non_empty_trash() {
+        let mode = ThemeMode::Dark;
+        assert!(
+            trash_count_badge(mode, 0).is_none(),
+            "empty Trash stays quiet"
+        );
+        let _badge: Element<'static, AppMessage> =
+            trash_count_badge(mode, 3).expect("count badge when Trash is non-empty");
+
+        let mut state = boot_with_theme(mode);
+        assert!(state.trashed_captures.is_empty());
+        let _element: Element<'static, AppMessage> = sidebar(&state).into();
+
+        let id = state.captures[0].id.clone();
+        update(&mut state, AppMessage::TrashCapture(id));
+        assert_eq!(state.trashed_captures.len(), 1);
+        let _element: Element<'static, AppMessage> = sidebar(&state).into();
+
+        update(&mut state, AppMessage::SelectNav(WorkspaceView::Trash));
+        assert_eq!(state.view, WorkspaceView::Trash);
+        let _element: Element<'static, AppMessage> = sidebar(&state).into();
+    }
+
+    #[test]
+    fn trash_groups_with_the_main_nav_items_under_collections() {
+        assert_eq!(
+            main_nav_labels(),
+            ["For you", "Library", "Collections", "Trash"],
+            "Trash renders directly under Collections in the main nav group"
+        );
+        assert!(
+            !main_nav_labels().contains(&view_label(WorkspaceView::Settings)),
+            "Settings stays in the bottom footer, never inside the nav group"
+        );
     }
 }

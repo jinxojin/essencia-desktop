@@ -5,6 +5,8 @@
 //! Strict isolation: this module never imports the UI, application,
 //! service, or persistence layers.
 
+pub mod catalog;
+pub mod downloader;
 pub mod llm;
 pub mod whisper;
 
@@ -31,9 +33,9 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            llm_base_url: "http://127.0.0.1:8080/v1".to_owned(),
+            llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
             llm_model: "gemma-4-e2b".to_owned(),
-            whisper_base_url: "http://127.0.0.1:8178/v1".to_owned(),
+            whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
             whisper_model: "whisper-large-v3-turbo".to_owned(),
             whisper_cli_path: None,
         }
@@ -139,9 +141,9 @@ mod tests {
     #[test]
     fn config_defaults_match_adr_0005() {
         let config = AiConfig::default();
-        assert_eq!(config.llm_base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(config.llm_base_url, "http://127.0.0.1:18080/v1");
         assert_eq!(config.llm_model, "gemma-4-e2b");
-        assert_eq!(config.whisper_base_url, "http://127.0.0.1:8178/v1");
+        assert_eq!(config.whisper_base_url, "http://127.0.0.1:18178/v1");
         assert_eq!(config.whisper_model, "whisper-large-v3-turbo");
         assert_eq!(config.whisper_cli_path, None);
     }

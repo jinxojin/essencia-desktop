@@ -14,8 +14,8 @@ use tokio::sync::{Mutex, OnceCell};
 use tracing::debug;
 
 use crate::services::{
-    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ServiceTaskStatus, SpaceStore,
-    StoreOpenMode, TaskRecord,
+    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ManagedAiConfig, ServiceTaskStatus,
+    SpaceStore, StoreOpenMode, TaskRecord, default_exports_dir, export_workspace_backup, now_local,
 };
 
 use super::domain::{LocalSearchHits, LocalWorkspaceData, StoreOpenTarget};
@@ -146,6 +146,79 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "delete capture",
             ),
+            // Slice 2 Trash lifecycle: trash/restore/purge/empty reply with a
+            // full workspace reload so linked tasks leave and re-enter the
+            // active lists cleanly and `trashed_captures` stays authoritative.
+            AppEffect::StoreTrashCapture { capture_id } => match store
+                .trash_capture(LOCAL_SOURCE_ID, &capture_id)
+                .await
+                .map_err(|err| err.to_string())
+            {
+                Ok(true) => Some(self.reload_unlocked().await),
+                Ok(false) => {
+                    debug!(capture_id, "trash on unknown capture id; ignored");
+                    None
+                }
+                Err(err) => Some(AppMessage::PersistenceFailed(format!(
+                    "trash capture failed: {err}"
+                ))),
+            },
+            AppEffect::StoreRestoreCapture { capture_id } => match store
+                .restore_capture(LOCAL_SOURCE_ID, &capture_id)
+                .await
+                .map_err(|err| err.to_string())
+            {
+                Ok(true) => Some(self.reload_unlocked().await),
+                Ok(false) => {
+                    debug!(capture_id, "restore on untrashed capture id; ignored");
+                    None
+                }
+                Err(err) => Some(AppMessage::PersistenceFailed(format!(
+                    "restore capture failed: {err}"
+                ))),
+            },
+            AppEffect::StorePermanentlyDeleteCapture { capture_id } => match store
+                .permanently_delete_capture(LOCAL_SOURCE_ID, &capture_id)
+                .await
+                .map_err(|err| err.to_string())
+            {
+                Ok(true) => Some(self.reload_unlocked().await),
+                Ok(false) => {
+                    debug!(
+                        capture_id,
+                        "permanent delete on unknown capture id; ignored"
+                    );
+                    None
+                }
+                Err(err) => Some(AppMessage::PersistenceFailed(format!(
+                    "permanently delete capture failed: {err}"
+                ))),
+            },
+            AppEffect::StoreEmptyTrash => match store
+                .empty_trash(LOCAL_SOURCE_ID)
+                .await
+                .map_err(|err| err.to_string())
+            {
+                Ok(purged) => {
+                    debug!(purged, "trash emptied");
+                    Some(self.reload_unlocked().await)
+                }
+                Err(err) => Some(AppMessage::PersistenceFailed(format!(
+                    "empty trash failed: {err}"
+                ))),
+            },
+            AppEffect::StoreUpdateCaptureContent {
+                capture_id,
+                title,
+                body,
+            } => quiet(
+                store
+                    .update_capture_content(LOCAL_SOURCE_ID, &capture_id, &title, &body)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                "update capture content",
+            ),
             AppEffect::StoreDeleteTask { task_id } => quiet(
                 store
                     .delete_task(LOCAL_SOURCE_ID, &task_id)
@@ -153,6 +226,14 @@ impl StoreRuntime {
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
                 "delete task",
+            ),
+            AppEffect::StoreDeleteEvent { event_id } => quiet(
+                store
+                    .delete_event(LOCAL_SOURCE_ID, &event_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                "delete event",
             ),
             AppEffect::StoreSaveCollection { collection } => quiet(
                 store
@@ -215,6 +296,13 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save local AI config",
             ),
+            AppEffect::StoreSaveManagedAiConfig { config } => quiet(
+                store
+                    .save_managed_ai_config(&ManagedAiConfig::from(&*config))
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save managed AI config",
+            ),
             AppEffect::StoreClearWorkspace => {
                 match store.clear_workspace().await.map_err(|err| err.to_string()) {
                     Ok(()) => Some(self.reload_unlocked().await),
@@ -236,6 +324,15 @@ impl StoreRuntime {
                 }
             }
             AppEffect::StoreReloadWorkspace => Some(self.reload_message().await),
+            AppEffect::StoreExportBackup { exports_root } => {
+                let root = exports_root
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(default_exports_dir);
+                let result = export_workspace_backup(store, &root, now_local())
+                    .await
+                    .map(|summary| summary.folder.display().to_string());
+                Some(AppMessage::ExportBackupFinished(result))
+            }
             // MCP effects were filtered by the `EffectFamily::Store` gate
             // above; an exhaustive match with NO `_ =>` catch-all keeps a
             // future Media/AI variant a compile error until it is routed.
@@ -256,8 +353,19 @@ impl StoreRuntime {
             | AppEffect::MediaPasteClipboard { .. }
             | AppEffect::MediaStartVoice { .. }
             | AppEffect::MediaStopVoice { .. }
+            | AppEffect::MediaAudioPlay { .. }
+            | AppEffect::MediaAudioPause
+            | AppEffect::MediaAudioResume
+            | AppEffect::MediaAudioSeek { .. }
+            | AppEffect::MediaAudioStop
             | AppEffect::AiProcessCapture { .. }
-            | AppEffect::AiCheckHealth { .. } => {
+            | AppEffect::AiCheckHealth { .. }
+            | AppEffect::AiRefreshManagedStatus { .. }
+            | AppEffect::AiDownloadPreset { .. }
+            | AppEffect::AiCancelDownload
+            | AppEffect::AiDeletePreset { .. }
+            | AppEffect::AiStartManaged { .. }
+            | AppEffect::AiStopManaged { .. } => {
                 unreachable!("checked by EffectFamily::Store")
             }
         }
@@ -300,11 +408,13 @@ mod tests {
             transcript: None,
             ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
             ai_discarded_image: false,
+            tags: Vec::new(),
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
             created_label: "just now".to_owned(),
             created_at: None,
+            deleted_at: None,
         }
     }
 
@@ -337,7 +447,7 @@ mod tests {
         let data = loaded(runtime().boot_load().await);
         assert_eq!(data.captures.len(), 28);
         assert_eq!(data.tasks.len(), 12);
-        assert_eq!(data.events.len(), 6);
+        assert!(data.events.is_empty(), "demo events are no longer seeded");
         assert_eq!(data.collections.len(), 5);
         assert_eq!(data.db_location, "in-memory");
         assert_eq!(data.theme, ThemeMode::Light);
@@ -623,6 +733,15 @@ mod tests {
         );
         assert_eq!(
             runtime
+                .clone()
+                .execute(AppEffect::StoreDeleteEvent {
+                    event_id: "no-such-event".to_owned(),
+                })
+                .await,
+            None
+        );
+        assert_eq!(
+            runtime
                 .execute(AppEffect::StoreDeleteCollection {
                     collection_id: "no-such-collection".to_owned(),
                 })
@@ -719,5 +838,208 @@ mod tests {
         );
         assert!(!hits.capture_ids.is_empty());
         assert!(!hits.task_ids.is_empty());
+    }
+
+    /// Isolated tempdir under the OS temp root — never the user's real
+    /// `~/.local/share/open-essential/exports` directory.
+    fn isolated_exports_root(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oe-runtime-export-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test tempdir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn backup_export_effect_writes_full_tree_into_isolated_tempdir() {
+        let root = isolated_exports_root("ok");
+        let message = runtime()
+            .execute(AppEffect::StoreExportBackup {
+                exports_root: Some(root.display().to_string()),
+            })
+            .await
+            .expect("export reply");
+        let path = match message {
+            AppMessage::ExportBackupFinished(Ok(path)) => path,
+            AppMessage::ExportBackupFinished(Err(err)) => panic!("export failed: {err}"),
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let folder = std::path::Path::new(&path);
+        assert!(path.starts_with(&root.display().to_string()));
+        let folder_name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf-8 folder name");
+        assert!(folder_name.starts_with("open-essential-backup-"));
+        assert!(folder.join("backup.json").exists());
+        assert!(folder.join("TASKS.md").exists());
+        assert!(folder.join("COLLECTIONS.md").exists());
+        let capture_count = std::fs::read_dir(folder.join("captures"))
+            .expect("captures dir")
+            .count();
+        assert_eq!(capture_count, 28, "one Markdown file per seeded capture");
+        std::fs::remove_dir_all(&root).expect("cleanup tempdir");
+    }
+
+    #[tokio::test]
+    async fn backup_export_error_path_surfaces_the_failure_reason() {
+        let root = isolated_exports_root("err");
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, b"file").expect("blocker file");
+        let message = runtime()
+            .execute(AppEffect::StoreExportBackup {
+                exports_root: Some(blocker.display().to_string()),
+            })
+            .await
+            .expect("export reply");
+        match message {
+            AppMessage::ExportBackupFinished(Err(err)) => {
+                assert!(err.contains("create export folder failed"));
+            }
+            other => panic!("expected an export failure, got: {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup tempdir");
+    }
+
+    #[tokio::test]
+    async fn boot_load_starts_with_empty_trash() {
+        let data = loaded(runtime().boot_load().await);
+        assert!(data.trashed_captures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trash_reply_hides_capture_and_linked_tasks_restore_reveals_them() {
+        let runtime = runtime();
+        let reply = runtime
+            .clone()
+            .execute(AppEffect::StoreTrashCapture {
+                capture_id: "cap-shot-1".to_owned(),
+            })
+            .await
+            .expect("reload reply");
+        let data = loaded(reply);
+        assert!(!data.captures.iter().any(|c| c.id == "cap-shot-1"));
+        assert_eq!(data.trashed_captures.len(), 1);
+        assert_eq!(data.trashed_captures[0].id, "cap-shot-1");
+        assert!(data.trashed_captures[0].deleted_at.is_some());
+        assert!(
+            data.tasks
+                .iter()
+                .all(|t| t.capture_id.as_deref() != Some("cap-shot-1")),
+            "linked tasks hidden while the capture is trashed"
+        );
+
+        let reply = runtime
+            .clone()
+            .execute(AppEffect::StoreRestoreCapture {
+                capture_id: "cap-shot-1".to_owned(),
+            })
+            .await
+            .expect("reload reply");
+        let data = loaded(reply);
+        assert!(data.captures.iter().any(|c| c.id == "cap-shot-1"));
+        assert!(data.trashed_captures.is_empty());
+        assert!(
+            data.tasks
+                .iter()
+                .any(|t| t.capture_id.as_deref() == Some("cap-shot-1")),
+            "linked tasks reappear cleanly after restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn permanent_delete_and_empty_trash_purge_for_real() {
+        let runtime = runtime();
+        for id in ["cap-shot-1", "cap-web-1"] {
+            runtime
+                .clone()
+                .execute(AppEffect::StoreTrashCapture {
+                    capture_id: id.to_owned(),
+                })
+                .await
+                .expect("reload reply");
+        }
+        let data = loaded(runtime.clone().boot_load().await);
+        assert_eq!(data.trashed_captures.len(), 2);
+        let reply = runtime
+            .clone()
+            .execute(AppEffect::StorePermanentlyDeleteCapture {
+                capture_id: "cap-shot-1".to_owned(),
+            })
+            .await
+            .expect("reload reply");
+        let data = loaded(reply);
+        assert_eq!(data.trashed_captures.len(), 1);
+        assert_eq!(data.trashed_captures[0].id, "cap-web-1");
+
+        let reply = runtime
+            .execute(AppEffect::StoreEmptyTrash)
+            .await
+            .expect("reload reply");
+        let data = loaded(reply);
+        assert!(data.trashed_captures.is_empty());
+        assert!(!data.captures.iter().any(|c| c.id == "cap-web-1"));
+    }
+
+    #[tokio::test]
+    async fn unknown_ids_and_untrashed_restores_stay_quiet() {
+        let runtime = runtime();
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreTrashCapture {
+                    capture_id: "no-such-capture".to_owned(),
+                })
+                .await,
+            None
+        );
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreRestoreCapture {
+                    capture_id: "cap-note-1".to_owned(),
+                })
+                .await,
+            None,
+            "restoring a capture that was never trashed is a quiet no-op"
+        );
+        assert_eq!(
+            runtime
+                .execute(AppEffect::StorePermanentlyDeleteCapture {
+                    capture_id: "no-such-capture".to_owned(),
+                })
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn update_capture_content_persists_inline_edit() {
+        let runtime = runtime();
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreUpdateCaptureContent {
+                    capture_id: "cap-note-1".to_owned(),
+                    title: "Edited inline".to_owned(),
+                    body: "Edited body".to_owned(),
+                })
+                .await,
+            None,
+            "inline edit persists quietly"
+        );
+        let data = loaded(runtime.clone().boot_load().await);
+        let edited = data
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .expect("cap-note-1");
+        assert_eq!(edited.title, "Edited inline");
+        assert_eq!(edited.body, "Edited body");
     }
 }

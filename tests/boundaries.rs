@@ -170,6 +170,7 @@ fn platform_layer_never_imports_upper_layers() {
         "src/platform/screenshot.rs",
         "src/platform/audio.rs",
         "src/platform/clipboard.rs",
+        "src/platform/hardware.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(
@@ -204,6 +205,7 @@ fn services_and_integrations_layers_stay_one_way() {
     for rel in [
         "src/services/mod.rs",
         "src/services/ai.rs",
+        "src/services/ai_supervisor.rs",
         "src/services/media.rs",
         "src/services/mcp.rs",
         "src/services/store.rs",
@@ -238,6 +240,8 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/integrations/ai/mod.rs",
         "src/integrations/ai/whisper.rs",
         "src/integrations/ai/llm.rs",
+        "src/integrations/ai/catalog.rs",
+        "src/integrations/ai/downloader.rs",
         "src/integrations/mcp/mod.rs",
         "src/integrations/mcp/types.rs",
         "src/integrations/mcp/keyring.rs",
@@ -251,6 +255,18 @@ fn services_and_integrations_layers_stay_one_way() {
         assert!(!source.contains("crate::services"));
         assert!(!source.contains("crate::database"));
     }
+    // The Milestone-C catalog/downloader modules take models/bin dirs as
+    // parameters and must not reach up into the platform layer either.
+    for rel in [
+        "src/integrations/ai/catalog.rs",
+        "src/integrations/ai/downloader.rs",
+    ] {
+        let source = strip_comment_lines(&read_source(rel));
+        assert!(
+            !source.contains("crate::platform"),
+            "{rel} must not import the platform layer"
+        );
+    }
 }
 
 #[test]
@@ -263,6 +279,7 @@ fn ui_layer_touches_only_app_and_iced() {
         "src/ui/views/for_you.rs",
         "src/ui/views/library.rs",
         "src/ui/views/inspector.rs",
+        "src/ui/views/trash.rs",
         "src/ui/views/collections.rs",
         "src/ui/views/modals.rs",
         "src/ui/views/settings.rs",

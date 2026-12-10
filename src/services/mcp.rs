@@ -424,11 +424,13 @@ impl McpWorkspaceService {
                     transcript: None,
                     ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
                     ai_discarded_image: false,
+                    tags: Vec::new(),
                     links: Vec::new(),
                     collection_ids: Vec::new(),
                     related_ids: Vec::new(),
                     created_label: compact_timestamp(&hit.created_at),
                     created_at: normalize_timestamp(&hit.created_at),
+                    deleted_at: None,
                 })
                 .collect()
         } else {
@@ -565,11 +567,13 @@ fn record_item_to_capture(item: EssentialRecordItem) -> CaptureRecord {
         transcript: None,
         ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
         ai_discarded_image: false,
+        tags: Vec::new(),
         links: Vec::new(),
         collection_ids: Vec::new(),
         related_ids: Vec::new(),
         created_label: compact_timestamp(&item.created_at),
         created_at: normalize_timestamp(&item.created_at),
+        deleted_at: None,
     }
 }
 
@@ -596,11 +600,13 @@ fn note_item_to_capture(item: EssentialNoteItem) -> CaptureRecord {
         transcript: None,
         ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
         ai_discarded_image: false,
+        tags: Vec::new(),
         links: Vec::new(),
         collection_ids: Vec::new(),
         related_ids: Vec::new(),
         created_label: compact_timestamp(&item.created_at),
         created_at: normalize_timestamp(&item.created_at),
+        deleted_at: None,
     }
 }
 

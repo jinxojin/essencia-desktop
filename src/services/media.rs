@@ -11,6 +11,11 @@ use std::time::Instant;
 
 use crate::platform::{self, audio, clipboard, screenshot};
 
+// The inline Detail Inspector voice memo player is surfaced through this
+// facade (never through `crate::platform` directly) so the application
+// layer keeps its strict one-way import rule.
+pub use crate::platform::audio::{AudioPlaybackTelemetry, AudioPlayerHandle};
+
 /// Clipboard content normalised for the app layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardMediaPayload {
@@ -100,6 +105,13 @@ pub async fn capture_screen_file(stem: &str) -> Result<String, String> {
         .await
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|err| err.to_string())
+}
+
+/// Open a saved WAV memo for inline playback through the cpal default
+/// output device. Errors are honest strings ("no output device", parse
+/// failures) that travel back to the UI through `AppMessage`.
+pub fn open_voice_player(path: &str) -> Result<AudioPlayerHandle, String> {
+    AudioPlayerHandle::open(PathBuf::from(path))
 }
 
 /// Read the system clipboard as media: an image normalised into

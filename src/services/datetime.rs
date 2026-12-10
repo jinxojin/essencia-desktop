@@ -224,10 +224,20 @@ fn parse_time_token(raw: &str) -> Option<NaiveTime> {
         Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
         None => (digits.parse::<u32>().ok()?, 0),
     };
-    if !(1..=12).contains(&hour) || minute > 59 {
+    if minute > 59 {
         return None;
     }
-    let hour = if hour == 12 { 0 } else { hour } + if pm { 12 } else { 0 };
+    // A redundant "pm" on a 24-hour hour ("14:35pm", "18pm") is a common
+    // spoken form — keep the hour as-is instead of rejecting the token.
+    let hour_24h = pm && (13..=23).contains(&hour);
+    if !(1..=12).contains(&hour) && !hour_24h {
+        return None;
+    }
+    let hour = if hour_24h {
+        hour
+    } else {
+        (if hour == 12 { 0 } else { hour }) + if pm { 12 } else { 0 }
+    };
     NaiveTime::from_hms_opt(hour, minute, 0)
 }
 
@@ -347,6 +357,34 @@ mod tests {
             parse_due_input("Today 12pm", now()),
             Some(iso(2026, 12, 7, 12, 0))
         );
+    }
+
+    #[test]
+    fn redundant_pm_on_24h_hours_is_accepted() {
+        // "14:35pm" and "18pm" are spoken 24h forms with a redundant suffix.
+        assert_eq!(
+            parse_due_input("14:35pm", now()),
+            Some(iso(2026, 12, 7, 14, 35))
+        );
+        assert_eq!(
+            parse_due_input("Today 14:35 pm", now()),
+            Some(iso(2026, 12, 7, 14, 35))
+        );
+        assert_eq!(
+            parse_due_input("today at 14:35pm", now()),
+            Some(iso(2026, 12, 7, 14, 35))
+        );
+        assert_eq!(
+            parse_due_input("Tomorrow 18pm", now()),
+            Some(iso(2026, 12, 8, 18, 0))
+        );
+        assert_eq!(
+            parse_due_input("Today 23:59pm", now()),
+            Some(iso(2026, 12, 7, 23, 59))
+        );
+        // A redundant "am" on a 24h hour stays contradictory and is rejected.
+        assert_eq!(parse_due_input("Today 14:35am", now()), None);
+        assert_eq!(parse_due_input("Today 24pm", now()), None);
     }
 
     #[test]

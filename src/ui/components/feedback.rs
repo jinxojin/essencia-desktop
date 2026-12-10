@@ -10,9 +10,10 @@ use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEM
 use crate::ui::theme::styles::{ai_badge_style, ai_dot_style, no_shadow, segment_cell_style};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
-use iced::widget::{Space, column, container, row, text};
-use iced::{Background, Border, Color, Element, Pixels, Theme};
+use iced::widget::{Space, button, column, container, row, text};
+use iced::{Background, Border, Color, Element, Length, Pixels, Theme};
 
+use super::controls::ButtonVariant;
 use super::state::{ComponentState, state_badge};
 
 /// One segment of a [`segmented_bar`].
@@ -207,6 +208,52 @@ pub fn error_banner<'a, Message: Clone + 'a>(
                 .font(UI_FONT_SEMIBOLD)
                 .size(typography::MD),
             text(message).font(UI_FONT_SEMIBOLD).size(typography::BODY),
+        ]
+        .spacing(spacing::SM)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([spacing::SMD, spacing::MD])
+    .style(error_banner_style(mode))
+    .into()
+}
+
+/// Compact caption-sized "Copy" chip: borderless Ghost variant with a
+/// CAPTION label — the 1-click affordance for liftable error text, since
+/// iced text is not mouse-selectable.
+pub fn compact_copy_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    on_copy: Message,
+) -> Element<'a, Message> {
+    button(
+        text("Copy")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::CAPTION)
+            .align_x(iced::Alignment::Center),
+    )
+    .padding([spacing::XS, spacing::SM])
+    .style(ButtonVariant::Ghost.style_fn(mode))
+    .on_press(on_copy)
+    .into()
+}
+
+/// [`error_banner`] plus a compact "Copy" button that sends `on_copy`
+/// (typically `AppMessage::CopyToClipboard`). `error_banner` itself stays
+/// untouched for callers and tests that have no copy affordance.
+pub fn copyable_error_banner<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    message: &'a str,
+    on_copy: Message,
+) -> Element<'a, Message> {
+    container(
+        row![
+            text(ComponentState::Error.shape_glyph())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::MD),
+            text(message)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .width(Length::Fill),
+            compact_copy_button(mode, on_copy),
         ]
         .spacing(spacing::SM)
         .align_y(iced::Alignment::Center),

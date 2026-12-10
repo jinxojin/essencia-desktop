@@ -57,6 +57,19 @@ const MIGRATION_0003_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
     "../../migrations/0003_capture_media_and_ai.sql"
 ));
 
+/// Migration 0004 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0004_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0004_capture_tags.sql"));
+
+/// Migration 0005 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0005_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
+    "../../migrations/0005_drop_seeded_demo_events.sql"
+));
+
+/// Migration 0006 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0006_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0006_capture_trash.sql"));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
@@ -82,6 +95,27 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0003_capture_media_and_ai"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0003_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                4,
+                std::borrow::Cow::Borrowed("0004_capture_tags"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0004_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                5,
+                std::borrow::Cow::Borrowed("0005_drop_seeded_demo_events"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0005_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                6,
+                std::borrow::Cow::Borrowed("0006_capture_trash"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0006_SQL.clone(),
                 false,
             ),
         ])

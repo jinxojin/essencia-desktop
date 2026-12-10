@@ -10,8 +10,9 @@ pub mod theme;
 pub mod views;
 
 use crate::app::{
-    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, McpRuntime, QuickCaptureField,
-    SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode, VoiceCaptureMode, WorkspaceView,
+    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, IpcServer, McpRuntime,
+    QuickCaptureField, SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode, TriggerCommand,
+    VoiceCaptureMode, WorkspaceView, default_ipc_socket_path, trigger_to_app_message,
 };
 use crate::ui::keyboard::keyboard_event_to_message;
 use crate::ui::motion::{MotionState, is_active_pulse};
@@ -71,6 +72,14 @@ pub struct LaunchOptions {
     pub db_path: Option<String>,
     /// Shared in-memory database, nothing persisted (`--memory`).
     pub memory: bool,
+    /// Semantic trigger requested via `--trigger capture|voice|search|focus`
+    /// (`-t`). The CLI attempts to hand it to a running instance over the
+    /// IPC socket first; only when no instance answers does the booted app
+    /// run it on startup.
+    pub trigger: Option<TriggerCommand>,
+    /// Opt out of single-instance handoff (`--new-instance`): always boot a
+    /// fresh window instead of forwarding triggers to a running instance.
+    pub new_instance: bool,
 }
 
 impl Default for LaunchOptions {
@@ -84,6 +93,8 @@ impl Default for LaunchOptions {
             no_motion: false,
             db_path: None,
             memory: false,
+            trigger: None,
+            new_instance: false,
         }
     }
 }
@@ -125,6 +136,15 @@ impl LaunchOptions {
                     None => eprintln!("open-essential: --db expects a database file path"),
                 },
                 "--memory" => options.memory = true,
+                "--trigger" | "-t" => {
+                    match args.next().as_deref().and_then(TriggerCommand::parse_str) {
+                        Some(cmd) => options.trigger = Some(cmd),
+                        None => eprintln!(
+                            "open-essential: --trigger expects capture|voice|search|focus"
+                        ),
+                    }
+                }
+                "--new-instance" => options.new_instance = true,
                 other => eprintln!("open-essential: ignoring unknown argument '{other}'"),
             }
         }
@@ -365,6 +385,10 @@ pub struct ShellState {
     /// hold-recording, so the release resolves as stop-and-process instead of
     /// a text tap.
     essential_promoted_to_hold: bool,
+    /// Path of the single-instance IPC socket this shell listens on
+    /// (`$XDG_RUNTIME_DIR/open-essential.sock`, OS data-dir fallback).
+    /// Zero-IO on construction: env resolution only.
+    pub ipc_socket_path: std::path::PathBuf,
 }
 
 impl ShellState {
@@ -383,6 +407,7 @@ impl ShellState {
             essential_hold_seq: 0,
             essential_key_down: false,
             essential_promoted_to_hold: false,
+            ipc_socket_path: default_ipc_socket_path(),
         }
     }
 
@@ -446,6 +471,10 @@ pub enum UiMessage {
     ClipboardPasteHotkey,
     /// Completed background task that had no message to emit.
     Noop,
+    /// A semantic trigger arrived from an external `--trigger` invocation
+    /// over the single-instance IPC socket: focus the window and apply the
+    /// mapped app transition ([`trigger_to_app_message`]).
+    IpcTrigger(TriggerCommand),
 }
 
 /// Hold duration (ms) after which an Essential Key press promotes from tap
@@ -528,6 +557,15 @@ fn dispatch_app(shell: &mut ShellState, message: AppMessage) -> Task<UiMessage> 
     dispatch_hover(shell, Some(message))
 }
 
+/// True while opening Settings must immediately probe hardware & preset
+/// installs: the shell dispatches a follow-up `AiRefreshManagedStatus`
+/// exactly when a `SelectNav(WorkspaceView::Settings)` lands while the live
+/// managed-AI status snapshot is still unknown. Pure and testable.
+pub fn should_probe_managed_status(message: &AppMessage, state: &AppState) -> bool {
+    matches!(message, AppMessage::SelectNav(WorkspaceView::Settings))
+        && state.managed_ai_status.is_none()
+}
+
 /// True exactly while the shell must subscribe to `iced::window::frames()`:
 /// a spring is still converging OR a live pulse needs per-frame polling
 /// (voice recording telemetry / AI-processing cue) AND reduced motion is
@@ -568,6 +606,14 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
             if let Some(store) = shell.store.clone() {
                 boot_tasks.push(Task::perform(store.boot_load(), UiMessage::App));
             }
+            if let Some(cmd) = options.trigger {
+                // No running instance handled `--trigger`, so this fresh
+                // window runs it on startup through the same IPC path.
+                boot_tasks.push(Task::perform(
+                    std::future::ready(cmd),
+                    UiMessage::IpcTrigger,
+                ));
+            }
             (shell, Task::batch(boot_tasks))
         },
         update_shell,
@@ -602,9 +648,19 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
 /// and `iced::event::listen()` mouse CursorMoved/CursorLeft events are
 /// batched in ONLY while [`should_track_sidebar_hover`] holds, so a settled
 /// Docked shell draws no frame stream and no mouse stream at all.
+///
+/// Slice 3 additionally keeps ONE always-on `iced::event::listen_with` stream
+/// of idle mouse CursorMoved events mapped to [`AppMessage::CursorMoved`]:
+/// the right-click context menu anchors on the last cursor position
+/// (`mouse_area` right-presses carry no coordinates), so the shell must know
+/// where the pointer is even while Docked. Captured (widget-consumed) events
+/// are dropped so the sidebar-hover stream never double-maps a move.
 fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     let keyboard = iced::event::listen_with(keyboard_event_to_message);
     let mut subscriptions = vec![keyboard];
+    subscriptions.push(iced::event::listen_with(|event, status, _window| {
+        cursor_moved_message(event, status).map(UiMessage::App)
+    }));
     if should_track_sidebar_hover(shell) {
         subscriptions.push(iced::event::listen().filter_map(|event| match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
@@ -617,7 +673,66 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     if should_request_frames(shell) {
         subscriptions.push(iced::window::frames().map(UiMessage::Frame));
     }
+    subscriptions.push(
+        iced::Subscription::run_with(shell.ipc_socket_path.clone(), ipc_trigger_stream)
+            .map(UiMessage::IpcTrigger),
+    );
     iced::Subscription::batch(subscriptions)
+}
+
+/// Streams IPC triggers from the single-instance Unix socket. The listener
+/// binds lazily inside the stream (first poll), so `update_shell` never does
+/// IO synchronously; if binding fails — e.g. a second `--new-instance`
+/// window that cannot claim the socket — the stream logs a warning and ends,
+/// leaving the primary instance as the sole trigger receiver. Stable
+/// `ipc_socket_path` data keeps iced's subscription dedupe from ever
+/// restarting the stream (and re-binding the live listener).
+#[expect(
+    clippy::ptr_arg,
+    reason = "iced::Subscription::run_with requires fn(&PathBuf) matching the owned PathBuf key"
+)]
+fn ipc_trigger_stream(
+    path: &std::path::PathBuf,
+) -> impl iced::futures::Stream<Item = TriggerCommand> + use<> {
+    let path = path.clone();
+    iced::futures::stream::unfold::<Option<IpcServer>, _, _, _>(None, move |state| {
+        let path = path.clone();
+        async move {
+            let server = match state {
+                Some(server) => server,
+                None => match IpcServer::bind(&path).await {
+                    Ok(server) => server,
+                    Err(err) => {
+                        tracing::warn!(%err, "IPC single-instance listener unavailable");
+                        return None;
+                    }
+                },
+            };
+            server
+                .accept_next_trigger()
+                .await
+                .map(|cmd| (cmd, Some(server)))
+        }
+    })
+}
+
+/// Streams UI messages for the app-core cursor anchor: an idle
+/// `mouse::Event::CursorMoved` becomes [`AppMessage::CursorMoved`] so a later
+/// right-press can anchor the context menu at the pointer. Events a widget
+/// already captured are ignored (they flow through that widget instead), and
+/// every other event maps to `None`. Pure — unit-tested without a window.
+fn cursor_moved_message(event: iced::Event, status: iced::event::Status) -> Option<AppMessage> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })
+            if status == iced::event::Status::Ignored =>
+        {
+            Some(AppMessage::CursorMoved {
+                x: position.x,
+                y: position.y,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Bridges UI messages into the pure app-core transition and dispatches the
@@ -638,7 +753,51 @@ pub(crate) fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessa
     update_app(state, message).0
 }
 
+/// Pure lookup of the Share-copy body the shell must write to the clipboard
+/// for [`AppMessage::CopyCaptureAs`] / [`AppMessage::CopyCollectionAs`]. The
+/// core transition formats and records the same text (and closes the menu);
+/// the clipboard write itself is a shell-only side effect via
+/// `iced::clipboard::write`. Unknown targets yield `None`, mirroring the core
+/// no-op, so a stale menu never writes garbage.
+fn share_clipboard_text(state: &AppState, message: &AppMessage) -> Option<String> {
+    match message {
+        AppMessage::CopyCaptureAs { capture_id, format } => state
+            .captures
+            .iter()
+            .chain(state.trashed_captures.iter())
+            .find(|capture| capture.id == *capture_id)
+            .map(|capture| app::format_capture_share_text(capture, *format)),
+        AppMessage::CopyCollectionAs {
+            collection_id,
+            format,
+        } => {
+            let collection = state
+                .collections
+                .iter()
+                .find(|collection| collection.id == *collection_id)?;
+            let members: Vec<app::Capture> = app::captures_in_collection(state, collection_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            Some(app::format_collection_share_text(
+                collection, &members, *format,
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, Vec<AppEffect>) {
+    // Copy-to-clipboard is executed by the shell (the core transition is a
+    // deliberate no-op): iced text is not mouse-selectable, so this is the
+    // only way users can lift error strings out of banners.
+    if let AppMessage::CopyToClipboard(text) = message {
+        return (iced::clipboard::write(text), Vec::new());
+    }
+    // Slice 3: the Share submenu's Copy as Plaintext / Markdown is formatted
+    // by the pure core and written here — capture BEFORE the core transition
+    // mutates state (the copy messages close the menu but leave lists intact).
+    let share_copy = share_clipboard_text(state, &message);
     if !state.search_open
         && matches!(
             message,
@@ -659,6 +818,9 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     let effects = crate::app::update_with_effects(state, message);
 
     let mut tasks: Vec<Task<AppMessage>> = Vec::new();
+    if let Some(text) = share_copy {
+        tasks.push(iced::clipboard::write(text));
+    }
     if let Some(target) = focus_target(open_before, capture_before, &query_before, state) {
         tasks.push(focus_task_for(target));
     }
@@ -742,6 +904,17 @@ fn batch_effects(
 pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Noop => Task::none(),
+        UiMessage::IpcTrigger(cmd) => {
+            // A global desktop hotkey fired from an external `--trigger`
+            // process: raise/focus the existing window (Wayland compositors
+            // only honor focus requests from the app itself), then dispatch
+            // the mapped core transition, if any.
+            let focus = iced::window::oldest().and_then(iced::window::gain_focus::<UiMessage>);
+            match trigger_to_app_message(cmd, &shell.app) {
+                Some(message) => Task::batch(vec![focus, dispatch_app(shell, message)]),
+                None => focus,
+            }
+        }
         UiMessage::Frame(now) => {
             shell.motion.tick(now);
             // Poll the live voice recorder while a capture is recording so
@@ -751,6 +924,28 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             {
                 shell.app.quick_capture.voice_rms = rms;
                 shell.app.quick_capture.voice_elapsed_ms = elapsed_ms;
+            }
+            // Poll the live managed-model download while one is active so the
+            // Essential Yellow progress bar animates smoothly every frame
+            // (`live_download_progress` is `None` while the supervisor lock
+            // is momentarily held, so a miss keeps the last known value).
+            if shell.app.ai_download_active.is_some()
+                && let Some((label, fraction)) = shell.ai_runtime.live_download_progress()
+            {
+                shell.app.ai_download_active = Some((label, fraction));
+            }
+            // Poll the inline voice memo player while playback is active so
+            // the Detail Inspector scrub bar and MM:SS time advance every
+            // frame; EOF auto-pause in the engine flows back through
+            // telemetry, dropping the pulse and the frame stream to idle.
+            if shell.app.audio_playback.is_playing()
+                && let Some(telemetry) = shell.ai_runtime.live_audio_telemetry()
+            {
+                shell.app.audio_playback.playing = telemetry.playing;
+                shell.app.audio_playback.position_ms = telemetry.position_ms;
+                if telemetry.duration_ms > 0 {
+                    shell.app.audio_playback.duration_ms = telemetry.duration_ms;
+                }
             }
             Task::none()
         }
@@ -838,6 +1033,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 }
             );
             let workspace_loaded_ok = matches!(message, AppMessage::WorkspaceLoaded(Ok(_)));
+            // Captured BEFORE the message moves into the core update: opening
+            // Settings with an unknown managed status probes hardware & preset
+            // installs immediately instead of waiting for a manual Refresh.
+            let probe_managed_status = should_probe_managed_status(&message, &shell.app);
             let (ui_task, effects) = update_app(&mut shell.app, message);
             if workspace_loaded_ok && (shell.cli.dark || shell.cli.no_motion) {
                 // Session-only CLI overrides beat the persisted preferences
@@ -852,14 +1051,22 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // Resync after any override; reduced motion snaps so the boot
             // load never plays an intro animation.
             shell.motion.sync_targets(&shell.app);
-            batch_effects(
+            let task = batch_effects(
                 shell.mcp.as_ref(),
                 shell.store.as_ref(),
                 &shell.ai_runtime,
                 ui_task.map(UiMessage::App),
                 effects,
                 start_loopback,
-            )
+            );
+            if probe_managed_status {
+                Task::batch(vec![
+                    task,
+                    dispatch_app(shell, AppMessage::AiRefreshManagedStatus),
+                ])
+            } else {
+                task
+            }
         }
     }
 }
@@ -883,6 +1090,69 @@ mod tests {
         assert!(!options.dark);
         assert_eq!(options.view, WorkspaceView::ForYou);
         assert_eq!(LaunchOptions::parse(std::iter::empty()), options);
+    }
+
+    #[test]
+    fn trigger_flags_parse_aliases_and_reject_unknown_values() {
+        assert_eq!(
+            LaunchOptions::parse(args(&["--trigger", "capture"])).trigger,
+            Some(TriggerCommand::Capture)
+        );
+        assert_eq!(
+            LaunchOptions::parse(args(&["-t", "search"])).trigger,
+            Some(TriggerCommand::Search)
+        );
+        assert_eq!(
+            LaunchOptions::parse(args(&["--trigger", "bogus"])).trigger,
+            None
+        );
+        assert_eq!(LaunchOptions::parse(args(&["--trigger"])).trigger, None);
+        assert!(LaunchOptions::parse(args(&["--new-instance"])).new_instance);
+        assert!(!LaunchOptions::default().new_instance);
+    }
+
+    #[test]
+    fn ipc_trigger_capture_opens_quick_capture_with_screen_grab() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let task = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Capture));
+        assert!(shell.app.quick_capture_open);
+        assert!(shell.app.quick_capture.screen_capturing);
+        assert!(
+            task.units() > 0,
+            "window focus + capture effects are dispatched"
+        );
+    }
+
+    #[test]
+    fn ipc_trigger_voice_toggles_long_recording() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Voice));
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::LongRecording
+        );
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Voice));
+        assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    }
+
+    #[test]
+    fn ipc_trigger_search_opens_spotlight_but_leaves_it_open_when_already_open() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
+        assert!(shell.app.search_open);
+        shell.app.search_query = "held".to_owned();
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
+        assert!(shell.app.search_open, "an open Spotlight stays untouched");
+        assert_eq!(shell.app.search_query, "held");
+    }
+
+    #[test]
+    fn ipc_trigger_focus_changes_no_app_state() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Focus));
+        assert!(!shell.app.quick_capture_open);
+        assert!(!shell.app.search_open);
+        assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
     }
 
     #[test]
@@ -1677,6 +1947,66 @@ mod tests {
         assert!(!should_request_frames(&shell));
     }
 
+    #[test]
+    fn active_download_keeps_frames_alive_and_polls_live_progress() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(!is_active_pulse(&shell.app));
+        shell.app.ai_download_active = Some(("gemma-4-e2b-q4.gguf".to_owned(), 0.0));
+        assert!(is_active_pulse(&shell.app));
+        assert!(should_request_frames(&shell));
+        // A frame polls the live download headlessly: the supervisor is not
+        // actually downloading, so the poll yields `None` and the last known
+        // `(label, fraction)` pair survives the tick.
+        let _ = update_shell(&mut shell, UiMessage::Frame(Instant::now()));
+        assert_eq!(
+            shell.app.ai_download_active,
+            Some(("gemma-4-e2b-q4.gguf".to_owned(), 0.0))
+        );
+        // Once the download finishes the pulse self-releases to 0% idle CPU.
+        shell.app.ai_download_active = None;
+        for _ in 0..600 {
+            shell.motion.tick_dt(1.0 / 60.0);
+        }
+        assert!(!shell.motion.is_animating());
+        assert!(!is_active_pulse(&shell.app));
+        assert!(
+            !should_request_frames(&shell),
+            "finished download self-releases the frame subscription"
+        );
+    }
+
+    #[test]
+    fn opening_settings_probes_managed_status_exactly_when_unknown() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(shell.app.managed_ai_status.is_none());
+        assert!(
+            should_probe_managed_status(
+                &AppMessage::SelectNav(WorkspaceView::Settings),
+                &shell.app
+            ),
+            "Settings with no live snapshot must trigger the hardware probe"
+        );
+        assert!(
+            !should_probe_managed_status(
+                &AppMessage::SelectNav(WorkspaceView::Library),
+                &shell.app
+            ),
+            "other destinations never probe"
+        );
+        // The real shell transition dispatches the follow-up probe headlessly
+        // without panicking (the probe Task is deferred; the snapshot arrives
+        // asynchronously via `AiManagedStatusLoaded`).
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SelectNav(WorkspaceView::Settings)),
+        );
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::AiRefreshManagedStatus),
+        );
+        assert_eq!(shell.app.view, WorkspaceView::Settings);
+    }
+
     fn sample_store_data(
         theme: ThemeMode,
         sidebar_mode: SidebarMode,
@@ -1687,6 +2017,7 @@ mod tests {
             tasks: Vec::new(),
             events: Vec::new(),
             collections: Vec::new(),
+            trashed_captures: Vec::new(),
             clipboard_preview: Some(ClipboardPreview {
                 text: "copied snippet".to_owned(),
                 source_label: "Clipboard · store".to_owned(),
@@ -1696,6 +2027,7 @@ mod tests {
             sidebar_mode,
             reduced_motion,
             ai_config: crate::app::AiConfigData::default(),
+            managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),
         })
     }
@@ -1788,5 +2120,136 @@ mod tests {
             UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
         );
         assert_eq!(live.app.tasks[0].status, app::TaskStatus::Completed);
+    }
+
+    #[test]
+    fn cursor_subscription_maps_only_idle_cursor_moved_events() {
+        let moved = iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(120.0, 64.0),
+        });
+        assert_eq!(
+            cursor_moved_message(moved.clone(), iced::event::Status::Ignored),
+            Some(AppMessage::CursorMoved { x: 120.0, y: 64.0 })
+        );
+        // A widget-captured move must not double-anchor the menu.
+        assert_eq!(
+            cursor_moved_message(moved, iced::event::Status::Captured),
+            None
+        );
+        assert_eq!(
+            cursor_moved_message(
+                iced::Event::Mouse(iced::mouse::Event::CursorLeft),
+                iced::event::Status::Ignored,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cursor_moved_message_flows_into_app_state_anchor() {
+        let mut state = app::boot();
+        let _ = update(&mut state, AppMessage::CursorMoved { x: 440.0, y: 220.0 });
+        assert_eq!(state.cursor_position, (440.0, 220.0));
+    }
+
+    #[test]
+    fn share_clipboard_text_mirrors_the_core_formatters_for_both_targets() {
+        let state = app::boot();
+        let capture = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .expect("seeded note");
+        assert_eq!(
+            share_clipboard_text(
+                &state,
+                &AppMessage::CopyCaptureAs {
+                    capture_id: "cap-note-1".to_owned(),
+                    format: app::ShareFormat::Markdown,
+                },
+            ),
+            Some(app::format_capture_share_text(
+                capture,
+                app::ShareFormat::Markdown
+            ))
+        );
+        let collection = state
+            .collections
+            .iter()
+            .find(|c| c.id == "col-manual-1")
+            .expect("seeded manual collection");
+        let members: Vec<app::Capture> = app::captures_in_collection(&state, "col-manual-1")
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            share_clipboard_text(
+                &state,
+                &AppMessage::CopyCollectionAs {
+                    collection_id: "col-manual-1".to_owned(),
+                    format: app::ShareFormat::Plaintext,
+                },
+            ),
+            Some(app::format_collection_share_text(
+                collection,
+                &members,
+                app::ShareFormat::Plaintext,
+            ))
+        );
+        // Unknown targets yield None — a stale menu writes nothing.
+        assert_eq!(
+            share_clipboard_text(
+                &state,
+                &AppMessage::CopyCaptureAs {
+                    capture_id: "nope".to_owned(),
+                    format: app::ShareFormat::Plaintext,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            share_clipboard_text(
+                &state,
+                &AppMessage::CopyCollectionAs {
+                    collection_id: "nope".to_owned(),
+                    format: app::ShareFormat::Markdown,
+                },
+            ),
+            None
+        );
+        // Trashed captures copy too (the menu stays available inside Trash).
+        let mut trashed = app::boot();
+        let id = trashed.captures[0].id.clone();
+        app::update(&mut trashed, AppMessage::TrashCapture(id.clone()));
+        let body = share_clipboard_text(
+            &trashed,
+            &AppMessage::CopyCaptureAs {
+                capture_id: id,
+                format: app::ShareFormat::Plaintext,
+            },
+        );
+        assert!(body.is_some_and(|text| text.contains(&trashed.trashed_captures[0].title)));
+    }
+
+    #[test]
+    fn copy_capture_as_dispatch_writes_clipboard_and_closes_the_menu() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.app.context_menu = Some(app::ContextMenuState {
+            target: app::ContextMenuTarget::Capture("cap-note-1".to_owned()),
+            anchor: (10.0, 10.0),
+            share_expanded: true,
+        });
+        let task = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::CopyCaptureAs {
+                capture_id: "cap-note-1".to_owned(),
+                format: app::ShareFormat::Markdown,
+            }),
+        );
+        assert!(shell.app.context_menu.is_none(), "menu closes after copy");
+        assert!(
+            task.units() > 0,
+            "clipboard write + core effects are dispatched"
+        );
     }
 }

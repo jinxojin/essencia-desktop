@@ -8,11 +8,11 @@
 
 use crate::app::ThemeMode;
 use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::no_shadow;
-use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
+use crate::ui::theme::styles;
+use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use iced::widget::{container, row, text};
-use iced::{Background, Border, Color, Element};
+use iced::{Color, Element};
 
 /// The five lifecycle states a component can display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,17 +119,7 @@ pub fn state_badge<'a, Message: Clone + 'a>(
         .align_y(iced::Alignment::Center),
     )
     .padding([spacing::XS, spacing::SMD])
-    .style(move |_| container::Style {
-        text_color: Some(foreground),
-        background: Some(Background::Color(background)),
-        border: Border {
-            color: background,
-            width: 1.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    })
+    .style(styles::state_badge_style(foreground, background))
     .into()
 }
 

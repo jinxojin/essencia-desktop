@@ -46,14 +46,21 @@ pub fn build_match_query(raw: &str) -> Option<String> {
 
 /// Source-scoped BM25 search over capture FTS rows; `capture_id` is an
 /// UNINDEXED column filtered directly, and best matches come first because
-/// bm25() scores are inverted (more negative is better).
+/// bm25() scores are inverted (more negative is better). Trashed captures
+/// (`deleted_at` set) are excluded via the live `captures` row.
 pub const CAPTURE_SEARCH_SQL: &str = "SELECT capture_id FROM captures_fts \
      WHERE captures_fts MATCH ? AND source_id = ? \
+     AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = captures_fts.source_id \
+     AND c.capture_id = captures_fts.capture_id AND c.deleted_at IS NOT NULL) \
      ORDER BY bm25(captures_fts) ASC LIMIT ?";
 
-/// Source-scoped BM25 search over task FTS rows.
+/// Source-scoped BM25 search over task FTS rows. Tasks whose linked capture
+/// is trashed (`deleted_at` set) are excluded.
 pub const TASK_SEARCH_SQL: &str = "SELECT task_id FROM tasks_fts \
      WHERE tasks_fts MATCH ? AND source_id = ? \
+     AND NOT EXISTS (SELECT 1 FROM tasks t JOIN captures c ON c.source_id = t.source_id \
+     AND c.capture_id = t.capture_id WHERE t.task_id = tasks_fts.task_id \
+     AND t.source_id = tasks_fts.source_id AND c.deleted_at IS NOT NULL) \
      ORDER BY bm25(tasks_fts) ASC LIMIT ?";
 
 impl Database {

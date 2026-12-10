@@ -10,25 +10,30 @@ pub mod media;
 pub mod modals;
 pub mod settings;
 pub mod sidebar;
+pub mod trash;
 
 use crate::app::ThemeMode;
 use iced::ContentFit;
 use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
-use iced::widget::{Column, Row, Space, column, container, image, pin, rule, scrollable, text};
+use iced::widget::{
+    Column, Row, Space, column, container, image, mouse_area, opaque, pin, rule, scrollable, stack,
+    text,
+};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, Capture, CaptureKind, SidebarMode, ViewLoadState, WorkspaceView,
+    AppMessage, AppState, Capture, CaptureKind, ContextMenuState, ContextMenuTarget, SidebarMode,
+    ViewLoadState, WorkspaceView,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, empty_state, error_banner, loading_state,
+    ai_processing_badge, copyable_error_banner, empty_state, loading_state,
 };
 pub use crate::ui::components::{
-    ModalAnchor, card_button, checkbox_glyph, list_row_button, modal_overlay,
+    ModalAnchor, card_button, checkbox_glyph, divider_subtle, list_row_button, modal_overlay,
 };
 use crate::ui::components::{modal_overlay_animated, sidebar_overlay_drawer};
 use crate::ui::motion::{AI_PROCESSING_STATUS, MotionState};
-use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 pub use modals::{
     QUICK_CAPTURE_DETAILS_ID, QUICK_CAPTURE_DUE_ID, QUICK_CAPTURE_TITLE_ID, SEARCH_INPUT_ID,
@@ -89,6 +94,7 @@ pub fn view_label(view: WorkspaceView) -> &'static str {
         WorkspaceView::Collections => "Collections",
         WorkspaceView::Search => "Search",
         WorkspaceView::Settings => "Settings",
+        WorkspaceView::Trash => "Trash",
     }
 }
 
@@ -141,7 +147,11 @@ pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Elemen
     if state.view != WorkspaceView::Settings
         && let Some(err) = &state.persistence_error
     {
-        main = main.push(error_banner(mode, err));
+        main = main.push(copyable_error_banner(
+            mode,
+            err,
+            AppMessage::CopyToClipboard(err.clone()),
+        ));
     }
     main = main.push(match state.view {
         WorkspaceView::ForYou => for_you::for_you_with_motion(state, motion),
@@ -149,6 +159,7 @@ pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Elemen
         WorkspaceView::Collections => collections::collections(state),
         WorkspaceView::Search => modals::search(state),
         WorkspaceView::Settings => settings::settings_with_motion(state, motion),
+        WorkspaceView::Trash => trash::trash(state),
     });
 
     // Docked sidebar PHYSICALLY slides in from off-screen left: the outer
@@ -239,32 +250,52 @@ pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Elemen
         base
     };
 
-    if state.quick_capture_open || motion.quick_capture_modal.value() > 0.0 {
-        modal_overlay_animated(
-            mode,
-            base,
-            modals::quick_capture_panel(state),
-            ModalAnchor::Center,
-            560.0,
-            spacing::LG.into(),
-            motion.quick_capture_modal.clamped(),
-        )
-    } else if state.search_open || motion.search_modal.value() > 0.0 {
-        // Spotlight Search: one constant frame anchored dead-middle, so the
-        // card never resizes or re-pads while typing — results only ever
-        // expand strictly downward (see `ModalAnchor::SpotlightMiddle`).
-        modal_overlay_animated(
-            mode,
-            base,
-            modals::search_dialog_with_motion(state, motion),
-            ModalAnchor::SpotlightMiddle,
-            SEARCH_MODAL_WIDTH,
-            SEARCH_MODAL_PADDING,
-            motion.search_modal.clamped(),
-        )
+    let modal_layer: Element<'_, AppMessage> =
+        if state.quick_capture_open || motion.quick_capture_modal.value() > 0.0 {
+            modal_overlay_animated(
+                mode,
+                base,
+                modals::quick_capture_panel(state),
+                ModalAnchor::Center,
+                560.0,
+                spacing::LG.into(),
+                motion.quick_capture_modal.clamped(),
+            )
+        } else if state.search_open || motion.search_modal.value() > 0.0 {
+            // Spotlight Search: one constant frame anchored dead-middle, so the
+            // card never resizes or re-pads while typing — results only ever
+            // expand strictly downward (see `ModalAnchor::SpotlightMiddle`).
+            modal_overlay_animated(
+                mode,
+                base,
+                modals::search_dialog_with_motion(state, motion),
+                ModalAnchor::SpotlightMiddle,
+                SEARCH_MODAL_WIDTH,
+                SEARCH_MODAL_PADDING,
+                motion.search_modal.clamped(),
+            )
+        } else {
+            base
+        };
+
+    // Slice 2B: the image lightbox floats above EVERYTHING else — modal
+    // overlays included — while open. Its scrim closes on backdrop click,
+    // and Esc reaches it via the app-layer `CloseOverlay` top tier.
+    let top: Element<'_, AppMessage> = if let Some(lightbox) = &state.image_lightbox {
+        stack![modal_layer, modals::image_lightbox_modal(state, lightbox)].into()
     } else {
-        base
+        modal_layer
+    };
+
+    // Slice 3: the right-click context menu is the topmost layer — it rides
+    // above modal overlays and the lightbox while its target still exists
+    // (a delete that vanished the row suppresses the stale menu).
+    if let Some(menu) = &state.context_menu
+        && context_menu_target_visible(state, &menu.target)
+    {
+        return stack![top, context_menu_overlay(state, menu)].into();
     }
+    top
 }
 
 /// Quiet banner for simulated load states (error state is the loud one).
@@ -288,7 +319,11 @@ fn view_load_banner<'a>(
             "Nothing here yet",
             "Actions would populate this view locally.",
         )),
-        ViewLoadState::Error(message) => Some(error_banner(mode, message)),
+        ViewLoadState::Error(message) => Some(copyable_error_banner(
+            mode,
+            message,
+            AppMessage::CopyToClipboard(message.clone()),
+        )),
     }
 }
 
@@ -363,12 +398,29 @@ pub fn capture_card(
     if capture.ai_status == AI_PROCESSING_STATUS {
         card = card.push(ai_processing_badge(mode, "AI PROCESSING"));
     }
-    card_button(
-        mode,
-        selected,
-        card,
-        Some(AppMessage::SelectCapture(capture.id.clone())),
+    wrap_capture_right_press(
+        card_button(
+            mode,
+            selected,
+            card,
+            Some(AppMessage::SelectCapture(capture.id.clone())),
+        ),
+        capture.id.clone(),
     )
+}
+
+/// Wraps a card in a right-press hotspot that raises the context menu for
+/// that capture. Left presses keep flowing to the inner card button, so
+/// selection is untouched.
+pub fn wrap_capture_right_press(
+    card: Element<'static, AppMessage>,
+    capture_id: String,
+) -> Element<'static, AppMessage> {
+    mouse_area(card)
+        .on_right_press(AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
+            capture_id,
+        )))
+        .into()
 }
 
 /// Compact one-line capture row (non-interactive).
@@ -480,11 +532,12 @@ pub fn scroll_body<'a>(content: impl Into<Element<'a, AppMessage>>) -> Element<'
     scroll_body_with_max_width(content, CONTENT_MAX_WIDTH)
 }
 
-/// Wordmark for the sidebar (Doto display, used only here and the inspector).
+/// Wordmark for the sidebar. Uses the semibold UI title role: Doto is
+/// reserved for >=28px hero metrics per DESIGN_SYSTEM §0.2.
 pub fn wordmark(mode: ThemeMode) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     text(crate::app::APP_TITLE)
-        .font(DISPLAY_FONT)
+        .font(UI_FONT_SEMIBOLD)
         .size(typography::LG)
         .color(parse_hex(tokens.text_display))
         .into()
@@ -495,6 +548,179 @@ pub fn vertical_divider(mode: ThemeMode) -> Element<'static, AppMessage> {
     rule::vertical(1)
         .style(styles::divider_subtle_style(mode))
         .into()
+}
+
+/// Fixed width of the floating right-click context menu (multiple of 4, so
+/// it rides the 4px grid; narrow enough to stay legible at `BODY` size).
+pub const CONTEXT_MENU_WIDTH: f32 = 220.0;
+
+/// True while an open context menu's target still exists in state. Deletes
+/// that the core does not pair with a menu close (e.g. `DeleteCollection`)
+/// would otherwise leave a menu pointing at a vanished row; the overlay is
+/// suppressed when this returns `false`.
+pub fn context_menu_target_visible(state: &AppState, target: &ContextMenuTarget) -> bool {
+    match target {
+        ContextMenuTarget::Capture(id) => state
+            .captures
+            .iter()
+            .chain(state.trashed_captures.iter())
+            .any(|capture| capture.id == *id),
+        ContextMenuTarget::Collection(id) => state.collections.iter().any(|c| c.id == *id),
+    }
+}
+
+/// One flat menu row: semibold `BODY` label on the shared
+/// [`list_row_button`] chrome; `None` renders it inert (e.g. Delete while
+/// Essential MCP is connected).
+fn context_menu_item(
+    mode: ThemeMode,
+    label: &'static str,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let content: Element<'static, AppMessage> = text(label)
+        .font(UI_FONT_SEMIBOLD)
+        .size(typography::BODY)
+        .color(parse_hex(tokens.text_primary))
+        .into();
+    list_row_button(mode, false, content, on_press)
+}
+
+/// One Share-submenu row: same chrome, indented by one grid step so the
+/// submenu reads nested under the `Share` toggle without new style helpers.
+fn context_menu_subitem(
+    mode: ThemeMode,
+    label: &'static str,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    list_row_button(
+        mode,
+        false,
+        owned_row(vec![
+            container(Space::new()).width(spacing::MD).into(),
+            text(label)
+                .font(UI_FONT)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+        ]),
+        on_press,
+    )
+}
+
+/// The floating right-click context menu layer: a full-window transparent
+/// dismiss scrim (left-click anywhere closes it; Esc reaches it as the top
+/// `CloseOverlay` tier in the core) plus the menu card pinned at the anchor
+/// — the last tracked cursor position. Captures offer Edit, an expandable
+/// Share submenu (Copy as Plaintext / Copy as Markdown), and Move to Trash;
+/// collections offer Share plus Delete collection (manual collections only,
+/// hidden while MCP is connected). Every item rides shared button chrome —
+/// zero inline style closures.
+pub fn context_menu_overlay<'a>(
+    state: &'a AppState,
+    menu: &ContextMenuState,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let mut items: Vec<Element<'static, AppMessage>> = Vec::new();
+    match &menu.target {
+        ContextMenuTarget::Capture(id) => {
+            items.push(context_menu_item(
+                mode,
+                "Edit",
+                Some(AppMessage::StartEditCapture(id.clone())),
+            ));
+            items.push(divider_subtle(mode).into());
+            items.push(context_menu_item(
+                mode,
+                "Share",
+                Some(AppMessage::ToggleContextShareSubmenu),
+            ));
+            if menu.share_expanded {
+                items.push(context_menu_subitem(
+                    mode,
+                    "Copy as Plaintext",
+                    Some(AppMessage::CopyCaptureAs {
+                        capture_id: id.clone(),
+                        format: crate::app::ShareFormat::Plaintext,
+                    }),
+                ));
+                items.push(context_menu_subitem(
+                    mode,
+                    "Copy as Markdown",
+                    Some(AppMessage::CopyCaptureAs {
+                        capture_id: id.clone(),
+                        format: crate::app::ShareFormat::Markdown,
+                    }),
+                ));
+            }
+            items.push(divider_subtle(mode).into());
+            items.push(context_menu_item(
+                mode,
+                "Move to Trash",
+                Some(AppMessage::TrashCapture(id.clone())),
+            ));
+        }
+        ContextMenuTarget::Collection(id) => {
+            items.push(context_menu_item(
+                mode,
+                "Share",
+                Some(AppMessage::ToggleContextShareSubmenu),
+            ));
+            if menu.share_expanded {
+                items.push(context_menu_subitem(
+                    mode,
+                    "Copy as Plaintext",
+                    Some(AppMessage::CopyCollectionAs {
+                        collection_id: id.clone(),
+                        format: crate::app::ShareFormat::Plaintext,
+                    }),
+                ));
+                items.push(context_menu_subitem(
+                    mode,
+                    "Copy as Markdown",
+                    Some(AppMessage::CopyCollectionAs {
+                        collection_id: id.clone(),
+                        format: crate::app::ShareFormat::Markdown,
+                    }),
+                ));
+            }
+            let smart = state
+                .collections
+                .iter()
+                .find(|collection| collection.id == *id)
+                .is_some_and(|collection| collection.smart);
+            if !smart && !state.sync_status.connected {
+                items.push(divider_subtle(mode).into());
+                items.push(context_menu_item(
+                    mode,
+                    "Delete collection",
+                    Some(AppMessage::DeleteCollection(id.clone())),
+                ));
+            }
+        }
+    }
+    let card = container(column(items).spacing(spacing::XS))
+        .width(Length::Fixed(CONTEXT_MENU_WIDTH))
+        .padding(spacing::SM)
+        .style(styles::surface_raised_panel(mode));
+    let scrim = mouse_area(
+        container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(AppMessage::CloseContextMenu)
+    .on_right_press(AppMessage::CloseContextMenu);
+    stack![
+        scrim,
+        pin(opaque(card))
+            .x((menu.anchor.0 + spacing::XS).max(0.0))
+            .y((menu.anchor.1 + spacing::XS).max(0.0))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .into()
 }
 
 #[cfg(test)]
@@ -535,6 +761,35 @@ mod tests {
             );
             let _ = root(&state);
             update(&mut state, AppMessage::CloseOverlay);
+            let _ = root(&state);
+        }
+    }
+
+    #[test]
+    fn root_stacks_image_lightbox_above_modal_overlays_in_all_tiers() {
+        const TIERS: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
+        for mode in TIERS {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::SelectCapture("cap-shot-1".to_owned()),
+            );
+            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::OpenImageLightbox {
+                    path: "desk_blueprint".to_owned(),
+                    title: "Sample screenshot".to_owned(),
+                    caption: Some("Placeholder UI capture (synthetic)".to_owned()),
+                },
+            );
+            // Lightbox over an open Quick Capture modal still constructs.
+            let _ = root(&state);
+            // Top Esc tier drops only the lightbox; the modal overlay layer
+            // keeps rendering underneath.
+            update(&mut state, AppMessage::CloseOverlay);
+            assert!(state.image_lightbox.is_none());
+            assert!(state.quick_capture_open);
             let _ = root(&state);
         }
     }
@@ -771,5 +1026,113 @@ mod tests {
             motion.tick_dt(FRAME);
             let _ = root_with_motion(&state, &motion);
         }
+    }
+
+    #[test]
+    fn context_menu_overlay_constructs_for_both_targets_and_share_states() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let state = boot_with_theme(mode);
+            for expanded in [false, true] {
+                let capture_menu = crate::app::ContextMenuState {
+                    target: ContextMenuTarget::Capture("cap-note-1".to_owned()),
+                    anchor: (180.0, 220.0),
+                    share_expanded: expanded,
+                };
+                let capture_collection = collections::collections(&state);
+                let _ = capture_collection;
+                let _element: Element<'_, AppMessage> = context_menu_overlay(&state, &capture_menu);
+                let collection_menu = crate::app::ContextMenuState {
+                    target: ContextMenuTarget::Collection("col-manual-1".to_owned()),
+                    anchor: (60.0, 140.0),
+                    share_expanded: expanded,
+                };
+                let _element: Element<'_, AppMessage> =
+                    context_menu_overlay(&state, &collection_menu);
+            }
+        }
+    }
+
+    #[test]
+    fn context_menu_root_layer_rides_above_modals_and_lightbox() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = boot_with_theme(mode);
+            let motion = MotionState::from_state(&state);
+            // Plain shell with the menu open.
+            update(
+                &mut state,
+                AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+            );
+            assert!(state.context_menu.is_some(), "menu opens at cursor anchor");
+            let _ = root_with_motion(&state, &motion);
+
+            // Menu + open Quick Capture modal: menu stays topmost layer.
+            update(&mut state, AppMessage::ToggleQuickCapture);
+            let _ = root_with_motion(&state, &motion);
+
+            // Esc closes only the menu (top CloseOverlay tier in the core).
+            update(&mut state, AppMessage::CloseOverlay);
+            assert!(state.context_menu.is_none());
+            assert!(state.quick_capture_open, "modal survives the menu's Esc");
+        }
+    }
+
+    #[test]
+    fn stale_context_menu_target_is_suppressed_after_delete() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        let manual_id = state
+            .collections
+            .iter()
+            .find(|c| !c.smart)
+            .expect("manual collection")
+            .id
+            .clone();
+        let menu = ContextMenuTarget::Collection(manual_id.clone());
+        assert!(context_menu_target_visible(&state, &menu));
+        update(&mut state, AppMessage::DeleteCollection(manual_id));
+        assert!(
+            !context_menu_target_visible(&state, &menu),
+            "a vanished row must not keep a live menu"
+        );
+
+        // Capture targets stay visible while active OR trashed (Trash rows
+        // right-click the same menu).
+        let mut trashed = boot_with_theme(ThemeMode::Dark);
+        let id = trashed.captures[0].id.clone();
+        update(&mut trashed, AppMessage::TrashCapture(id.clone()));
+        assert!(context_menu_target_visible(
+            &trashed,
+            &ContextMenuTarget::Capture(id)
+        ));
+        assert!(!context_menu_target_visible(
+            &trashed,
+            &ContextMenuTarget::Capture("nope".to_owned())
+        ));
+    }
+
+    #[test]
+    fn right_press_messages_open_the_matching_menu_in_the_core() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        update(&mut state, AppMessage::CursorMoved { x: 312.0, y: 208.0 });
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+        );
+        let menu = state.context_menu.as_ref().expect("collection menu opened");
+        assert_eq!(
+            menu.anchor,
+            (312.0, 208.0),
+            "anchored at the tracked cursor"
+        );
+        assert!(!menu.share_expanded);
+        update(&mut state, AppMessage::ToggleContextShareSubmenu);
+        assert!(state.context_menu.as_ref().unwrap().share_expanded);
+        update(
+            &mut state,
+            AppMessage::CopyCollectionAs {
+                collection_id: "col-manual-1".to_owned(),
+                format: crate::app::ShareFormat::Markdown,
+            },
+        );
+        assert!(state.context_menu.is_none(), "copy closes the menu");
     }
 }

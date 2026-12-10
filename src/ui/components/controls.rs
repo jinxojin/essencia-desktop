@@ -699,6 +699,148 @@ pub fn sidebar_dock_button(
     )
 }
 
+/// Side length of the geometric glyph box used by [`edit_icon_button`] and
+/// [`trash_icon_button`] — the same 16px box as [`sidebar_panel_icon`].
+pub const NEUTRAL_GLYPH_BOX_SIZE: f32 = SIDEBAR_ICON_SIZE;
+
+/// Pencil glyph span: the 2x2 dot matrix runs from x `2.0` to the eraser
+/// cap's right edge at `14.0` (span `12.0`) and from the cap top `3.0` to
+/// the tip bottom `13.0` (span `10.0`), leaving symmetric margins of
+/// `2.0`/`3.0` inside [`NEUTRAL_GLYPH_BOX_SIZE`].
+pub const EDIT_GLYPH_SPAN_WIDTH: f32 = 12.0;
+pub const EDIT_GLYPH_SPAN_HEIGHT: f32 = 10.0;
+
+/// Trash glyph span: the lid bar runs x `3.0..13.0` (span `10.0`) and the
+/// glyph occupies y `1.0..15.0` (span `14.0`), leaving symmetric margins of
+/// `3.0`/`1.0` inside [`NEUTRAL_GLYPH_BOX_SIZE`].
+pub const TRASH_GLYPH_SPAN_WIDTH: f32 = 10.0;
+pub const TRASH_GLYPH_SPAN_HEIGHT: f32 = 14.0;
+
+/// Crisp 16x16 geometric pencil: a 45-degree stepped 2x2 dot-matrix shaft
+/// (same construction as the [`search_icon`] handle dots) capped by a 3x3
+/// eraser block, centered optically in the glyph box. Pure containers —
+/// no font glyph, so it renders identically on every platform.
+pub fn edit_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
+    let dot = |x: f32, y: f32| -> Element<'a, Message> {
+        container(
+            container(Space::new())
+                .width(2.0)
+                .height(2.0)
+                .style(styles::search_handle_style(ink)),
+        )
+        .padding(Padding {
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+            left: x,
+        })
+        .into()
+    };
+    let eraser = container(
+        container(Space::new())
+            .width(3.0)
+            .height(3.0)
+            .style(styles::search_handle_style(ink)),
+    )
+    .padding(Padding {
+        top: 3.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 11.0,
+    });
+    let glyph = stack![
+        dot(2.0, 11.0),
+        dot(4.0, 9.0),
+        dot(6.0, 7.0),
+        dot(8.0, 5.0),
+        dot(10.0, 3.0),
+        eraser,
+    ]
+    .width(NEUTRAL_GLYPH_BOX_SIZE)
+    .height(NEUTRAL_GLYPH_BOX_SIZE);
+    container(glyph)
+        .width(NEUTRAL_GLYPH_BOX_SIZE)
+        .height(NEUTRAL_GLYPH_BOX_SIZE)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Crisp 16x16 geometric trash bin: a 4x1.5 lid knob, a 10x1.5 lid bar, and
+/// an 8x7.5 bin body outlined with a 1.5px `icon_bin_body_style` hairline —
+/// straight neutral strokes, no font glyph.
+pub fn trash_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
+    let bar = |w: f32, x: f32, y: f32| -> Element<'a, Message> {
+        container(
+            container(Space::new())
+                .width(w)
+                .height(1.5)
+                .style(styles::segment_cell_style(ink)),
+        )
+        .padding(Padding {
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+            left: x,
+        })
+        .into()
+    };
+    let body = container(
+        container(Space::new())
+            .width(8.0)
+            .height(7.5)
+            .style(styles::icon_bin_body_style(ink)),
+    )
+    .padding(Padding {
+        top: 7.5,
+        right: 0.0,
+        bottom: 0.0,
+        left: 4.0,
+    });
+    let glyph = stack![bar(4.0, 6.0, 1.0), bar(10.0, 3.0, 4.0), body,]
+        .width(NEUTRAL_GLYPH_BOX_SIZE)
+        .height(NEUTRAL_GLYPH_BOX_SIZE);
+    container(glyph)
+        .width(NEUTRAL_GLYPH_BOX_SIZE)
+        .height(NEUTRAL_GLYPH_BOX_SIZE)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Neutral Ghost pencil button (inspector `Edit`): 36x36 square hosting
+/// [`edit_icon`] in `text_secondary` ink — never the red `Destructive` fill —
+/// with a hover `Edit capture` tooltip beneath it.
+pub fn edit_icon_button(
+    mode: ThemeMode,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    sidebar_ghost_button(
+        mode,
+        edit_icon(parse_hex(tokens.text_secondary)),
+        "Edit capture",
+        on_press,
+    )
+}
+
+/// Neutral Ghost trash button (inspector soft delete): 36x36 square hosting
+/// [`trash_icon`] in `text_secondary` ink — `Move to Trash` is a reversible
+/// action, so it is deliberately never red — with a hover `Move to Trash`
+/// tooltip beneath it.
+pub fn trash_icon_button(
+    mode: ThemeMode,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    sidebar_ghost_button(
+        mode,
+        trash_icon(parse_hex(tokens.text_secondary)),
+        "Move to Trash",
+        on_press,
+    )
+}
+
 /// Spring-progress-aware geometric checkbox: the `surface_raised` fill and
 /// the inner ink square fade in proportionally to clamped progress while the
 /// inner square grows from zero size. Overshoot above `1.0` stays clamped for
@@ -1090,5 +1232,51 @@ mod tests {
         assert_eq!(ANIMATED_TOGGLE_TRACK_WIDTH, 40.0);
         assert_eq!(ANIMATED_TOGGLE_TRACK_HEIGHT, 22.0);
         assert_eq!(ANIMATED_TOGGLE_KNOB_SIZE, 16.0);
+    }
+
+    #[test]
+    fn neutral_edit_and_trash_icons_are_optically_centered_and_never_red() {
+        for mode in MODES {
+            let theme = crate::ui::theme::theme_for(mode);
+            let tokens = tokens_for(mode);
+            let ink = parse_hex(tokens.text_secondary);
+            let _pencil: Element<'static, AppMessage> = edit_icon(ink);
+            let _bin: Element<'static, AppMessage> = trash_icon(ink);
+            // Symmetric margins inside the 16x16 box (optical centering).
+            assert_eq!(
+                (NEUTRAL_GLYPH_BOX_SIZE - EDIT_GLYPH_SPAN_WIDTH) / 2.0,
+                2.0,
+                "pencil horizontal margin"
+            );
+            assert_eq!(
+                (NEUTRAL_GLYPH_BOX_SIZE - EDIT_GLYPH_SPAN_HEIGHT) / 2.0,
+                3.0,
+                "pencil vertical margin"
+            );
+            assert_eq!(
+                (NEUTRAL_GLYPH_BOX_SIZE - TRASH_GLYPH_SPAN_WIDTH) / 2.0,
+                3.0,
+                "trash horizontal margin"
+            );
+            assert_eq!(
+                (NEUTRAL_GLYPH_BOX_SIZE - TRASH_GLYPH_SPAN_HEIGHT) / 2.0,
+                1.0,
+                "trash vertical margin"
+            );
+            // Both buttons ride the neutral Ghost chrome (no fill, transparent
+            // border) — the soft delete must never take the red fill.
+            let ghost = styles::ghost_button(mode)(&theme, ButtonStatus::Active);
+            assert_ne!(
+                ghost.text_color,
+                parse_hex(tokens.error),
+                "ghost ink is never the red error token"
+            );
+            let _edit: Element<'static, AppMessage> =
+                edit_icon_button(mode, Some(AppMessage::ToggleTheme));
+            let _edit_off: Element<'static, AppMessage> = edit_icon_button(mode, None);
+            let _trash: Element<'static, AppMessage> =
+                trash_icon_button(mode, Some(AppMessage::ToggleTheme));
+            let _trash_off: Element<'static, AppMessage> = trash_icon_button(mode, None);
+        }
     }
 }

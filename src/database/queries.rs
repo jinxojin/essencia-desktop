@@ -11,7 +11,7 @@
 
 use super::{AI_STATUS_IDLE, Database, DbError, SYNC_STATE_LOCAL_ONLY};
 use sqlx::Row;
-use sqlx::sqlite::{SqlitePool, SqliteRow, SqliteTransaction};
+use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow, SqliteTransaction};
 
 // ---------------------------------------------------------------------------
 // Workspace sources
@@ -156,6 +156,8 @@ pub struct NewCapture {
     pub links: Vec<NewLink>,
     /// Related capture identifiers.
     pub related_ids: Vec<String>,
+    /// Normalized tag labels (see `normalize_tags`).
+    pub tags: Vec<String>,
 }
 
 impl NewCapture {
@@ -183,6 +185,7 @@ impl NewCapture {
             raw_payload_json: None,
             links: Vec::new(),
             related_ids: Vec::new(),
+            tags: Vec::new(),
         }
     }
 }
@@ -228,10 +231,15 @@ pub struct DbCapture {
     pub raw_payload_json: Option<String>,
     /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
     pub created_at: Option<String>,
+    /// Soft-delete timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local);
+    /// `None` while the capture is active, `Some` once moved to Trash.
+    pub deleted_at: Option<String>,
     /// Extracted links, ordered by position.
     pub links: Vec<DbLink>,
     /// Related capture identifiers.
     pub related_ids: Vec<String>,
+    /// Normalized tag labels, insertion-ordered.
+    pub tags: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -462,20 +470,29 @@ pub struct DbPendingChange {
 const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image FROM captures WHERE source_id = ? AND capture_id = ?";
+     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND capture_id = ?";
 const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image FROM captures WHERE source_id = ? ORDER BY rowid";
+     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NULL \
+     ORDER BY rowid";
+const CAPTURE_SELECT_TRASHED: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
+     audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
+     remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
+     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL \
+     ORDER BY deleted_at DESC, rowid";
 const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
      remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks WHERE source_id = ? \
      AND task_id = ?";
 const TASK_SELECT_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label, status, \
      capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
-     WHERE source_id = ? ORDER BY rowid";
+     WHERE source_id = ? AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = tasks.source_id \
+     AND c.capture_id = tasks.capture_id AND c.deleted_at IS NOT NULL) ORDER BY rowid";
 const TASK_SELECT_BY_SOURCE_STATUS: &str = "SELECT task_id, source_id, title, due_label, status, \
      capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
-     WHERE source_id = ? AND status = ? ORDER BY rowid";
+     WHERE source_id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM captures c \
+     WHERE c.source_id = tasks.source_id AND c.capture_id = tasks.capture_id \
+     AND c.deleted_at IS NOT NULL) ORDER BY rowid";
 const EVENT_SELECT_BY_SOURCE: &str = "SELECT event_id, source_id, title, time_label, location, \
      remote_id, sync_state, remote_updated_at, raw_payload_json FROM events WHERE source_id = ? \
      ORDER BY rowid";
@@ -531,6 +548,62 @@ async fn relations_for(pool: &SqlitePool, capture_id: &str) -> Result<Vec<String
         .collect()
 }
 
+async fn tags_for(pool: &SqlitePool, capture_id: &str) -> Result<Vec<String>, DbError> {
+    let rows = sqlx::query("SELECT tag FROM capture_tags WHERE capture_id = ? ORDER BY rowid")
+        .bind(capture_id)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(|row| get_str(row, "tag")).collect()
+}
+
+/// Maximum number of tags persisted per capture.
+pub const MAX_CAPTURE_TAGS: usize = 12;
+
+/// Canonicalize raw tag labels: trim, lowercase, strip a leading `#`,
+/// drop empty labels, deduplicate preserving first-seen order, and cap at
+/// [`MAX_CAPTURE_TAGS`] entries.
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let label = tag.trim().trim_start_matches('#').trim().to_lowercase();
+        if label.is_empty() {
+            continue;
+        }
+        if seen.iter().any(|existing| existing == &label) {
+            continue;
+        }
+        if out.len() >= MAX_CAPTURE_TAGS {
+            break;
+        }
+        seen.push(label.clone());
+        out.push(label);
+    }
+    out
+}
+
+/// Replace every tag row of one capture (inside an open transaction),
+/// normalizing `tags` first so duplicate or empty labels never reach the
+/// table.
+pub(crate) async fn replace_tags_conn(
+    conn: &mut SqliteConnection,
+    capture_id: &str,
+    tags: &[String],
+) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM capture_tags WHERE capture_id = ?")
+        .bind(capture_id)
+        .execute(&mut *conn)
+        .await?;
+    for tag in normalize_tags(tags) {
+        sqlx::query("INSERT OR IGNORE INTO capture_tags (capture_id, tag) VALUES (?, ?)")
+            .bind(capture_id)
+            .bind(tag)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCapture, DbError> {
     let capture_id = get_str(row, "capture_id")?;
     Ok(DbCapture {
@@ -553,8 +626,10 @@ async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCaptur
         remote_updated_at: get_opt_str(row, "remote_updated_at")?,
         raw_payload_json: get_opt_str(row, "raw_payload_json")?,
         created_at: get_opt_str(row, "created_at")?,
+        deleted_at: get_opt_str(row, "deleted_at")?,
         links: links_for(pool, &capture_id).await?,
         related_ids: relations_for(pool, &capture_id).await?,
+        tags: tags_for(pool, &capture_id).await?,
     })
 }
 
@@ -698,6 +773,7 @@ impl Database {
                 .execute(&mut *conn)
                 .await?;
         }
+        replace_tags_conn(conn, &capture.capture_id, &capture.tags).await?;
         Ok(())
     }
 
@@ -801,7 +877,51 @@ impl Database {
             .execute(&mut *conn)
             .await?;
         }
+        replace_tags_conn(conn, &capture.capture_id, &capture.tags).await?;
         Ok(true)
+    }
+
+    /// Replace every tag row of one capture inside an open transaction,
+    /// normalizing `tags` (see [`normalize_tags`]) before writing.
+    pub async fn replace_capture_tags_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+        tags: &[String],
+    ) -> Result<(), DbError> {
+        replace_tags_conn(tx.as_mut(), capture_id, tags).await
+    }
+
+    /// Same as [`Self::replace_capture_tags_tx`] in its own transaction.
+    pub async fn replace_capture_tags(
+        &self,
+        capture_id: &str,
+        tags: &[String],
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        replace_tags_conn(tx.as_mut(), capture_id, tags).await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// Tag labels of `capture_id` inside an open transaction, in
+    /// insertion order.
+    pub async fn list_capture_tags_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query("SELECT tag FROM capture_tags WHERE capture_id = ? ORDER BY rowid")
+            .bind(capture_id)
+            .fetch_all(tx.as_mut())
+            .await?;
+        rows.iter().map(|row| get_str(row, "tag")).collect()
+    }
+
+    /// Tag labels of `capture_id`, in insertion order (batch hydration
+    /// reads per-row tags through [`capture_from_row`], mirroring the
+    /// existing links/relations loading pattern).
+    pub async fn list_capture_tags(&self, capture_id: &str) -> Result<Vec<String>, DbError> {
+        tags_for(&self.pool, capture_id).await
     }
 
     /// Update generic MCP sync metadata for one capture.
@@ -976,6 +1096,114 @@ impl Database {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Active-only captures plus trashed captures are separate views;
+    /// [`Self::list_captures`] never returns rows whose `deleted_at` is set.
+    /// Trashed captures, newest trashed first (`deleted_at DESC`), within
+    /// `source_id`.
+    pub async fn list_trashed_captures(&self, source_id: &str) -> Result<Vec<DbCapture>, DbError> {
+        let rows = sqlx::query(CAPTURE_SELECT_TRASHED)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut captures = Vec::with_capacity(rows.len());
+        for row in &rows {
+            captures.push(capture_from_row(&self.pool, row).await?);
+        }
+        Ok(captures)
+    }
+
+    /// Soft-delete one active capture within `source_id` by stamping
+    /// `deleted_at` (`YYYY-MM-DDTHH:MM:SS`); hides it and every task linked
+    /// to it from the active lists and search. `false` when the row is
+    /// absent, foreign-sourced, or already trashed.
+    pub async fn trash_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        deleted_at: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET deleted_at = ? WHERE source_id = ? AND capture_id = ? \
+             AND deleted_at IS NULL",
+        )
+        .bind(deleted_at)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Clear the soft-delete stamp of one trashed capture within
+    /// `source_id`, bringing it and its linked tasks back into the active
+    /// lists and search. `false` when the row is absent or not trashed.
+    pub async fn restore_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET deleted_at = NULL WHERE source_id = ? AND capture_id = ? \
+             AND deleted_at IS NOT NULL",
+        )
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Permanently remove one capture (trashed or not) within `source_id`
+    /// along with its linked tasks; same semantics as [`Self::delete_capture`],
+    /// kept as the explicit Trash-purge entry point.
+    pub async fn permanently_delete_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        self.delete_capture(source_id, capture_id).await
+    }
+
+    /// Capture ids whose Trash stamp is older than `cutoff`
+    /// (lexicographic `YYYY-MM-DDTHH:MM:SS` comparison), oldest first.
+    pub async fn list_expired_trash_ids(
+        &self,
+        source_id: &str,
+        cutoff: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT capture_id FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL \
+             AND deleted_at < ? ORDER BY deleted_at, capture_id",
+        )
+        .bind(source_id)
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Update a capture's title and body within `source_id`; the FTS
+    /// trigger rebuilds the search row from the new text. `false` when the
+    /// row is absent or foreign-sourced.
+    pub async fn update_capture_content(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET title = ?, body = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(title)
+        .bind(body)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1635,6 +1863,7 @@ mod tests {
             "captures",
             "capture_links",
             "capture_relations",
+            "capture_tags",
             "tasks",
             "events",
             "collections",
@@ -1644,6 +1873,8 @@ mod tests {
             "captures_fts",
             "tasks_fts",
             "idx_captures_remote",
+            "idx_capture_tags_tag",
+            "idx_captures_deleted_at",
             "idx_tasks_remote",
             "idx_events_remote",
             "idx_collections_remote",
@@ -1699,6 +1930,12 @@ mod tests {
                 NewLink::new("https://example.com/b"),
             ],
             related_ids: vec!["cap-b".to_owned()],
+            tags: vec![
+                "#Design".to_owned(),
+                " studio ".to_owned(),
+                "design".to_owned(),
+                "".to_owned(),
+            ],
             ..NewCapture::new("cap-a", LOCAL_SOURCE_ID, "note", "First note")
         };
         db.insert_capture(&new).await.expect("insert cap-a");
@@ -1723,6 +1960,7 @@ mod tests {
         assert_eq!(got.image_caption.as_deref(), Some("caption"));
         assert_eq!(got.image_asset.as_deref(), Some("asset-1"));
         assert_eq!(got.links.len(), 2);
+        assert_eq!(got.tags, vec!["design".to_owned(), "studio".to_owned()]);
         assert_eq!(got.links[0].domain, "example.com");
         assert_eq!(got.related_ids, vec!["cap-b".to_owned()]);
 
@@ -2636,7 +2874,7 @@ mod tests {
     #[tokio::test]
     async fn migration_0002_applies_on_fresh_database() {
         let db = mem_db().await;
-        assert_eq!(migration_versions(db.pool()).await, vec![1, 2, 3]);
+        assert_eq!(migration_versions(db.pool()).await, vec![1, 2, 3, 4, 5, 6]);
         for (table, column) in [
             ("captures", "created_at"),
             ("tasks", "due_at"),
@@ -2644,6 +2882,7 @@ mod tests {
             ("captures", "transcript"),
             ("captures", "ai_status"),
             ("captures", "ai_discarded_image"),
+            ("captures", "deleted_at"),
         ] {
             let cols = sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info(?)")
                 .bind(table)
@@ -2702,7 +2941,7 @@ mod tests {
             .run(&pool)
             .await
             .expect("0002 upgrades an already-migrated 0001 database");
-        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3]);
+        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6]);
 
         let db = crate::database::Database {
             pool: pool.clone(),
@@ -2880,6 +3119,371 @@ mod tests {
         assert_eq!(
             crate::database::DatabaseConfig::PLACEHOLDER.filename,
             "open-essential.db"
+        );
+    }
+
+    #[test]
+    fn normalize_tags_canonicalizes_dedups_and_caps() {
+        let raw = vec![
+            "#Design".to_owned(),
+            "  STUDIO  ".to_owned(),
+            "design".to_owned(),
+            String::new(),
+            "   ".to_owned(),
+            "#UI".to_owned(),
+        ];
+        assert_eq!(
+            normalize_tags(&raw),
+            vec!["design".to_owned(), "studio".to_owned(), "ui".to_owned()],
+            "trim + lowercase + strip '#' + drop empty + dedupe, first-seen order"
+        );
+        let many: Vec<String> = (0..20).map(|i| format!("Tag{i}")).collect();
+        let capped = normalize_tags(&many);
+        assert_eq!(capped.len(), MAX_CAPTURE_TAGS);
+        assert_eq!(capped.first().map(String::as_str), Some("tag0"));
+        assert_eq!(capped.last().map(String::as_str), Some("tag11"));
+        assert!(normalize_tags(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_tags_replace_round_trips_through_tx_helpers() {
+        let db = mem_db().await;
+        db.insert_capture(&NewCapture::new(
+            "cap-tags",
+            LOCAL_SOURCE_ID,
+            "note",
+            "Tagged",
+        ))
+        .await
+        .expect("insert");
+
+        let raw = vec![
+            "#Alpha".to_owned(),
+            "alpha".to_owned(),
+            " BETA ".to_owned(),
+            "#gamma".to_owned(),
+            "".to_owned(),
+        ];
+        let mut tx = db.pool().begin().await.expect("tx");
+        db.replace_capture_tags_tx(&mut tx, "cap-tags", &raw)
+            .await
+            .expect("replace tx");
+        let in_tx = db
+            .list_capture_tags_tx(&mut tx, "cap-tags")
+            .await
+            .expect("list tx");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            in_tx,
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            "normalized, deduped, insertion-ordered"
+        );
+
+        // Replace is a full swap, not an additive merge.
+        db.replace_capture_tags("cap-tags", &["delta".to_owned()])
+            .await
+            .expect("replace");
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-tags")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.tags, vec!["delta".to_owned()]);
+        assert_eq!(
+            db.list_capture_tags("cap-tags").await.expect("list"),
+            vec!["delta".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_tags_cascade_when_the_capture_is_deleted() {
+        let db = mem_db().await;
+        db.insert_capture(&NewCapture {
+            tags: vec!["keep".to_owned(), "me".to_owned()],
+            ..NewCapture::new("cap-cascade", LOCAL_SOURCE_ID, "note", "Cascade")
+        })
+        .await
+        .expect("insert");
+        assert_eq!(
+            db.list_capture_tags("cap-cascade")
+                .await
+                .expect("tags")
+                .len(),
+            2
+        );
+        assert!(
+            db.delete_capture(LOCAL_SOURCE_ID, "cap-cascade")
+                .await
+                .expect("delete")
+        );
+        let left =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM capture_tags WHERE capture_id = ?")
+                .bind("cap-cascade")
+                .fetch_one(db.pool())
+                .await
+                .expect("cascade count");
+        assert_eq!(left, 0, "ON DELETE CASCADE removes the tag rows");
+    }
+
+    #[tokio::test]
+    async fn trash_hides_capture_and_linked_task_from_lists_and_search() {
+        let db = mem_db().await;
+        db.insert_capture(&NewCapture {
+            body: "heliotrope notes".to_owned(),
+            ..NewCapture::new("cap-trash", LOCAL_SOURCE_ID, "note", "Trashable")
+        })
+        .await
+        .expect("insert capture");
+        db.insert_capture(&NewCapture::new(
+            "cap-keep",
+            LOCAL_SOURCE_ID,
+            "note",
+            "Keeper",
+        ))
+        .await
+        .expect("insert keeper");
+        db.insert_task(&NewTask {
+            capture_id: Some("cap-trash".to_owned()),
+            ..NewTask::new("task-linked", LOCAL_SOURCE_ID, "heliotrope follow-up")
+        })
+        .await
+        .expect("insert linked task");
+        db.insert_task(&NewTask::new("task-free", LOCAL_SOURCE_ID, "unlinked todo"))
+            .await
+            .expect("insert unlinked task");
+
+        assert!(
+            db.trash_capture(LOCAL_SOURCE_ID, "cap-trash", "2026-12-01T10:00:00")
+                .await
+                .expect("trash"),
+            "trashing an active capture succeeds"
+        );
+        assert!(
+            !db.trash_capture(LOCAL_SOURCE_ID, "cap-trash", "2026-12-01T11:00:00")
+                .await
+                .expect("re-trash"),
+            "re-trashing an already-trashed capture is a no-op"
+        );
+
+        let active = db.list_captures(LOCAL_SOURCE_ID).await.expect("list");
+        assert_eq!(
+            active
+                .iter()
+                .map(|c| c.capture_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cap-keep"]
+        );
+        let trashed = db
+            .list_trashed_captures(LOCAL_SOURCE_ID)
+            .await
+            .expect("trash list");
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].capture_id, "cap-trash");
+        assert_eq!(
+            trashed[0].deleted_at.as_deref(),
+            Some("2026-12-01T10:00:00")
+        );
+
+        let tasks = db.list_tasks(LOCAL_SOURCE_ID, None).await.expect("tasks");
+        assert_eq!(
+            tasks.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["task-free"]
+        );
+        assert_eq!(
+            db.list_tasks(LOCAL_SOURCE_ID, Some("upcoming"))
+                .await
+                .expect("tasks status")
+                .len(),
+            1,
+            "status-filtered list hides linked tasks too"
+        );
+
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("search captures")
+                .is_empty(),
+            "trashed capture leaves capture search"
+        );
+        assert!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("search tasks")
+                .is_empty(),
+            "task of a trashed capture leaves task search"
+        );
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "unlinked", 10)
+                .await
+                .expect("unlinked stays"),
+            vec!["task-free"]
+        );
+
+        // Restore brings the capture AND its linked task back everywhere.
+        assert!(
+            db.restore_capture(LOCAL_SOURCE_ID, "cap-trash")
+                .await
+                .expect("restore")
+        );
+        assert_eq!(
+            db.list_captures(LOCAL_SOURCE_ID)
+                .await
+                .expect("list 2")
+                .len(),
+            2
+        );
+        assert!(
+            db.list_trashed_captures(LOCAL_SOURCE_ID)
+                .await
+                .expect("empty trash")
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_tasks(LOCAL_SOURCE_ID, None)
+                .await
+                .expect("tasks 2")
+                .len(),
+            2
+        );
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("search restored")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_task_ids(LOCAL_SOURCE_ID, "heliotrope", 10)
+                .await
+                .expect("task search restored")
+                .len(),
+            1
+        );
+        assert!(
+            !db.restore_capture(LOCAL_SOURCE_ID, "cap-trash")
+                .await
+                .expect("re-restore"),
+            "restoring an active capture is a no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn trashed_ordering_expired_ids_and_permanent_delete() {
+        let db = mem_db().await;
+        for (id, stamp) in [
+            ("cap-old", "2026-11-01T09:00:00"),
+            ("cap-new", "2026-11-20T09:00:00"),
+            ("cap-mid", "2026-11-10T09:00:00"),
+        ] {
+            db.insert_capture(&NewCapture::new(id, LOCAL_SOURCE_ID, "note", id))
+                .await
+                .expect("insert");
+            assert!(
+                db.trash_capture(LOCAL_SOURCE_ID, id, stamp)
+                    .await
+                    .expect("trash")
+            );
+        }
+        let trashed = db
+            .list_trashed_captures(LOCAL_SOURCE_ID)
+            .await
+            .expect("trash list");
+        assert_eq!(
+            trashed
+                .iter()
+                .map(|c| c.capture_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cap-new", "cap-mid", "cap-old"],
+            "ORDER BY deleted_at DESC"
+        );
+        let expired = db
+            .list_expired_trash_ids(LOCAL_SOURCE_ID, "2026-11-15T00:00:00")
+            .await
+            .expect("expired");
+        assert_eq!(
+            expired,
+            vec!["cap-old", "cap-mid"],
+            "older-than-cutoff only"
+        );
+        assert!(
+            db.permanently_delete_capture(LOCAL_SOURCE_ID, "cap-old")
+                .await
+                .expect("purge"),
+            "permanent delete removes the row"
+        );
+        assert!(
+            db.get_capture(LOCAL_SOURCE_ID, "cap-old")
+                .await
+                .expect("get")
+                .is_none()
+        );
+        assert_eq!(
+            db.list_trashed_captures(LOCAL_SOURCE_ID)
+                .await
+                .expect("trash 2")
+                .len(),
+            2
+        );
+        assert!(
+            !db.permanently_delete_capture(LOCAL_SOURCE_ID, "cap-old")
+                .await
+                .expect("second purge"),
+            "second permanent delete is a no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_capture_content_reindexes_fts_and_scopes_by_source() {
+        let db = mem_db().await;
+        db.insert_capture(&NewCapture {
+            body: "umbra prose".to_owned(),
+            ..NewCapture::new("cap-edit", LOCAL_SOURCE_ID, "note", "umbra title")
+        })
+        .await
+        .expect("insert");
+        assert!(
+            !db.update_capture_content(LOCAL_SOURCE_ID, "cap-ghost", "x", "y")
+                .await
+                .expect("ghost update"),
+            "absent row updates nothing"
+        );
+        assert!(
+            !db.update_capture_content("mcp:none", "cap-edit", "x", "y")
+                .await
+                .expect("cross-source update"),
+            "cross-source update is a no-op"
+        );
+        assert!(
+            db.update_capture_content(
+                LOCAL_SOURCE_ID,
+                "cap-edit",
+                "zephyrine title",
+                "zephyrine body"
+            )
+            .await
+            .expect("update")
+        );
+        let got = db
+            .get_capture(LOCAL_SOURCE_ID, "cap-edit")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.title, "zephyrine title");
+        assert_eq!(got.body, "zephyrine body");
+        assert!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "umbra", 10)
+                .await
+                .expect("old gone")
+                .is_empty(),
+            "FTS row rebuilt: old title/body words are gone"
+        );
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, "zephyrine", 10)
+                .await
+                .expect("new")
+                .len(),
+            1,
+            "FTS row rebuilt: new title/body words are found"
         );
     }
 }

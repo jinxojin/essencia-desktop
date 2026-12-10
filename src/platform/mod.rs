@@ -4,6 +4,8 @@
 
 pub mod audio;
 pub mod clipboard;
+pub mod hardware;
+pub mod ipc;
 pub mod screenshot;
 
 use std::path::PathBuf;
@@ -16,6 +18,10 @@ pub const DEFAULT_DB_FILENAME: &str = "open-essential.db";
 
 /// Subdirectory of the application data directory holding captured media.
 pub const MEDIA_DIR_NAME: &str = "media";
+
+/// Subdirectory of the application data directory holding timestamped
+/// workspace backup exports (Markdown tree + lossless `backup.json`).
+pub const EXPORTS_DIR_NAME: &str = "exports";
 
 /// The detected platform target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +68,24 @@ pub fn default_db_path() -> PathBuf {
 /// screenshots, recordings, and clipboard images are written.
 pub fn default_media_dir() -> PathBuf {
     default_data_dir().join(MEDIA_DIR_NAME)
+}
+
+/// Resolve the local AI models directory (`<data dir>/models`) where the
+/// curated GGUF/ggml catalog artifacts are downloaded.
+pub fn default_models_dir() -> PathBuf {
+    default_data_dir().join("models")
+}
+
+/// Resolve the engine-runtime bin directory (`<data dir>/bin`) where
+/// `llama-server` / whisper binaries are installed by the 1-click installer.
+pub fn default_bin_dir() -> PathBuf {
+    default_data_dir().join("bin")
+}
+
+/// Resolve the workspace-backup exports directory (`<data dir>/exports`)
+/// where the 1-click Markdown + JSON backup writes timestamped folders.
+pub fn default_exports_dir() -> PathBuf {
+    default_data_dir().join(EXPORTS_DIR_NAME)
 }
 
 /// Pure, unit-testable path resolver parameterized by OS and environment values.
@@ -191,5 +215,12 @@ mod tests {
         let media = default_media_dir();
         assert!(media.starts_with(default_data_dir()));
         assert!(media.ends_with(MEDIA_DIR_NAME));
+    }
+
+    #[test]
+    fn default_exports_dir_is_the_exports_subdirectory_of_the_data_dir() {
+        let exports = default_exports_dir();
+        assert!(exports.starts_with(default_data_dir()));
+        assert!(exports.ends_with(EXPORTS_DIR_NAME));
     }
 }

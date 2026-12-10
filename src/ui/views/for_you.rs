@@ -4,12 +4,12 @@
 use iced::widget::{Row, column, text};
 use iced::{Alignment, Element, Length};
 
-use crate::app::{AppMessage, AppState, TaskStatus};
+use crate::app::{AppMessage, AppState, ScheduleEntry, TaskStatus};
 use crate::ui::components::controls::{ButtonVariant, checkbox_glyph_animated, icon_button};
 use crate::ui::components::feedback::empty_state;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use super::{capture_card, list_row_button, owned_row, scroll_body, section_label};
@@ -18,6 +18,16 @@ use super::{capture_card, list_row_button, owned_row, scroll_body, section_label
 /// connected, where the app layer rejects `AppMessage::DeleteTask` anyway.
 fn allows_task_delete(state: &AppState) -> bool {
     !state.sync_status.connected
+}
+
+/// The schedule delete message for one row: only captured event rows carry
+/// an `event_id`, and the affordance is local-store-only like task deletion.
+fn schedule_delete_message(state: &AppState, entry: &ScheduleEntry) -> Option<AppMessage> {
+    if allows_task_delete(state) {
+        entry.event_id.clone().map(AppMessage::DeleteEvent)
+    } else {
+        None
+    }
 }
 
 /// The For-you workspace body. Settled-form delegation of
@@ -66,43 +76,76 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
     )
     .width(Length::Fill);
 
+    let schedule_entries = crate::app::todays_schedule_for_state(state);
     let mut schedule_children: Vec<Element<AppMessage>> =
         vec![section_label(mode, "TODAY'S SCHEDULE")];
-    if state.events.is_empty() {
+    if schedule_entries.is_empty() {
         schedule_children.push(empty_state(
             mode,
             "Nothing scheduled today",
             "Events you capture will line up here in time order.",
         ));
     } else {
-        schedule_children.extend(state.events.iter().map(|event| {
-            owned_row(vec![
-                text(event.time_label.clone())
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fixed(116.0))
-                    .into(),
-                text(event.title.clone())
-                    .font(UI_FONT)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into(),
-                text(event.location.clone())
-                    .font(UI_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .into(),
-            ])
-            .into()
+        schedule_children.extend(schedule_entries.iter().enumerate().map(|(index, entry)| {
+            // Same `list_row_button` geometry as the Tasks checklist rows
+            // (COMPONENTS DataRow spec): identical horizontal padding.
+            let row = list_row_button(
+                mode,
+                false,
+                Row::with_children(vec![
+                    text(entry.time.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fixed(116.0))
+                        .into(),
+                    text(entry.title.clone())
+                        .font(UI_FONT)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                    text(entry.label.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::MD),
+                None,
+            );
+            // Ghost × on event rows only; task rows keep their checklist
+            // delete affordance.
+            let row = if let Some(message) = schedule_delete_message(state, entry) {
+                owned_row(vec![
+                    row,
+                    icon_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "×",
+                        "Delete event",
+                        Some(message),
+                    ),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+            } else {
+                owned_row(vec![row])
+            };
+            if index > 0 {
+                column![divider_subtle(mode), row]
+                    .spacing(spacing::XS)
+                    .into()
+            } else {
+                row.into()
+            }
         }));
     }
     let schedule =
         surface_panel(mode, column(schedule_children).spacing(spacing::SM)).width(Length::Fill);
 
-    let mut checklist_children: Vec<Element<AppMessage>> =
-        vec![section_label(mode, "TASKS DERIVED FROM YOUR CAPTURES")];
+    let mut checklist_children: Vec<Element<AppMessage>> = vec![section_label(mode, "TASKS")];
     if state.tasks.is_empty() {
         checklist_children.push(empty_state(
             mode,
@@ -129,14 +172,12 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
                         .width(Length::Fill)
                         .into(),
                     text(task.due_label.clone())
-                        .font(UI_FONT_SEMIBOLD)
+                        .font(MONO_FONT)
                         .size(typography::CAPTION)
                         .color(parse_hex(if task.status == TaskStatus::Overdue {
                             tokens.error
-                        } else if completed {
-                            tokens.text_muted
                         } else {
-                            tokens.text_secondary
+                            tokens.text_muted
                         }))
                         .into(),
                 ])
@@ -173,7 +214,7 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
         surface_panel(mode, column(checklist_children).spacing(spacing::SM)).width(Length::Fill);
 
     let mut recent_children: Vec<Element<AppMessage>> =
-        vec![section_label(mode, "MOST RECENT CAPTURES")];
+        vec![section_label(mode, "RECENT CAPTURES")];
     if state.captures.is_empty() {
         recent_children.push(empty_state(
             mode,
@@ -274,11 +315,70 @@ mod tests {
     }
 
     #[test]
+    fn todays_schedule_rows_include_open_tasks_due_today() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        state.quick_capture.title = "Standup notes".to_owned();
+        state.quick_capture.due_label = "today 10:00".to_owned();
+        update(&mut state, AppMessage::QuickCaptureSave);
+        let entries = crate::app::todays_schedule_for_state(&state);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.title == "Standup notes" && entry.label == "Task"),
+            "quick-captured task due today must appear in the schedule"
+        );
+        assert!(entries.iter().all(|entry| !entry.time.is_empty()));
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
     fn for_you_task_delete_affordance_is_local_only() {
         let mut state = boot_with_theme(ThemeMode::Dark);
         assert!(allows_task_delete(&state));
         state.sync_status.connected = true;
         assert!(!allows_task_delete(&state));
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn for_you_schedule_event_rows_are_deletable_and_task_rows_are_not() {
+        let state = boot_with_theme(ThemeMode::Dark);
+        let entries = crate::app::todays_schedule_for_state(&state);
+        assert!(
+            entries.iter().any(|e| e.event_id.is_some()),
+            "sample events appear in today's schedule with an event id"
+        );
+        assert!(
+            entries
+                .iter()
+                .filter(|e| e.event_id.is_some())
+                .all(|e| schedule_delete_message(&state, e)
+                    == Some(AppMessage::DeleteEvent(e.event_id.clone().unwrap()))),
+            "event rows expose DeleteEvent while local"
+        );
+        assert!(
+            entries
+                .iter()
+                .filter(|e| e.event_id.is_none())
+                .all(|e| schedule_delete_message(&state, e).is_none()),
+            "task rows never expose a schedule delete"
+        );
+        let mut connected = state.clone();
+        connected.sync_status.connected = true;
+        assert!(
+            entries
+                .iter()
+                .all(|e| schedule_delete_message(&connected, e).is_none()),
+            "the affordance is hidden while Essential MCP is connected"
+        );
+        let _element: Element<'static, AppMessage> = for_you(&connected);
+    }
+
+    #[test]
+    fn delete_event_message_removes_event_from_state() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        update(&mut state, AppMessage::DeleteEvent("evt-1".to_owned()));
+        assert!(!state.events.iter().any(|e| e.id == "evt-1"));
         let _element: Element<'static, AppMessage> = for_you(&state);
     }
 }

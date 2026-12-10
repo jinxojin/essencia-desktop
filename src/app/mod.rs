@@ -9,28 +9,44 @@
 
 pub mod ai_runtime;
 pub mod domain;
+pub mod ipc_runtime;
 pub mod mcp_runtime;
 pub mod store_runtime;
 
+pub use ipc_runtime::{
+    IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger, trigger_to_app_message,
+    voice_recording,
+};
+
 use std::collections::BTreeMap;
 
+use chrono::{NaiveDateTime, Timelike};
 use tracing::debug;
 
 pub use ai_runtime::AiRuntime;
 pub use domain::{
     AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, Capture, CaptureDetail,
-    CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection, ExtractedLink,
-    LocalSearchHits, LocalWorkspaceData, McpAuthState, McpSyncData, PendingChange,
-    QuickCaptureDraft, RecordedVoiceClip, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus,
-    TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection,
+    ContextMenuState, ContextMenuTarget, ExtractedLink, ImageLightboxState, LocalSearchHits,
+    LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData,
+    NavDestination, PendingChange, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent,
+    SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData,
+    ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
+// Managed-AI vocabulary re-exported for Layer 2: the Settings Hardware &
+// Model Manager (Milestone C3) dispatches preset/download messages whose
+// payloads are these service enums, without importing `crate::services`.
+pub use crate::services::{
+    AiRuntimeMode, ComputeTarget, EngineRunState, ManagedAiSnapshot, ModelPreset,
+    PresetStatusSummary,
+};
 
 use crate::services::{
     MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, SpaceService, format_created_label,
     format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
+    parse_local_iso,
 };
 
 /// Presentation mode toggled by the user (Light / Dark / Extra Dark OLED).
@@ -141,7 +157,10 @@ pub enum QuickCaptureField {
 /// typing is non-mutating; every state-changing action records a
 /// [`PendingChange`] so the sync screen can honestly show what would be
 /// sent once an MCP server exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only (no `Eq`): [`AppMessage::AudioSeek`] carries an `f32`
+/// scrub fraction, which is reflexive but not transitive under `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppMessage {
     /// Switch between light and dark themes.
     ToggleTheme,
@@ -151,6 +170,8 @@ pub enum AppMessage {
     ToggleExtraDark,
     /// Switch the top-level navigation view.
     SelectNav(WorkspaceView),
+    /// Switch the active sub-menu tab inside Settings (`None` = sub-menu index).
+    SelectSettingsTab(Option<SettingsTab>),
     /// Edit the quick-capture draft title.
     QuickCaptureTitleChanged(String),
     /// Edit the quick-capture draft body.
@@ -180,8 +201,72 @@ pub enum AppMessage {
     SearchQueryChanged(String),
     /// Delete a capture everywhere (ignored when unknown).
     DeleteCapture(String),
+    /// Move a capture to Trash (Slice 2 soft delete): hides it and every
+    /// task linked to it from active lists and search for
+    /// [`crate::services::store::TRASH_RETENTION_DAYS`] days, keeping
+    /// collection memberships and related links for a clean restore.
+    TrashCapture(String),
+    /// Take a trashed capture out of Trash, making it and its linked tasks
+    /// visible again (ignored when unknown).
+    RestoreCapture(String),
+    /// Permanently delete a capture right now — trashed or active — removing
+    /// its linked tasks, memberships, and media file (ignored when unknown).
+    PermanentlyDeleteCapture(String),
+    /// Raise the "Empty Trash?" confirmation dialog. No-op when Trash is
+    /// already empty.
+    RequestEmptyTrash,
+    /// Confirm the dialog: purge every trashed capture in one batch.
+    ConfirmEmptyTrash,
+    /// Dismiss the "Empty Trash?" confirmation dialog without purging.
+    CancelEmptyTrash,
+    /// Enter inline title/body editing mode for a capture in the Detail
+    /// Inspector (ignored when unknown).
+    StartEditCapture(String),
+    /// Edit the inline title draft (ignored when not editing).
+    EditTitleChanged(String),
+    /// Edit the inline body draft (ignored when not editing).
+    EditBodyChanged(String),
+    /// Save the inline edit: apply the drafts to the capture and persist
+    /// title/body, then leave edit mode.
+    SaveCaptureEdit,
+    /// Leave inline edit mode and discard the drafts.
+    CancelCaptureEdit,
+    /// Track the pointer position (viewport pixels) so a right-click can
+    /// anchor the context menu. Presentation-only.
+    CursorMoved {
+        /// Viewport x in pixels.
+        x: f32,
+        /// Viewport y in pixels.
+        y: f32,
+    },
+    /// Raise the right-click context menu for a capture or collection at the
+    /// last cursor position (ignored when the target is unknown).
+    OpenContextMenu(ContextMenuTarget),
+    /// Toggle the Share submenu (Copy as Plain Text / Markdown) inside the
+    /// open context menu; no-op when no menu is open.
+    ToggleContextShareSubmenu,
+    /// Close the context menu.
+    CloseContextMenu,
+    /// Copy a capture as plain text or Markdown. The formatted text is built
+    /// by [`format_capture_share_text`] here in the pure core; the actual
+    /// clipboard write runs in the UI shell via `iced::clipboard::write`.
+    CopyCaptureAs {
+        /// Capture identifier (active or trashed).
+        capture_id: String,
+        /// Share copy format.
+        format: ShareFormat,
+    },
+    /// Copy a collection with its capture list as plain text or Markdown.
+    CopyCollectionAs {
+        /// Collection identifier.
+        collection_id: String,
+        /// Share copy format.
+        format: ShareFormat,
+    },
     /// Delete a task everywhere (ignored when unknown).
     DeleteTask(String),
+    /// Delete a captured event everywhere (ignored when unknown).
+    DeleteEvent(String),
     /// Delete a collection everywhere, cleaning its memberships (ignored
     /// when unknown).
     DeleteCollection(String),
@@ -198,8 +283,26 @@ pub enum AppMessage {
     },
     /// Open or close the centered Search command-palette dialog.
     ToggleSearch,
-    /// Close the topmost overlay in three tiers: an active modal first,
-    /// an Overlay sidebar second, the Detail Inspector third.
+    /// Open the Search overlay (if closed) and prefill it with the given tag
+    /// query — the click target of the Detail Inspector tag chips. The open
+    /// transition mirrors `ToggleSearch`; typing stays non-mutating.
+    SearchByTag(String),
+    /// Open the centered dark-scrim image lightbox over the current view
+    /// (Slice 2B). Presentation-only: never records a pending sync change.
+    OpenImageLightbox {
+        /// Image asset path (or embedded sample key) to view full-size.
+        path: String,
+        /// Capture title shown in the lightbox header bar.
+        title: String,
+        /// Optional image caption shown in the footer bar.
+        caption: Option<String>,
+    },
+    /// Close the image lightbox modal (backdrop click, `×`, or Esc).
+    CloseImageLightbox,
+    /// Close the topmost overlay in six tiers: an open context menu first,
+    /// an open image lightbox second, an active inline capture edit third, an
+    /// active modal fourth, an Overlay sidebar fifth, the Detail Inspector
+    /// sixth.
     CloseOverlay,
     /// Collapse the sidebar from Docked (or Overlay) to Hidden.
     /// Presentation-only: never records a pending sync change.
@@ -375,6 +478,25 @@ pub enum AppMessage {
         result: Result<Box<RecordedVoiceClip>, String>,
         discard: bool,
     },
+    /// Toggle Play/Pause of the inline Detail Inspector voice memo player
+    /// for `path`; switching memos replaces the active player.
+    AudioTogglePlay {
+        /// Capture the memo belongs to (state bookkeeping).
+        capture_id: String,
+        /// WAV path to open when starting from idle.
+        path: String,
+    },
+    /// Scrub the active voice memo playback to a `0.0..=1.0` fraction.
+    AudioSeek {
+        /// Target position as a fraction of the memo length.
+        fraction: f32,
+    },
+    /// Stop inline voice memo playback (also auto-fired when the selected
+    /// capture changes or the inspector closes).
+    AudioStop,
+    /// Result of `MediaAudioPlay`: the opened WAV's length in ms, or a
+    /// failure reason that clears playback state honestly.
+    AudioPlaybackReady(Result<u64, String>),
     /// Local AI capture pipeline finished for a capture.
     AiCaptureProcessed(Box<AiProcessedCapture>),
     /// User edited the Local AI endpoint configuration (persisted).
@@ -383,10 +505,45 @@ pub enum AppMessage {
     AiCheckHealthRequested,
     /// Result of the Local AI health probe.
     AiHealthChecked(Result<Box<AiHealthData>, String>),
+    /// User edited the managed-AI configuration (persisted, Milestone C2).
+    AiManagedConfigChanged(Box<ManagedAiConfigData>),
+    /// Refresh the managed-AI status snapshot (hardware, binaries, presets).
+    AiRefreshManagedStatus,
+    /// Managed-AI status snapshot loaded.
+    AiManagedStatusLoaded(Box<ManagedAiStatusData>),
+    /// Download a full model+engine package: every missing preset
+    /// artifact, then the Whisper engine build when no binary is found.
+    AiDownloadPresetRequested(ModelPreset),
+    /// Cancel the in-flight preset download.
+    AiCancelDownloadRequested,
+    /// Delete every installed file of a curated preset.
+    AiDeletePresetRequested(ModelPreset),
+    /// A managed preset operation (download / delete / start) completed.
+    AiDownloadCompleted(Result<(), String>),
+    /// Launch managed engines now (on-demand start).
+    AiStartManagedRequested,
+    /// Tear down every managed engine now.
+    AiStopManagedRequested,
+    /// 1-click workspace backup: export every capture (with tags,
+    /// transcripts, links, and tasks), tasks, collections, and events to
+    /// portable Markdown files plus a lossless `backup.json` inside a
+    /// timestamped folder in the exports directory.
+    ExportBackupRequested,
+    /// Backup export finished: `Ok(<export folder path>)` on success or
+    /// `Err(reason)` when the export could not be written.
+    ExportBackupFinished(Result<String, String>),
+    /// Copy the given text to the system clipboard. Inert in this pure core
+    /// transition — the UI shell executes it via `iced::clipboard::write`
+    /// in `crate::ui::update_app`, because iced text is not mouse-selectable
+    /// and error banners are otherwise uncopiable.
+    CopyToClipboard(String),
 }
 
 /// Async side effects emitted by [`update_with_effects`] for the UI shell to run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only (no `Eq`): [`AppEffect::MediaAudioSeek`] carries an
+/// `f32` scrub fraction.
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppEffect {
     McpStartOAuth {
         open_browser: bool,
@@ -455,10 +612,45 @@ pub enum AppEffect {
         /// Capture identifier.
         capture_id: String,
     },
+    /// Persist moving a capture to Trash (`deleted_at` stamp). The reply is
+    /// a full workspace reload so linked tasks disappear from the active
+    /// lists and [`AppState::trashed_captures`] is repopulated.
+    StoreTrashCapture {
+        /// Capture identifier.
+        capture_id: String,
+    },
+    /// Persist clearing a capture's Trash stamp; replies with a workspace
+    /// reload so the capture and its linked tasks reappear.
+    StoreRestoreCapture {
+        /// Capture identifier.
+        capture_id: String,
+    },
+    /// Persist a permanent capture purge (linked tasks + media included);
+    /// replies with a workspace reload.
+    StorePermanentlyDeleteCapture {
+        /// Capture identifier.
+        capture_id: String,
+    },
+    /// Persist purging every trashed capture; replies with a reload.
+    StoreEmptyTrash,
+    /// Persist an inline title/body edit (FTS index follows via trigger).
+    StoreUpdateCaptureContent {
+        /// Capture identifier.
+        capture_id: String,
+        /// Edited title (may be empty to keep the stored title).
+        title: String,
+        /// Edited body text.
+        body: String,
+    },
     /// Persist a task deletion.
     StoreDeleteTask {
         /// Task identifier.
         task_id: String,
+    },
+    /// Persist an event deletion.
+    StoreDeleteEvent {
+        /// Event identifier.
+        event_id: String,
     },
     /// Persist a collection deletion (memberships cascade in the store).
     StoreDeleteCollection {
@@ -504,10 +696,23 @@ pub enum AppEffect {
     StoreResetSampleData,
     /// Reload the full local workspace and preferences from the store.
     StoreReloadWorkspace,
+    /// Export the full local workspace as a timestamped Markdown + JSON
+    /// backup folder (executed by [`StoreRuntime`]).
+    StoreExportBackup {
+        /// Override exports root; `None` = the OS-native default exports
+        /// directory. Tests pass an isolated tempdir so the user's real
+        /// exports folder is never touched.
+        exports_root: Option<String>,
+    },
     /// Persist the five Local AI endpoint settings rows.
     StoreSaveAiConfig {
         /// Endpoint configuration to persist.
         config: Box<AiConfigData>,
+    },
+    /// Persist the six managed-AI settings rows (Milestone C2).
+    StoreSaveManagedAiConfig {
+        /// Managed configuration to persist.
+        config: Box<ManagedAiConfigData>,
     },
     /// Capture the current screen into `<media dir>/{stem}.png`; the reply
     /// echoes `seq` for staleness gating.
@@ -535,6 +740,21 @@ pub enum AppEffect {
         /// `true` drops the take instead of keeping it.
         discard: bool,
     },
+    /// Open a saved WAV memo on the cpal default output device and start
+    /// playback (replaces any previously opened memo player).
+    MediaAudioPlay {
+        path: String,
+    },
+    /// Pause the inline voice memo player, keeping the loaded position.
+    MediaAudioPause,
+    /// Resume the inline voice memo player from the loaded position.
+    MediaAudioResume,
+    /// Scrub the inline voice memo player to a `0.0..=1.0` fraction.
+    MediaAudioSeek {
+        fraction: f32,
+    },
+    /// Stop and release the inline voice memo player (output device freed).
+    MediaAudioStop,
     /// Run the Local AI capture pipeline (Whisper + Gemma extraction).
     AiProcessCapture {
         /// Capture identifier the result is written back to.
@@ -547,11 +767,51 @@ pub enum AppEffect {
         audio_path: Option<String>,
         /// Endpoint configuration snapshot at emit time.
         config: Box<AiConfigData>,
+        /// Managed runtime configuration snapshot at emit time (C2).
+        managed: Box<ManagedAiConfigData>,
     },
     /// Probe both Local AI endpoints for reachability.
     AiCheckHealth {
         /// Endpoint configuration to probe.
         config: Box<AiConfigData>,
+    },
+    /// Probe live hardware, engine binaries, presets, and engine states.
+    AiRefreshManagedStatus {
+        /// Managed configuration context (custom binary paths).
+        config: Box<ManagedAiConfigData>,
+    },
+    /// Stream the missing artifacts of a curated preset and, when no
+    /// llama.cpp or Whisper engine binary exists yet, build it from
+    /// llama.cpp / whisper.cpp source as part of the same package download
+    /// (unified model+engine flow).
+    AiDownloadPreset {
+        /// Preset to download.
+        preset: ModelPreset,
+        /// Custom `llama-server` path honoured before the automatic
+        /// engine build kicks in.
+        custom_llama_bin: Option<String>,
+        /// Custom `whisper-server`/`whisper-cli` path honoured before the
+        /// automatic engine build kicks in.
+        custom_whisper_bin: Option<String>,
+    },
+    /// Cancel the active preset download.
+    AiCancelDownload,
+    /// Delete every file of a curated preset.
+    AiDeletePreset {
+        /// Preset to delete.
+        preset: ModelPreset,
+    },
+    /// Launch managed engines ahead of upcoming captures.
+    AiStartManaged {
+        /// Managed configuration to apply.
+        managed: Box<ManagedAiConfigData>,
+        /// Base endpoint configuration the spawned engines serve on.
+        base: Box<AiConfigData>,
+    },
+    /// Kill every managed engine process.
+    AiStopManaged {
+        /// Managed configuration context for the follow-up status refresh.
+        config: Box<ManagedAiConfigData>,
     },
 }
 
@@ -595,7 +855,13 @@ impl AppEffect {
             | Self::StoreSaveTask { .. }
             | Self::StoreToggleTask { .. }
             | Self::StoreDeleteCapture { .. }
+            | Self::StoreTrashCapture { .. }
+            | Self::StoreRestoreCapture { .. }
+            | Self::StorePermanentlyDeleteCapture { .. }
+            | Self::StoreEmptyTrash
+            | Self::StoreUpdateCaptureContent { .. }
             | Self::StoreDeleteTask { .. }
+            | Self::StoreDeleteEvent { .. }
             | Self::StoreDeleteCollection { .. }
             | Self::StoreSaveCollection { .. }
             | Self::StoreToggleCollectionMembership { .. }
@@ -606,12 +872,26 @@ impl AppEffect {
             | Self::StoreClearWorkspace
             | Self::StoreResetSampleData
             | Self::StoreReloadWorkspace
-            | Self::StoreSaveAiConfig { .. } => EffectFamily::Store,
+            | Self::StoreExportBackup { .. }
+            | Self::StoreSaveAiConfig { .. }
+            | Self::StoreSaveManagedAiConfig { .. } => EffectFamily::Store,
             Self::MediaCaptureScreen { .. }
             | Self::MediaPasteClipboard { .. }
             | Self::MediaStartVoice { .. }
-            | Self::MediaStopVoice { .. } => EffectFamily::Media,
-            Self::AiProcessCapture { .. } | Self::AiCheckHealth { .. } => EffectFamily::Ai,
+            | Self::MediaStopVoice { .. }
+            | Self::MediaAudioPlay { .. }
+            | Self::MediaAudioPause
+            | Self::MediaAudioResume
+            | Self::MediaAudioSeek { .. }
+            | Self::MediaAudioStop => EffectFamily::Media,
+            Self::AiProcessCapture { .. }
+            | Self::AiCheckHealth { .. }
+            | Self::AiRefreshManagedStatus { .. }
+            | Self::AiDownloadPreset { .. }
+            | Self::AiCancelDownload
+            | Self::AiDeletePreset { .. }
+            | Self::AiStartManaged { .. }
+            | Self::AiStopManaged { .. } => EffectFamily::Ai,
         }
     }
 
@@ -636,6 +916,51 @@ impl AppEffect {
     }
 }
 
+/// Inline Detail Inspector voice memo playback state (core-owned; the
+/// actual cpal stream lives in [`AiRuntime`], this is the pure mirror the
+/// views render from and the frame loop reconciles against live
+/// telemetry).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioPlaybackState {
+    /// `true` while the user has requested playback (the engine may
+    /// auto-pause at EOF, which the frame poll surfaces as `false`).
+    pub playing: bool,
+    /// Capture id whose memo is loaded (`None` when idle).
+    pub capture_id: Option<String>,
+    /// Loaded WAV path (`None` when idle).
+    pub path: Option<String>,
+    /// Last known playback position in ms.
+    pub position_ms: u64,
+    /// Loaded memo length in ms (`0` until a file is open).
+    pub duration_ms: u64,
+}
+
+impl AudioPlaybackState {
+    /// `true` while a memo is loaded (idle otherwise), regardless of the
+    /// playing flag — drives the inspector's persistent scrub bar.
+    pub fn is_active(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// `true` while the inspector frame poll should stream frames at 60 fps.
+    pub fn is_playing(&self) -> bool {
+        self.playing && self.path.is_some()
+    }
+
+    /// Forget the loaded memo entirely (idle).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Scrub position as a clamped `0.0..=1.0` fraction for the slider.
+    pub fn position_fraction(&self) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        (self.position_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+    }
+}
+
 /// Application state: presentation settings plus Essential Space domain data.
 ///
 /// `PartialEq` only (no `Eq`): the embedded [`QuickCaptureDraft`] carries an
@@ -651,6 +976,8 @@ pub struct AppState {
     pub status: String,
     /// Currently selected navigation view.
     pub view: WorkspaceView,
+    /// Currently selected sub-menu tab inside Settings (`None` = index list).
+    pub settings_tab: Option<SettingsTab>,
     /// Load state of the currently selected view.
     pub load_state: ViewLoadState,
     /// Captures in the library (synthetic sample data).
@@ -730,8 +1057,44 @@ pub struct AppState {
     pub ai_health: Option<AiHealthData>,
     /// `true` while a health probe is in flight.
     pub ai_health_checking: bool,
+    /// Managed-AI configuration (runtime mode, preset, compute target).
+    pub managed_ai: ManagedAiConfigData,
+    /// Last managed-AI status snapshot (`None` until first refresh).
+    pub managed_ai_status: Option<ManagedAiStatusData>,
+    /// Live preset download `(artifact label, fraction)` while one is active.
+    pub ai_download_active: Option<(String, f32)>,
+    /// Recoverable managed-AI operation error banner, if any.
+    pub ai_managed_error: Option<String>,
     /// Monotonic sequence number for dropping stale media capture replies.
     pub media_request_seq: u64,
+    /// `true` while a workspace backup export is in flight; re-requests are
+    /// ignored until [`AppMessage::ExportBackupFinished`] clears it.
+    pub export_in_progress: bool,
+    /// Last backup export outcome: the exported folder path, or the
+    /// failure reason (`None` until the first export is attempted).
+    pub last_export_result: Option<Result<String, String>>,
+    /// Inline Detail Inspector voice memo player state.
+    pub audio_playback: AudioPlaybackState,
+    /// Opened image lightbox modal (Slice 2B), if any — rendered above
+    /// every other overlay and dismissed by Esc/backdrop/`×`.
+    pub image_lightbox: Option<ImageLightboxState>,
+    /// Trash captures (`deleted_at` set), newest trashed first — never part
+    /// of [`AppState::captures`] (Slice 2).
+    pub trashed_captures: Vec<Capture>,
+    /// `true` while the "Empty Trash?" confirmation dialog is raised.
+    pub confirming_empty_trash: bool,
+    /// Capture whose Detail Inspector fields are in inline edit mode
+    /// (`None` when not editing).
+    pub editing_capture_id: Option<String>,
+    /// Inline-edit title draft (seeded from the capture on edit start).
+    pub edit_title_draft: String,
+    /// Inline-edit body draft (seeded from the capture on edit start).
+    pub edit_body_draft: String,
+    /// Open right-click context menu on a capture or collection, if any.
+    pub context_menu: Option<ContextMenuState>,
+    /// Last pointer position `(x, y)` in viewport pixels — the anchor used
+    /// when a right-click raises the context menu.
+    pub cursor_position: (f32, f32),
 }
 
 /// Initial honest status line for the offline space.
@@ -786,6 +1149,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         extra_dark_preferred: theme == ThemeMode::ExtraDark,
         status: INITIAL_STATUS.to_owned(),
         view: WorkspaceView::ForYou,
+        settings_tab: None,
         load_state: ViewLoadState::Ready,
         captures: service.captures().into_iter().map(Capture::from).collect(),
         selected_capture: None,
@@ -826,7 +1190,22 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         ai_config: AiConfigData::default(),
         ai_health: None,
         ai_health_checking: false,
+        managed_ai: ManagedAiConfigData::default(),
+        managed_ai_status: None,
+        ai_download_active: None,
+        ai_managed_error: None,
         media_request_seq: 0,
+        export_in_progress: false,
+        last_export_result: None,
+        audio_playback: AudioPlaybackState::default(),
+        image_lightbox: None,
+        trashed_captures: Vec::new(),
+        confirming_empty_trash: false,
+        editing_capture_id: None,
+        edit_title_draft: String::new(),
+        edit_body_draft: String::new(),
+        context_menu: None,
+        cursor_position: (0.0, 0.0),
     }
 }
 
@@ -864,7 +1243,19 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::SelectNav(view) => {
             state.view = view;
+            if view == WorkspaceView::Settings {
+                state.settings_tab = None;
+            }
             debug!(view = ?view, "navigation view selected");
+        }
+        AppMessage::SelectSettingsTab(tab) => {
+            state.settings_tab = tab;
+            if tab == Some(SettingsTab::LocalAi) && state.managed_ai_status.is_none() {
+                effects.push(AppEffect::AiRefreshManagedStatus {
+                    config: Box::new(state.managed_ai.clone()),
+                });
+            }
+            debug!(tab = ?tab, "settings tab selected");
         }
         AppMessage::QuickCaptureTitleChanged(title) => {
             state.quick_capture.title = title;
@@ -964,11 +1355,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 transcript: None,
                 ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
                 ai_discarded_image: false,
+                tags: Vec::new(),
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label,
                 created_at,
+                deleted_at: None,
             };
             state.captures.push(capture.clone());
             effects.push(AppEffect::StoreSaveCapture {
@@ -1047,11 +1440,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 transcript: None,
                 ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
                 ai_discarded_image: false,
+                tags: Vec::new(),
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label: format_created_label(now, now),
                 created_at: Some(format_local_iso(now)),
+                deleted_at: None,
             };
             state.captures.push(capture.clone());
             effects.push(AppEffect::StoreSaveCapture {
@@ -1067,6 +1462,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::SelectCapture(id) => {
             if let Some(capture) = state.captures.iter().find(|c| c.id == id) {
                 let kind = capture.kind;
+                // Switching to another capture always stops the inline
+                // voice memo player: the inspector belongs to one capture.
+                if state.audio_playback.is_active()
+                    && state.audio_playback.capture_id.as_deref() != Some(id.as_str())
+                {
+                    state.audio_playback.clear();
+                    effects.push(AppEffect::MediaAudioStop);
+                }
                 state.selected_capture = Some(id.clone());
                 debug!("capture selected for inspector");
                 if state.sync_status.connected
@@ -1088,6 +1491,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::DeselectCapture => {
+            // Closing the inspector always releases the inline player and
+            // any image lightbox opened from it.
+            if state.audio_playback.is_active() {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+            }
+            state.image_lightbox = None;
             state.selected_capture = None;
         }
         AppMessage::ToggleTaskComplete(id) => {
@@ -1200,29 +1610,22 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::SearchQueryChanged(query) => {
             // Non-mutating: typing a query never records a pending sync change.
             debug!(query_len = query.chars().count(), "search query changed");
-            state.search_query = query;
-            state.search_selected_index = 0;
-            state.search_seq = state.search_seq.saturating_add(1);
-            state.local_search_capture_ids = None;
-            state.local_search_task_ids = None;
-            let trimmed = state.search_query.trim().to_owned();
-            if trimmed.is_empty() {
-                state.mcp_search_captures = None;
-                state.mcp_search_tasks = None;
-            } else if !state.sync_status.connected {
-                // Offline: FTS5 BM25 answers the local query (Phase 5D).
-                effects.push(AppEffect::StoreSearch {
-                    seq: state.search_seq,
-                    query: trimmed,
-                });
-            } else if state.sync_status.capabilities.can_search_remote
-                || state.sync_status.capabilities.can_read_todos
-            {
-                effects.push(AppEffect::McpSearchRemote {
-                    seq: state.search_seq,
-                    query: trimmed,
-                });
+            apply_search_query(state, query, &mut effects);
+        }
+        AppMessage::SearchByTag(tag) => {
+            // Tag-chip click: open the overlay when closed, then prefill the
+            // query. Opening mirrors the `ToggleSearch` open branch.
+            debug!(tag_len = tag.chars().count(), "search opened by tag chip");
+            if !state.search_open {
+                state.search_open = true;
+                state.quick_capture_open = false;
+                // Same auto-hide rule as ToggleSearch: the peeking floating
+                // sidebar never overlaps a freshly opened modal.
+                if state.sidebar_mode == SidebarMode::Overlay {
+                    state.sidebar_mode = SidebarMode::Hidden;
+                }
             }
+            apply_search_query(state, tag, &mut effects);
         }
         AppMessage::SelectLibraryFilter(kind) => {
             state.library_filter = kind;
@@ -1257,20 +1660,38 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::CloseOverlay => {
             state.search_selected_index = 0;
             state.quick_capture_field = QuickCaptureField::Title;
-            if state.quick_capture_open || state.search_open {
-                // First Esc tier: dismiss whichever modal is open, leaving
+            if state.context_menu.is_some() {
+                // Top Esc tier: a right-click context menu floats above every
+                // other overlay, so the first Esc closes only the menu.
+                state.context_menu = None;
+            } else if state.image_lightbox.is_some() {
+                // Second Esc tier: the image lightbox floats above every
+                // remaining overlay, so Esc closes only the lightbox.
+                state.image_lightbox = None;
+            } else if state.editing_capture_id.is_some() {
+                // Third Esc tier: inline capture editing is an in-place
+                // overlay above the modal/sidebar tiers — Esc discards the
+                // drafts without touching anything else.
+                cancel_inline_edit(state);
+            } else if state.quick_capture_open || state.search_open {
+                // Fourth Esc tier: dismiss whichever modal is open, leaving
                 // the sidebar layout and inspector selection untouched.
                 state.quick_capture_open = false;
                 if state.search_open {
                     close_search(state);
                 }
             } else if state.sidebar_mode == SidebarMode::Overlay {
-                // Second Esc tier: no modal is open, so collapse the
-                // floating sidebar overlay back to the hidden edge strip.
+                // Fifth Esc tier: no modal or inline edit is open, so
+                // collapse the floating sidebar overlay back to the hidden
+                // edge strip.
                 state.sidebar_mode = SidebarMode::Hidden;
             } else {
-                // Third Esc tier: neither modal nor sidebar overlay is
-                // open, so dismiss the detail inspector instead.
+                // Sixth Esc tier: neither modal, inline edit, nor sidebar
+                // overlay is open, so dismiss the detail inspector instead.
+                if state.audio_playback.is_active() {
+                    state.audio_playback.clear();
+                    effects.push(AppEffect::MediaAudioStop);
+                }
                 state.selected_capture = None;
             }
         }
@@ -1442,6 +1863,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             if !state.captures.iter().any(|c| c.id == id) {
                 return effects;
             }
+            // Deleting the capture whose memo is playing (or loaded) must
+            // release the inline player before its file reference disappears.
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+            }
             state.captures.retain(|c| c.id != id);
             for collection in &mut state.collections {
                 collection.capture_ids.retain(|cid| cid != &id);
@@ -1459,6 +1886,240 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::StoreDeleteCapture { capture_id: id });
             debug!("capture deleted across all references");
         }
+        AppMessage::TrashCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            let Some(capture) = state.captures.iter().find(|c| c.id == id).cloned() else {
+                return effects;
+            };
+            // The capture's loaded memo must release the player before its
+            // file reference leaves the active library.
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+            }
+            state.captures.retain(|c| c.id != id);
+            let trashed = Capture {
+                deleted_at: Some(format_local_iso(now_local())),
+                ..capture
+            };
+            state.trashed_captures.insert(0, trashed);
+            if state.selected_capture.as_deref() == Some(id.as_str()) {
+                state.selected_capture = None;
+            }
+            cancel_inline_edit(state);
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            // Trash keeps collection memberships and related-link edges
+            // intact so a restore re-presents them; linked tasks stay in
+            // state.tasks but are hidden via [`task_hidden_by_trash`] until
+            // the store reload (and restore) rewrite the active lists.
+            record_change(
+                state,
+                "capture-trash",
+                format!("Moved capture {id} to Trash"),
+            );
+            effects.push(AppEffect::StoreTrashCapture { capture_id: id });
+            debug!("capture moved to trash");
+        }
+        AppMessage::RestoreCapture(id) => {
+            let Some(pos) = state.trashed_captures.iter().position(|c| c.id == id) else {
+                return effects;
+            };
+            let trashed = state.trashed_captures.remove(pos);
+            let restored = Capture {
+                deleted_at: None,
+                ..trashed
+            };
+            state.captures.insert(0, restored);
+            if state.trashed_captures.is_empty() {
+                state.confirming_empty_trash = false;
+            }
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            record_change(state, "capture-restore", format!("Restored capture {id}"));
+            effects.push(AppEffect::StoreRestoreCapture { capture_id: id });
+            debug!("capture restored from trash");
+        }
+        AppMessage::PermanentlyDeleteCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            let known = state.captures.iter().any(|c| c.id == id)
+                || state.trashed_captures.iter().any(|c| c.id == id);
+            if !known {
+                return effects;
+            }
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+            }
+            state.captures.retain(|c| c.id != id);
+            state.trashed_captures.retain(|c| c.id != id);
+            for collection in &mut state.collections {
+                collection.capture_ids.retain(|cid| cid != &id);
+            }
+            for capture in &mut state.captures {
+                capture.related_ids.retain(|rid| rid != &id);
+            }
+            state
+                .tasks
+                .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
+            if state.selected_capture.as_deref() == Some(id.as_str()) {
+                state.selected_capture = None;
+            }
+            cancel_inline_edit(state);
+            if state.trashed_captures.is_empty() {
+                state.confirming_empty_trash = false;
+            }
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            record_change(state, "capture-purge", format!("Purged capture {id}"));
+            effects.push(AppEffect::StorePermanentlyDeleteCapture { capture_id: id });
+            debug!("capture permanently deleted");
+        }
+        AppMessage::RequestEmptyTrash => {
+            if state.trashed_captures.is_empty() {
+                return effects;
+            }
+            state.confirming_empty_trash = true;
+            debug!("empty-trash confirmation requested");
+        }
+        AppMessage::ConfirmEmptyTrash => {
+            if !state.confirming_empty_trash {
+                return effects;
+            }
+            state.confirming_empty_trash = false;
+            state.trashed_captures.clear();
+            cancel_inline_edit(state);
+            state.context_menu = None;
+            record_change(state, "trash-empty", "Emptied the Trash".to_owned());
+            effects.push(AppEffect::StoreEmptyTrash);
+            debug!("trash emptied");
+        }
+        AppMessage::CancelEmptyTrash => {
+            state.confirming_empty_trash = false;
+        }
+        AppMessage::StartEditCapture(id) => {
+            let Some(capture) = state.captures.iter().find(|c| c.id == id) else {
+                return effects;
+            };
+            state.editing_capture_id = Some(id.clone());
+            state.edit_title_draft = capture.title.clone();
+            state.edit_body_draft = capture.body.clone();
+            state.context_menu = None;
+            debug!("inline capture edit started");
+        }
+        AppMessage::EditTitleChanged(title) => {
+            if state.editing_capture_id.is_some() {
+                state.edit_title_draft = title;
+            }
+        }
+        AppMessage::EditBodyChanged(body) => {
+            if state.editing_capture_id.is_some() {
+                state.edit_body_draft = body;
+            }
+        }
+        AppMessage::SaveCaptureEdit => {
+            let Some(id) = state.editing_capture_id.clone() else {
+                return effects;
+            };
+            let title = state.edit_title_draft.trim().to_owned();
+            let body = state.edit_body_draft.clone();
+            let edited = if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
+                // An empty title draft keeps the stored title honest.
+                if !title.is_empty() {
+                    capture.title = title.clone();
+                }
+                capture.body = body.clone();
+                true
+            } else {
+                false
+            };
+            if edited {
+                record_change(state, "capture-edit", format!("Edited capture {id}"));
+                effects.push(AppEffect::StoreUpdateCaptureContent {
+                    capture_id: id,
+                    title,
+                    body,
+                });
+            }
+            cancel_inline_edit(state);
+            debug!("inline capture edit saved");
+        }
+        AppMessage::CancelCaptureEdit => {
+            cancel_inline_edit(state);
+        }
+        AppMessage::CursorMoved { x, y } => {
+            state.cursor_position = (x, y);
+        }
+        AppMessage::OpenContextMenu(target) => {
+            if !context_menu_target_present(state, &target) {
+                return effects;
+            }
+            state.context_menu = Some(ContextMenuState {
+                target,
+                anchor: state.cursor_position,
+                share_expanded: false,
+            });
+            debug!("context menu opened");
+        }
+        AppMessage::ToggleContextShareSubmenu => {
+            if let Some(menu) = state.context_menu.as_mut() {
+                menu.share_expanded = !menu.share_expanded;
+            }
+        }
+        AppMessage::CloseContextMenu => {
+            state.context_menu = None;
+        }
+        AppMessage::CopyCaptureAs { capture_id, format } => {
+            let found = state
+                .captures
+                .iter()
+                .chain(state.trashed_captures.iter())
+                .find(|c| c.id == capture_id)
+                .cloned();
+            let Some(capture) = found else {
+                return effects;
+            };
+            let text = format_capture_share_text(&capture, format);
+            state.context_menu = None;
+            state.status = format!("Copied '{}' as {}", capture.title, format.label());
+            debug!(
+                chars = text.chars().count(),
+                share_format = format.label(),
+                "capture share text formatted (clipboard write runs in the UI shell)"
+            );
+        }
+        AppMessage::CopyCollectionAs {
+            collection_id,
+            format,
+        } => {
+            let collection = state
+                .collections
+                .iter()
+                .find(|c| c.id == collection_id)
+                .cloned();
+            let Some(collection) = collection else {
+                return effects;
+            };
+            let members: Vec<Capture> = captures_in_collection(state, &collection_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            let text = format_collection_share_text(&collection, &members, format);
+            state.context_menu = None;
+            state.status = format!("Copied '{}' as {}", collection.name, format.label());
+            debug!(
+                chars = text.chars().count(),
+                share_format = format.label(),
+                "collection share text formatted (clipboard write runs in the UI shell)"
+            );
+        }
         AppMessage::DeleteTask(id) => {
             if state.sync_status.connected {
                 state.mcp_error = Some(
@@ -1474,6 +2135,22 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             record_change(state, "task-delete", format!("Deleted task {id}"));
             effects.push(AppEffect::StoreDeleteTask { task_id: id });
             debug!("task deleted");
+        }
+        AppMessage::DeleteEvent(id) => {
+            if state.sync_status.connected {
+                state.mcp_error = Some(
+                    "Event deletion while connected uses the Essential MCP event scopes."
+                        .to_owned(),
+                );
+                return effects;
+            }
+            if !state.events.iter().any(|e| e.id == id) {
+                return effects;
+            }
+            state.events.retain(|e| e.id != id);
+            record_change(state, "event-delete", format!("Deleted event {id}"));
+            effects.push(AppEffect::StoreDeleteEvent { event_id: id });
+            debug!("event deleted");
         }
         AppMessage::DeleteCollection(id) => {
             if state.sync_status.connected {
@@ -1579,6 +2256,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.persistence_error = None;
             state.local_search_capture_ids = None;
             state.local_search_task_ids = None;
+            state.trashed_captures.clear();
+            state.confirming_empty_trash = false;
+            cancel_inline_edit(state);
+            state.context_menu = None;
             effects.push(AppEffect::StoreResetSampleData);
             debug!("synthetic sample data reset");
         }
@@ -1908,12 +2589,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.tasks = data.tasks;
                 state.events = data.events;
                 state.collections = data.collections;
+                state.trashed_captures = data.trashed_captures;
                 state.clipboard_preview = data.clipboard_preview;
                 state.theme = data.theme;
                 state.extra_dark_preferred = data.extra_dark_preferred;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
                 state.ai_config = data.ai_config;
+                state.managed_ai = data.managed_ai;
                 state.db_location = data.db_location;
                 state.store_backed = true;
                 // Honest status: the SQLite workspace is live, MCP is not.
@@ -1927,6 +2610,19 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     .selected_collection
                     .take()
                     .filter(|cid| state.collections.iter().any(|c| &c.id == cid));
+                if state.trashed_captures.is_empty() {
+                    state.confirming_empty_trash = false;
+                }
+                if let Some(editing) = state.editing_capture_id.clone()
+                    && !state.captures.iter().any(|c| c.id == editing)
+                {
+                    cancel_inline_edit(state);
+                }
+                if let Some(menu) = state.context_menu.clone()
+                    && !context_menu_target_present(state, &menu.target)
+                {
+                    state.context_menu = None;
+                }
                 state.load_state = ViewLoadState::Ready;
                 // persistence_error deliberately survives a successful reload:
                 // the banner stays visible until DismissPersistenceError.
@@ -2139,11 +2835,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 transcript: None,
                 ai_status: AI_STATUS_PROCESSING.to_owned(),
                 ai_discarded_image: false,
+                tags: Vec::new(),
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label: format_created_label(now, now),
                 created_at: Some(format_local_iso(now)),
+                deleted_at: None,
             };
             state.captures.push(capture.clone());
             effects.push(AppEffect::StoreSaveCapture {
@@ -2160,9 +2858,81 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 image_path: attached,
                 audio_path: Some(clip.path),
                 config: Box::new(state.ai_config.clone()),
+                managed: Box::new(state.managed_ai.clone()),
             });
             debug!("voice recording stopped: capture queued for AI");
         }
+        AppMessage::AudioTogglePlay { capture_id, path } => {
+            if state.audio_playback.playing {
+                state.audio_playback.playing = false;
+                effects.push(AppEffect::MediaAudioPause);
+                debug!("voice memo playback paused");
+            } else if state.audio_playback.path.as_deref() == Some(path.as_str()) {
+                // The same memo is already loaded: resume from position.
+                state.audio_playback.playing = true;
+                effects.push(AppEffect::MediaAudioResume);
+                debug!("voice memo playback resumed");
+            } else {
+                // Different memo (or first play): replace the active player.
+                if state.audio_playback.is_active() {
+                    effects.push(AppEffect::MediaAudioStop);
+                }
+                state.audio_playback.clear();
+                state.audio_playback.capture_id = Some(capture_id);
+                state.audio_playback.path = Some(path);
+                state.audio_playback.playing = true;
+                effects.push(AppEffect::MediaAudioPlay {
+                    path: state
+                        .audio_playback
+                        .path
+                        .clone()
+                        .expect("path set immediately above"),
+                });
+                debug!("voice memo playback started");
+            }
+        }
+        AppMessage::AudioSeek { fraction } => {
+            if state.audio_playback.is_active() {
+                let fraction = fraction.clamp(0.0, 1.0);
+                state.audio_playback.position_ms =
+                    (fraction * state.audio_playback.duration_ms as f32) as u64;
+                effects.push(AppEffect::MediaAudioSeek { fraction });
+            }
+        }
+        AppMessage::AudioStop => {
+            if state.audio_playback.is_active() {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+                debug!("voice memo playback stopped");
+            }
+        }
+        AppMessage::OpenImageLightbox {
+            path,
+            title,
+            caption,
+        } => {
+            // Presentation-only: raising the lightbox queues no sync change.
+            state.image_lightbox = Some(ImageLightboxState {
+                path,
+                title,
+                caption,
+            });
+            debug!("image lightbox opened");
+        }
+        AppMessage::CloseImageLightbox => {
+            state.image_lightbox = None;
+        }
+        AppMessage::AudioPlaybackReady(result) => match result {
+            Ok(duration_ms) => {
+                state.audio_playback.duration_ms = duration_ms;
+                state.audio_playback.playing = true;
+            }
+            Err(reason) => {
+                state.audio_playback.clear();
+                state.status = format!("Voice memo playback failed: {reason}");
+                debug!("voice memo playback failed");
+            }
+        },
         AppMessage::QuickCaptureSubmit => {
             let title = state.quick_capture.title.trim().to_owned();
             let note = state.quick_capture.body.trim().to_owned();
@@ -2203,11 +2973,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 transcript: None,
                 ai_status: AI_STATUS_PROCESSING.to_owned(),
                 ai_discarded_image: false,
+                tags: Vec::new(),
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label: format_created_label(now, now),
                 created_at: Some(format_local_iso(now)),
+                deleted_at: None,
             };
             state.captures.push(capture.clone());
             effects.push(AppEffect::StoreSaveCapture {
@@ -2228,11 +3000,15 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 image_path: attached,
                 audio_path: None,
                 config: Box::new(state.ai_config.clone()),
+                managed: Box::new(state.managed_ai.clone()),
             });
             debug!("quick capture submitted: capture queued for AI");
         }
         AppMessage::AiCaptureProcessed(processed) => {
             let processed = *processed;
+            // Rank auto-links before taking the mutable borrow of captures.
+            let auto_related =
+                auto_related_captures(&state.captures, &processed.capture_id, &processed.tags);
             let Some(capture) = state
                 .captures
                 .iter_mut()
@@ -2247,6 +3023,17 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             capture.image_asset = processed.image_asset;
             capture.ai_status = processed.ai_status;
             capture.ai_discarded_image = processed.ai_discarded_image;
+            // A fallback pass carries no tags: keep whatever the capture had.
+            if !processed.tags.is_empty() {
+                capture.tags = processed.tags;
+            }
+            // Merge (never duplicate) the top-ranked shared-tag captures into
+            // the related list; the store persists it as capture_relations.
+            for related_id in auto_related {
+                if !capture.related_ids.contains(&related_id) {
+                    capture.related_ids.push(related_id);
+                }
+            }
             effects.push(AppEffect::StoreSaveCapture {
                 capture: Box::new(capture.clone()),
             });
@@ -2314,6 +3101,97 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 },
             });
         }
+        AppMessage::AiManagedConfigChanged(config) => {
+            let managed = *config;
+            state.managed_ai = managed.clone();
+            state.ai_managed_error = None;
+            debug!("managed AI configuration updated");
+            effects.push(AppEffect::StoreSaveManagedAiConfig {
+                config: Box::new(managed),
+            });
+        }
+        AppMessage::AiRefreshManagedStatus => {
+            effects.push(AppEffect::AiRefreshManagedStatus {
+                config: Box::new(state.managed_ai.clone()),
+            });
+        }
+        AppMessage::AiManagedStatusLoaded(status) => {
+            state.managed_ai_status = Some(*status);
+        }
+        AppMessage::AiDownloadPresetRequested(preset) => {
+            state.ai_managed_error = None;
+            state.ai_download_active = Some((preset.label().to_owned(), 0.0));
+            debug!(preset = preset.id(), "managed package download requested");
+            effects.push(AppEffect::AiDownloadPreset {
+                preset,
+                custom_llama_bin: state.managed_ai.custom_llama_bin.clone(),
+                custom_whisper_bin: state.managed_ai.custom_whisper_bin.clone(),
+            });
+        }
+        AppMessage::AiCancelDownloadRequested => {
+            effects.push(AppEffect::AiCancelDownload);
+        }
+        AppMessage::AiDeletePresetRequested(preset) => {
+            state.ai_managed_error = None;
+            state.ai_download_active = Some((format!("Deleting {}", preset.label()), 1.0));
+            debug!(preset = preset.id(), "managed preset delete requested");
+            effects.push(AppEffect::AiDeletePreset { preset });
+        }
+        AppMessage::AiDownloadCompleted(result) => {
+            state.ai_download_active = None;
+            match result {
+                Ok(()) => {
+                    effects.push(AppEffect::AiRefreshManagedStatus {
+                        config: Box::new(state.managed_ai.clone()),
+                    });
+                }
+                Err(err) => {
+                    state.ai_managed_error = Some(err);
+                }
+            }
+        }
+        AppMessage::AiStartManagedRequested => {
+            state.ai_managed_error = None;
+            effects.push(AppEffect::AiStartManaged {
+                managed: Box::new(state.managed_ai.clone()),
+                base: Box::new(state.ai_config.clone()),
+            });
+        }
+        AppMessage::AiStopManagedRequested => {
+            effects.push(AppEffect::AiStopManaged {
+                config: Box::new(state.managed_ai.clone()),
+            });
+        }
+        AppMessage::ExportBackupRequested => {
+            // Single-flight: a second click while an export is in flight is
+            // ignored instead of racing two writers into the exports dir.
+            if state.export_in_progress {
+                debug!("backup export already in flight; ignoring duplicate request");
+                return effects;
+            }
+            state.export_in_progress = true;
+            state.last_export_result = None;
+            debug!("workspace backup export requested");
+            effects.push(AppEffect::StoreExportBackup { exports_root: None });
+        }
+        AppMessage::ExportBackupFinished(result) => {
+            state.export_in_progress = false;
+            match result {
+                Ok(path) => {
+                    state.last_export_result = Some(Ok(path.clone()));
+                    state.status = format!("Workspace backup exported to {path}");
+                    debug!(path, "workspace backup export finished");
+                }
+                Err(err) => {
+                    state.last_export_result = Some(Err(err));
+                    debug!("workspace backup export failed");
+                }
+            }
+        }
+        // Deliberately inert here: the clipboard write is a UI-shell side
+        // effect executed via `iced::clipboard::write` in
+        // `crate::ui::update_app`.
+        AppMessage::CopyToClipboard(_) => {}
     }
     effects
 }
@@ -2355,6 +3233,14 @@ fn format_duration_ms(duration_ms: u64) -> String {
     } else {
         format!("{mins:02}:{secs:02}")
     }
+}
+
+/// Monospace clock for the inline player's `MM:SS / MM:SS` readout: minutes
+/// are zero-padded and keep counting past an hour (a scrub bar has fixed
+/// width; the recorder never produces memos longer than a session anyway).
+pub fn format_mm_ss(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1000;
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
 /// Open the Quick Capture modal on a clean draft for a media-driven capture
@@ -2424,6 +3310,94 @@ pub fn open_task_count(state: &AppState) -> usize {
         .count()
 }
 
+/// One chronological row of For You -> Today's Schedule: a captured event
+/// or an open task whose structured due time falls on today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleEntry {
+    /// Display time: the event's own label, or `HH:MM` for a task row.
+    pub time: String,
+    /// Row title.
+    pub title: String,
+    /// Compact trailing label: the event location, or `Task` for tasks.
+    pub label: String,
+    /// The captured event's id on event rows; `None` on task rows, so the
+    /// For-you schedule offers deletion only for real event rows.
+    pub event_id: Option<String>,
+}
+
+/// Extract the `HH:MM` minutes-from-midnight out of a label such as
+/// `Today 13:00`; `None` when no two-digit clock pair is present.
+fn clock_minutes_in_label(label: &str) -> Option<u32> {
+    let bytes = label.as_bytes();
+    let digit_value = |b: u8| (b - b'0') as u32;
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2] == b':'
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4].is_ascii_digit()
+        {
+            let hour = digit_value(bytes[i]) * 10 + digit_value(bytes[i + 1]);
+            let minute = digit_value(bytes[i + 3]) * 10 + digit_value(bytes[i + 4]);
+            if hour < 24 && minute < 60 {
+                return Some(hour * 60 + minute);
+            }
+        }
+    }
+    None
+}
+
+/// Merge captured events with the open (non-completed) tasks whose
+/// structured `due_at` lies on `now`'s local date, sorted chronologically;
+/// events whose label carries no clock pair sort last. Pure: the explicit
+/// `now` keeps unit tests deterministic against a fixed wall clock.
+pub fn todays_schedule(
+    events: &[SpaceEvent],
+    tasks: &[SpaceTask],
+    now: NaiveDateTime,
+) -> Vec<ScheduleEntry> {
+    let mut rows: Vec<(u32, ScheduleEntry)> = Vec::new();
+    for event in events {
+        rows.push((
+            clock_minutes_in_label(&event.time_label).unwrap_or(u32::MAX),
+            ScheduleEntry {
+                time: event.time_label.clone(),
+                title: event.title.clone(),
+                label: event.location.clone(),
+                event_id: Some(event.id.clone()),
+            },
+        ));
+    }
+    for task in tasks {
+        if task.status == TaskStatus::Completed {
+            continue;
+        }
+        let Some(due) = task.due_at.as_deref().and_then(parse_local_iso) else {
+            continue;
+        };
+        if due.date() != now.date() {
+            continue;
+        }
+        rows.push((
+            due.time().num_seconds_from_midnight() / 60,
+            ScheduleEntry {
+                time: due.format("%H:%M").to_string(),
+                title: task.title.clone(),
+                label: "Task".to_owned(),
+                event_id: None,
+            },
+        ));
+    }
+    rows.sort_by_key(|(minutes, _)| *minutes);
+    rows.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// [`todays_schedule`] evaluated against the live local clock, for the
+/// For-you view.
+pub fn todays_schedule_for_state(state: &AppState) -> Vec<ScheduleEntry> {
+    todays_schedule(&state.events, &state.tasks, now_local())
+}
+
 /// Capture counts per source kind, in kind order, for the library header.
 pub fn library_source_counts(state: &AppState) -> Vec<(CaptureKind, usize)> {
     let kinds = [
@@ -2482,6 +3456,181 @@ pub fn tasks_for_capture<'a>(state: &'a AppState, capture_id: &str) -> Vec<&'a S
         .collect()
 }
 
+/// Discard inline capture-edit mode and its drafts.
+fn cancel_inline_edit(state: &mut AppState) {
+    state.editing_capture_id = None;
+    state.edit_title_draft = String::new();
+    state.edit_body_draft = String::new();
+}
+
+/// Close the context menu when it is open on the given target.
+fn close_context_menu_for(state: &mut AppState, target: &ContextMenuTarget) {
+    if state
+        .context_menu
+        .as_ref()
+        .is_some_and(|menu| &menu.target == target)
+    {
+        state.context_menu = None;
+    }
+}
+
+/// `true` when a context-menu target still exists in the workspace (active
+/// or trashed captures and known collections).
+fn context_menu_target_present(state: &AppState, target: &ContextMenuTarget) -> bool {
+    match target {
+        ContextMenuTarget::Capture(id) => {
+            state.captures.iter().any(|c| c.id == *id)
+                || state.trashed_captures.iter().any(|c| c.id == *id)
+        }
+        ContextMenuTarget::Collection(id) => state.collections.iter().any(|c| c.id == *id),
+    }
+}
+
+/// `true` while a task belongs to a trashed capture: active task lists hide
+/// it until the capture is restored or purged (Slice 2 trash rule).
+pub fn task_hidden_by_trash(state: &AppState, task: &SpaceTask) -> bool {
+    task.capture_id
+        .as_deref()
+        .is_some_and(|cid| state.trashed_captures.iter().any(|c| c.id == cid))
+}
+
+/// Tasks active lists should show: every task except those tied to a
+/// trashed capture.
+pub fn visible_tasks(state: &AppState) -> Vec<&SpaceTask> {
+    state
+        .tasks
+        .iter()
+        .filter(|t| !task_hidden_by_trash(state, t))
+        .collect()
+}
+
+/// Days remaining before a trashed capture auto-purges (30-day Trash),
+/// clamped to `0..=TRASH_RETENTION_DAYS`. `None` when `deleted_at` is
+/// missing or unparseable — the UI then shows no countdown rather than a
+/// wrong one.
+pub fn trash_days_remaining(deleted_at: Option<&str>, now: NaiveDateTime) -> Option<i64> {
+    let deleted = parse_local_iso(deleted_at?)?;
+    let elapsed_days = (now - deleted).num_days();
+    Some(
+        (crate::services::store::TRASH_RETENTION_DAYS - elapsed_days)
+            .clamp(0, crate::services::store::TRASH_RETENTION_DAYS),
+    )
+}
+
+/// Share-copy format offered by the capture/collection context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareFormat {
+    /// Readable plain text.
+    Plaintext,
+    /// Markdown.
+    Markdown,
+}
+
+impl ShareFormat {
+    /// Menu/status label for the format.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plaintext => "Plain Text",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Share-copy body: the capture body when non-empty, else the summary.
+fn share_capture_body(capture: &Capture) -> &str {
+    if capture.body.trim().is_empty() {
+        capture.summary.as_str()
+    } else {
+        capture.body.as_str()
+    }
+}
+
+/// Pure Plaintext/Markdown share copy of one capture (title, kind/time
+/// meta line, body/summary, tags, and links).
+pub fn format_capture_share_text(capture: &Capture, format: ShareFormat) -> String {
+    let body = share_capture_body(capture);
+    let meta = format!("{} · {}", capture.kind.label(), capture.created_label);
+    let mut out = String::new();
+    match format {
+        ShareFormat::Plaintext => {
+            out.push_str(&capture.title);
+            out.push('\n');
+            out.push_str(&meta);
+            out.push_str("\n\n");
+            out.push_str(body);
+            if !capture.tags.is_empty() {
+                out.push_str("\n\nTags: ");
+                out.push_str(&capture.tags.join(", "));
+            }
+            if !capture.links.is_empty() {
+                out.push_str("\n\nLinks:");
+                for link in &capture.links {
+                    out.push_str(&format!("\n- {} ({})", link.url, link.title));
+                }
+            }
+        }
+        ShareFormat::Markdown => {
+            out.push_str(&format!("# {}\n\n*{}*\n\n", capture.title, meta));
+            out.push_str(body);
+            if !capture.tags.is_empty() {
+                out.push_str("\n\n**Tags**: ");
+                let tags: Vec<String> = capture.tags.iter().map(|t| format!("`{t}`")).collect();
+                out.push_str(&tags.join(", "));
+            }
+            if !capture.links.is_empty() {
+                out.push('\n');
+                for link in &capture.links {
+                    out.push_str(&format!("\n- [{}]({})", link.title, link.url));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure Plaintext/Markdown share copy of a collection: header + capture
+/// count + one bullet per member capture.
+pub fn format_collection_share_text(
+    collection: &Collection,
+    captures: &[Capture],
+    format: ShareFormat,
+) -> String {
+    let mut out = String::new();
+    match format {
+        ShareFormat::Plaintext => {
+            out.push_str(&format!(
+                "{}\n{} captures\n",
+                collection.name,
+                captures.len()
+            ));
+            for capture in captures {
+                out.push_str(&format!(
+                    "\n- {} ({}): {}\n",
+                    capture.title,
+                    capture.kind.label(),
+                    capture.summary
+                ));
+            }
+        }
+        ShareFormat::Markdown => {
+            out.push_str(&format!(
+                "# {}\n\n{} captures\n",
+                collection.name,
+                captures.len()
+            ));
+            for capture in captures {
+                out.push_str(&format!(
+                    "- **{}** — {} · {}\n",
+                    capture.title,
+                    capture.kind.label(),
+                    capture.summary
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Captures linked as related to the given capture.
 pub fn related_captures<'a>(state: &'a AppState, capture_id: &str) -> Vec<&'a Capture> {
     let Some(source) = state.captures.iter().find(|c| c.id == capture_id) else {
@@ -2501,7 +3650,13 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
     };
     if collection.smart {
         let rule = collection.rule.as_deref().unwrap_or("").to_lowercase();
-        if rule.contains("image") || rule.contains("web") {
+        if rule.contains("image")
+            || rule.contains("web")
+            || rule.contains("voice")
+            || rule.contains("audio")
+            || rule.contains("tag:")
+            || rule.starts_with('#')
+        {
             // Smart membership is evaluated live from the rule so it tracks
             // the current library contents instead of a frozen row set.
             return state
@@ -2519,10 +3674,55 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
         .collect()
 }
 
-/// Deterministic interpreter for the synthetic smart-collection rules:
+/// Upper bound on auto-linked related captures per AI pass.
+const MAX_AUTO_RELATED_CAPTURES: usize = 3;
+
+/// Deterministic auto-link ranking: captures other than `self_id` that share
+/// at least one tag with `tags`, sorted by shared-tag count descending and
+/// tie-broken by ascending capture id, capped at [`MAX_AUTO_RELATED_CAPTURES`].
+fn auto_related_captures(captures: &[Capture], self_id: &str, tags: &[String]) -> Vec<String> {
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, &str)> = captures
+        .iter()
+        .filter(|c| c.id != self_id)
+        .map(|c| {
+            let shared = tags
+                .iter()
+                .filter(|tag| c.tags.iter().any(|other| other == *tag))
+                .count();
+            (shared, c.id.as_str())
+        })
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(MAX_AUTO_RELATED_CAPTURES)
+        .map(|(_, id)| id.to_owned())
+        .collect()
+}
+
+/// Deterministic interpreter for the smart-collection rules:
+/// * a `tag:<name>` or `#<name>` rule matches captures carrying that tag
+///   label (case-insensitive),
+/// * a `voice` / `audio` rule matches voice captures plus any capture with a
+///   recorded audio path,
 /// * an `image` rule matches captures embedding a sample image asset,
 /// * a `web` rule matches web captures plus curated captures related to one.
 fn smart_rule_matches(rule: &str, capture: &Capture, all: &[Capture]) -> bool {
+    let rule = rule.trim();
+    let tag_name = rule
+        .strip_prefix("tag:")
+        .or_else(|| rule.strip_prefix('#'))
+        .map(str::trim);
+    if let Some(name) = tag_name {
+        return capture.tags.iter().any(|tag| tag.to_lowercase() == name);
+    }
+    if rule.contains("voice") || rule.contains("audio") {
+        return capture.kind == CaptureKind::Voice || capture.audio_path.is_some();
+    }
     if rule.contains("image") {
         return capture.image_asset.is_some();
     }
@@ -2550,6 +3750,35 @@ fn close_search(state: &mut AppState) {
     state.local_search_task_ids = None;
     state.mcp_search_captures = None;
     state.mcp_search_tasks = None;
+}
+
+/// Applies a new Spotlight query: resets the highlight and hit caches, bumps
+/// the search sequence, and routes the lookup to the offline store (FTS5) or
+/// the live MCP server. Shared by `SearchQueryChanged` and `SearchByTag`.
+fn apply_search_query(state: &mut AppState, query: String, effects: &mut Vec<AppEffect>) {
+    state.search_query = query;
+    state.search_selected_index = 0;
+    state.search_seq = state.search_seq.saturating_add(1);
+    state.local_search_capture_ids = None;
+    state.local_search_task_ids = None;
+    let trimmed = state.search_query.trim().to_owned();
+    if trimmed.is_empty() {
+        state.mcp_search_captures = None;
+        state.mcp_search_tasks = None;
+    } else if !state.sync_status.connected {
+        // Offline: FTS5 BM25 answers the local query (Phase 5D).
+        effects.push(AppEffect::StoreSearch {
+            seq: state.search_seq,
+            query: trimmed,
+        });
+    } else if state.sync_status.capabilities.can_search_remote
+        || state.sync_status.capabilities.can_read_todos
+    {
+        effects.push(AppEffect::McpSearchRemote {
+            seq: state.search_seq,
+            query: trimmed,
+        });
+    }
 }
 
 /// Captures matching the query: live Essential MCP remote hits when
@@ -2609,6 +3838,10 @@ fn capture_matches(capture: &Capture, query_lower: &str) -> bool {
         || capture.summary.to_lowercase().contains(query_lower)
         || capture.body.to_lowercase().contains(query_lower)
         || capture.kind.label().contains(query_lower)
+        || capture
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(query_lower))
 }
 
 #[cfg(test)]
@@ -2765,6 +3998,182 @@ mod tests {
     }
 
     #[test]
+    fn copy_to_clipboard_is_inert_in_the_core_transition() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::CopyToClipboard("boom".to_owned()));
+        assert!(fx.is_empty());
+        assert!(state.pending_changes.is_empty());
+    }
+
+    /// Attach a local WAV path to the boot voice memo.
+    fn attach_memo(state: &mut AppState, path: &str) {
+        let capture = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "cap-voice-1")
+            .expect("boot has cap-voice-1");
+        capture.audio_path = Some(path.to_owned());
+    }
+
+    #[test]
+    fn audio_toggle_play_resume_seek_stop_state_machine() {
+        let mut state = boot();
+        attach_memo(&mut state, "/tmp/media/memo.wav");
+
+        // First play: loads the take and emits exactly one play effect.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::MediaAudioPlay {
+                path: "/tmp/media/memo.wav".to_owned(),
+            }]
+        );
+        assert!(state.audio_playback.is_active());
+        assert!(state.audio_playback.is_playing());
+        assert_eq!(
+            state.audio_playback.capture_id.as_deref(),
+            Some("cap-voice-1")
+        );
+
+        // Ready result adopts the decoded duration.
+        update(&mut state, AppMessage::AudioPlaybackReady(Ok(12_000)));
+        assert_eq!(state.audio_playback.duration_ms, 12_000);
+        assert!((state.audio_playback.position_fraction() - 0.0).abs() < 1e-6);
+
+        // Toggle while playing pauses the same take.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        assert_eq!(fx, vec![AppEffect::MediaAudioPause]);
+        assert!(state.audio_playback.is_active());
+        assert!(!state.audio_playback.is_playing());
+
+        // Toggle again on the same path resumes without reloading.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        assert_eq!(fx, vec![AppEffect::MediaAudioResume]);
+        assert!(state.audio_playback.is_playing());
+
+        // Seek clamps and mirrors the position without touching play state.
+        let fx = update_with_effects(&mut state, AppMessage::AudioSeek { fraction: 1.75 });
+        assert_eq!(fx, vec![AppEffect::MediaAudioSeek { fraction: 1.0 }]);
+        assert_eq!(state.audio_playback.position_ms, 12_000);
+
+        // Seek while idle (nothing loaded) is inert.
+        update(&mut state, AppMessage::AudioStop);
+        assert!(!state.audio_playback.is_active());
+        let fx = update_with_effects(&mut state, AppMessage::AudioSeek { fraction: 0.5 });
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn audio_failed_open_surfaces_honest_status_and_clears() {
+        let mut state = boot();
+        attach_memo(&mut state, "/tmp/media/broken.wav");
+        update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/broken.wav".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AudioPlaybackReady(Err("no output device".to_owned())),
+        );
+        assert!(!state.audio_playback.is_active());
+        assert!(state.status.contains("no output device"));
+    }
+
+    #[test]
+    fn playback_auto_stops_on_capture_switch_close_and_delete() {
+        let mut state = boot();
+        attach_memo(&mut state, "/tmp/media/memo.wav");
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-voice-1".to_owned()),
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        assert!(state.audio_playback.is_active());
+
+        // Re-selecting the same capture must NOT stop playback.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectCapture("cap-voice-1".to_owned()),
+        );
+        assert!(!fx.contains(&AppEffect::MediaAudioStop));
+        assert!(state.audio_playback.is_active());
+
+        // Switching to another capture stops the take.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectCapture("cap-note-1".to_owned()),
+        );
+        assert!(fx.contains(&AppEffect::MediaAudioStop));
+        assert!(!state.audio_playback.is_active());
+
+        // Deselect stops even when a take is loaded.
+        update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-note-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        // cap-note-1 has no audio_path, but the loaded take still belongs to
+        // note-1's selection; deselect must release it.
+        let fx = update_with_effects(&mut state, AppMessage::DeselectCapture);
+        assert!(fx.contains(&AppEffect::MediaAudioStop));
+        assert!(!state.audio_playback.is_active());
+
+        // DeleteCapture on the owning capture stops; on others it is inert.
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-voice-1".to_owned()),
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::AudioTogglePlay {
+                capture_id: "cap-voice-1".to_owned(),
+                path: "/tmp/media/memo.wav".to_owned(),
+            },
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::DeleteCapture("cap-note-1".to_owned()),
+        );
+        assert!(!fx.contains(&AppEffect::MediaAudioStop));
+        assert!(state.audio_playback.is_active());
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::DeleteCapture("cap-voice-1".to_owned()),
+        );
+        assert!(fx.contains(&AppEffect::MediaAudioStop));
+        assert!(!state.audio_playback.is_active());
+    }
+
+    #[test]
     fn clipboard_capture_consumes_preview() {
         let mut state = boot();
         update(&mut state, AppMessage::CaptureClipboard);
@@ -2821,6 +4230,116 @@ mod tests {
         assert_eq!(open_task_count(&state), 8);
         assert_eq!(state.pending_changes.len(), 2);
         assert_eq!(state.pending_changes[0].kind, "task-toggle");
+    }
+
+    #[test]
+    fn todays_schedule_merges_events_and_open_tasks_due_today() {
+        use chrono::{NaiveDate, NaiveTime};
+        let now = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 12, 7).expect("valid date"),
+            NaiveTime::from_hms_opt(11, 0, 0).expect("valid time"),
+        );
+        let event = |id: &str, label: &str| SpaceEvent {
+            id: id.to_owned(),
+            title: format!("Event {id}"),
+            time_label: label.to_owned(),
+            location: "Studio".to_owned(),
+        };
+        let task = |id: &str, due_at: Option<&str>, status: TaskStatus| SpaceTask {
+            id: id.to_owned(),
+            title: format!("Task {id}"),
+            due_label: String::new(),
+            status,
+            capture_id: None,
+            priority: None,
+            updated_at: None,
+            due_at: due_at.map(str::to_owned),
+        };
+        let entries = todays_schedule(
+            &[
+                event("e-early", "Today 13:00"),
+                event("e-late", "Today 16:30"),
+                event("e-clockless", "Later"),
+            ],
+            &[
+                task(
+                    "t-morning",
+                    Some("2026-12-07T08:30:00"),
+                    TaskStatus::Upcoming,
+                ),
+                task(
+                    "t-evening",
+                    Some("2026-12-07T18:00:00"),
+                    TaskStatus::Overdue,
+                ),
+                task("t-done", Some("2026-12-07T10:00:00"), TaskStatus::Completed),
+                task(
+                    "t-tomorrow",
+                    Some("2026-12-08T09:00:00"),
+                    TaskStatus::Upcoming,
+                ),
+                task("t-unstructured", None, TaskStatus::Upcoming),
+            ],
+            now,
+        );
+        let rows: Vec<(String, String, String)> = entries
+            .iter()
+            .map(|e| (e.time.clone(), e.title.clone(), e.label.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "08:30".to_owned(),
+                    "Task t-morning".to_owned(),
+                    "Task".to_owned()
+                ),
+                (
+                    "Today 13:00".to_owned(),
+                    "Event e-early".to_owned(),
+                    "Studio".to_owned()
+                ),
+                (
+                    "Today 16:30".to_owned(),
+                    "Event e-late".to_owned(),
+                    "Studio".to_owned()
+                ),
+                (
+                    "18:00".to_owned(),
+                    "Task t-evening".to_owned(),
+                    "Task".to_owned()
+                ),
+                (
+                    "Later".to_owned(),
+                    "Event e-clockless".to_owned(),
+                    "Studio".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.event_id.clone())
+                .collect::<Vec<Option<String>>>(),
+            vec![
+                None,
+                Some("e-early".to_owned()),
+                Some("e-late".to_owned()),
+                None,
+                Some("e-clockless".to_owned()),
+            ],
+            "event rows carry their event id; task rows do not"
+        );
+        assert!(todays_schedule(&[], &[], now).is_empty());
+    }
+
+    #[test]
+    fn todays_schedule_for_state_uses_the_live_local_clock() {
+        let state = boot();
+        assert_eq!(
+            todays_schedule_for_state(&state),
+            todays_schedule(&state.events, &state.tasks, now_local())
+        );
     }
 
     #[test]
@@ -3553,6 +5072,92 @@ mod tests {
     }
 
     #[test]
+    fn image_lightbox_open_and_close_are_presentation_only() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-shot-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::OpenImageLightbox {
+                path: "desk_blueprint".to_owned(),
+                title: "Sample screenshot".to_owned(),
+                caption: Some("Desk setup".to_owned()),
+            },
+        );
+        let lightbox = state.image_lightbox.clone().expect("lightbox open");
+        assert_eq!(lightbox.path, "desk_blueprint");
+        assert_eq!(lightbox.title, "Sample screenshot");
+        assert_eq!(lightbox.caption.as_deref(), Some("Desk setup"));
+        // Presentation-only: raising the viewer queues no sync change.
+        assert!(state.pending_changes.is_empty());
+        update(&mut state, AppMessage::CloseImageLightbox);
+        assert!(state.image_lightbox.is_none());
+        // Closing the lightbox keeps the inspector selection intact.
+        assert_eq!(state.selected_capture.as_deref(), Some("cap-shot-1"));
+        assert!(!state.sync_status.connected);
+    }
+
+    #[test]
+    fn close_overlay_closes_image_lightbox_before_every_other_tier() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-shot-1".to_owned()),
+        );
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        state.sidebar_mode = SidebarMode::Overlay;
+        update(
+            &mut state,
+            AppMessage::OpenImageLightbox {
+                path: "benchmark_chart".to_owned(),
+                title: "Sample screenshot".to_owned(),
+                caption: None,
+            },
+        );
+        // Top tier: Esc closes ONLY the lightbox — modal, sidebar, and
+        // inspector selection all survive.
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.image_lightbox.is_none());
+        assert!(state.quick_capture_open);
+        assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+        assert_eq!(state.selected_capture.as_deref(), Some("cap-shot-1"));
+        // Second tier: the modal goes next.
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(!state.quick_capture_open);
+        assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+        // Third tier: the sidebar overlay collapses.
+        update(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+        // Fourth tier: the inspector is dismissed last.
+        update(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(state.selected_capture, None);
+        assert!(state.pending_changes.is_empty());
+    }
+
+    #[test]
+    fn deselect_capture_clears_the_image_lightbox() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-shot-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::OpenImageLightbox {
+                path: "desk_blueprint".to_owned(),
+                title: "Sample screenshot".to_owned(),
+                caption: Some("Desk setup".to_owned()),
+            },
+        );
+        assert!(state.image_lightbox.is_some());
+        update(&mut state, AppMessage::DeselectCapture);
+        assert!(state.image_lightbox.is_none());
+        assert_eq!(state.selected_capture, None);
+    }
+
+    #[test]
     fn sidebar_and_reduced_motion_boot_with_defaults() {
         let state = boot();
         assert_eq!(state.sidebar_mode, SidebarMode::Docked);
@@ -3685,11 +5290,13 @@ mod tests {
                 transcript: None,
                 ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
                 ai_discarded_image: false,
+                tags: Vec::new(),
                 links: Vec::new(),
                 collection_ids: Vec::new(),
                 related_ids: Vec::new(),
                 created_label: "2026-12-07 10:00".to_owned(),
                 created_at: Some("2026-12-07T10:00:00".to_owned()),
+                deleted_at: None,
             }],
             tasks: vec![SpaceTask {
                 id: "todo-1".to_owned(),
@@ -3829,11 +5436,13 @@ mod tests {
             transcript: None,
             ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
             ai_discarded_image: false,
+            tags: Vec::new(),
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
             created_label: "earlier".to_owned(),
             created_at: None,
+            deleted_at: None,
         }
     }
 
@@ -3852,6 +5461,7 @@ mod tests {
             }],
             events: Vec::new(),
             collections: Vec::new(),
+            trashed_captures: Vec::new(),
             clipboard_preview: Some(ClipboardPreview {
                 text: "disk clipboard".to_owned(),
                 source_label: "Clipboard · disk".to_owned(),
@@ -3861,6 +5471,7 @@ mod tests {
             sidebar_mode: SidebarMode::Hidden,
             reduced_motion: true,
             ai_config: crate::app::AiConfigData::default(),
+            managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),
         }
     }
@@ -4462,6 +6073,29 @@ mod tests {
     }
 
     #[test]
+    fn delete_event_removes_from_state_and_refuses_when_connected() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::DeleteEvent("evt-1".to_owned()));
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreDeleteEvent {
+                event_id: "evt-1".to_owned()
+            }]
+        );
+        assert!(!state.events.iter().any(|e| e.id == "evt-1"));
+        // Unknown ids are honest no-ops.
+        assert!(
+            update_with_effects(&mut state, AppMessage::DeleteEvent("nope".to_owned())).is_empty()
+        );
+        // Connected refusal: honest banner, no destructive local effect.
+        state.sync_status.connected = true;
+        let fx = update_with_effects(&mut state, AppMessage::DeleteEvent("evt-2".to_owned()));
+        assert!(fx.is_empty());
+        assert!(state.mcp_error.is_some());
+        assert!(state.events.iter().any(|e| e.id == "evt-2"));
+    }
+
+    #[test]
     fn smart_collections_refuse_manual_toggles_and_evaluate_rules_live() {
         let mut state = boot();
         let fx = update_with_effects(
@@ -4734,6 +6368,7 @@ mod tests {
                 due_at: None,
                 status: TaskStatus::Upcoming,
             }],
+            tags: Vec::new(),
         };
         let fx = update_with_effects(
             &mut state,
@@ -4826,6 +6461,7 @@ mod tests {
                     status: TaskStatus::Upcoming,
                 },
             ],
+            tags: Vec::new(),
         };
         let fx = update_with_effects(
             &mut state,
@@ -4888,7 +6524,7 @@ mod tests {
         let config = AiConfigData {
             llm_base_url: "http://127.0.0.1:9999/v1".to_owned(),
             llm_model: "gemma-4-e2b-it".to_owned(),
-            whisper_base_url: "http://127.0.0.1:8178/v1".to_owned(),
+            whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
             whisper_model: "whisper-large-v3-turbo".to_owned(),
             whisper_cli_path: Some("/usr/local/bin/whisper-cli".to_owned()),
         };
@@ -4898,6 +6534,189 @@ mod tests {
             fx.as_slice(),
             [AppEffect::StoreSaveAiConfig { .. }]
         ));
+    }
+
+    #[test]
+    fn package_download_request_forwards_custom_engine_bins() {
+        let mut state = boot();
+        state.managed_ai.custom_llama_bin = Some("/opt/oe-bin/llama-server".to_owned());
+        state.managed_ai.custom_whisper_bin = Some("/opt/oe-bin/whisper-cli".to_owned());
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Balanced),
+        );
+        assert!(state.ai_download_active.is_some());
+        assert!(state.ai_managed_error.is_none());
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::AiDownloadPreset {
+                preset: crate::services::ModelPreset::Balanced,
+                custom_llama_bin: Some(llama_path),
+                custom_whisper_bin: Some(path),
+            }] if llama_path == "/opt/oe-bin/llama-server" && path == "/opt/oe-bin/whisper-cli"
+        ));
+        let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
+        assert_eq!(state.ai_download_active, None);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::AiRefreshManagedStatus { .. }]
+        ));
+    }
+
+    #[test]
+    fn package_download_failure_surfaces_actionable_error() {
+        let mut state = boot();
+        update_with_effects(
+            &mut state,
+            AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiDownloadCompleted(Err("cmake is not installed".to_owned())),
+        );
+        assert_eq!(state.ai_download_active, None);
+        assert_eq!(
+            state.ai_managed_error.as_deref(),
+            Some("cmake is not installed")
+        );
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn managed_runtime_defaults_to_managed_balanced_auto() {
+        let state = boot();
+        assert_eq!(state.managed_ai, ManagedAiConfigData::default());
+        assert_eq!(
+            state.managed_ai.mode,
+            crate::services::AiRuntimeMode::Managed
+        );
+        assert_eq!(
+            state.managed_ai.preset,
+            crate::services::ModelPreset::Balanced
+        );
+        assert_eq!(
+            state.managed_ai.compute_target,
+            crate::services::ComputeTarget::Auto
+        );
+        assert!(!state.managed_ai.keep_warm);
+        assert_eq!(state.managed_ai_status, None);
+        assert_eq!(state.ai_download_active, None);
+        assert_eq!(state.ai_managed_error, None);
+    }
+
+    #[test]
+    fn managed_config_change_persists_through_store_effect() {
+        let mut state = boot();
+        let config = ManagedAiConfigData {
+            mode: crate::services::AiRuntimeMode::External,
+            preset: crate::services::ModelPreset::Quality,
+            keep_warm: true,
+            custom_llama_bin: Some("/opt/llama-server".to_owned()),
+            custom_whisper_model: Some("/home/user/models/whisper.ggml.bin".to_owned()),
+            ..ManagedAiConfigData::default()
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(config.clone())),
+        );
+        assert_eq!(state.managed_ai, config);
+        assert_eq!(
+            crate::services::ManagedAiConfig::from(&state.managed_ai)
+                .custom_whisper_model
+                .as_deref(),
+            Some("/home/user/models/whisper.ggml.bin"),
+            "custom STT path reaches the supervisor config"
+        );
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::StoreSaveManagedAiConfig { .. }]
+        ));
+    }
+
+    #[test]
+    fn managed_download_cancel_and_completion_lifecycle() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+        );
+        assert_eq!(
+            state
+                .ai_download_active
+                .as_ref()
+                .map(|(label, _)| label.as_str()),
+            Some("Lite")
+        );
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::AiDownloadPreset { .. }]
+        ));
+        let fx = update_with_effects(&mut state, AppMessage::AiCancelDownloadRequested);
+        assert!(matches!(fx.as_slice(), [AppEffect::AiCancelDownload]));
+        let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
+        assert_eq!(state.ai_download_active, None);
+        assert_eq!(state.ai_managed_error, None);
+        assert!(matches!(
+            fx.as_slice(),
+            [AppEffect::AiRefreshManagedStatus { .. }]
+        ));
+        update_with_effects(
+            &mut state,
+            AppMessage::AiDownloadCompleted(Err("download cancelled".to_owned())),
+        );
+        assert_eq!(state.ai_download_active, None);
+        assert_eq!(
+            state.ai_managed_error.as_deref(),
+            Some("download cancelled")
+        );
+    }
+
+    #[test]
+    fn managed_start_stop_and_delete_emit_ai_effects() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::AiStartManagedRequested);
+        assert!(matches!(fx.as_slice(), [AppEffect::AiStartManaged { .. }]));
+        let fx = update_with_effects(&mut state, AppMessage::AiStopManagedRequested);
+        assert!(matches!(fx.as_slice(), [AppEffect::AiStopManaged { .. }]));
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiDeletePresetRequested(crate::services::ModelPreset::Lite),
+        );
+        assert!(matches!(fx.as_slice(), [AppEffect::AiDeletePreset { .. }]));
+        assert_eq!(
+            state
+                .ai_download_active
+                .as_ref()
+                .map(|(label, _)| label.as_str()),
+            Some("Deleting Lite")
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::AiManagedStatusLoaded(Box::new(ManagedAiStatusData::from(
+                crate::services::ManagedAiSnapshot {
+                    total_ram_mb: 16_000,
+                    available_ram_mb: 9_000,
+                    gpu_summary: "no GPU detected".to_owned(),
+                    free_vram_mb: 0,
+                    tier_label: "Constrained".to_owned(),
+                    suggested_preset_id: "balanced".to_owned(),
+                    recommendation_reason: "no usable GPU VRAM".to_owned(),
+                    llama_bin_found: false,
+                    whisper_bin_found: false,
+                    llm_state: crate::services::EngineRunState::Idle,
+                    whisper_state: crate::services::EngineRunState::Idle,
+                    presets: Vec::new(),
+                    custom_ready: false,
+                },
+            ))),
+        );
+        assert_eq!(
+            state
+                .managed_ai_status
+                .as_ref()
+                .map(|s| s.snapshot.tier_label.as_str()),
+            Some("Constrained")
+        );
     }
 
     #[test]
@@ -4946,9 +6765,33 @@ mod tests {
                 image_path: None,
                 audio_path: None,
                 config: Box::new(AiConfigData::default()),
+                managed: Box::new(ManagedAiConfigData::default()),
             }
             .family(),
             EffectFamily::Ai
+        );
+        assert_eq!(
+            AppEffect::AiRefreshManagedStatus {
+                config: Box::new(ManagedAiConfigData::default())
+            }
+            .family(),
+            EffectFamily::Ai
+        );
+        assert_eq!(AppEffect::AiCancelDownload.family(), EffectFamily::Ai);
+        assert_eq!(
+            AppEffect::AiStartManaged {
+                managed: Box::new(ManagedAiConfigData::default()),
+                base: Box::new(AiConfigData::default()),
+            }
+            .family(),
+            EffectFamily::Ai
+        );
+        assert_eq!(
+            AppEffect::StoreSaveManagedAiConfig {
+                config: Box::new(ManagedAiConfigData::default())
+            }
+            .family(),
+            EffectFamily::Store
         );
         assert_eq!(
             AppEffect::AiCheckHealth {
@@ -4959,5 +6802,712 @@ mod tests {
         );
         assert_eq!(AppEffect::StoreClearWorkspace.family(), EffectFamily::Store);
         assert_eq!(AppEffect::McpSyncWorkspace.family(), EffectFamily::Mcp);
+    }
+
+    #[test]
+    fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
+        let mut state = boot();
+        // Deterministic fixture: one double-tag candidate, two single-tag
+        // candidates (id tie-broken into the top-3 slots), a third single-tag
+        // candidate beyond the cap, an untagged distractor, and the target.
+        let mut zeta = capture("cap-zeta", "Zeta");
+        zeta.tags = vec!["design".to_owned(), "meeting".to_owned()];
+        let mut alpha = capture("cap-alpha", "Alpha");
+        alpha.tags = vec!["meeting".to_owned()];
+        let mut beta = capture("cap-beta", "Beta");
+        beta.tags = vec!["design".to_owned()];
+        let mut gamma = capture("cap-gamma", "Gamma");
+        gamma.tags = vec!["meeting".to_owned()];
+        let untagged = capture("cap-delta", "Delta");
+        let mut target = capture("cap-target", "Target");
+        target.tags = vec!["stale".to_owned()];
+        target.related_ids = vec!["cap-note-1".to_owned()];
+        for candidate in [zeta, alpha, beta, gamma, untagged, target.clone()] {
+            state.captures.push(candidate);
+        }
+        let processed = AiProcessedCapture {
+            capture_id: "cap-target".to_owned(),
+            title: "Design sync recap".to_owned(),
+            summary: "Recap of the design sync.".to_owned(),
+            body: "Recap of the design sync.".to_owned(),
+            transcript: None,
+            image_asset: None,
+            ai_status: "completed".to_owned(),
+            ai_discarded_image: false,
+            extracted_tasks: Vec::new(),
+            tags: vec!["design".to_owned(), "meeting".to_owned()],
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiCaptureProcessed(Box::new(processed)),
+        );
+        let target = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-target")
+            .expect("target capture");
+        assert_eq!(target.tags, vec!["design".to_owned(), "meeting".to_owned()]);
+        // Ranking: cap-zeta (2 shared tags) first, then cap-alpha < cap-beta
+        // by id; cap-gamma falls out of the cap, cap-delta never shares a tag,
+        // and the pre-existing relation survives the merge.
+        assert_eq!(
+            target.related_ids,
+            vec![
+                "cap-note-1".to_owned(),
+                "cap-zeta".to_owned(),
+                "cap-alpha".to_owned(),
+                "cap-beta".to_owned(),
+            ]
+        );
+        // The store update carries tags + merged relations so capture_tags
+        // and capture_relations persist exactly what the core decided.
+        assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { capture }
+                if capture.tags == target.tags && capture.related_ids == target.related_ids));
+    }
+
+    #[test]
+    fn ai_capture_fallback_tags_keep_existing_tags_and_add_no_links() {
+        let mut state = boot();
+        let mut keeper = capture("cap-keeper", "Keeper");
+        keeper.tags = vec!["design".to_owned()];
+        state.captures.push(keeper);
+        let mut target = capture("cap-target", "Target");
+        target.tags = vec!["meeting".to_owned()];
+        state.captures.push(target);
+        let processed = AiProcessedCapture {
+            capture_id: "cap-target".to_owned(),
+            title: "T".to_owned(),
+            summary: "s".to_owned(),
+            body: "b".to_owned(),
+            transcript: None,
+            image_asset: None,
+            ai_status: "fallback".to_owned(),
+            ai_discarded_image: true,
+            extracted_tasks: Vec::new(),
+            tags: Vec::new(),
+        };
+        update_with_effects(
+            &mut state,
+            AppMessage::AiCaptureProcessed(Box::new(processed)),
+        );
+        let target = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-target")
+            .expect("target capture");
+        assert_eq!(target.tags, vec!["meeting".to_owned()]);
+        assert_eq!(target.related_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn smart_collections_match_tag_hash_and_voice_rules_case_insensitively() {
+        let mut state = boot();
+        for (id, tags) in [
+            ("cap-note-1", vec!["Design".to_owned()]),
+            ("cap-shot-1", vec!["meeting".to_owned()]),
+        ] {
+            if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
+                capture.tags = tags;
+            }
+        }
+        let mut audio = capture("cap-audio-x", "Voice memo with a recording path");
+        audio.audio_path = Some("/tmp/voice-2.wav".to_owned());
+        state.captures.push(audio);
+        state.collections.push(Collection {
+            id: "col-design".to_owned(),
+            name: "Design".to_owned(),
+            smart: true,
+            rule: Some("tag:DESIGN".to_owned()),
+            capture_ids: Vec::new(),
+        });
+        state.collections.push(Collection {
+            id: "col-meet".to_owned(),
+            name: "Meetings".to_owned(),
+            smart: true,
+            rule: Some("#meeting".to_owned()),
+            capture_ids: Vec::new(),
+        });
+        state.collections.push(Collection {
+            id: "col-voice".to_owned(),
+            name: "Voice".to_owned(),
+            smart: true,
+            rule: Some("voice memos".to_owned()),
+            capture_ids: Vec::new(),
+        });
+        let ids = |collection_id: &str| {
+            captures_in_collection(&state, collection_id)
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(ids("col-design").contains(&"cap-note-1".to_owned()));
+        assert!(ids("col-meet").contains(&"cap-shot-1".to_owned()));
+        assert!(!ids("col-meet").contains(&"cap-note-1".to_owned()));
+        let voice = ids("col-voice");
+        assert!(voice.contains(&"cap-voice-1".to_owned()));
+        assert!(voice.contains(&"cap-audio-x".to_owned()));
+    }
+
+    #[test]
+    fn search_captures_matches_tag_substrings_case_insensitively() {
+        let mut state = boot();
+        if let Some(note) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+            note.tags = vec!["gyrate".to_owned()];
+        }
+        let hits = search_captures(&state, "GYRAT");
+        assert!(hits.iter().any(|c| c.id == "cap-note-1"));
+        assert!(
+            !search_captures(&state, "gyratnope")
+                .iter()
+                .any(|c| c.id == "cap-note-1")
+        );
+    }
+
+    #[test]
+    fn search_by_tag_opens_the_overlay_and_prefills_the_query() {
+        let mut state = boot();
+        let fx = update_with_effects(&mut state, AppMessage::SearchByTag("design".to_owned()));
+        assert!(state.search_open);
+        assert_eq!(state.search_query, "design");
+        assert_eq!(state.search_selected_index, 0);
+        assert!(matches!(&fx[0], AppEffect::StoreSearch { query, .. } if query == "design"));
+        // Already open: the chip prefills without closing or toggling.
+        let fx = update_with_effects(&mut state, AppMessage::SearchByTag("meeting".to_owned()));
+        assert!(state.search_open);
+        assert_eq!(state.search_query, "meeting");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, AppEffect::StoreSearch { .. }))
+        );
+    }
+
+    #[test]
+    fn export_backup_request_is_single_flight_until_finished() {
+        let mut state = boot();
+        assert!(!state.export_in_progress);
+        assert!(state.last_export_result.is_none());
+        let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        assert!(state.export_in_progress);
+        assert!(matches!(
+            &fx[fx.len() - 1],
+            AppEffect::StoreExportBackup { exports_root } if exports_root.is_none()
+        ));
+        assert_eq!(fx.len(), 1);
+        // Re-click while in flight: no duplicate effect, flag stays raised.
+        let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        assert!(fx.is_empty());
+        assert!(state.export_in_progress);
+    }
+
+    #[test]
+    fn export_backup_success_records_path_and_allows_retry() {
+        let mut state = boot();
+        update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        update(
+            &mut state,
+            AppMessage::ExportBackupFinished(Ok(
+                "/data/exports/open-essential-backup-20261209-101500".to_owned(),
+            )),
+        );
+        assert!(!state.export_in_progress);
+        assert_eq!(
+            state.last_export_result,
+            Some(Ok(
+                "/data/exports/open-essential-backup-20261209-101500".to_owned()
+            ))
+        );
+        assert!(
+            state
+                .status
+                .contains("open-essential-backup-20261209-101500")
+        );
+        // Finished clears the guard so a new request is accepted again.
+        let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        assert_eq!(fx.len(), 1);
+        assert!(state.export_in_progress);
+        // The next attempt clears the previous outcome up front.
+        assert!(state.last_export_result.is_none());
+    }
+
+    #[test]
+    fn export_backup_failure_records_reason_and_clears_guard() {
+        let mut state = boot();
+        update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        update(
+            &mut state,
+            AppMessage::ExportBackupFinished(Err(
+                "create export folder failed: permission denied".to_owned()
+            )),
+        );
+        assert!(!state.export_in_progress);
+        assert_eq!(
+            state.last_export_result,
+            Some(Err(
+                "create export folder failed: permission denied".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn trash_capture_hides_capture_and_linked_task_visibility() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-shot-1".to_owned()),
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        assert!(fx.contains(&AppEffect::StoreTrashCapture {
+            capture_id: "cap-shot-1".to_owned()
+        }));
+        assert_eq!(state.captures.len(), 27);
+        assert_eq!(state.trashed_captures.len(), 1);
+        assert_eq!(state.trashed_captures[0].id, "cap-shot-1");
+        assert!(state.trashed_captures[0].deleted_at.is_some());
+        assert!(state.selected_capture.is_none());
+        assert_eq!(state.pending_changes.last().unwrap().kind, "capture-trash");
+        // Linked tasks stay in state.tasks but are hidden until restore.
+        assert_eq!(state.tasks.len(), 12);
+        assert_eq!(visible_tasks(&state).len(), 10);
+        assert!(
+            tasks_for_capture(&state, "cap-shot-1")
+                .iter()
+                .all(|t| task_hidden_by_trash(&state, t))
+        );
+        // Trash keeps memberships/related edges; only visibility drops out.
+        assert!(
+            state
+                .collections
+                .iter()
+                .find(|c| c.id == "col-manual-1")
+                .unwrap()
+                .capture_ids
+                .contains(&"cap-shot-1".to_owned())
+        );
+        assert_eq!(captures_in_collection(&state, "col-manual-1").len(), 2);
+    }
+
+    #[test]
+    fn trash_unknown_capture_is_noop() {
+        let mut state = boot();
+        let before = state.clone();
+        update(&mut state, AppMessage::TrashCapture("nope".to_owned()));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn restore_capture_reveals_capture_and_linked_tasks_again() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::RestoreCapture("cap-shot-1".to_owned()),
+        );
+        assert_eq!(state.captures.len(), 28);
+        assert!(state.trashed_captures.is_empty());
+        assert!(state.captures.iter().any(|c| c.id == "cap-shot-1"));
+        assert!(
+            state
+                .captures
+                .iter()
+                .find(|c| c.id == "cap-shot-1")
+                .unwrap()
+                .deleted_at
+                .is_none()
+        );
+        assert_eq!(visible_tasks(&state).len(), 12);
+        let fx = update_with_effects(&mut state, AppMessage::RestoreCapture("nope".to_owned()));
+        assert!(fx.is_empty());
+        assert_eq!(
+            state.pending_changes.last().unwrap().kind,
+            "capture-restore"
+        );
+    }
+
+    #[test]
+    fn permanently_delete_capture_purges_trashed_capture_everywhere() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::PermanentlyDeleteCapture("cap-shot-1".to_owned()),
+        );
+        assert!(state.trashed_captures.is_empty());
+        assert!(!state.captures.iter().any(|c| c.id == "cap-shot-1"));
+        assert_eq!(state.tasks.len(), 10);
+        for collection in &state.collections {
+            assert!(!collection.capture_ids.iter().any(|id| id == "cap-shot-1"));
+        }
+        assert!(
+            !state
+                .captures
+                .iter()
+                .any(|c| c.related_ids.iter().any(|r| r == "cap-shot-1"))
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PermanentlyDeleteCapture("cap-shot-1".to_owned()),
+        );
+        assert!(fx.is_empty(), "unknown purge stays quiet");
+        assert_eq!(state.pending_changes.last().unwrap().kind, "capture-purge");
+    }
+
+    #[test]
+    fn empty_trash_requires_confirmation() {
+        let mut state = boot();
+        update(&mut state, AppMessage::RequestEmptyTrash);
+        assert!(
+            !state.confirming_empty_trash,
+            "empty Trash cannot raise the dialog"
+        );
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        update(&mut state, AppMessage::TrashCapture("cap-web-1".to_owned()));
+        assert_eq!(state.trashed_captures.len(), 2);
+        update(&mut state, AppMessage::RequestEmptyTrash);
+        assert!(state.confirming_empty_trash);
+        update(&mut state, AppMessage::CancelEmptyTrash);
+        assert!(!state.confirming_empty_trash);
+        assert_eq!(state.trashed_captures.len(), 2, "cancel keeps Trash rows");
+        update(&mut state, AppMessage::RequestEmptyTrash);
+        let fx = update_with_effects(&mut state, AppMessage::ConfirmEmptyTrash);
+        assert!(fx.contains(&AppEffect::StoreEmptyTrash));
+        assert!(!state.confirming_empty_trash);
+        assert!(state.trashed_captures.is_empty());
+        assert_eq!(state.pending_changes.last().unwrap().kind, "trash-empty");
+    }
+
+    #[test]
+    fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
+        let mut state = boot();
+        let original = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap()
+            .title
+            .clone();
+        update(
+            &mut state,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        assert_eq!(state.editing_capture_id.as_deref(), Some("cap-note-1"));
+        assert!(state.edit_title_draft == original);
+        update(&mut state, AppMessage::EditTitleChanged(String::new()));
+        update(
+            &mut state,
+            AppMessage::EditBodyChanged("Draft only".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::SaveCaptureEdit);
+        // An empty title draft keeps the stored title.
+        assert!(fx.contains(&AppEffect::StoreUpdateCaptureContent {
+            capture_id: "cap-note-1".to_owned(),
+            title: String::new(),
+            body: "Draft only".to_owned(),
+        }));
+        let capture = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap();
+        assert_eq!(capture.title, original);
+        assert_eq!(capture.body, "Draft only");
+        assert!(state.editing_capture_id.is_none());
+        assert!(state.edit_title_draft.is_empty() && state.edit_body_draft.is_empty());
+
+        update(
+            &mut state,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::EditTitleChanged("Renamed note".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::EditBodyChanged("Edited body".to_owned()),
+        );
+        update(&mut state, AppMessage::SaveCaptureEdit);
+        let capture = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap();
+        assert_eq!(capture.title, "Renamed note");
+        assert_eq!(capture.body, "Edited body");
+        assert_eq!(state.pending_changes.last().unwrap().kind, "capture-edit");
+    }
+
+    #[test]
+    fn cancel_capture_edit_discards_drafts_and_unknown_start_is_noop() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::EditTitleChanged("Never saved".to_owned()),
+        );
+        update(&mut state, AppMessage::CancelCaptureEdit);
+        assert!(state.editing_capture_id.is_none());
+        assert!(state.edit_title_draft.is_empty());
+        assert!(
+            state
+                .captures
+                .iter()
+                .find(|c| c.id == "cap-note-1")
+                .unwrap()
+                .title
+                != "Never saved"
+        );
+        let before = state.clone();
+        update(&mut state, AppMessage::StartEditCapture("nope".to_owned()));
+        assert_eq!(state, before);
+        update(
+            &mut state,
+            AppMessage::EditTitleChanged("ignored".to_owned()),
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn context_menu_lifecycle_anchors_at_cursor_and_toggles_share() {
+        let mut state = boot();
+        update(&mut state, AppMessage::CursorMoved { x: 120.0, y: 80.0 });
+        assert_eq!(state.cursor_position, (120.0, 80.0));
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+        );
+        let menu = state.context_menu.clone().expect("menu opened");
+        assert_eq!(menu.anchor, (120.0, 80.0));
+        assert!(!menu.share_expanded);
+        update(&mut state, AppMessage::ToggleContextShareSubmenu);
+        assert!(state.context_menu.as_ref().unwrap().share_expanded);
+        update(&mut state, AppMessage::CloseContextMenu);
+        assert!(state.context_menu.is_none());
+        let before = state.clone();
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Collection("nope".to_owned())),
+        );
+        assert_eq!(state, before, "unknown collection target ignored");
+        update(&mut state, AppMessage::ToggleContextShareSubmenu);
+        assert_eq!(state, before, "share toggle is a no-op with no menu");
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+        );
+        assert!(state.context_menu.is_some());
+        // A trashed capture can still be targeted (restore/purge menu).
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-shot-1".to_owned())),
+        );
+        assert!(state.context_menu.is_some());
+        // Trashing a targeted capture closes its menu.
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-web-1".to_owned())),
+        );
+        update(&mut state, AppMessage::TrashCapture("cap-web-1".to_owned()));
+        assert!(state.context_menu.is_none());
+    }
+
+    #[test]
+    fn copy_capture_and_collection_as_close_the_menu_and_report_status() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+        );
+        update(
+            &mut state,
+            AppMessage::CopyCaptureAs {
+                capture_id: "cap-note-1".to_owned(),
+                format: ShareFormat::Markdown,
+            },
+        );
+        assert!(state.context_menu.is_none());
+        assert!(state.status.contains("Markdown"));
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+        );
+        update(
+            &mut state,
+            AppMessage::CopyCollectionAs {
+                collection_id: "col-manual-1".to_owned(),
+                format: ShareFormat::Plaintext,
+            },
+        );
+        assert!(state.context_menu.is_none());
+        assert!(state.status.contains("Plain Text"));
+        let before = state.clone();
+        update(
+            &mut state,
+            AppMessage::CopyCaptureAs {
+                capture_id: "nope".to_owned(),
+                format: ShareFormat::Plaintext,
+            },
+        );
+        assert_eq!(state, before, "unknown copy target is a noop");
+    }
+
+    fn share_capture() -> Capture {
+        Capture {
+            id: "cap-share".to_owned(),
+            kind: CaptureKind::Web,
+            title: "Launch checklist".to_owned(),
+            summary: "Ship checklist".to_owned(),
+            body: "Step 1\nStep 2".to_owned(),
+            audio_duration: None,
+            image_caption: None,
+            image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
+            tags: vec!["launch".to_owned(), "ghoul".to_owned()],
+            links: vec![ExtractedLink {
+                url: "https://example.com/x".to_owned(),
+                title: "Doc".to_owned(),
+                domain: "example.com".to_owned(),
+            }],
+            collection_ids: Vec::new(),
+            related_ids: Vec::new(),
+            created_label: "2 hours ago".to_owned(),
+            created_at: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn share_formatters_render_plaintext_and_markdown_for_captures() {
+        let capture = share_capture();
+        let plaintext = format_capture_share_text(&capture, ShareFormat::Plaintext);
+        assert!(plaintext.starts_with("Launch checklist\nweb · 2 hours ago\n\nStep 1\nStep 2"));
+        assert!(plaintext.contains("\n\nTags: launch, ghoul"));
+        assert!(plaintext.contains("- https://example.com/x (Doc)"));
+        let markdown = format_capture_share_text(&capture, ShareFormat::Markdown);
+        assert!(
+            markdown.starts_with("# Launch checklist\n\n*web · 2 hours ago*\n\nStep 1\nStep 2")
+        );
+        assert!(markdown.contains("**Tags**: `launch`, `ghoul`"));
+        assert!(markdown.contains("- [Doc](https://example.com/x)"));
+
+        // Empty body falls back to the summary; missing tags/links stay out.
+        let bare = Capture {
+            body: String::new(),
+            tags: Vec::new(),
+            links: Vec::new(),
+            ..share_capture()
+        };
+        let plain_bare = format_capture_share_text(&bare, ShareFormat::Plaintext);
+        assert!(plain_bare.contains("Ship checklist"));
+        assert!(!plain_bare.contains("Tags:"));
+        assert!(!plain_bare.contains("Links:"));
+        assert!(!format_capture_share_text(&bare, ShareFormat::Markdown).contains("**Tags**"));
+    }
+
+    #[test]
+    fn share_formatters_render_plaintext_and_markdown_for_collections() {
+        let collection = Collection {
+            id: "col-share".to_owned(),
+            name: "Ghoul plans".to_owned(),
+            smart: false,
+            rule: None,
+            capture_ids: vec!["cap-share".to_owned()],
+        };
+        let members = vec![share_capture()];
+        let plaintext = format_collection_share_text(&collection, &members, ShareFormat::Plaintext);
+        assert!(plaintext.starts_with("Ghoul plans\n1 captures\n"));
+        assert!(plaintext.contains("- Launch checklist (web): Ship checklist"));
+        let markdown = format_collection_share_text(&collection, &members, ShareFormat::Markdown);
+        assert!(markdown.starts_with("# Ghoul plans\n\n1 captures\n"));
+        assert!(markdown.contains("- **Launch checklist** — web · Ship checklist"));
+        let empty = format_collection_share_text(&collection, &[], ShareFormat::Markdown);
+        assert!(empty.contains("0 captures"));
+        assert!(!empty.contains("- **"));
+    }
+
+    #[test]
+    fn trash_days_remaining_counts_down_the_30_day_window() {
+        let now = parse_local_iso("2026-12-09T10:00:00").expect("parse now");
+        assert_eq!(
+            trash_days_remaining(Some("2026-12-01T10:00:00"), now),
+            Some(22)
+        );
+        assert_eq!(
+            trash_days_remaining(Some("2026-12-09T16:00:00"), now),
+            Some(30)
+        );
+        assert_eq!(
+            trash_days_remaining(Some("2026-11-08T10:00:00"), now),
+            Some(0)
+        );
+        assert_eq!(trash_days_remaining(None, now), None);
+        assert_eq!(trash_days_remaining(Some("garbage"), now), None);
+    }
+
+    #[test]
+    fn close_overlay_precedence_menu_then_lightbox_then_edit_then_modal() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectCapture("cap-note-1".to_owned()),
+        );
+        // The Quick Capture modal auto-collapses an Overlay sidebar when it
+        // opens, so raise the sidebar overlay only after the modal is open.
+        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(&mut state, AppMessage::OpenSidebarOverlay);
+        update(
+            &mut state,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::OpenImageLightbox {
+                path: "/tmp/shot.png".to_owned(),
+                title: "Shot".to_owned(),
+                caption: None,
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+        );
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.context_menu.is_none());
+        assert!(state.image_lightbox.is_some());
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.image_lightbox.is_none());
+        assert!(state.editing_capture_id.is_some());
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.editing_capture_id.is_none());
+        assert!(state.quick_capture_open);
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(!state.quick_capture_open);
+        assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+        update(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+        assert!(state.selected_capture.is_some());
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.selected_capture.is_none());
     }
 }

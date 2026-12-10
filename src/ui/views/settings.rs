@@ -1,25 +1,32 @@
 //! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
 //! appearance, local SQLite storage (location, persistence error, Clear
 //! workspace), MCP connection/sync status (bound to `state.sync_status`),
-//! quiet dev load-state previews, and the about note. All load-state preview
-//! controls live here — never in the headers of the main views. Styling is
-//! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
+//! and the about note. Load-state preview controls are showcase-only
+//! (examples/design_showcase.rs), never rendered here. Styling is delegated
+//! to Layer 2 primitives and `styles::*` — no inline style closures.
 //! The Dark mode and nested Extra Dark (OLED) switches and the Reduce motion
 //! switch are spring-animated pills driven by `MotionState::theme_toggle` /
 //! `extra_dark_toggle` / `reduced_motion_toggle`.
 
-use crate::app::{AiConfigData, AppMessage, AppState, McpAuthState, ThemeMode, ViewLoadState};
+use crate::app::{
+    AiConfigData, AiRuntimeMode, AppMessage, AppState, ComputeTarget, EngineRunState,
+    ManagedAiConfigData, McpAuthState, ModelPreset, PresetStatusSummary, SettingsTab, ThemeMode,
+    ViewLoadState,
+};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, animated_toggle_switch,
-    animated_toggle_switch_inert, labeled_input_advanced,
+    animated_toggle_switch_inert, clickable_chip, labeled_input_advanced, toggle_switch,
 };
-use crate::ui::components::feedback::{ai_processing_badge, error_banner};
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::components::feedback::{
+    ai_processing_badge, compact_copy_button, copyable_error_banner,
+};
+use crate::ui::components::surfaces::{divider_subtle, keycap, list_row_button, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use iced::widget::{Column, Row, column, container, text};
+use iced::widget::{Column, Row, Space, column, container, pick_list, row, text};
 use iced::{Alignment, Element, Length, Padding};
+use std::path::Path;
 
 use super::{meta_pair, scroll_body, section_label};
 
@@ -36,7 +43,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     };
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "LOCAL STORAGE · SQLITE + FTS5"),
+        section_label(mode, "STORAGE"),
         meta_pair(mode, "DATABASE".to_owned(), location).into(),
         text("Captures, tasks, and collections persist locally; nothing leaves this machine unless Essential MCP is connected.")
             .font(UI_FONT)
@@ -46,7 +53,11 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .into(),
     ];
     if let Some(err) = &state.persistence_error {
-        body.push(error_banner(mode, err));
+        body.push(copyable_error_banner(
+            mode,
+            err,
+            AppMessage::CopyToClipboard(err.clone()),
+        ));
         body.push(
             action_button(
                 mode,
@@ -58,38 +69,921 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         );
     }
 
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "BACKUP"));
+    body.push(
+        text("Export every capture (tags, transcripts, links), task, and collection to a timestamped folder with Markdown notes and a lossless backup.json.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+    if state.export_in_progress {
+        body.push(ai_processing_badge(mode, "EXPORTING"));
+    }
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Primary,
+            "Export backup",
+            if state.export_in_progress {
+                None
+            } else {
+                Some(AppMessage::ExportBackupRequested)
+            },
+        )
+        .into(),
+    );
+    match &state.last_export_result {
+        Some(Ok(path)) => {
+            body.push(
+                Row::with_children(vec![
+                    text(path.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                    compact_copy_button(mode, AppMessage::CopyToClipboard(path.clone())),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+            );
+        }
+        Some(Err(err)) => {
+            body.push(copyable_error_banner(
+                mode,
+                err,
+                AppMessage::CopyToClipboard(err.clone()),
+            ));
+        }
+        None => {}
+    }
+
+    body.push(divider_subtle(mode).into());
+    body.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Reset sample data",
+                if state.sync_status.connected {
+                    None
+                } else {
+                    Some(AppMessage::ResetMockData)
+                },
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Destructive,
+                "Clear workspace",
+                if state.sync_status.connected {
+                    None
+                } else {
+                    Some(AppMessage::ClearWorkspace)
+                },
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into(),
+    );
+    body.push(
+        text("Reset restores the pristine local sample space; Clear empties local captures, tasks, and collections.")
+            .font(UI_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill)
+            .into(),
+    );
+
     surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
         .width(Length::Fill)
         .into()
 }
 
-/// Local AI section embedded inside Settings (Milestone B2b): editable Gemma
-/// 4 E2B / Whisper large-v3-turbo endpoints, the optional `whisper-cli`
+/// Scannable desktop hotkey reference using monochrome keycap badges.
+fn hotkeys_section<'a>(mode: ThemeMode) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let rows: [(&'static str, &'static str, &'static str); 8] = [
+        (
+            "CTRL+N (TAP)",
+            "Essential Text Capture",
+            "Captures current screen silently and opens the compact note bar.",
+        ),
+        (
+            "CTRL+N (HOLD)",
+            "Essential Voice Capture",
+            "Captures screen + records mic while held; release to transcribe & process.",
+        ),
+        (
+            "CTRL+SHIFT+R",
+            "Long Voice Recording",
+            "Toggles hands-free recording for meetings and lectures.",
+        ),
+        (
+            "CTRL+V",
+            "Paste into Quick Capture",
+            "Attaches clipboard screenshot or text inside the open capture bar.",
+        ),
+        (
+            "CTRL+K",
+            "Spotlight Search",
+            "Opens instant full-text search across captures and tasks.",
+        ),
+        (
+            "CTRL+B",
+            "Dock / Undock Sidebar",
+            "Switches between docked rail and hover-revealed floating drawer.",
+        ),
+        (
+            "CTRL+1 / 2 / 3 / ,",
+            "Workspace Navigation",
+            "Jump directly to For you, Library, Collections, or Settings.",
+        ),
+        (
+            "ESC",
+            "Dismiss Overlay",
+            "Closes active modal, floating sidebar drawer, or detail inspector.",
+        ),
+    ];
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "SHORTCUTS"),
+        text("In-app shortcuts mirror mobile Essential Key gestures (on macOS, use Cmd in place of Ctrl).")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    for (idx, (shortcut, title, detail)) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            body.push(divider_subtle(mode).into());
+        }
+        body.push(
+            Row::with_children(vec![
+                container(keycap(mode, shortcut))
+                    .width(Length::Fixed(164.0))
+                    .into(),
+                column![
+                    text(title)
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary)),
+                    text(detail)
+                        .font(UI_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted)),
+                ]
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        );
+    }
+
+    let niri_snippet = r#"Super+E { spawn "open-essential" "--trigger" "capture"; }"#;
+    let ipc_body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "GLOBAL SHORTCUTS"),
+        text("Bind these CLI commands in your compositor (Niri, Hyprland, GNOME, KDE) to trigger Essential Key globally from any window.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+        meta_pair(
+            mode,
+            "CAPTURE".to_owned(),
+            "open-essential --trigger capture".to_owned(),
+        )
+        .into(),
+        meta_pair(
+            mode,
+            "VOICE".to_owned(),
+            "open-essential --trigger voice".to_owned(),
+        )
+        .into(),
+        meta_pair(
+            mode,
+            "SEARCH".to_owned(),
+            "open-essential --trigger search".to_owned(),
+        )
+        .into(),
+        divider_subtle(mode).into(),
+        Row::with_children(vec![
+            text(niri_snippet)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+            compact_copy_button(
+                mode,
+                AppMessage::CopyToClipboard(niri_snippet.to_owned()),
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into(),
+    ];
+
+    let in_app_card =
+        surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
+    let ipc_card = surface_panel(mode, Column::with_children(ipc_body).spacing(spacing::SM))
+        .width(Length::Fill);
+
+    column![in_app_card, ipc_card]
+        .spacing(spacing::MD)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Height (px) of the Essential Yellow streaming-download bar and the
+/// integer `FillPortion` division count used for its fill distribution.
+const DOWNLOAD_BAR_HEIGHT: f32 = 7.0;
+const DOWNLOAD_BAR_PORTIONS: u16 = 200;
+
+/// Compact one-line label for a managed engine lifecycle state.
+fn engine_state_label(engine: &EngineRunState) -> String {
+    match engine {
+        EngineRunState::Idle => "idle".to_owned(),
+        EngineRunState::Starting => "starting".to_owned(),
+        EngineRunState::Running { label, ngl } => format!("running · {label} · ngl {ngl}"),
+        EngineRunState::Error(message) => format!("error · {message}"),
+    }
+}
+
+/// Install-status line for a curated preset: `3 · 3 · ready` when every
+/// artifact is present, `0 · 3 · 4074 MB` when the download is pending.
+/// `engine_missing` (the preset bundles Whisper STT but no engine binary
+/// was discovered) is surfaced explicitly — `READY (NO WHISPER)` once the
+/// files are on disk, `ENGINE MISSING` while the download is pending —
+/// because the same Download action then rebuilds the engine in one step.
+fn preset_status_line(summary: &PresetStatusSummary, engine_missing: bool) -> String {
+    if summary.ready {
+        if engine_missing {
+            "READY (NO WHISPER)".to_owned()
+        } else {
+            format!(
+                "{} · {} · ready",
+                summary.installed_files, summary.total_files
+            )
+        }
+    } else if engine_missing {
+        format!(
+            "{} · {} · {} MB · ENGINE MISSING",
+            summary.installed_files, summary.total_files, summary.total_size_mb
+        )
+    } else {
+        format!(
+            "{} · {} · {} MB",
+            summary.installed_files, summary.total_files, summary.total_size_mb
+        )
+    }
+}
+
+/// The four curated package tiers in dropdown order.
+const PRESET_TIERS: [ModelPreset; 4] = [
+    ModelPreset::Lite,
+    ModelPreset::Balanced,
+    ModelPreset::Quality,
+    ModelPreset::Custom,
+];
+
+/// Suffix tagging the tier the hardware VRAM/RAM probe recommends.
+const RECOMMENDED_SUFFIX: &str = " (recommended)";
+
+/// Option label for the Local AI package dropdown: the preset's plain label,
+/// with ` (recommended)` appended only when `recommended_id` (the hardware
+/// probe's `suggested_preset_id`) matches this preset's catalog id.
+fn preset_option_label(preset: ModelPreset, recommended_id: Option<&str>) -> String {
+    if recommended_id == Some(preset.id()) {
+        format!("{}{}", preset.label(), RECOMMENDED_SUFFIX)
+    } else {
+        preset.label().to_owned()
+    }
+}
+
+/// Reverse map for the dropdown selection callback: strips the recommended
+/// tag and resolves the plain tier label back to a [`ModelPreset`].
+/// Unknown labels return `None` (callers keep the current preset).
+fn preset_for_option_label(label: &str) -> Option<ModelPreset> {
+    let base = label.strip_suffix(RECOMMENDED_SUFFIX).unwrap_or(label);
+    PRESET_TIERS
+        .into_iter()
+        .find(|preset| preset.label() == base)
+}
+
+/// Clean Essential Yellow streaming-model download bar: a token-styled track
+/// ([`styles::download_progress_track_style`]) hosting a fill portion child
+/// ([`styles::download_progress_fill_style`]) sized via `FillPortion` widths
+/// — zero layout hacks, zero inline styles, zero shadows.
+fn download_progress_bar(mode: ThemeMode, fraction: f32) -> Element<'static, AppMessage> {
+    let filled = ((fraction.clamp(0.0, 1.0) * DOWNLOAD_BAR_PORTIONS as f32).round() as u16)
+        .min(DOWNLOAD_BAR_PORTIONS);
+    let remaining = DOWNLOAD_BAR_PORTIONS - filled;
+    let mut children: Vec<Element<'static, AppMessage>> = Vec::new();
+    if filled > 0 {
+        children.push(
+            container(
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT)),
+            )
+            .width(Length::FillPortion(filled))
+            .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+            .style(styles::download_progress_fill_style(mode))
+            .into(),
+        );
+    }
+    if remaining > 0 {
+        children.push(
+            container(
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT)),
+            )
+            .width(Length::FillPortion(remaining))
+            .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+            .into(),
+        );
+    }
+    container(Row::with_children(children))
+        .width(Length::Fill)
+        .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+        .style(styles::download_progress_track_style(mode))
+        .into()
+}
+
+/// Managed-mode body (Milestone C3; UI polish): live hardware & engine
+/// readout, the 3-way compute target selector (Auto / CPU-RAM / GPU-VRAM),
+/// the Keep warm toggle, the curated package dropdown (Lite / Balanced /
+/// Quality / Custom, hardware-recommended tier tagged) with one clean
+/// details/status/action block carrying the Download / Delete action for
+/// the selected preset, the live Essential Yellow download progress bar,
+/// engine Start / Stop / Test controls, the optional custom binary paths,
+/// and the managed error banner.
+fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai;
+    let mut body: Vec<Element<'a, AppMessage>> = Vec::new();
+
+    // Hardware & Engine Readout.
+    match &state.managed_ai_status {
+        Some(status) => {
+            let snapshot = &status.snapshot;
+            body.push(
+                meta_pair(
+                    mode,
+                    "RAM".to_owned(),
+                    format!(
+                        "{} / {} MiB free",
+                        snapshot.available_ram_mb, snapshot.total_ram_mb
+                    ),
+                )
+                .into(),
+            );
+            body.push(
+                meta_pair(
+                    mode,
+                    "GPU".to_owned(),
+                    format!(
+                        "{} ({} MiB free)",
+                        snapshot.gpu_summary, snapshot.free_vram_mb
+                    ),
+                )
+                .into(),
+            );
+            body.push(
+                meta_pair(
+                    mode,
+                    "RECOMMENDED".to_owned(),
+                    format!(
+                        "{} ({}) · {}",
+                        snapshot.tier_label,
+                        snapshot.suggested_preset_id,
+                        snapshot.recommendation_reason
+                    ),
+                )
+                .into(),
+            );
+            body.push(
+                meta_pair(
+                    mode,
+                    "BINARIES".to_owned(),
+                    format!(
+                        "llama-server: {} · whisper: {}",
+                        if snapshot.llama_bin_found {
+                            "found"
+                        } else {
+                            "missing"
+                        },
+                        if snapshot.whisper_bin_found {
+                            "found"
+                        } else {
+                            "missing"
+                        },
+                    ),
+                )
+                .into(),
+            );
+            let engine_line = format!(
+                "LLM: {} · Whisper: {}",
+                engine_state_label(&snapshot.llm_state),
+                engine_state_label(&snapshot.whisper_state)
+            );
+            let engine_text: Element<'_, AppMessage> = text(engine_line.clone())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into();
+            // Engine failures (e.g. a llama-server build missing libcudart)
+            // must be liftable in one click — iced text is not selectable.
+            let engine_error = matches!(snapshot.llm_state, EngineRunState::Error(_))
+                || matches!(snapshot.whisper_state, EngineRunState::Error(_));
+            let engine_slot: Element<'_, AppMessage> = if engine_error {
+                row![
+                    engine_text,
+                    compact_copy_button(mode, AppMessage::CopyToClipboard(engine_line))
+                ]
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                engine_text
+            };
+            body.push(engine_slot);
+        }
+        None => {
+            body.push(
+                text("Probing hardware…")
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+    }
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Refresh",
+            Some(AppMessage::AiRefreshManagedStatus),
+        )
+        .into(),
+    );
+    body.push(divider_subtle(mode).into());
+
+    // Compute Target selector.
+    body.push(section_label(mode, "COMPUTE TARGET"));
+    let compute_options: [(ComputeTarget, &'static str); 3] = [
+        (ComputeTarget::Auto, "Auto (Free VRAM)"),
+        (ComputeTarget::CpuRam, "CPU / RAM (-ngl 0)"),
+        (ComputeTarget::GpuVram, "GPU VRAM (-ngl 99)"),
+    ];
+    body.push(
+        Row::with_children(
+            compute_options
+                .iter()
+                .map(|(target, label)| {
+                    clickable_chip(
+                        mode,
+                        (*label).to_owned(),
+                        managed.compute_target == *target,
+                        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                            compute_target: *target,
+                            ..managed.clone()
+                        })),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into(),
+    );
+
+    // Keep warm toggle.
+    let warm_config = managed.clone();
+    body.push(
+        toggle_switch(
+            mode,
+            "Keep warm (skip 2-min idle unload)",
+            managed.keep_warm,
+            move |on| {
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    keep_warm: on,
+                    ..warm_config.clone()
+                }))
+            },
+        )
+        .into(),
+    );
+    body.push(divider_subtle(mode).into());
+
+    // Curated package dropdown (UI polish): one styled pick_list offering
+    // Lite / Balanced / Quality / Custom, tagging the tier recommended by
+    // the hardware VRAM/RAM probe with " (recommended)". Directly below it,
+    // ONE clean details/status/action block for the SELECTED preset:
+    // install status, description, and the Download / Delete action for the
+    // full model+engine package (Download until BOTH the curated artifacts
+    // and the llama.cpp + Whisper engine binaries are present, then Delete).
+    let llama_bin_found = state
+        .managed_ai_status
+        .as_ref()
+        .is_some_and(|status| status.snapshot.llama_bin_found);
+    let whisper_bin_found = state
+        .managed_ai_status
+        .as_ref()
+        .is_some_and(|status| status.snapshot.whisper_bin_found);
+    body.push(section_label(mode, "MODEL PRESETS"));
+    let recommended_id = state
+        .managed_ai_status
+        .as_ref()
+        .map(|status| status.snapshot.suggested_preset_id.clone());
+    let preset_options: Vec<String> = PRESET_TIERS
+        .iter()
+        .map(|preset| preset_option_label(*preset, recommended_id.as_deref()))
+        .collect();
+    let selected_option_label = preset_option_label(managed.preset, recommended_id.as_deref());
+    let config_base = managed.clone();
+    body.push(
+        pick_list(
+            preset_options,
+            Some(selected_option_label),
+            move |label: String| {
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    preset: preset_for_option_label(&label).unwrap_or(config_base.preset),
+                    ..config_base.clone()
+                }))
+            },
+        )
+        .style(styles::pick_list_style(mode))
+        .menu_style(styles::pick_list_menu_style(mode))
+        .width(Length::Fill)
+        .into(),
+    );
+    let selected_preset = managed.preset;
+    let selected_summary = state.managed_ai_status.as_ref().and_then(|status| {
+        status
+            .snapshot
+            .presets
+            .iter()
+            .find(|entry| entry.preset_id == selected_preset.id())
+    });
+    let engine_missing = preset_includes_whisper(selected_preset) && !whisper_bin_found;
+    let status_line = match selected_summary {
+        Some(entry) => preset_status_line(entry, engine_missing),
+        None => {
+            if selected_preset == ModelPreset::Custom {
+                custom_model_status_line(
+                    managed.custom_llm_model.as_deref(),
+                    custom_model_paths_present(
+                        Path::new(managed.custom_llm_model.as_deref().unwrap_or("")),
+                        managed.custom_mmproj_model.as_deref().map(Path::new),
+                    ),
+                    managed.custom_whisper_model.as_deref(),
+                    managed
+                        .custom_whisper_model
+                        .as_deref()
+                        .is_none_or(|path| Path::new(path).is_file()),
+                )
+            } else {
+                "BYO FILES / URLS".to_owned()
+            }
+        }
+    };
+    let mut detail_children: Vec<Element<'a, AppMessage>> = vec![
+        text(status_line)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(entry) = selected_summary {
+        let action = if preset_row_needs_download(entry.ready, llama_bin_found, whisper_bin_found) {
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                "Download",
+                Some(AppMessage::AiDownloadPresetRequested(selected_preset)),
+            )
+        } else {
+            action_button(
+                mode,
+                ButtonVariant::Destructive,
+                "Delete",
+                Some(AppMessage::AiDeletePresetRequested(selected_preset)),
+            )
+        };
+        detail_children.push(action.into());
+    }
+    body.push(
+        Row::with_children(detail_children)
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .into(),
+    );
+    body.push(
+        text(selected_preset.description())
+            .font(UI_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill)
+            .into(),
+    );
+
+    // Custom resolves user-supplied GGUF files instead of curated
+    // downloads: three clean path fields wired through the same
+    // `AiManagedConfigChanged` persist path as the binary overrides.
+    if selected_preset == ModelPreset::Custom {
+        let llm_model_value = managed.custom_llm_model.as_deref().unwrap_or("");
+        body.push(
+            container(labeled_input_advanced(
+                mode,
+                "LLM model (.gguf)",
+                "/home/user/models/model.gguf",
+                llm_model_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                        custom_llm_model: (!path.is_empty()).then_some(path),
+                        ..managed.clone()
+                    }))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+        let mmproj_value = managed.custom_mmproj_model.as_deref().unwrap_or("");
+        body.push(
+            container(labeled_input_advanced(
+                mode,
+                "Vision projector (.gguf, optional)",
+                "/home/user/models/mmproj.gguf",
+                mmproj_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                        custom_mmproj_model: (!path.is_empty()).then_some(path),
+                        ..managed.clone()
+                    }))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+        let stt_value = managed.custom_whisper_model.as_deref().unwrap_or("");
+        body.push(
+            container(labeled_input_advanced(
+                mode,
+                "STT model (.bin, whisper.cpp GGML, optional)",
+                "/home/user/models/whisper.bin",
+                stt_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                        custom_whisper_model: (!path.is_empty()).then_some(path),
+                        ..managed.clone()
+                    }))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    // Active download progress (poll-driven; the shell ticks it per frame).
+    if let Some((label, fraction)) = &state.ai_download_active {
+        body.push(divider_subtle(mode).into());
+        body.push(ai_processing_badge(mode, "DOWNLOADING"));
+        body.push(
+            text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+        );
+        body.push(download_progress_bar(mode, *fraction));
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Cancel",
+                Some(AppMessage::AiCancelDownloadRequested),
+            )
+            .into(),
+        );
+    }
+
+    // Engine controls + optional explicit binary overrides.
+    body.push(divider_subtle(mode).into());
+    body.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Primary,
+                "Start engine",
+                Some(AppMessage::AiStartManagedRequested),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Stop engine",
+                Some(AppMessage::AiStopManagedRequested),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Test local AI",
+                Some(AppMessage::AiCheckHealthRequested),
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into(),
+    );
+    // The Whisper engine has no separate install action: it builds
+    // automatically inside the preset Download flow when missing.
+    let llama_value = managed.custom_llama_bin.as_deref().unwrap_or("");
+    body.push(
+        container(labeled_input_advanced(
+            mode,
+            "LLAMA-SERVER PATH (OPTIONAL)",
+            "/usr/bin/llama-server",
+            llama_value,
+            |value| {
+                let path = value.trim().to_owned();
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    custom_llama_bin: (!path.is_empty()).then_some(path),
+                    ..managed.clone()
+                }))
+            },
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+    );
+    let whisper_value = managed.custom_whisper_bin.as_deref().unwrap_or("");
+    body.push(
+        container(labeled_input_advanced(
+            mode,
+            "WHISPER PATH (OPTIONAL)",
+            "/usr/bin/whisper-server",
+            whisper_value,
+            |value| {
+                let path = value.trim().to_owned();
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    custom_whisper_bin: (!path.is_empty()).then_some(path),
+                    ..managed.clone()
+                }))
+            },
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+    );
+    if let Some(err) = &state.ai_managed_error {
+        body.push(copyable_error_banner(
+            mode,
+            err,
+            AppMessage::CopyToClipboard(err.clone()),
+        ));
+    }
+    body
+}
+
+/// Pure preset-row action predicate for the unified model+engine package
+/// flow: a row offers `Download` while its curated artifacts
+/// (`entry_ready` false), the `llama-server` binary, or the Whisper
+/// engine binary are missing — so a user who already downloaded the
+/// preset can still trigger the missing engine installs with one click —
+/// and `Delete` only once the model files, `llama-server`, and Whisper
+/// are all present.
+fn preset_row_needs_download(
+    entry_ready: bool,
+    llama_bin_found: bool,
+    whisper_bin_found: bool,
+) -> bool {
+    !entry_ready || !llama_bin_found || !whisper_bin_found
+}
+
+/// Whether a curated preset bundles a Whisper STT artifact and therefore
+/// needs an engine binary to actually work. Mirrors the curated catalog:
+/// `Lite` / `Balanced` / `Quality` each ship a `ArtifactKind::Whisper`
+/// model, `Custom` ships nothing.
+fn preset_includes_whisper(preset: ModelPreset) -> bool {
+    preset != ModelPreset::Custom
+}
+
+/// Whether a Custom preset's user-supplied `.gguf` files are present on
+/// disk: the LLM model is required, and a configured vision projector
+/// must also exist — a blank projector means the model runs text-only.
+fn custom_model_paths_present(model: &Path, mmproj: Option<&Path>) -> bool {
+    model.is_file() && mmproj.is_none_or(|projector| projector.is_file())
+}
+
+/// One-line readiness shown under the preset block when
+/// `ModelPreset::Custom` is selected: `SET LLM PATH` until a model path
+/// is configured, `READY` when every configured `.gguf` exists on disk,
+/// and `FILE NOT FOUND` while a configured path is missing. Once the
+/// LLM side is ready, a configured STT `.bin` is reflected as
+/// `READY · STT READY` / `READY · STT NOT FOUND`; a blank STT path keeps
+/// the plain `READY` (text-only Custom runs without speech-to-text).
+/// Mirrors the supervisor's `custom_ready` gate for `llama-server`
+/// launch and `resolve_custom_whisper_path` for STT startup.
+fn custom_model_status_line(
+    llm_path: Option<&str>,
+    paths_present: bool,
+    stt_path: Option<&str>,
+    stt_present: bool,
+) -> String {
+    let llm = if llm_path.map(str::trim).unwrap_or("").is_empty() {
+        "SET LLM PATH"
+    } else if paths_present {
+        "READY"
+    } else {
+        "FILE NOT FOUND"
+    };
+    let stt = if stt_path.map(str::trim).unwrap_or("").is_empty() {
+        None
+    } else if stt_present {
+        Some("STT READY")
+    } else {
+        Some("STT NOT FOUND")
+    };
+    match (llm, stt) {
+        ("READY", Some(stt)) => format!("READY · {stt}"),
+        (llm, _) => llm.to_owned(),
+    }
+}
+
+/// External-server mode body (Milestone B2b, preserved for `External`):
+/// editable Gemma 4 E2B / Whisper endpoints, the optional `whisper-cli`
 /// fallback path, the live health readout (badge while probing), and the
 /// `Test local AI` action. Every edit persists via `AiConfigChanged`.
-fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
     let config = &state.ai_config;
     let cli_value = config.whisper_cli_path.as_deref().unwrap_or("");
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "LOCAL AI · GEMMA 4 E2B + WHISPER"),
-        text("Local-first capture intelligence: Whisper transcribes, Gemma 4 E2B extracts tasks and titles. Nothing leaves this machine.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
         container(labeled_input_advanced(
             mode,
             "LLM ENDPOINT",
-            "http://127.0.0.1:8080/v1",
+            "http://127.0.0.1:18080/v1",
             &config.llm_base_url,
-            |value| AppMessage::AiConfigChanged(AiConfigData {
-                llm_base_url: value,
-                ..config.clone()
-            }),
+            |value| {
+                AppMessage::AiConfigChanged(AiConfigData {
+                    llm_base_url: value,
+                    ..config.clone()
+                })
+            },
             InputExtras {
                 hint: None,
                 mono: true,
@@ -104,10 +998,12 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "LLM MODEL",
             "gemma-4-e2b",
             &config.llm_model,
-            |value| AppMessage::AiConfigChanged(AiConfigData {
-                llm_model: value,
-                ..config.clone()
-            }),
+            |value| {
+                AppMessage::AiConfigChanged(AiConfigData {
+                    llm_model: value,
+                    ..config.clone()
+                })
+            },
             InputExtras {
                 hint: None,
                 mono: true,
@@ -120,12 +1016,14 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         container(labeled_input_advanced(
             mode,
             "WHISPER ENDPOINT",
-            "http://127.0.0.1:8178/v1",
+            "http://127.0.0.1:18178/v1",
             &config.whisper_base_url,
-            |value| AppMessage::AiConfigChanged(AiConfigData {
-                whisper_base_url: value,
-                ..config.clone()
-            }),
+            |value| {
+                AppMessage::AiConfigChanged(AiConfigData {
+                    whisper_base_url: value,
+                    ..config.clone()
+                })
+            },
             InputExtras {
                 hint: None,
                 mono: true,
@@ -140,10 +1038,12 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "WHISPER MODEL",
             "whisper-large-v3-turbo",
             &config.whisper_model,
-            |value| AppMessage::AiConfigChanged(AiConfigData {
-                whisper_model: value,
-                ..config.clone()
-            }),
+            |value| {
+                AppMessage::AiConfigChanged(AiConfigData {
+                    whisper_model: value,
+                    ..config.clone()
+                })
+            },
             InputExtras {
                 hint: None,
                 mono: true,
@@ -205,16 +1105,71 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     body.push(
         action_button(
             mode,
-            ButtonVariant::Execute,
+            ButtonVariant::Secondary,
             "Test local AI",
             Some(AppMessage::AiCheckHealthRequested),
         )
         .into(),
     );
 
-    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
-        .width(Length::Fill)
-        .into()
+    Column::with_children(body).spacing(spacing::SM).into()
+}
+
+/// Local AI section embedded inside Settings (Milestone C3): the
+/// `Managed (Auto-Start)` / `External Server` mode switcher over either the
+/// live Hardware & Model Manager (managed) or the editable endpoint panel
+/// (external). Mode switches persist via `AiManagedConfigChanged`; styling
+/// is delegated to `styles::*` — no inline style closures.
+fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai;
+
+    let managed_chip = clickable_chip(
+        mode,
+        "Managed (Auto-Start)",
+        managed.mode == AiRuntimeMode::Managed,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            mode: AiRuntimeMode::Managed,
+            ..managed.clone()
+        })),
+    );
+    let external_chip = clickable_chip(
+        mode,
+        "External Server",
+        managed.mode == AiRuntimeMode::External,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            mode: AiRuntimeMode::External,
+            ..managed.clone()
+        })),
+    );
+
+    let branch: Element<'a, AppMessage> = if managed.mode == AiRuntimeMode::External {
+        external_ai_body(state)
+    } else {
+        Column::with_children(managed_ai_body(state))
+            .spacing(spacing::SM)
+            .into()
+    };
+
+    surface_panel(
+        mode,
+        column![
+            section_label(mode, "LOCAL AI"),
+            text("Local-first capture intelligence: Whisper transcribes, the configured local model extracts tasks and titles. Nothing leaves this machine.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+            Row::with_children(vec![managed_chip, external_chip])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM),
+            branch,
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill)
+    .into()
 }
 
 /// MCP connection & sync section embedded inside Settings.
@@ -239,7 +1194,11 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     ];
 
     if let Some(err) = &state.mcp_error {
-        body.push(error_banner(mode, err));
+        body.push(copyable_error_banner(
+            mode,
+            err,
+            AppMessage::CopyToClipboard(err.clone()),
+        ));
         body.push(
             action_button(
                 mode,
@@ -265,7 +1224,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Execute,
+                        ButtonVariant::Primary,
                         "Connect Essential MCP",
                         Some(AppMessage::McpConnectBrowser),
                     )
@@ -310,34 +1269,6 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Column::with_children(log_children)
                     .spacing(spacing::XS)
                     .into(),
-            );
-            body.push(divider_subtle(mode).into());
-            body.push(
-                Row::with_children(vec![
-                    action_button(
-                        mode,
-                        ButtonVariant::Secondary,
-                        "Reset sample data",
-                        Some(AppMessage::ResetMockData),
-                    )
-                    .into(),
-                    action_button(
-                        mode,
-                        ButtonVariant::Destructive,
-                        "Clear workspace",
-                        Some(AppMessage::ClearWorkspace),
-                    )
-                    .into(),
-                    text("Reset restores the pristine local sample space; Clear empties captures, tasks, and collections.")
-                        .font(UI_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::MD)
-                .into(),
             );
         }
         McpAuthState::StartingOAuth => {
@@ -418,7 +1349,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Execute,
+                        ButtonVariant::Primary,
                         "Complete sign-in",
                         if state.mcp_callback_draft.trim().is_empty() {
                             None
@@ -508,7 +1439,7 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 Row::with_children(vec![
                     action_button(
                         mode,
-                        ButtonVariant::Execute,
+                        ButtonVariant::Primary,
                         "Sync now",
                         Some(AppMessage::McpSyncRequested),
                     )
@@ -540,8 +1471,8 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .into()
 }
 
-/// Settings: appearance, MCP connection/sync, quiet dev load-state previews,
-/// and about note. Settled-form delegation of [`settings_with_motion`].
+/// Settings: appearance, MCP connection/sync, and about note. Settled-form
+/// delegation of [`settings_with_motion`].
 pub fn settings(state: &AppState) -> Element<'_, AppMessage> {
     settings_with_motion(state, &MotionState::from_state(state))
 }
@@ -660,65 +1591,17 @@ pub fn settings_with_motion<'a>(
     )
     .width(Length::Fill);
 
-    let previews = surface_panel(
-        mode,
-        column![
-            section_label(mode, "PREVIEW LOAD STATES (DEV)"),
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Loading",
-                    Some(AppMessage::SimulateLoading),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Empty",
-                    Some(AppMessage::SimulateEmpty),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Error",
-                    Some(AppMessage::SimulateError(
-                        "simulated preview failure".to_owned(),
-                    )),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Dismiss",
-                    Some(AppMessage::DismissError),
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM),
-            text(
-                "Preview buttons affect only the view state; use Reset sample data above to restore the sample space.",
-            )
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill),
-        ]
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fill);
-
     let note: Element<'_, AppMessage> = match &state.load_state {
-        ViewLoadState::Error(message) => error_banner(mode, message),
+        ViewLoadState::Error(message) => {
+            copyable_error_banner(mode, message, AppMessage::CopyToClipboard(message.clone()))
+        }
         _ => text("").into(),
     };
     let about = surface_panel(
         mode,
         column![
             section_label(mode, "ABOUT"),
-            text("Essential Space is a local-first companion: captures, derived tasks, and collections stay on this machine until an MCP server is connected.")
+            text("Open Essential is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -729,23 +1612,104 @@ pub fn settings_with_motion<'a>(
     )
     .width(Length::Fill);
 
-    scroll_body(
-        column![
-            appearance,
-            local_storage_section(state),
-            local_ai_section(state),
-            mcp_connection_section(state),
-            previews,
-            about
-        ]
-        .spacing(spacing::MD),
-    )
+    match state.settings_tab {
+        None => {
+            let mut rows: Vec<Element<'a, AppMessage>> = vec![section_label(mode, "SETTINGS")];
+            for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
+                if idx > 0 {
+                    rows.push(divider_subtle(mode).into());
+                }
+                let subtitle = match tab {
+                    SettingsTab::Appearance => "Dark mode, Extra Dark (OLED), and reduced motion",
+                    SettingsTab::LocalAi => "Hardware probe, model presets, and GPU/CPU offload",
+                    SettingsTab::Hotkeys => {
+                        "Essential Key tap/hold capture and workspace shortcuts"
+                    }
+                    SettingsTab::Storage => {
+                        "Local SQLite database, reset sample data, and clear workspace"
+                    }
+                    SettingsTab::Integrations => "Optional Nothing Essential Space MCP connection",
+                    SettingsTab::About => "Open Essential version info",
+                };
+                let row_body = Row::with_children(vec![
+                    column![
+                        text(tab.label())
+                            .font(UI_FONT_SEMIBOLD)
+                            .size(typography::BODY)
+                            .color(parse_hex(tokens.text_display)),
+                        text(subtitle)
+                            .font(UI_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted)),
+                    ]
+                    .spacing(spacing::XS)
+                    .width(Length::Fill)
+                    .into(),
+                    text("›")
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::MD)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::MD);
+                rows.push(list_row_button(
+                    mode,
+                    false,
+                    row_body,
+                    Some(AppMessage::SelectSettingsTab(Some(tab))),
+                ));
+            }
+            scroll_body(
+                surface_panel(mode, Column::with_children(rows).spacing(spacing::SM))
+                    .width(Length::Fill),
+            )
+        }
+        Some(tab) => {
+            let back_header = Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "← Settings",
+                    Some(AppMessage::SelectSettingsTab(None)),
+                )
+                .into(),
+                text(tab.label().to_uppercase())
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD);
+
+            let active_content: Element<'a, AppMessage> = match tab {
+                SettingsTab::Appearance => {
+                    column![back_header, appearance].spacing(spacing::MD).into()
+                }
+                SettingsTab::LocalAi => column![back_header, local_ai_section(state)]
+                    .spacing(spacing::MD)
+                    .into(),
+                SettingsTab::Hotkeys => column![back_header, hotkeys_section(mode)]
+                    .spacing(spacing::MD)
+                    .into(),
+                SettingsTab::Storage => column![back_header, local_storage_section(state)]
+                    .spacing(spacing::MD)
+                    .into(),
+                SettingsTab::Integrations => column![back_header, mcp_connection_section(state)]
+                    .spacing(spacing::MD)
+                    .into(),
+                SettingsTab::About => column![back_header, about].spacing(spacing::MD).into(),
+            };
+            scroll_body(active_content)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ThemeMode, boot_with_theme, update};
+    use crate::app::{ThemeMode, boot_with_theme, update, update_with_effects};
 
     #[test]
     fn settings_surfaces_db_location_and_persistence_error_with_dismiss() {
@@ -899,6 +1863,426 @@ mod tests {
                 state.mcp_auth = auth;
                 let _ = settings(&state);
             }
+        }
+    }
+
+    #[test]
+    fn preset_row_download_rule_covers_missing_engine_bins() {
+        // Download while any package part is missing; Delete only when
+        // the preset artifacts, `llama-server`, AND the Whisper binary
+        // are all present.
+        assert!(preset_row_needs_download(false, false, false));
+        assert!(preset_row_needs_download(false, true, true));
+        assert!(preset_row_needs_download(true, false, true));
+        assert!(preset_row_needs_download(true, true, false));
+        assert!(!preset_row_needs_download(true, true, true));
+    }
+
+    #[test]
+    fn preset_status_line_surfaces_missing_whisper_engine() {
+        let ready = PresetStatusSummary {
+            preset_id: "balanced".to_owned(),
+            label: "Balanced".to_owned(),
+            description: String::new(),
+            installed_files: 3,
+            total_files: 3,
+            total_size_mb: 4_074,
+            installed_size_bytes: 4_074_000_000,
+            ready: true,
+        };
+        let pending = PresetStatusSummary {
+            ready: false,
+            installed_files: 1,
+            installed_size_bytes: 0,
+            ..ready.clone()
+        };
+        assert_eq!(preset_status_line(&ready, false), "3 · 3 · ready");
+        assert_eq!(preset_status_line(&ready, true), "READY (NO WHISPER)");
+        assert_eq!(preset_status_line(&pending, false), "1 · 3 · 4074 MB");
+        assert_eq!(
+            preset_status_line(&pending, true),
+            "1 · 3 · 4074 MB · ENGINE MISSING"
+        );
+        assert!(preset_includes_whisper(ModelPreset::Lite));
+        assert!(preset_includes_whisper(ModelPreset::Quality));
+        assert!(!preset_includes_whisper(ModelPreset::Custom));
+    }
+
+    fn managed_snapshot_fixture() -> crate::app::ManagedAiSnapshot {
+        crate::app::ManagedAiSnapshot {
+            total_ram_mb: 32_768,
+            available_ram_mb: 24_000,
+            gpu_summary: "NVIDIA RTX 4070".to_owned(),
+            free_vram_mb: 8_192,
+            tier_label: "Quality".to_owned(),
+            suggested_preset_id: "quality".to_owned(),
+            recommendation_reason: "8 GB+ free VRAM detected".to_owned(),
+            llama_bin_found: true,
+            whisper_bin_found: false,
+            llm_state: EngineRunState::Running {
+                label: "gemma-4-e2b-it-q4_k_m.gguf".to_owned(),
+                ngl: 99,
+            },
+            whisper_state: EngineRunState::Idle,
+            presets: vec![
+                PresetStatusSummary {
+                    preset_id: "lite".to_owned(),
+                    label: "Lite".to_owned(),
+                    description: "Qwen 3.5 0.8B Q4_K_M + Whisper base".to_owned(),
+                    installed_files: 3,
+                    total_files: 3,
+                    total_size_mb: 590,
+                    installed_size_bytes: 590_000_000,
+                    ready: true,
+                },
+                PresetStatusSummary {
+                    preset_id: "balanced".to_owned(),
+                    label: "Balanced".to_owned(),
+                    description: "Gemma 4 E2B Q4_K_M + vision + Whisper turbo".to_owned(),
+                    installed_files: 0,
+                    total_files: 3,
+                    total_size_mb: 4_074,
+                    installed_size_bytes: 0,
+                    ready: false,
+                },
+                PresetStatusSummary {
+                    preset_id: "quality".to_owned(),
+                    label: "Quality".to_owned(),
+                    description: "Gemma 4 E2B Q8_K_M quant + vision + Whisper turbo Q8".to_owned(),
+                    installed_files: 1,
+                    total_files: 3,
+                    total_size_mb: 5_540,
+                    installed_size_bytes: 1_200_000_000,
+                    ready: false,
+                },
+            ],
+            custom_ready: false,
+        }
+    }
+
+    #[test]
+    fn settings_managed_mode_renders_hardware_download_progress_and_presets() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(theme);
+            state.managed_ai = ManagedAiConfigData {
+                mode: AiRuntimeMode::Managed,
+                preset: ModelPreset::Balanced,
+                compute_target: ComputeTarget::Auto,
+                keep_warm: true,
+                ..ManagedAiConfigData::default()
+            };
+            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+                snapshot: managed_snapshot_fixture(),
+            });
+            state.ai_download_active = Some(("gemma-4-e2b-it-q4_k_m.gguf".to_owned(), 0.42));
+            let _ = settings(&state);
+
+            // The managed error banner renders alongside the readout.
+            state.ai_managed_error = Some("download failed: connection reset".to_owned());
+            let _ = settings(&state);
+            update(&mut state, AppMessage::AiCancelDownloadRequested);
+            let _ = settings(&state);
+
+            // Probe-incomplete state still constructs (Probing hardware… path).
+            state.managed_ai_status = None;
+            state.ai_managed_error = None;
+            let _ = settings(&state);
+            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+                snapshot: managed_snapshot_fixture(),
+            });
+
+            // Selector controls dispatch through the app core exactly as the
+            // chips/toggle wire them.
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    compute_target: ComputeTarget::GpuVram,
+                    ..base
+                })),
+            );
+            assert_eq!(state.managed_ai.compute_target, ComputeTarget::GpuVram);
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    keep_warm: false,
+                    ..base
+                })),
+            );
+            assert!(!state.managed_ai.keep_warm);
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    preset: ModelPreset::Quality,
+                    ..base
+                })),
+            );
+            assert_eq!(state.managed_ai.preset, ModelPreset::Quality);
+            let _ = settings(&state);
+
+            // Downloading a preset surfaces the live progress bar immediately.
+            update(
+                &mut state,
+                AppMessage::AiDownloadPresetRequested(ModelPreset::Balanced),
+            );
+            assert!(state.ai_download_active.is_some());
+            let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn settings_external_mode_renders_endpoints_health_and_test_action() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(theme);
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    mode: AiRuntimeMode::External,
+                    ..base
+                })),
+            );
+            assert_eq!(state.managed_ai.mode, AiRuntimeMode::External);
+            let _ = settings(&state);
+
+            // Badge while probing, health readout after a probe, and the
+            // quiet "not checked yet" copy all render in external mode.
+            state.ai_health_checking = true;
+            let _ = settings(&state);
+            state.ai_health_checking = false;
+            state.ai_health = Some(crate::app::AiHealthData {
+                llm_ok: true,
+                llm_detail: "1 model · gemma-4-e2b".to_owned(),
+                whisper_ok: false,
+                whisper_detail: "connection refused".to_owned(),
+            });
+            let _ = settings(&state);
+            state.ai_health = None;
+            let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn settings_submenu_constructs_every_tab_in_all_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            assert_eq!(state.settings_tab, None);
+            let _ = settings(&state);
+            for tab in SettingsTab::ALL {
+                update(&mut state, AppMessage::SelectSettingsTab(Some(tab)));
+                assert_eq!(state.settings_tab, Some(tab));
+                let _ = settings(&state);
+            }
+            update(&mut state, AppMessage::SelectSettingsTab(None));
+            assert_eq!(state.settings_tab, None);
+        }
+    }
+
+    #[test]
+    fn settings_storage_export_block_constructs_in_every_export_state() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::SelectSettingsTab(Some(SettingsTab::Storage)),
+            );
+            // Idle: no request yet, button enabled.
+            assert!(!state.export_in_progress);
+            assert!(state.last_export_result.is_none());
+            let _ = settings(&state);
+            // Exporting: badge renders and the button goes inert.
+            update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+            assert!(state.export_in_progress);
+            let _ = settings(&state);
+            // Succeeded: exported path row + copy button.
+            update(
+                &mut state,
+                AppMessage::ExportBackupFinished(Ok(
+                    "/home/user/.local/share/open-essential/exports/open-essential-backup-20261209-101500".to_owned(),
+                )),
+            );
+            assert!(!state.export_in_progress);
+            let _ = settings(&state);
+            // Failed: copyable error banner instead of a path row.
+            update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+            update(
+                &mut state,
+                AppMessage::ExportBackupFinished(Err(
+                    "create export folder failed: permission denied".to_owned(),
+                )),
+            );
+            let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn preset_option_label_tags_only_the_recommended_tier() {
+        // No hardware probe yet: plain tier labels.
+        assert_eq!(preset_option_label(ModelPreset::Lite, None), "Lite");
+        assert_eq!(preset_option_label(ModelPreset::Custom, None), "Custom");
+        // VRAM/RAM probe suggests "balanced": exactly one option is tagged.
+        assert_eq!(
+            preset_option_label(ModelPreset::Balanced, Some("balanced")),
+            "Balanced (recommended)"
+        );
+        assert_eq!(
+            preset_option_label(ModelPreset::Lite, Some("balanced")),
+            "Lite",
+            "non-recommended tiers stay untagged"
+        );
+        assert_eq!(
+            preset_option_label(ModelPreset::Quality, Some("balanced")),
+            "Quality"
+        );
+        assert_eq!(
+            preset_option_label(ModelPreset::Custom, Some("balanced")),
+            "Custom"
+        );
+    }
+
+    #[test]
+    fn preset_for_option_label_round_trips_every_tier() {
+        let recommendations: [Option<&str>; 2] = [None, Some("quality")];
+        for preset in PRESET_TIERS {
+            for recommended in recommendations {
+                let label = preset_option_label(preset, recommended);
+                assert_eq!(
+                    preset_for_option_label(&label),
+                    Some(preset),
+                    "dropdown label maps back to {preset:?}"
+                );
+            }
+        }
+        assert_eq!(preset_for_option_label("Unknown tier"), None);
+        assert_eq!(preset_for_option_label("Lite (recommended) extra"), None);
+    }
+
+    #[test]
+    fn custom_model_status_line_reports_ready_set_path_and_missing() {
+        assert_eq!(
+            custom_model_status_line(None, false, None, false),
+            "SET LLM PATH"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("  "), false, None, false),
+            "SET LLM PATH"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("/models/m.gguf"), true, None, false),
+            "READY"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("/models/m.gguf"), true, Some("  "), true),
+            "READY"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("/models/m.gguf"), true, Some("/models/w.bin"), true),
+            "READY · STT READY"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("/models/m.gguf"), true, Some("/models/w.bin"), false),
+            "READY · STT NOT FOUND"
+        );
+        assert_eq!(
+            custom_model_status_line(Some("/models/m.gguf"), false, Some("/models/w.bin"), true),
+            "FILE NOT FOUND"
+        );
+    }
+
+    #[test]
+    fn custom_model_paths_present_requires_model_and_optional_mmproj() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "open-essential-custom-fields-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("model.gguf");
+        let mmproj = dir.join("mmproj.gguf");
+        std::fs::write(&model, b"gguf").expect("write model");
+        std::fs::write(&mmproj, b"mmproj").expect("write mmproj");
+        assert!(custom_model_paths_present(&model, None));
+        assert!(custom_model_paths_present(&model, Some(&mmproj)));
+        assert!(!custom_model_paths_present(&dir.join("missing.gguf"), None));
+        assert!(!custom_model_paths_present(
+            &model,
+            Some(&dir.join("gone.gguf"))
+        ));
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn settings_custom_preset_renders_model_fields_and_status() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    preset: ModelPreset::Custom,
+                    custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
+                    ..base
+                })),
+            );
+            assert_eq!(state.managed_ai.preset, ModelPreset::Custom);
+            assert_eq!(
+                state.managed_ai.custom_llm_model.as_deref(),
+                Some("/home/user/models/custom.gguf")
+            );
+            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+                snapshot: managed_snapshot_fixture(),
+            });
+            let _ = settings(&state);
+
+            // Vision wiring: the optional projector persists alongside the
+            // model path through the same message.
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    custom_mmproj_model: Some("/home/user/models/mmproj.gguf".to_owned()),
+                    ..base
+                })),
+            );
+            assert_eq!(
+                state.managed_ai.custom_mmproj_model.as_deref(),
+                Some("/home/user/models/mmproj.gguf")
+            );
+            let _ = settings(&state);
+
+            // STT wiring: the optional whisper.cpp GGML `.bin` persists
+            // alongside the model paths through the same message.
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    custom_whisper_model: Some("/home/user/models/whisper.bin".to_owned()),
+                    ..base
+                })),
+            );
+            assert_eq!(
+                state.managed_ai.custom_whisper_model.as_deref(),
+                Some("/home/user/models/whisper.bin")
+            );
+            let _ = settings(&state);
+
+            // Cleared paths keep the block constructing (SET LLM PATH state).
+            let base = state.managed_ai.clone();
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    custom_llm_model: None,
+                    custom_mmproj_model: None,
+                    custom_whisper_model: None,
+                    ..base
+                })),
+            );
+            let _ = settings(&state);
         }
     }
 }

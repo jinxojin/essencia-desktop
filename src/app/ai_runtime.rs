@@ -16,11 +16,15 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::services::{
-    AiConfig, CapturePipeline, CapturePipelineInput, CaptureProcessor, LocalAiProcessor,
-    VoiceRecorderHandle, capture_screen_file, check_ai_health, read_clipboard_media,
+    AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
+    CaptureProcessor, LocalAiProcessor, ManagedAiConfig, VoiceRecorderHandle, capture_screen_file,
+    check_ai_health, open_voice_player, read_clipboard_media,
 };
+use tracing::debug;
 
-use super::domain::{AiHealthData, AiProcessedCapture, ClipboardAttach, RecordedVoiceClip};
+use super::domain::{
+    AiHealthData, AiProcessedCapture, ClipboardAttach, ManagedAiStatusData, RecordedVoiceClip,
+};
 use super::{AppEffect, AppMessage, EffectFamily};
 
 /// Opaque async handle bridging Media/AI [`AppEffect`]s to the service-layer
@@ -30,6 +34,8 @@ use super::{AppEffect, AppMessage, EffectFamily};
 #[derive(Clone)]
 pub struct AiRuntime {
     recorder: Arc<Mutex<Option<VoiceRecorderHandle>>>,
+    player: Arc<Mutex<Option<AudioPlayerHandle>>>,
+    supervisor: crate::services::AiSupervisor,
 }
 
 impl std::fmt::Debug for AiRuntime {
@@ -39,8 +45,15 @@ impl std::fmt::Debug for AiRuntime {
             .try_lock()
             .map(|slot| slot.is_some())
             .unwrap_or(false);
+        let audio_playing = self
+            .player
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref()?.telemetry().map(|t| t.playing))
+            .unwrap_or(false);
         f.debug_struct("AiRuntime")
             .field("recording", &recording)
+            .field("audio_playing", &audio_playing)
             .finish()
     }
 }
@@ -56,6 +69,8 @@ impl AiRuntime {
     pub fn new() -> Self {
         Self {
             recorder: Arc::new(Mutex::new(None)),
+            player: Arc::new(Mutex::new(None)),
+            supervisor: crate::services::AiSupervisor::new(),
         }
     }
 
@@ -66,6 +81,24 @@ impl AiRuntime {
         let guard = self.recorder.try_lock().ok()?;
         let handle = guard.as_ref()?;
         Some((handle.rms_level(), handle.elapsed_ms()))
+    }
+
+    /// Synchronous live [`AudioPlaybackTelemetry`] of the inline Detail
+    /// Inspector voice memo player for 60 fps scrub-bar polling; `None`
+    /// while nothing is loaded, the output device failed, or the player
+    /// lock is momentarily held by an async effect (a miss keeps the last
+    /// known position).
+    pub fn live_audio_telemetry(&self) -> Option<AudioPlaybackTelemetry> {
+        let guard = self.player.try_lock().ok()?;
+        guard.as_ref()?.telemetry()
+    }
+
+    /// Synchronous live preset-download poll `(artifact label, fraction
+    /// 0..=1)` from the managed [`AiSupervisor`](crate::services::AiSupervisor);
+    /// `None` while nothing is downloading or the supervisor lock is
+    /// momentarily held by an async effect.
+    pub fn live_download_progress(&self) -> Option<(String, f32)> {
+        self.supervisor.live_download_progress()
     }
 
     /// Execute one [`EffectFamily::Media`] effect (screen capture, clipboard
@@ -144,6 +177,59 @@ impl AiRuntime {
                     discard: false,
                 })
             }
+            AppEffect::MediaAudioPlay { path } => {
+                // Replace any previous take first so only one output stream
+                // ever exists; opening runs on the blocking pool because it
+                // decodes the WAV and spawns the stream worker.
+                if let Some(previous) = self.player.lock().await.take() {
+                    previous.stop();
+                }
+                let opened = tokio::task::spawn_blocking(move || open_voice_player(&path)).await;
+                match opened {
+                    Ok(Ok(handle)) => {
+                        let duration_ms = handle.duration_ms();
+                        handle.play_or_resume();
+                        *self.player.lock().await = Some(handle);
+                        debug!("voice memo playback started");
+                        Some(AppMessage::AudioPlaybackReady(Ok(duration_ms)))
+                    }
+                    Ok(Err(err)) => {
+                        debug!("voice memo playback failed");
+                        Some(AppMessage::AudioPlaybackReady(Err(err)))
+                    }
+                    Err(_) => Some(AppMessage::AudioPlaybackReady(Err(
+                        "audio player task failed".to_owned(),
+                    ))),
+                }
+            }
+            AppEffect::MediaAudioPause => {
+                let slot = self.player.lock().await;
+                if let Some(handle) = slot.as_ref() {
+                    handle.pause();
+                }
+                None
+            }
+            AppEffect::MediaAudioResume => {
+                let slot = self.player.lock().await;
+                if let Some(handle) = slot.as_ref() {
+                    handle.play_or_resume();
+                }
+                None
+            }
+            AppEffect::MediaAudioSeek { fraction } => {
+                let slot = self.player.lock().await;
+                if let Some(handle) = slot.as_ref() {
+                    handle.seek_fraction(fraction);
+                }
+                None
+            }
+            AppEffect::MediaAudioStop => {
+                if let Some(handle) = self.player.lock().await.take() {
+                    handle.stop();
+                    debug!("voice memo playback stopped");
+                }
+                None
+            }
             // Store/MCP/AI effects were filtered by the `EffectFamily::Media`
             // gate above; an exhaustive match with NO `_ =>` catch-all keeps
             // a future variant a compile error until it is routed.
@@ -152,7 +238,13 @@ impl AiRuntime {
             | AppEffect::StoreSaveTask { .. }
             | AppEffect::StoreToggleTask { .. }
             | AppEffect::StoreDeleteCapture { .. }
+            | AppEffect::StoreTrashCapture { .. }
+            | AppEffect::StoreRestoreCapture { .. }
+            | AppEffect::StorePermanentlyDeleteCapture { .. }
+            | AppEffect::StoreEmptyTrash
+            | AppEffect::StoreUpdateCaptureContent { .. }
             | AppEffect::StoreDeleteTask { .. }
+            | AppEffect::StoreDeleteEvent { .. }
             | AppEffect::StoreDeleteCollection { .. }
             | AppEffect::StoreSaveCollection { .. }
             | AppEffect::StoreToggleCollectionMembership { .. }
@@ -161,11 +253,19 @@ impl AiRuntime {
             | AppEffect::StoreSaveSidebarMode { .. }
             | AppEffect::StoreSaveReducedMotion { .. }
             | AppEffect::StoreSaveAiConfig { .. }
+            | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::StoreClearWorkspace
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
+            | AppEffect::StoreExportBackup { .. }
             | AppEffect::AiProcessCapture { .. }
             | AppEffect::AiCheckHealth { .. }
+            | AppEffect::AiRefreshManagedStatus { .. }
+            | AppEffect::AiDownloadPreset { .. }
+            | AppEffect::AiCancelDownload
+            | AppEffect::AiDeletePreset { .. }
+            | AppEffect::AiStartManaged { .. }
+            | AppEffect::AiStopManaged { .. }
             | AppEffect::McpStartOAuth { .. }
             | AppEffect::McpCompleteManualCallback(_)
             | AppEffect::McpCancelOAuth
@@ -196,10 +296,29 @@ impl AiRuntime {
                 image_path,
                 audio_path,
                 config,
+                managed,
             } => {
-                let pipeline = CapturePipeline::Local(LocalAiProcessor {
-                    config: AiConfig::from(&*config),
-                });
+                let base = AiConfig::from(&*config);
+                // Managed mode launches engines on demand before the
+                // pipeline runs; any failure (missing binaries or models)
+                // falls back gracefully to the base endpoints, which then
+                // hit the pipeline's offline chrono fallback.
+                let effective = match self
+                    .supervisor
+                    .ensure_engines_for_capture(
+                        &ManagedAiConfig::from(&*managed),
+                        &base,
+                        audio_path.is_some(),
+                    )
+                    .await
+                {
+                    Ok(effective) => effective,
+                    Err(err) => {
+                        debug!(error = %err, "managed engines unavailable — using base endpoints");
+                        base
+                    }
+                };
+                let pipeline = CapturePipeline::Local(LocalAiProcessor { config: effective });
                 let output = pipeline
                     .process(CapturePipelineInput {
                         capture_id,
@@ -218,6 +337,61 @@ impl AiRuntime {
                     AiHealthData::from(status),
                 ))))
             }
+            AppEffect::AiRefreshManagedStatus { config } => {
+                let snapshot = self
+                    .supervisor
+                    .inspect_status(&ManagedAiConfig::from(&*config))
+                    .await;
+                Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                    ManagedAiStatusData::from(snapshot),
+                )))
+            }
+            AppEffect::AiDownloadPreset {
+                preset,
+                custom_llama_bin,
+                custom_whisper_bin,
+            } => Some(AppMessage::AiDownloadCompleted(
+                self.supervisor
+                    .download_preset(
+                        preset,
+                        custom_llama_bin.as_deref(),
+                        custom_whisper_bin.as_deref(),
+                    )
+                    .await,
+            )),
+            AppEffect::AiCancelDownload => {
+                self.supervisor.cancel_download();
+                None
+            }
+            AppEffect::AiDeletePreset { preset } => Some(AppMessage::AiDownloadCompleted(
+                self.supervisor.delete_preset(preset).await,
+            )),
+            AppEffect::AiStartManaged { managed, base } => {
+                let managed_cfg = ManagedAiConfig::from(&*managed);
+                match self
+                    .supervisor
+                    .ensure_engines_for_capture(&managed_cfg, &AiConfig::from(&*base), false)
+                    .await
+                {
+                    Ok(_) => {
+                        let snapshot = self.supervisor.inspect_status(&managed_cfg).await;
+                        Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                            ManagedAiStatusData::from(snapshot),
+                        )))
+                    }
+                    Err(err) => Some(AppMessage::AiDownloadCompleted(Err(err))),
+                }
+            }
+            AppEffect::AiStopManaged { config } => {
+                self.supervisor.stop_all().await;
+                let snapshot = self
+                    .supervisor
+                    .inspect_status(&ManagedAiConfig::from(&*config))
+                    .await;
+                Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                    ManagedAiStatusData::from(snapshot),
+                )))
+            }
             // Media/Store/MCP effects were filtered by the `EffectFamily::Ai`
             // gate above; the exhaustive or-pattern keeps a future variant a
             // compile error until it is routed.
@@ -225,12 +399,23 @@ impl AiRuntime {
             | AppEffect::MediaPasteClipboard { .. }
             | AppEffect::MediaStartVoice { .. }
             | AppEffect::MediaStopVoice { .. }
+            | AppEffect::MediaAudioPlay { .. }
+            | AppEffect::MediaAudioPause
+            | AppEffect::MediaAudioResume
+            | AppEffect::MediaAudioSeek { .. }
+            | AppEffect::MediaAudioStop
             | AppEffect::StoreSearch { .. }
             | AppEffect::StoreSaveCapture { .. }
             | AppEffect::StoreSaveTask { .. }
             | AppEffect::StoreToggleTask { .. }
             | AppEffect::StoreDeleteCapture { .. }
+            | AppEffect::StoreTrashCapture { .. }
+            | AppEffect::StoreRestoreCapture { .. }
+            | AppEffect::StorePermanentlyDeleteCapture { .. }
+            | AppEffect::StoreEmptyTrash
+            | AppEffect::StoreUpdateCaptureContent { .. }
             | AppEffect::StoreDeleteTask { .. }
+            | AppEffect::StoreDeleteEvent { .. }
             | AppEffect::StoreDeleteCollection { .. }
             | AppEffect::StoreSaveCollection { .. }
             | AppEffect::StoreToggleCollectionMembership { .. }
@@ -242,6 +427,8 @@ impl AiRuntime {
             | AppEffect::StoreClearWorkspace
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
+            | AppEffect::StoreExportBackup { .. }
+            | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::McpStartOAuth { .. }
             | AppEffect::McpCompleteManualCallback(_)
             | AppEffect::McpCancelOAuth
@@ -256,5 +443,31 @@ impl AiRuntime {
             | AppEffect::McpAcceptSuggestion { .. }
             | AppEffect::McpDeleteTodo { .. } => unreachable!("checked by EffectFamily::Ai"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManagedAiConfig;
+    use crate::app::ManagedAiConfigData;
+    use crate::services::ModelPreset;
+
+    /// The app-domain config crosses into the `AiSupervisor` by value:
+    /// a Custom-preset whisper.cpp GGML `.bin` set in Settings -> Local AI
+    /// must reach `ManagedAiConfig::custom_whisper_model`, since
+    /// `ensure_engines_for_capture` and `inspect_status` receive exactly
+    /// this mapped config.
+    #[test]
+    fn managed_config_data_maps_custom_whisper_into_supervisor_config() {
+        let data = ManagedAiConfigData {
+            preset: ModelPreset::Custom,
+            custom_whisper_model: Some("/home/user/models/whisper.ggml.bin".to_owned()),
+            ..ManagedAiConfigData::default()
+        };
+        let cfg = ManagedAiConfig::from(&data);
+        assert_eq!(
+            cfg.custom_whisper_model.as_deref(),
+            Some("/home/user/models/whisper.ggml.bin")
+        );
     }
 }

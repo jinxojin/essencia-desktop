@@ -13,6 +13,7 @@ use std::path::Path;
 
 use chrono::NaiveDateTime;
 
+use crate::database::queries::normalize_tags;
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
@@ -27,8 +28,266 @@ pub const AI_STATUS_FALLBACK: &str = "fallback";
 
 const UNTITLED_LABEL: &str = "Quick capture";
 const NO_DUE_LABEL: &str = "No due date";
+/// Honest title/summary for a voice capture whose audio carried no speech
+/// (blank recordings must not be dressed up with a screenshot description).
+pub const VOICE_NO_SPEECH_LABEL: &str = "Voice memo (no speech detected)";
 /// Longest natural due phrase, in words (`"next friday 9 am"`).
 const MAX_DUE_WORDS: usize = 4;
+
+/// Bare single-word generic action verbs a small model sometimes emits as
+/// whole task titles ("attend", "call", ...). Titles matching one of these
+/// are enriched from the capture context by [`enrich_verb_only_task_title`].
+const BARE_ACTION_VERBS: &[&str] = &[
+    "attend", "call", "send", "buy", "email", "check", "review", "finish", "submit", "pay", "book",
+    "schedule", "reply", "read", "write", "fix", "update", "clean", "pick", "drop", "meet",
+];
+
+/// Words that trail a task phrase as due-date noise (`"today 14:30"`,
+/// `"friday"`, `"tomorrow 9am"`). Deterministic and clock-free.
+const DUE_TRAILING_WORDS: &[&str] = &[
+    "today",
+    "tomorrow",
+    "tonight",
+    "next",
+    "later",
+    "soon",
+    "week",
+    "month",
+    "morning",
+    "evening",
+    "afternoon",
+    "noon",
+    "midnight",
+    "at",
+    "by",
+    "around",
+    "this",
+    "on",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "tues",
+    "wed",
+    "thu",
+    "thur",
+    "fri",
+    "sat",
+    "sun",
+];
+
+/// `true` when a trailing word looks like due-date noise (a weekday, a
+/// modifier, or a time token carrying digits / `:` / `am` / `pm`).
+fn is_due_trailing_word(word: &str) -> bool {
+    let lowered = word.to_lowercase();
+    if lowered.contains(':') || lowered.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    DUE_TRAILING_WORDS.contains(&lowered.as_str())
+        || lowered.ends_with("am")
+        || lowered.ends_with("pm")
+        || lowered == "o'clock"
+}
+
+/// Leading verbs that mark a repeated list or errand item (`"Get milk"`,
+/// `"Buy eggs"`, `"Pick up the passports"`). Two or more extracted tasks
+/// that share one of these verbs and the same normalized due key are one
+/// shopping/packing list, not N separate tasks.
+const LIST_ERRAND_VERBS: &[&str] = &[
+    "get", "buy", "pick up", "grab", "pack", "bring", "order", "add", "find", "purchase",
+];
+
+/// Split a task title into a known leading list verb (case-insensitive,
+/// longest match wins) and its item phrase; `None` when the title has no
+/// list verb or nothing actionable after it.
+fn split_list_verb(title: &str) -> Option<(&'static str, String)> {
+    let trimmed = title.trim();
+    let lowered = trimmed.to_lowercase();
+    let mut best: Option<&'static str> = None;
+    for verb in LIST_ERRAND_VERBS {
+        let matched = lowered
+            .strip_prefix(*verb)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        if matched && best.is_none_or(|current| verb.len() > current.len()) {
+            best = Some(verb);
+        }
+    }
+    let verb = best?;
+    let item: String = trimmed.chars().skip(verb.chars().count()).collect();
+    let item = item.trim().trim_matches(['.', '!', '?', ',']).to_owned();
+    (!item.is_empty()).then_some((verb, item))
+}
+
+/// Deterministic grouping key for a task's due text: the resolved instant
+/// when one exists, otherwise the lowercased raw label. Tasks sharing a key
+/// are due at the same time (`NO_DUE_LABEL` groups everything undated).
+fn due_group_key(task: &ExtractedTaskSpec) -> String {
+    match task.due_at.as_deref() {
+        Some(iso) => format!("resolved:{iso}"),
+        None => format!("label:{}", task.due_label.trim().to_lowercase()),
+    }
+}
+
+/// Deterministic post-processor for the prompt's list-grouping rule: small
+/// models split a shopping list into `("Get milk", "Get eggs", "Get bread",
+/// "Get coffee")`, so tasks sharing the same leading list verb and the same
+/// normalized due key collapse into one combined task
+/// (`"Get milk, eggs, bread, coffee"`) that keeps the group's due text.
+/// Groups keep their first-appearance order; tasks with a different verb, a
+/// different due text, or no list verb stay separate. Pure and clock-free.
+pub fn collapse_repeated_list_tasks(tasks: &[ExtractedTaskSpec]) -> Vec<ExtractedTaskSpec> {
+    struct Group {
+        verb: &'static str,
+        due: String,
+        items: Vec<String>,
+        first: ExtractedTaskSpec,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for task in tasks {
+        let due = due_group_key(task);
+        match split_list_verb(&task.title) {
+            Some((verb, item)) => {
+                if let Some(group) = groups.iter_mut().find(|g| g.verb == verb && g.due == due) {
+                    if !group
+                        .items
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&item))
+                    {
+                        group.items.push(item);
+                    }
+                } else {
+                    groups.push(Group {
+                        verb,
+                        due,
+                        items: vec![item],
+                        first: task.clone(),
+                    });
+                }
+            }
+            None => groups.push(Group {
+                verb: "",
+                due,
+                items: Vec::new(),
+                first: task.clone(),
+            }),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            if group.verb.is_empty() || group.items.len() < 2 {
+                return group.first;
+            }
+            let combined = format!(
+                "{} {}",
+                capitalize_first(group.verb),
+                group.items.join(", ")
+            );
+            ExtractedTaskSpec {
+                title: truncate_label(&combined, 160),
+                due_label: group.first.due_label.clone(),
+                due_at: group.first.due_at.clone(),
+                status: group.first.status,
+            }
+        })
+        .collect()
+}
+
+/// Deterministic post-processor for bare verb-only task titles:
+/// `("attend", "Reminder: Annual meeting today 14:30", _)` becomes
+/// `"Attend annual meeting"`. Multi-word titles and single words that are
+/// not generic action verbs stay untouched.
+pub fn enrich_verb_only_task_title(
+    task_title: &str,
+    capture_title: &str,
+    utterance: &str,
+) -> String {
+    let title = task_title.trim();
+    if title.split_whitespace().count() != 1 {
+        return task_title.to_owned();
+    }
+    let verb = title.to_lowercase();
+    if !BARE_ACTION_VERBS.contains(&verb.as_str()) {
+        return task_title.to_owned();
+    }
+    let phrase = match clean_task_phrase(capture_title).or_else(|| clean_task_phrase(utterance)) {
+        Some(phrase) => {
+            let lowered = phrase.to_lowercase();
+            if lowered == verb {
+                return task_title.to_owned();
+            }
+            if lowered.starts_with(&format!("{verb} ")) {
+                let rest = phrase[verb.len() + 1..].trim();
+                if rest.is_empty() {
+                    return task_title.to_owned();
+                }
+                rest.to_owned()
+            } else {
+                phrase
+            }
+        }
+        None => return task_title.to_owned(),
+    };
+    let mut enriched = capitalize_first(&verb);
+    enriched.push(' ');
+    enriched.push_str(&phrase.to_lowercase());
+    truncate_label(&enriched, 80)
+}
+
+/// Strip leading reminder phrasing and trailing due-date words from a
+/// capture title or utterance; `None` when nothing actionable remains.
+fn clean_task_phrase(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_lowercase();
+    let mut rest = trimmed;
+    if lowered.starts_with("reminder:") {
+        rest = &trimmed["reminder:".len()..];
+    } else {
+        for prefix in [
+            "remind me to ",
+            "remind to ",
+            "remember to ",
+            "don't forget to ",
+            "note to self: ",
+            "todo: ",
+            "task: ",
+            "add a task: ",
+            "add task: ",
+            "note: ",
+        ] {
+            if lowered.starts_with(prefix) {
+                rest = &trimmed[prefix.len()..];
+                break;
+            }
+        }
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let mut end = words.len();
+    while end > 0 && is_due_trailing_word(words[end - 1]) {
+        end -= 1;
+    }
+    let kept = words[..end]
+        .join(" ")
+        .trim_matches(['.', '!', '?', ',', ';'])
+        .to_owned();
+    (!kept.is_empty()).then_some(kept)
+}
+
+fn capitalize_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
 
 /// One capture ready for AI processing, produced by the capture hotkeys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,6 +335,8 @@ pub struct CapturePipelineOutput {
     pub ai_status: String,
     /// `true` when the pipeline deleted an irrelevant screenshot.
     pub ai_discarded_image: bool,
+    /// Normalized topical tags (lowercased, deduplicated, capped at 12).
+    pub tags: Vec<String>,
     /// Structured task candidates with resolved due dates.
     pub extracted_tasks: Vec<ExtractedTaskSpec>,
 }
@@ -115,7 +376,13 @@ impl CaptureProcessor for LocalAiProcessor {
             Ok(extraction) => {
                 from_extraction(&input, extraction, transcript, &utterance, now).await
             }
-            Err(_) => fallback_output(&input, &utterance, transcript, now),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "ai: llm extraction failed — falling back to the deterministic capture output"
+                );
+                fallback_output(&input, &utterance, transcript, now)
+            }
         }
     }
 }
@@ -173,10 +440,17 @@ fn fallback_output(
     now: NaiveDateTime,
 ) -> CapturePipelineOutput {
     let due = find_due_phrase(utterance, now);
-    let title = match due {
-        Some((_, cut)) => title_from_words(utterance, cut),
-        None => fallback_title(utterance),
-    };
+    // Voice-only capture with no transcript: the fallback has nothing to
+    // extract, so label it honestly rather than "Quick capture".
+    let title =
+        if input.audio_path.is_some() && transcript.is_none() && input.text.trim().is_empty() {
+            VOICE_NO_SPEECH_LABEL.to_owned()
+        } else {
+            match due {
+                Some((_, cut)) => title_from_words(utterance, cut),
+                None => fallback_title(utterance),
+            }
+        };
     let extracted_tasks = due
         .map(|(due_at, _)| {
             let due_stamp = format_local_iso(due_at);
@@ -203,6 +477,7 @@ fn fallback_output(
         image_asset: input.image_path.clone(),
         ai_status: AI_STATUS_FALLBACK.to_owned(),
         ai_discarded_image: false,
+        tags: Vec::new(),
         extracted_tasks,
     }
 }
@@ -286,18 +561,46 @@ async fn from_extraction(
     utterance: &str,
     now: NaiveDateTime,
 ) -> CapturePipelineOutput {
+    // An intentional screenshot-only capture (no typed text and no voice
+    // transcript) must never discard its own screenshot even if a small VLM
+    // over-triggers `keep_image: false`.
+    let keep_image = if utterance.trim().is_empty() {
+        true
+    } else {
+        extraction.keep_image
+    };
     let (image_asset, discarded) =
-        discard_unneeded_image(input.image_path.as_deref(), extraction.keep_image).await;
-    let title = if extraction.title.trim().is_empty() {
-        fallback_title(utterance)
+        discard_unneeded_image(input.image_path.as_deref(), keep_image).await;
+    // A voice capture with no transcript and no typed text has nothing the
+    // model could honestly summarize: label it plainly instead of letting a
+    // screenshot description masquerade as its content (its audio stays).
+    let voice_no_speech =
+        input.audio_path.is_some() && transcript.is_none() && input.text.trim().is_empty();
+    let (title, summary) = if voice_no_speech {
+        (
+            VOICE_NO_SPEECH_LABEL.to_owned(),
+            VOICE_NO_SPEECH_LABEL.to_owned(),
+        )
     } else {
-        extraction.title.trim().to_owned()
+        let title = if extraction.title.trim().is_empty() {
+            fallback_title(utterance)
+        } else {
+            extraction.title.trim().to_owned()
+        };
+        let summary = if extraction.summary.trim().is_empty() {
+            title.clone()
+        } else {
+            extraction.summary.trim().to_owned()
+        };
+        (title, summary)
     };
-    let summary = if extraction.summary.trim().is_empty() {
-        title.clone()
-    } else {
-        extraction.summary.trim().to_owned()
-    };
+    let mut extracted_tasks = tasks_from_candidates(&extraction.extracted_tasks, now);
+    for task in &mut extracted_tasks {
+        task.title = enrich_verb_only_task_title(&task.title, &title, utterance);
+    }
+    // A small model splits a shopping/packing list into one task per item;
+    // group them back into one combined task before the output leaves here.
+    let extracted_tasks = collapse_repeated_list_tasks(&extracted_tasks);
     CapturePipelineOutput {
         capture_id: input.capture_id.clone(),
         title,
@@ -307,7 +610,8 @@ async fn from_extraction(
         image_asset,
         ai_status: AI_STATUS_COMPLETED.to_owned(),
         ai_discarded_image: discarded,
-        extracted_tasks: tasks_from_candidates(&extraction.extracted_tasks, now),
+        tags: normalize_tags(&extraction.tags),
+        extracted_tasks,
     }
 }
 
@@ -567,5 +871,341 @@ mod tests {
         assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
         assert_eq!(output.title, "File the receipt");
         assert_eq!(output.extracted_tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn extraction_tags_propagate_normalized_into_the_output() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-tags".to_owned(),
+            text: "Wireframe review".to_owned(),
+            image_path: None,
+            audio_path: None,
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Wireframe review".to_owned(),
+            summary: "Notes on the desk blueprint.".to_owned(),
+            tags: vec![
+                "#Design".to_owned(),
+                " STUDIO ".to_owned(),
+                "design".to_owned(),
+                String::new(),
+                "ui".to_owned(),
+            ],
+            extracted_tasks: Vec::new(),
+        };
+        let output =
+            from_extraction(&input, extraction, None, "Wireframe review", fixed_now()).await;
+        assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+        assert_eq!(
+            output.tags,
+            vec!["design".to_owned(), "studio".to_owned(), "ui".to_owned()],
+            "model tags are normalized before they leave the pipeline"
+        );
+    }
+
+    #[test]
+    fn fallback_output_carries_no_tags() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-3".to_owned(),
+            text: "note the shelf".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let output = fallback_process(&input, fixed_now());
+        assert!(output.tags.is_empty(), "fallback invents no tags");
+    }
+
+    #[test]
+    fn verb_only_task_titles_are_enriched_from_the_capture() {
+        assert_eq!(
+            enrich_verb_only_task_title("attend", "Reminder: Annual meeting today 14:30", ""),
+            "Attend annual meeting",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("call", "", "Remind me to call the plumber tomorrow",),
+            "Call the plumber",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("send", "Send the invoice friday", ""),
+            "Send the invoice",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("pay", "Reminder: rent by friday", ""),
+            "Pay rent",
+            "trailing due noise (including the `by` preposition) is stripped"
+        );
+    }
+
+    #[test]
+    fn normal_task_titles_and_non_verb_words_stay_untouched() {
+        assert_eq!(
+            enrich_verb_only_task_title("Email the studio", "Reminder: Annual meeting", ""),
+            "Email the studio",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("Wireframe review", "Reminder: Annual meeting", ""),
+            "Wireframe review",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("lunch", "Reminder: Annual meeting today", ""),
+            "lunch",
+            "single words outside the verb list are left alone",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("attend", "attend", ""),
+            "attend",
+            "nothing to enrich without a distinct object phrase",
+        );
+        assert_eq!(
+            enrich_verb_only_task_title("attend", "", ""),
+            "attend",
+            "an empty capture context never invents an object",
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_capture_without_speech_gets_an_honest_label() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-voice".to_owned(),
+            text: String::new(),
+            image_path: None,
+            audio_path: Some("/recordings/memo.wav".to_owned()),
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Open Essential settings screen".to_owned(),
+            summary: "A screenshot of the settings window.".to_owned(),
+            tags: Vec::new(),
+            extracted_tasks: Vec::new(),
+        };
+        let output = from_extraction(&input, extraction, None, "", fixed_now()).await;
+        assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
+        assert_eq!(output.summary, VOICE_NO_SPEECH_LABEL);
+        assert_eq!(output.transcript, None);
+        assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+    }
+
+    #[test]
+    fn blank_voice_fallback_is_honest_too() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-voice-fb".to_owned(),
+            audio_path: Some("/recordings/memo.wav".to_owned()),
+            ..CapturePipelineInput::default()
+        };
+        let output = fallback_output(&input, "", None, fixed_now());
+        assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
+        assert_eq!(output.summary, VOICE_NO_SPEECH_LABEL);
+    }
+
+    #[tokio::test]
+    async fn bare_verb_llm_task_is_enriched_through_the_pipeline() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-verb".to_owned(),
+            text: "Reminder: Annual meeting today 14:30".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Annual meeting".to_owned(),
+            summary: "Annual meeting today at 14:30.".to_owned(),
+            tags: Vec::new(),
+            extracted_tasks: vec![ExtractedTaskCandidate {
+                title: "attend".to_owned(),
+                due_text: Some("today 14:30".to_owned()),
+            }],
+        };
+        let output =
+            from_extraction(&input, extraction, None, input.text.as_str(), fixed_now()).await;
+        assert_eq!(output.extracted_tasks.len(), 1);
+        assert_eq!(output.extracted_tasks[0].title, "Attend annual meeting");
+        assert_eq!(
+            output.extracted_tasks[0].due_at.as_deref(),
+            Some("2026-12-07T14:30:00"),
+            "enrichment must not disturb the resolved due date"
+        );
+    }
+
+    #[test]
+    fn shopping_list_tasks_collapse_into_one_combined_task() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Get milk".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Get eggs".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Get bread".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Get coffee".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            },
+        ];
+        let tasks = collapse_repeated_list_tasks(&tasks_from_candidates(&candidates, fixed_now()));
+        assert_eq!(tasks.len(), 1, "one errand, one task");
+        assert_eq!(tasks[0].title, "Get milk, eggs, bread, coffee");
+        assert_eq!(tasks[0].due_label, "Tomorrow 09:00");
+        assert_eq!(tasks[0].due_at.as_deref(), Some("2026-12-08T09:00:00"));
+        assert_eq!(tasks[0].status, ServiceTaskStatus::Upcoming);
+    }
+
+    #[test]
+    fn multi_word_list_verb_groups_undated_items_and_deduplicates() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Pick up the passports".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "pick up batteries".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "Pick up the passports.".to_owned(),
+                due_text: None,
+            },
+        ];
+        let tasks = collapse_repeated_list_tasks(&tasks_from_candidates(&candidates, fixed_now()));
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "Pick up the passports, batteries");
+        assert_eq!(tasks[0].due_label, NO_DUE_LABEL);
+        assert_eq!(tasks[0].due_at, None);
+    }
+
+    #[test]
+    fn tasks_with_different_verbs_stay_separate() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Get milk".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Buy eggs".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Pack the suitcase".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Water the plants".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+        ];
+        let tasks = collapse_repeated_list_tasks(&tasks_from_candidates(&candidates, fixed_now()));
+        assert_eq!(
+            tasks.len(),
+            4,
+            "distinct verbs and non-list verbs are never merged"
+        );
+        assert_eq!(tasks[0].title, "Get milk");
+        assert_eq!(tasks[1].title, "Buy eggs");
+        assert_eq!(tasks[2].title, "Pack the suitcase");
+        assert_eq!(tasks[3].title, "Water the plants");
+    }
+
+    #[test]
+    fn tasks_with_different_due_texts_stay_separate() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Get milk".to_owned(),
+                due_text: Some("today 14:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Get eggs".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Get bread".to_owned(),
+                due_text: Some("today 14:00".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "get coffee".to_owned(),
+                due_text: None,
+            },
+        ];
+        let tasks = collapse_repeated_list_tasks(&tasks_from_candidates(&candidates, fixed_now()));
+        assert_eq!(tasks.len(), 3, "each distinct due text is its own group");
+        assert_eq!(tasks[0].title, "Get milk, bread");
+        assert_eq!(tasks[0].due_at.as_deref(), Some("2026-12-07T14:00:00"));
+        assert_eq!(tasks[1].title, "Get eggs");
+        assert_eq!(tasks[1].due_at.as_deref(), Some("2026-12-08T09:00:00"));
+        assert_eq!(
+            tasks[2].title, "get coffee",
+            "a single undated item is left untouched"
+        );
+    }
+
+    #[test]
+    fn bare_list_verb_without_an_object_is_never_collapsed() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Get".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "Get".to_owned(),
+                due_text: None,
+            },
+        ];
+        let tasks = collapse_repeated_list_tasks(&tasks_from_candidates(&candidates, fixed_now()));
+        assert_eq!(
+            tasks.len(),
+            2,
+            "an objectless verb invents no combined item"
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_shopping_list_groups_through_the_pipeline() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-list".to_owned(),
+            text: "Shopping list: milk, eggs, bread, coffee".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Shopping list".to_owned(),
+            summary: "Buy milk, eggs, bread, coffee.".to_owned(),
+            tags: Vec::new(),
+            extracted_tasks: vec![
+                ExtractedTaskCandidate {
+                    title: "Get milk".to_owned(),
+                    due_text: None,
+                },
+                ExtractedTaskCandidate {
+                    title: "Get eggs".to_owned(),
+                    due_text: None,
+                },
+                ExtractedTaskCandidate {
+                    title: "Get bread".to_owned(),
+                    due_text: None,
+                },
+                ExtractedTaskCandidate {
+                    title: "Get coffee".to_owned(),
+                    due_text: None,
+                },
+            ],
+        };
+        let output =
+            from_extraction(&input, extraction, None, input.text.as_str(), fixed_now()).await;
+        assert_eq!(output.extracted_tasks.len(), 1);
+        assert_eq!(
+            output.extracted_tasks[0].title,
+            "Get milk, eggs, bread, coffee"
+        );
+        assert!(
+            output.summary.contains("milk, eggs, bread, coffee"),
+            "the itemized list stays in the summary"
+        );
+        assert!(output.body.contains("milk, eggs, bread, coffee"));
     }
 }

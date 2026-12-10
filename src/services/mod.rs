@@ -9,20 +9,41 @@ use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
 pub mod ai;
+pub mod ai_supervisor;
 pub mod datetime;
+pub mod export;
 pub mod mcp;
 pub mod media;
 pub mod store;
 
+// Layer-5 re-export of the Layer-4 exports-dir resolution: consumers above
+// this layer (app/ui/main) reach the backup folder root through here, the
+// same way they reach the IPC channel through `crate::platform::ipc`'s
+// re-export below.
+pub use crate::platform::default_exports_dir;
+
+// Layer-5 re-export of the Layer-4 single-instance IPC channel: consumers
+// above this layer (app/ui/main) reach Unix-socket triggers through here.
+pub use crate::platform::ipc::{IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger};
+
+pub use crate::integrations::ai::catalog::{ComputeTarget, ModelPreset};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
     LocalAiProcessor, McpUploadSlot, check_ai_health, discard_unneeded_image, fallback_process,
     tasks_from_candidates,
 };
+pub use ai_supervisor::{
+    AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,
+    PresetStatusSummary, llama_server_args, port_from_base_url, resolve_ngl, whisper_server_args,
+};
 pub use datetime::{
     format_created_label, format_local_iso, format_relative_label, is_overdue, normalize_timestamp,
     now_local, parse_due_input, parse_local_iso,
+};
+pub use export::{
+    ExportSummary, export_workspace_backup, render_capture_markdown, render_collections_markdown,
+    render_json_backup, render_tasks_markdown, sanitize_filename,
 };
 pub use mcp::{
     CaptureDetailRecord, MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, McpOAuthPrompt,
@@ -30,8 +51,8 @@ pub use mcp::{
     TranscriptChunkRecord,
 };
 pub use media::{
-    ClipboardMediaPayload, RecordedVoiceData, VoiceRecorderHandle, capture_screen_file,
-    read_clipboard_media,
+    AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, RecordedVoiceData,
+    VoiceRecorderHandle, capture_screen_file, open_voice_player, read_clipboard_media,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
@@ -112,6 +133,9 @@ pub struct CaptureRecord {
     /// `true` when an AI pass discarded its image input.
     #[serde(default)]
     pub ai_discarded_image: bool,
+    /// Normalized topical tags extracted by the AI pipeline.
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Links extracted from the capture.
     pub links: Vec<ExtractedLinkRecord>,
     /// Assigned collection identifiers.
@@ -123,6 +147,10 @@ pub struct CaptureRecord {
     /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Trash stamp (`YYYY-MM-DDTHH:MM:SS`, floating local); `Some` means the
+    /// capture sits in Trash and is hidden from active lists and search.
+    #[serde(default)]
+    pub deleted_at: Option<String>,
 }
 
 /// Service-level task status.
@@ -445,6 +473,7 @@ impl SpaceService {
             transcript: None,
             ai_status: DEFAULT_AI_STATUS.to_owned(),
             ai_discarded_image: false,
+            tags: Vec::new(),
             links: capture
                 .links
                 .into_iter()
@@ -458,6 +487,7 @@ impl SpaceService {
             related_ids: capture.related_ids,
             created_label: capture.created_label,
             created_at: None,
+            deleted_at: None,
         }
     }
 

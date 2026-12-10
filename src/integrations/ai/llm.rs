@@ -20,8 +20,32 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// System prompt: the model must answer with exactly one JSON object and
-/// apply the screen-relevance gate before describing a screenshot.
-const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Open Essential, running as Gemma 4 E2B. Respond with ONLY one JSON object — never prose, never markdown fences, never backticks. The object must contain exactly these keys: \"keep_image\" (boolean), \"discard_reason\" (string or null), \"title\" (string), \"summary\" (string), \"tags\" (array of short strings), and \"extracted_tasks\" (array of objects with \"title\" and optional \"due_text\"). Set \"keep_image\" to false, with a short \"discard_reason\", whenever the attached screenshot is a lockscreen, a homescreen or otherwise empty desktop, the Open Essential application itself, or otherwise unrelated to the user's text or voice note; in that case describe only the user's note and keep \"extracted_tasks\" relevant to it. Extract every concrete to-do the user mentions into \"extracted_tasks\", giving a natural \"due_text\" such as \"tomorrow 14:00\" whenever a due time is implied.";
+/// apply the strict screen-relevance gate before describing a screenshot.
+/// It also covers the small-model quirks found in live testing: Qwen 3.5
+/// spelling noise in extracted fields, and image-only captures where the
+/// user typed nothing.
+const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Open Essential, running as a local model (Gemma 4 E2B or Qwen 3.5). Respond with ONLY one JSON object — never prose, never markdown fences, never backticks. The object must contain exactly these keys: \"keep_image\" (boolean), \"discard_reason\" (string or null), \"title\" (string), \"summary\" (string), \"tags\" (array of short strings), and \"extracted_tasks\" (array of objects with \"title\" and optional \"due_text\"). When the user's text is empty or only whitespace, this is an intentional image-only capture: set \"keep_image\": true (unless it is a blank lockscreen), write a clean description of the screenshot into \"title\" and \"summary\", and set \"extracted_tasks\": [] unless the image explicitly lists a to-do. When the user provided a text or voice note, apply the relevance gate strictly: set \"keep_image\": false with a short \"discard_reason\" whenever the screenshot is a lockscreen, homescreen, the Open Essential application window itself, or an app unrelated to the user's note. When in doubt, prefer \"keep_image\": false. CRITICAL: whenever \"keep_image\" is false, completely ignore the screenshot — write \"title\", \"summary\", and \"tags\" ONLY about the user's note, never about the Open Essential window or desktop. Fix obvious spelling typos from the user's note in \"title\", \"summary\", and \"extracted_tasks\" (e.g. \"attent\" -> \"attend\"). Extract concrete to-dos into \"extracted_tasks\" preserving the exact day and time the user stated (e.g. \"today 14:35\" or \"tomorrow 07:00\" — never change \"today\" to \"tomorrow\"). Every \"extracted_tasks\" title must be a concrete verb + object phrase naming the real to-do, derived from the user's note (e.g. \"Attend annual meeting\", \"Call the plumber\") — NEVER a bare one-word verb like \"attend\" or \"call\" on its own; the capture \"title\" must likewise never be a single bare verb. MULTI-ITEM LISTS: whenever the user's note lists several items for one errand (a shopping list, a packing list, a checklist, a list of errands), emit exactly ONE entry in \"extracted_tasks\" that combines the items into a single task with the same leading verb and every item named (e.g. \"Get milk, eggs, bread, coffee\") — never one task per item — and keep the full itemized list with every item named in \"summary\".";
+
+/// Build the `chat/completions` payload. `extended` adds the Qwen 3.5 /
+/// Gemma 4 hardening fields — thinking disabled via
+/// `chat_template_kwargs.enable_thinking` and strict JSON via
+/// `response_format` — which older llama.cpp builds may reject; the caller
+/// then retries with the plain payload.
+fn chat_payload(model: &str, user_content: serde_json::Value, extended: bool) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "user", "content": user_content },
+        ],
+    });
+    if extended {
+        payload["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        payload["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
+    payload
+}
 
 /// Run the Gemma 4 E2B vision+text extraction over the user's utterance
 /// and optional screenshot. Returns the structured [`LlmExtraction`],
@@ -31,7 +55,9 @@ pub async fn extract_capture(
     user_text: &str,
     image_path: Option<&Path>,
 ) -> Result<LlmExtraction, AiError> {
+    let text_part = serde_json::json!({ "type": "text", "text": user_text });
     let mut user_content = Vec::new();
+    let mut had_image = false;
     if let Some(path) = image_path
         && let Ok(bytes) = tokio::fs::read(path).await
     {
@@ -40,17 +66,10 @@ pub async fn extract_capture(
             "type": "image_url",
             "image_url": { "url": data_url },
         }));
+        had_image = true;
     }
-    user_content.push(serde_json::json!({ "type": "text", "text": user_text }));
+    user_content.push(text_part.clone());
 
-    let payload = serde_json::json!({
-        "model": config.llm_model,
-        "temperature": 0.1,
-        "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
-            { "role": "user", "content": user_content },
-        ],
-    });
     let url = format!(
         "{}/chat/completions",
         config.llm_base_url.trim_end_matches('/')
@@ -59,20 +78,73 @@ pub async fn extract_capture(
         .timeout(EXTRACT_TIMEOUT)
         .build()
         .map_err(AiError::Http)?;
-    let response = client
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(AiError::Http)?;
-    if !response.status().is_success() {
-        return Err(AiError::Unavailable(format!(
-            "LLM endpoint {url} returned HTTP {}",
-            response.status()
-        )));
+
+    // Degraded-retry ladder (Milestone C5): extended payload (thinking off +
+    // json_object) -> plain payload -> text-only plain payload. Engines
+    // without a loaded vision projector and older llama.cpp builds that
+    // reject the extra fields answer with HTTP 400/500, which is the only
+    // status worth retrying; anything else fails immediately.
+    let text_only_content = vec![serde_json::json!({ "type": "text", "text": user_text })];
+    let mut attempts: Vec<(bool, bool)> = vec![(true, had_image), (false, had_image)];
+    if had_image {
+        attempts.push((false, false));
     }
-    let body = response.text().await.map_err(AiError::Http)?;
-    let value: serde_json::Value = serde_json::from_str(&body)
+    let mut last_status: Option<reqwest::StatusCode> = None;
+    for (extended, with_image) in attempts {
+        let content = if with_image {
+            user_content.clone()
+        } else {
+            text_only_content.clone()
+        };
+        let payload = chat_payload(
+            &config.llm_model,
+            serde_json::Value::Array(content),
+            extended,
+        );
+        let response = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(AiError::Http)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = response.text().await.map_err(AiError::Http)?;
+            return parse_completion_body(&body);
+        }
+        if !retriable_rejection(status.as_u16()) {
+            return Err(AiError::Unavailable(format!(
+                "LLM endpoint {url} returned HTTP {status}"
+            )));
+        }
+        last_status = Some(status);
+    }
+    Err(AiError::Unavailable(format!(
+        "LLM endpoint {url} returned HTTP {} on every retry",
+        last_status
+            .map(|status| status.to_string())
+            .unwrap_or_default()
+    )))
+}
+
+/// `true` when a failed `chat/completions` request is worth a degraded
+/// retry: HTTP 400/500 covers both vision-payload and extra-field
+/// rejections (pure, unit-tested).
+fn retriable_rejection(status_code: u16) -> bool {
+    status_code == 400 || status_code == 500
+}
+
+/// `true` when a failed request carrying an inline `image_url` part should
+/// be retried text-only: the endpoint rejected the vision payload with
+/// HTTP 400 or 500 (pure, unit-tested).
+pub fn should_retry_text_only(status_code: u16, had_image: bool) -> bool {
+    had_image && (status_code == 400 || status_code == 500)
+}
+
+/// Read the assistant message out of a `chat/completions` JSON body and
+/// parse it into an [`LlmExtraction`].
+fn parse_completion_body(body: &str) -> Result<LlmExtraction, AiError> {
+    let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| AiError::Parse(format!("chat/completions response is not JSON: {err}")))?;
     let raw = value
         .get("choices")
@@ -85,8 +157,10 @@ pub async fn extract_capture(
     parse_llm_json(raw)
 }
 
-/// Parse the model's reply into an [`LlmExtraction`]: strips optional
-/// ```` ```json ... ``` ```` fences, then reads the JSON object.
+/// Parse the model's reply into an [`LlmExtraction`]: strips a stray
+/// `<think>...</think>` reasoning block (Qwen 3.5 leaks it even with
+/// thinking disabled), optional ```` ```json ... ``` ```` fences, then reads
+/// the JSON object.
 pub fn parse_llm_json(raw: &str) -> Result<LlmExtraction, AiError> {
     let candidate = extract_json_object(raw)
         .ok_or_else(|| AiError::Parse("no JSON object found in the model output".to_owned()))?;
@@ -96,6 +170,9 @@ pub fn parse_llm_json(raw: &str) -> Result<LlmExtraction, AiError> {
 
 fn extract_json_object(raw: &str) -> Option<&str> {
     let mut text = raw.trim();
+    if let Some(stripped) = strip_think_block(text) {
+        text = stripped;
+    }
     if let Some(fenced) = strip_markdown_fence(text) {
         text = fenced;
     }
@@ -105,6 +182,15 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         return None;
     }
     Some(&text[start..=end])
+}
+
+/// Drop a leading `<think>...</think>` reasoning block, returning the text
+/// after it; `None` when no complete block is present.
+fn strip_think_block(text: &str) -> Option<&str> {
+    let open = text.find("<think>")?;
+    let after_open = &text[open + "<think>".len()..];
+    let close = after_open.find("</think>")?;
+    Some(after_open[close + "</think>".len()..].trim_start())
 }
 
 fn strip_markdown_fence(text: &str) -> Option<&str> {
@@ -142,7 +228,9 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SYSTEM_PROMPT, parse_llm_json};
+    use super::{
+        SYSTEM_PROMPT, chat_payload, parse_llm_json, retriable_rejection, should_retry_text_only,
+    };
     use crate::integrations::ai::AiError;
 
     const SAMPLE: &str = r#"{"keep_image": true, "discard_reason": null, "title": "Wireframe review", "summary": "Notes on the desk blueprint.", "tags": ["design", "studio"], "extracted_tasks": [{"title": "Email the studio", "due_text": "tomorrow 14:00"}]}"#;
@@ -208,5 +296,86 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("lockscreen"));
         assert!(SYSTEM_PROMPT.contains("homescreen"));
         assert!(SYSTEM_PROMPT.contains("unrelated"));
+        assert!(SYSTEM_PROMPT.contains("Open Essential application window itself"));
+        assert!(SYSTEM_PROMPT.contains("When in doubt, prefer \"keep_image\": false"));
+    }
+
+    #[test]
+    fn think_block_is_stripped_before_json_extraction() {
+        let leaked = format!(
+            "<think>Let me look at the screen. The user wrote \"emial the studio\".</think>\n{SAMPLE}"
+        );
+        let extraction = parse_llm_json(&leaked).expect("JSON after a think block");
+        assert_eq!(extraction.title, "Wireframe review");
+
+        let fenced_with_think = format!("<think>planning</think>\n```json\n{SAMPLE}\n```");
+        assert_eq!(
+            parse_llm_json(&fenced_with_think)
+                .expect("fenced JSON after think")
+                .extracted_tasks
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn extended_payload_carries_thinking_off_and_json_mode() {
+        let content = serde_json::json!([{ "type": "text", "text": "note" }]);
+        let extended = chat_payload("test-model", content.clone(), true);
+        assert_eq!(extended["model"], "test-model");
+        assert_eq!(extended["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(extended["response_format"]["type"], "json_object");
+        let plain = chat_payload("test-model", content, false);
+        assert!(plain.get("chat_template_kwargs").is_none());
+        assert!(plain.get("response_format").is_none());
+    }
+
+    #[test]
+    fn prompt_fixes_typos_and_describes_image_only_captures() {
+        assert!(SYSTEM_PROMPT.contains("spelling typos"));
+        assert!(SYSTEM_PROMPT.contains("image-only capture"));
+        assert!(SYSTEM_PROMPT.contains("empty or only whitespace"));
+        assert!(SYSTEM_PROMPT.contains("Qwen 3.5"));
+    }
+
+    #[test]
+    fn prompt_requires_concrete_verb_plus_object_task_titles() {
+        assert!(SYSTEM_PROMPT.contains("verb + object"));
+        assert!(SYSTEM_PROMPT.contains("Attend annual meeting"));
+        assert!(SYSTEM_PROMPT.contains("Call the plumber"));
+        assert!(SYSTEM_PROMPT.contains("NEVER a bare one-word verb"));
+        assert!(SYSTEM_PROMPT.contains("\"attend\" or \"call\""));
+    }
+
+    #[test]
+    fn prompt_groups_multi_item_lists_into_one_combined_task() {
+        assert!(SYSTEM_PROMPT.contains("MULTI-ITEM LISTS"));
+        assert!(SYSTEM_PROMPT.contains("shopping list"));
+        assert!(SYSTEM_PROMPT.contains("packing list"));
+        assert!(SYSTEM_PROMPT.contains("checklist"));
+        assert!(SYSTEM_PROMPT.contains("ONE entry in "));
+        assert!(SYSTEM_PROMPT.contains("never one task per item"));
+        assert!(SYSTEM_PROMPT.contains("Get milk, eggs, bread, coffee"));
+        assert!(SYSTEM_PROMPT.contains("full itemized list"));
+    }
+
+    #[test]
+    fn degraded_retry_covers_field_and_vision_rejections() {
+        assert!(retriable_rejection(400));
+        assert!(retriable_rejection(500));
+        assert!(!retriable_rejection(404));
+        assert!(!retriable_rejection(429));
+        assert!(!retriable_rejection(503));
+    }
+
+    #[test]
+    fn text_only_retry_covers_vision_rejection_codes() {
+        assert!(should_retry_text_only(400, true));
+        assert!(should_retry_text_only(500, true));
+        assert!(!should_retry_text_only(404, true));
+        assert!(!should_retry_text_only(429, true));
+        assert!(!should_retry_text_only(503, true));
+        assert!(!should_retry_text_only(400, false));
+        assert!(!should_retry_text_only(200, true));
     }
 }

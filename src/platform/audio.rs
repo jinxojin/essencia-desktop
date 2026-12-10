@@ -8,12 +8,13 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Target sample rate of the written WAV files.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -291,10 +292,444 @@ pub fn write_wav(path: &Path, samples: &[i16]) -> Result<(), AudioError> {
     Ok(())
 }
 
+/// A decoded WAV file: interleaved 16-bit PCM samples plus format info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavPcm16 {
+    /// Interleaved sample data (one `i16` per channel frame).
+    pub samples: Vec<i16>,
+    /// Channel count (1 or 2 — the player downmixes stereo to mono).
+    pub channels: u16,
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+}
+
+impl WavPcm16 {
+    /// Mono frame count (`samples.len() / channels`).
+    pub fn frame_count(&self) -> u64 {
+        (self.samples.len() / self.channels.max(1) as usize) as u64
+    }
+
+    /// Playback length in milliseconds (0 for a zero sample rate).
+    pub fn duration_ms(&self) -> u64 {
+        duration_ms(self.frame_count(), self.sample_rate)
+    }
+
+    /// Downmixed mono frames in `-1.0..=1.0`, ready for resampling.
+    pub fn to_mono_f32(&self) -> Vec<f32> {
+        let floats: Vec<f32> = self
+            .samples
+            .iter()
+            .map(|sample| *sample as f32 / 32_768.0)
+            .collect();
+        downmix_to_mono(&floats, self.channels as usize)
+    }
+}
+
+/// Milliseconds elapsed after `frame_count` frames at `sample_rate` Hz.
+pub fn duration_ms(frame_count: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        0
+    } else {
+        frame_count * 1_000 / sample_rate as u64
+    }
+}
+
+/// Frame index for a scrub `fraction`, clamped into `0.0..=1.0` and
+/// `0..=total_frames`; a non-finite fraction restarts at the top.
+pub fn frame_for_fraction(fraction: f32, total_frames: u64) -> u64 {
+    if !fraction.is_finite() {
+        return 0;
+    }
+    (fraction.clamp(0.0, 1.0) as f64 * total_frames as f64) as u64
+}
+
+/// Scrub fraction (`0.0..=1.0`) for a frame cursor; `0.0` when empty.
+pub fn fraction_for_frame(frame: u64, total_frames: u64) -> f32 {
+    if total_frames == 0 {
+        0.0
+    } else {
+        frame.min(total_frames) as f32 / total_frames as f32
+    }
+}
+
+/// Advance a playback cursor by `consumed_frames`, clamping at `total_frames`;
+/// the `bool` reports EOF so the callback can auto-pause.
+pub fn advance_cursor(cursor: u64, consumed_frames: usize, total_frames: u64) -> (u64, bool) {
+    let next = cursor.saturating_add(consumed_frames as u64);
+    if next >= total_frames {
+        (total_frames, true)
+    } else {
+        (next, false)
+    }
+}
+
+/// Parse a 16-bit PCM WAV file (mono or stereo) without touching a device.
+pub fn read_wav_pcm16(path: &Path) -> Result<WavPcm16, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("audio file read failed: {err}"))?;
+    parse_wav_pcm16(&bytes)
+}
+
+/// Pure RIFF/WAVE parser: walks `fmt ` and `data` chunks, skips unknown
+/// chunks, and rejects anything that is not 16-bit PCM.
+pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<WavPcm16, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".to_owned());
+    }
+    let mut format = None;
+    let mut channels = None;
+    let mut sample_rate = None;
+    let mut bits = None;
+    let mut data: Option<&[u8]> = None;
+    let mut cursor = 12usize;
+    while cursor + 8 <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size = u32::from_le_bytes([
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
+        ]) as usize;
+        let body_start = cursor + 8;
+        let body_end = body_start.saturating_add(size).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        match id {
+            b"fmt " => {
+                if body.len() < 16 {
+                    return Err("fmt chunk too short".to_owned());
+                }
+                format = Some(u16::from_le_bytes([body[0], body[1]]));
+                channels = Some(u16::from_le_bytes([body[2], body[3]]));
+                sample_rate = Some(u32::from_le_bytes([body[4], body[5], body[6], body[7]]));
+                bits = Some(u16::from_le_bytes([body[14], body[15]]));
+            }
+            b"data" => {
+                data = Some(body);
+                break;
+            }
+            _ => {}
+        }
+        // Chunks are padded to even sizes; skip the pad byte too.
+        cursor = body_start + size + (size % 2);
+    }
+    let (Some(format), Some(channels), Some(sample_rate), Some(bits)) =
+        (format, channels, sample_rate, bits)
+    else {
+        return Err("missing fmt chunk".to_owned());
+    };
+    if format != 1 {
+        return Err(format!(
+            "only 16-bit PCM WAV playback is supported (found format {format})"
+        ));
+    }
+    if bits != 16 {
+        return Err(format!(
+            "only 16-bit PCM WAV playback is supported (found {bits}-bit audio)"
+        ));
+    }
+    if channels == 0 || channels > 2 {
+        return Err(format!("unsupported channel count {channels}"));
+    }
+    let data = data.ok_or("missing data chunk".to_owned())?;
+    let usable = data.len() - (data.len() % 2);
+    let samples = data[..usable]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(WavPcm16 {
+        samples,
+        channels,
+        sample_rate,
+    })
+}
+
+/// Live snapshot of the inline voice-memo player, polled every UI frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPlaybackTelemetry {
+    /// WAV file currently loaded.
+    pub path: String,
+    /// `true` while samples are flowing to the output device.
+    pub playing: bool,
+    /// Elapsed playback position in milliseconds.
+    pub position_ms: u64,
+    /// Total memo length in milliseconds.
+    pub duration_ms: u64,
+}
+
+impl AudioPlaybackTelemetry {
+    /// Scrub fraction (`0.0..=1.0`) of the current position.
+    pub fn position_fraction(&self) -> f32 {
+        fraction_for_frame(self.position_ms, self.duration_ms)
+    }
+}
+
+/// Atomic playback bookkeeping shared between the handle and the stream
+/// callback (`cpal::Stream` is `!Send` on some platforms, so it lives only
+/// on the worker thread while the handle stays `Send + Sync`).
+#[derive(Debug)]
+struct PlaybackShared {
+    playing: AtomicBool,
+    stopped: AtomicBool,
+    failed: AtomicBool,
+    cursor_frames: AtomicU64,
+    total_frames: AtomicU64,
+    sample_rate: AtomicU32,
+}
+
+/// Inline WAV player bound to the cpal default output device.
+///
+/// The decoded mono samples live on a dedicated worker thread that owns the
+/// output stream; all state crosses to the handle through atomics only, so
+/// the public type is `Send + Sync` and unit tests never open a device.
+#[derive(Debug)]
+pub struct AudioPlayerHandle {
+    path: String,
+    duration_ms: u64,
+    shared: Arc<PlaybackShared>,
+    /// `JoinHandle` is `Send` but not `Sync`; parking it behind a mutex
+    /// keeps the public handle `Send + Sync` while still letting
+    /// [`Self::stop`] join deterministically before the device releases.
+    worker: Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
+}
+
+impl AudioPlayerHandle {
+    /// Decode `path` (16-bit PCM WAV, mono or stereo) and spin up the
+    /// playback worker. Errors are honest strings (`no output device`,
+    /// parse failures); nothing plays until [`Self::play_or_resume`].
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let wav = read_wav_pcm16(&path)?;
+        if wav.samples.is_empty() {
+            return Err("audio file contains no samples".to_owned());
+        }
+        let total_frames = wav.frame_count();
+        let duration_ms = duration_ms(total_frames, wav.sample_rate);
+        let shared = Arc::new(PlaybackShared {
+            playing: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            cursor_frames: AtomicU64::new(0),
+            total_frames: AtomicU64::new(total_frames),
+            sample_rate: AtomicU32::new(wav.sample_rate),
+        });
+        let mono = wav.to_mono_f32();
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || run_playback(worker_shared, mono));
+        Ok(Self {
+            path: path.to_string_lossy().into_owned(),
+            duration_ms,
+            shared,
+            worker: Arc::new(std::sync::Mutex::new(Some(worker))),
+        })
+    }
+
+    /// Start (or resume) output; resuming past the end restarts from zero.
+    pub fn play_or_resume(&self) {
+        if self.shared.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let total = self.shared.total_frames.load(Ordering::Relaxed);
+        if self.shared.cursor_frames.load(Ordering::Relaxed) >= total {
+            self.shared.cursor_frames.store(0, Ordering::Relaxed);
+        }
+        self.shared.playing.store(true, Ordering::Relaxed);
+    }
+
+    /// Halt output at the current cursor (silence fills the stream).
+    pub fn pause(&self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+    }
+
+    /// Total memo length in milliseconds (decoded at open time).
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    /// Move the cursor to a scrub `fraction` of the memo.
+    pub fn seek_fraction(&self, fraction: f32) {
+        let total = self.shared.total_frames.load(Ordering::Relaxed);
+        let frame = frame_for_fraction(fraction, total);
+        self.shared.cursor_frames.store(frame, Ordering::Relaxed);
+    }
+
+    /// Stop output and shut the worker down, releasing the device.
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+        self.shared.playing.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.worker.lock()
+            && let Some(worker) = slot.take()
+        {
+            let _ = worker.join();
+        }
+    }
+
+    /// `None` once the output device is gone (or could not be opened), so
+    /// the UI drops its frame subscription instead of spinning on stale
+    /// values.
+    pub fn telemetry(&self) -> Option<AudioPlaybackTelemetry> {
+        if self.shared.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let rate = self.shared.sample_rate.load(Ordering::Relaxed);
+        let cursor = self.shared.cursor_frames.load(Ordering::Relaxed);
+        Some(AudioPlaybackTelemetry {
+            path: self.path.clone(),
+            playing: self.shared.playing.load(Ordering::Relaxed),
+            position_ms: duration_ms(cursor, rate),
+            duration_ms: self.duration_ms,
+        })
+    }
+}
+
+impl Drop for AudioPlayerHandle {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+        self.shared.playing.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Worker thread body: open the default output device at its native config,
+/// feed the decoded mono frames (resampled to the device rate) until the
+/// stop flag fires, then drop the stream to release the device.
+fn run_playback(shared: Arc<PlaybackShared>, mono: Vec<f32>) {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        shared.failed.store(true, Ordering::Relaxed);
+        return;
+    };
+    let Ok(config) = device.default_output_config() else {
+        shared.failed.store(true, Ordering::Relaxed);
+        return;
+    };
+    let channels = config.channels().max(1) as usize;
+    let device_rate = config.sample_rate().0;
+    let source_rate = shared.sample_rate.load(Ordering::Relaxed).max(1);
+    let frames = if device_rate == source_rate {
+        mono
+    } else {
+        resample_linear(&mono, source_rate, device_rate)
+    };
+    shared.sample_rate.store(device_rate, Ordering::Relaxed);
+    shared
+        .total_frames
+        .store(frames.len() as u64, Ordering::Relaxed);
+    shared.cursor_frames.store(0, Ordering::Relaxed);
+    let frames = Arc::new(frames);
+    let stream_config = config.config();
+    // Output errors only mean the device vanished mid-take; the telemetry
+    // `failed` flag lets the UI drop the player instead of retrying.
+    let err_fn = |_err: cpal::StreamError| {};
+    let build = |sample_format| -> Result<cpal::Stream, String> {
+        match sample_format {
+            cpal::SampleFormat::F32 => device
+                .build_output_stream(
+                    &stream_config,
+                    output_callback(
+                        Arc::clone(&shared),
+                        Arc::clone(&frames),
+                        channels,
+                        |sample: f32| sample.clamp(-1.0, 1.0),
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| err.to_string()),
+            cpal::SampleFormat::I16 => device
+                .build_output_stream(
+                    &stream_config,
+                    output_callback(
+                        Arc::clone(&shared),
+                        Arc::clone(&frames),
+                        channels,
+                        clamp_to_i16,
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| err.to_string()),
+            cpal::SampleFormat::U16 => device
+                .build_output_stream(
+                    &stream_config,
+                    output_callback(
+                        Arc::clone(&shared),
+                        Arc::clone(&frames),
+                        channels,
+                        |sample: f32| (clamp_to_i16(sample) as i32 + 32_768) as u16,
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| err.to_string()),
+            other => Err(format!("unsupported output sample format {other:?}")),
+        }
+    };
+
+    let Ok(stream) = build(config.sample_format()) else {
+        shared.failed.store(true, Ordering::Relaxed);
+        return;
+    };
+    if stream.play().is_err() {
+        shared.failed.store(true, Ordering::Relaxed);
+        return;
+    }
+    while !shared.stopped.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = stream.pause();
+    drop(stream);
+    shared.playing.store(false, Ordering::Relaxed);
+}
+
+/// Output callback: writes `frames` from the shared cursor into the
+/// interleaved device buffer (replicating the mono frame across channels),
+/// fills silence while paused, and auto-pauses the moment the cursor hits
+/// the end of the memo.
+fn output_callback<T>(
+    shared: Arc<PlaybackShared>,
+    frames: Arc<Vec<f32>>,
+    channels: usize,
+    convert: fn(f32) -> T,
+) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send
+where
+    T: cpal::SizedSample + Copy + Send,
+{
+    let channels = channels.max(1);
+    let silence = convert(0.0);
+    move |data: &mut [T], _info| {
+        let step = data.len() / channels;
+        let total = shared.total_frames.load(Ordering::Relaxed);
+        if !shared.playing.load(Ordering::Relaxed) || total == 0 {
+            for sample in data.iter_mut() {
+                *sample = silence;
+            }
+            return;
+        }
+        let cursor = shared.cursor_frames.load(Ordering::Relaxed);
+        let (end, at_end) = advance_cursor(cursor, step, total);
+        let playable = (end - cursor) as usize;
+        for (frame_index, chunk) in data.chunks_mut(channels).enumerate() {
+            let value = if frame_index < playable {
+                convert(frames[(cursor + frame_index as u64) as usize])
+            } else {
+                silence
+            };
+            for sample in chunk.iter_mut() {
+                *sample = value;
+            }
+        }
+        shared.cursor_frames.store(end, Ordering::Relaxed);
+        if at_end {
+            shared.playing.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioRecorder, TARGET_SAMPLE_RATE, downmix_to_mono, frame_rms, resample_linear, write_wav,
+        AudioPlaybackTelemetry, AudioPlayerHandle, AudioRecorder, TARGET_SAMPLE_RATE,
+        advance_cursor, downmix_to_mono, duration_ms, fraction_for_frame, frame_for_fraction,
+        frame_rms, parse_wav_pcm16, read_wav_pcm16, resample_linear, write_wav,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -374,5 +809,125 @@ mod tests {
             assert_eq!(got, *sample, "PCM sample {index} round-trip");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn synthetic_wav(
+        channels: u16,
+        sample_rate: u32,
+        samples: &[i16],
+        extra_chunk: bool,
+    ) -> Vec<u8> {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate * channels as u32 * 2;
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        if extra_chunk {
+            // Odd-sized chunk (3 bytes + 1 pad byte): the parser must skip the pad byte too.
+            bytes.extend_from_slice(b"LIST");
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(b"abc\0");
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&((samples.len() * 2) as u32).to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn read_wav_pcm16_round_trips_recorder_output() {
+        let path = std::env::temp_dir().join(format!(
+            "open-essential-read-test-{}.wav",
+            std::process::id()
+        ));
+        let samples: Vec<i16> = vec![0, i16::MIN, i16::MAX, -1_234];
+        write_wav(&path, &samples).expect("write wav");
+        let wav = read_wav_pcm16(&path).expect("parse recorder wav");
+        assert_eq!(wav.samples, samples);
+        assert_eq!(wav.channels, 1);
+        assert_eq!(wav.sample_rate, TARGET_SAMPLE_RATE);
+        assert_eq!(wav.frame_count(), 4);
+        assert_eq!(wav.duration_ms(), duration_ms(4, TARGET_SAMPLE_RATE));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_accepts_stereo_and_downmixes_to_mono() {
+        // Interleaved stereo: left ramps, right is silent.
+        let bytes = synthetic_wav(2, 8, &[16_384, 0, -16_384, 0], false);
+        let wav = parse_wav_pcm16(&bytes).expect("stereo wav");
+        assert_eq!(wav.channels, 2);
+        assert_eq!(wav.frame_count(), 2);
+        assert_eq!(wav.duration_ms(), 250);
+        let mono = wav.to_mono_f32();
+        assert_eq!(mono.len(), 2);
+        assert!((mono[0] - 0.25).abs() < 1e-3);
+        assert!((mono[1] + 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_skips_unknown_chunks_including_odd_padding() {
+        let bytes = synthetic_wav(1, 16_000, &[7, 8, 9], true);
+        let wav = parse_wav_pcm16(&bytes).expect("wav with LIST chunk");
+        assert_eq!(wav.samples, vec![7, 8, 9]);
+        assert_eq!(wav.sample_rate, 16_000);
+    }
+
+    #[test]
+    fn parse_rejects_bad_magic_non_pcm_and_truncated_files() {
+        assert!(parse_wav_pcm16(b"not a wav file at all").is_err());
+        let mut float_wav = synthetic_wav(1, 16_000, &[1], false);
+        float_wav[20] = 3; // IEEE float format instead of PCM
+        assert!(parse_wav_pcm16(&float_wav).is_err());
+        assert!(parse_wav_pcm16(&float_wav[..30]).is_err());
+        // A truncated data chunk drops the dangling odd byte, keeping the
+        // complete samples only.
+        let odd = synthetic_wav(1, 16_000, &[7, 8, 9], false);
+        let truncated = &odd[..odd.len() - 1];
+        let wav = parse_wav_pcm16(truncated).expect("data chunk with odd tail");
+        assert_eq!(wav.samples, vec![7, 8]);
+    }
+
+    #[test]
+    fn cursor_and_scrub_math_is_pure_and_clamped() {
+        assert_eq!(advance_cursor(10, 4, 100), (14, false));
+        assert_eq!(advance_cursor(98, 4, 100), (100, true));
+        assert_eq!(advance_cursor(100, 4, 100), (100, true));
+        assert_eq!(frame_for_fraction(0.5, 1_000), 500);
+        assert_eq!(frame_for_fraction(1.5, 1_000), 1_000);
+        assert_eq!(frame_for_fraction(-0.5, 1_000), 0);
+        assert_eq!(frame_for_fraction(f32::NAN, 1_000), 0);
+        assert_eq!(fraction_for_frame(500, 1_000), 0.5);
+        assert_eq!(fraction_for_frame(9_999, 1_000), 1.0);
+        assert_eq!(fraction_for_frame(5, 0), 0.0);
+        assert_eq!(duration_ms(16_000, 16_000), 1_000);
+        assert_eq!(duration_ms(8_000, 16_000), 500);
+        assert_eq!(duration_ms(100, 0), 0);
+    }
+
+    #[test]
+    fn telemetry_reports_scrub_fraction_from_millisecond_fields() {
+        let telemetry = AudioPlaybackTelemetry {
+            path: "/tmp/memo.wav".to_owned(),
+            playing: true,
+            position_ms: 3_000,
+            duration_ms: 12_000,
+        };
+        assert!((telemetry.position_fraction() - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn player_handle_is_send_and_sync_without_touching_devices() {
+        assert_send_sync::<AudioPlayerHandle>();
     }
 }

@@ -21,18 +21,23 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::database::queries::{NewCapture, NewCollection, NewEvent, NewLink, NewTask, SyncMeta};
+use crate::database::queries::{DbCapture, NewCapture, NewCollection, NewLink, NewTask, SyncMeta};
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 use crate::integrations::mock;
 use crate::platform::default_db_path;
 
 use super::ai::AiConfig;
+use super::ai_supervisor::ManagedAiConfig;
 use super::datetime;
 use super::{
     CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
     ServiceCaptureKind, ServiceTaskStatus, SpaceService, TaskRecord,
 };
+
+/// How many days a trashed capture survives before the auto-purge removes
+/// it permanently (migration 0006 semantics).
+pub const TRASH_RETENTION_DAYS: i64 = 30;
 
 /// Settings key marking the synthetic workspace as seeded.
 pub const SETTING_WORKSPACE_SEEDED: &str = "workspace_seeded";
@@ -55,6 +60,27 @@ pub const SETTING_AI_WHISPER_MODEL: &str = "ai_whisper_model";
 /// Settings key for the optional `whisper-cli` fallback binary path
 /// (an empty string means "unset").
 pub const SETTING_AI_WHISPER_CLI_PATH: &str = "ai_whisper_cli_path";
+/// Settings key for the managed runtime mode (`"managed"` / `"external"`).
+pub const SETTING_AI_RUNTIME_MODE: &str = "ai_runtime_mode";
+/// Settings key for the curated model preset id.
+pub const SETTING_AI_PRESET: &str = "ai_preset";
+/// Settings key for the compute target id (`"auto"` / `"cpu"` / `"gpu"`).
+pub const SETTING_AI_COMPUTE_TARGET: &str = "ai_compute_target";
+/// Settings key for the keep-engines-warm flag (`"1"` / `"0"`).
+pub const SETTING_AI_KEEP_WARM: &str = "ai_keep_warm";
+/// Settings key for the optional custom `llama-server` path (empty = unset).
+pub const SETTING_AI_LLAMA_BIN: &str = "ai_llama_bin";
+/// Settings key for the optional custom `whisper-server` path (empty = unset).
+pub const SETTING_AI_WHISPER_BIN: &str = "ai_whisper_bin";
+/// Settings key for the optional Custom-preset LLM `.gguf` path (empty = unset).
+pub const SETTING_AI_CUSTOM_LLM_MODEL: &str = "ai_custom_llm_model";
+/// Settings key for the optional Custom-preset vision projector `.gguf`
+/// path (empty = unset; unset means the Custom model runs text-only).
+pub const SETTING_AI_CUSTOM_MMPROJ_MODEL: &str = "ai_custom_mmproj_model";
+/// Settings key for the optional Custom-preset whisper.cpp GGML `.bin`
+/// STT model path (empty = unset; unset means the Custom preset runs
+/// without speech-to-text).
+pub const SETTING_AI_CUSTOM_WHISPER_MODEL: &str = "ai_custom_whisper_model";
 
 /// Default theme label when no setting exists.
 pub const DEFAULT_THEME: &str = "light";
@@ -111,11 +137,31 @@ pub struct WorkspacePreferences {
     pub ai_whisper_model: String,
     /// Optional `whisper-cli` binary used when the ASR HTTP server is off.
     pub ai_whisper_cli_path: Option<String>,
+    /// Managed runtime mode id (`"managed"` / `"external"`, Milestone C2).
+    pub ai_runtime_mode: String,
+    /// Curated model preset id (`"lite"` / `"balanced"` / `"quality"`).
+    pub ai_preset: String,
+    /// Compute target id (`"auto"` / `"cpu"` / `"gpu"`).
+    pub ai_compute_target: String,
+    /// Keep managed engines warm after use instead of auto-unloading (`1`).
+    pub ai_keep_warm: bool,
+    /// Optional custom `llama-server` path (empty row = unset).
+    pub ai_llama_bin: Option<String>,
+    /// Optional custom `whisper-server`/`whisper-cli` path (empty = unset).
+    pub ai_whisper_bin: Option<String>,
+    /// Optional Custom-preset LLM `.gguf` path (empty row = unset).
+    pub ai_custom_llm_model: Option<String>,
+    /// Optional Custom-preset vision projector `.gguf` path (empty = unset).
+    pub ai_custom_mmproj_model: Option<String>,
+    /// Optional Custom-preset whisper.cpp GGML `.bin` STT model path
+    /// (empty row = unset; unset means the Custom preset runs without STT).
+    pub ai_custom_whisper_model: Option<String>,
 }
 
 impl Default for WorkspacePreferences {
     fn default() -> Self {
         let ai = AiConfig::default();
+        let managed = ManagedAiConfig::default();
         Self {
             theme: DEFAULT_THEME.to_owned(),
             extra_dark: false,
@@ -126,6 +172,15 @@ impl Default for WorkspacePreferences {
             ai_whisper_base_url: ai.whisper_base_url,
             ai_whisper_model: ai.whisper_model,
             ai_whisper_cli_path: ai.whisper_cli_path,
+            ai_runtime_mode: managed.mode.id().to_owned(),
+            ai_preset: managed.preset.id().to_owned(),
+            ai_compute_target: managed.compute_target.id().to_owned(),
+            ai_keep_warm: managed.keep_warm,
+            ai_llama_bin: managed.custom_llama_bin,
+            ai_whisper_bin: managed.custom_whisper_bin,
+            ai_custom_llm_model: managed.custom_llm_model,
+            ai_custom_mmproj_model: managed.custom_mmproj_model,
+            ai_custom_whisper_model: managed.custom_whisper_model,
         }
     }
 }
@@ -144,6 +199,10 @@ pub struct WorkspaceData {
     /// Clipboard preview. `None` for a loaded local workspace: the store
     /// never fabricates the mock clipboard, so no ghost banner on reload.
     pub clipboard: Option<ClipboardRecord>,
+    /// Captures moved to Trash (`deleted_at` set), newest trashed first.
+    /// Hidden from `captures` and from search until restored or purged.
+    #[serde(default)]
+    pub trashed_captures: Vec<CaptureRecord>,
     /// Persisted UI preferences.
     pub preferences: WorkspacePreferences,
 }
@@ -269,7 +328,8 @@ impl SpaceStore {
                 .await?;
         }
 
-        // Pass 2: memberships, relations, events, and tasks.
+        // Pass 2: memberships, relations, and tasks. Demo events are no
+        // longer seeded — they stay mock-only (`mock::sample_events()`).
         for collection in service.collections() {
             self.db
                 .insert_collection_tx(tx, &new_collection(LOCAL_SOURCE_ID, &collection))
@@ -281,24 +341,6 @@ impl SpaceStore {
                     .add_capture_relation_tx(tx, LOCAL_SOURCE_ID, &record.id, related)
                     .await?;
             }
-        }
-        for event in service.events() {
-            self.db
-                .insert_event_tx(
-                    tx,
-                    &NewEvent {
-                        event_id: event.id,
-                        source_id: LOCAL_SOURCE_ID.to_owned(),
-                        title: event.title,
-                        time_label: event.time_label,
-                        location: event.location,
-                        remote_id: None,
-                        sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
-                        remote_updated_at: None,
-                        raw_payload_json: None,
-                    },
-                )
-                .await?;
         }
         for task in service.tasks() {
             self.db
@@ -312,6 +354,11 @@ impl SpaceStore {
     /// capture from the collection membership rows.
     pub async fn load_workspace(&self) -> Result<WorkspaceData, DbError> {
         let now = datetime::now_local();
+        // 30-day Trash auto-purge runs on every load: captures trashed
+        // longer than TRASH_RETENTION_DAYS (plus their linked tasks and
+        // on-disk media) leave the workspace permanently before lists read.
+        let cutoff = datetime::format_local_iso(now - chrono::Duration::days(TRASH_RETENTION_DAYS));
+        self.purge_expired_trash(cutoff.as_str()).await?;
         let collections_db = self.db.list_collections(LOCAL_SOURCE_ID).await?;
         let mut membership: HashMap<String, Vec<String>> = HashMap::new();
         for collection in &collections_db {
@@ -323,44 +370,57 @@ impl SpaceStore {
             }
         }
 
-        let mut captures = Vec::new();
-        for db_capture in self.db.list_captures(LOCAL_SOURCE_ID).await? {
-            captures.push(CaptureRecord {
-                id: db_capture.capture_id.clone(),
-                kind: capture_kind_from_label(&db_capture.kind),
-                title: db_capture.title,
-                summary: db_capture.summary,
-                body: db_capture.body,
-                audio_duration: db_capture.audio_duration,
-                image_caption: db_capture.image_caption,
-                image_asset: db_capture.image_asset,
-                audio_path: db_capture.audio_path,
-                transcript: db_capture.transcript,
-                ai_status: db_capture.ai_status,
-                ai_discarded_image: db_capture.ai_discarded_image,
-                links: db_capture
-                    .links
-                    .into_iter()
-                    .map(|l| ExtractedLinkRecord {
-                        url: l.url,
-                        title: l.title,
-                        domain: l.domain,
-                    })
-                    .collect(),
-                collection_ids: membership
-                    .get(&db_capture.capture_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                related_ids: db_capture.related_ids,
-                created_label: db_capture
-                    .created_at
-                    .as_deref()
-                    .and_then(datetime::parse_local_iso)
-                    .map(|created| datetime::format_created_label(created, now))
-                    .unwrap_or(db_capture.created_label),
-                created_at: db_capture.created_at,
-            });
-        }
+        let to_record = |db_capture: DbCapture| CaptureRecord {
+            id: db_capture.capture_id.clone(),
+            kind: capture_kind_from_label(&db_capture.kind),
+            title: db_capture.title,
+            summary: db_capture.summary,
+            body: db_capture.body,
+            audio_duration: db_capture.audio_duration,
+            image_caption: db_capture.image_caption,
+            image_asset: db_capture.image_asset,
+            audio_path: db_capture.audio_path,
+            transcript: db_capture.transcript,
+            ai_status: db_capture.ai_status,
+            ai_discarded_image: db_capture.ai_discarded_image,
+            tags: db_capture.tags,
+            links: db_capture
+                .links
+                .into_iter()
+                .map(|l| ExtractedLinkRecord {
+                    url: l.url,
+                    title: l.title,
+                    domain: l.domain,
+                })
+                .collect(),
+            collection_ids: membership
+                .get(&db_capture.capture_id)
+                .cloned()
+                .unwrap_or_default(),
+            related_ids: db_capture.related_ids,
+            created_label: db_capture
+                .created_at
+                .as_deref()
+                .and_then(datetime::parse_local_iso)
+                .map(|created| datetime::format_created_label(created, now))
+                .unwrap_or(db_capture.created_label),
+            created_at: db_capture.created_at,
+            deleted_at: db_capture.deleted_at,
+        };
+        let captures: Vec<CaptureRecord> = self
+            .db
+            .list_captures(LOCAL_SOURCE_ID)
+            .await?
+            .into_iter()
+            .map(&to_record)
+            .collect();
+        let trashed_captures: Vec<CaptureRecord> = self
+            .db
+            .list_trashed_captures(LOCAL_SOURCE_ID)
+            .await?
+            .into_iter()
+            .map(to_record)
+            .collect();
 
         let events = self
             .db
@@ -429,6 +489,7 @@ impl SpaceStore {
             tasks,
             collections,
             clipboard: None,
+            trashed_captures,
             preferences: self.load_preferences().await?,
         })
     }
@@ -535,6 +596,125 @@ impl SpaceStore {
         Ok(deleted)
     }
 
+    /// Move one capture to Trash: stamps `deleted_at` with the current local
+    /// time, which hides it and every task linked to it from active lists
+    /// and search until [`Self::restore_capture`] or a permanent purge.
+    pub async fn trash_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
+        let stamp = datetime::format_local_iso(datetime::now_local());
+        let trashed = self.db.trash_capture(source_id, capture_id, &stamp).await?;
+        if trashed {
+            self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
+                .await?;
+        }
+        Ok(trashed)
+    }
+
+    /// Take one trashed capture out of Trash, bringing it and its linked
+    /// tasks back into the active lists and search.
+    pub async fn restore_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let restored = self.db.restore_capture(source_id, capture_id).await?;
+        if restored {
+            self.record_outbox(
+                source_id,
+                "capture-restore",
+                &format!("capture {capture_id}"),
+            )
+            .await?;
+        }
+        Ok(restored)
+    }
+
+    /// Permanently delete one capture (trashed or active): removes linked
+    /// tasks and the capture row in the database, then drops the capture's
+    /// on-disk WAV media file when it exists.
+    pub async fn permanently_delete_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let existing = self.db.get_capture(source_id, capture_id).await?;
+        let deleted = self
+            .db
+            .permanently_delete_capture(source_id, capture_id)
+            .await?;
+        if deleted {
+            if let Some(record) = existing
+                && let Some(path) = record.audio_path.as_deref()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            self.record_outbox(source_id, "capture-purge", &format!("capture {capture_id}"))
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Permanently delete every trashed capture in `source_id`
+    /// (media included). Returns how many captures were purged.
+    pub async fn empty_trash(&self, source_id: &str) -> Result<usize, DbError> {
+        let ids: Vec<String> = self
+            .db
+            .list_trashed_captures(source_id)
+            .await?
+            .into_iter()
+            .map(|capture| capture.capture_id)
+            .collect();
+        let mut purged = 0;
+        for capture_id in ids {
+            if self
+                .permanently_delete_capture(source_id, &capture_id)
+                .await?
+            {
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Auto-purge trashed captures stamped before `cutoff`
+    /// (`YYYY-MM-DDTHH:MM:SS`) — the 30-day expiry invoked from
+    /// [`Self::load_workspace`]. Returns how many captures were purged.
+    pub async fn purge_expired_trash(&self, cutoff: &str) -> Result<usize, DbError> {
+        let ids = self
+            .db
+            .list_expired_trash_ids(LOCAL_SOURCE_ID, cutoff)
+            .await?;
+        let mut purged = 0;
+        for capture_id in ids {
+            if self
+                .permanently_delete_capture(LOCAL_SOURCE_ID, &capture_id)
+                .await?
+            {
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Inline edit: update a capture's title and body; the FTS index is
+    /// rebuilt by the capture update trigger, so search follows the edit.
+    pub async fn update_capture_content(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<bool, DbError> {
+        let updated = self
+            .db
+            .update_capture_content(source_id, capture_id, title, body)
+            .await?;
+        if updated {
+            self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
+                .await?;
+        }
+        Ok(updated)
+    }
+
     /// Insert-or-update a task in `source_id`, honoring the quiet outbox rule.
     pub async fn save_task(&self, source_id: &str, record: &TaskRecord) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
@@ -598,6 +778,17 @@ impl SpaceStore {
         let deleted = self.db.delete_task(source_id, task_id).await?;
         if deleted {
             self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Delete an event within `source_id`; queues an outbox entry only for
+    /// non-local sources (the quiet local-only rule).
+    pub async fn delete_event(&self, source_id: &str, event_id: &str) -> Result<bool, DbError> {
+        let deleted = self.db.delete_event(source_id, event_id).await?;
+        if deleted {
+            self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
                 .await?;
         }
         Ok(deleted)
@@ -791,6 +982,57 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist the eight managed-AI settings rows (Milestone C2 + Custom
+    /// LLM). Unset custom paths are stored as the empty string and read
+    /// back as `None`; the keep-warm flag persists as `"1"` / `"0"`.
+    pub async fn save_managed_ai_config(&self, config: &ManagedAiConfig) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_AI_RUNTIME_MODE, config.mode.id())
+            .await?;
+        self.db
+            .set_setting(SETTING_AI_PRESET, config.preset.id())
+            .await?;
+        self.db
+            .set_setting(SETTING_AI_COMPUTE_TARGET, config.compute_target.id())
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_KEEP_WARM,
+                if config.keep_warm { "1" } else { "0" },
+            )
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_LLAMA_BIN,
+                config.custom_llama_bin.as_deref().unwrap_or(""),
+            )
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_WHISPER_BIN,
+                config.custom_whisper_bin.as_deref().unwrap_or(""),
+            )
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_CUSTOM_LLM_MODEL,
+                config.custom_llm_model.as_deref().unwrap_or(""),
+            )
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_CUSTOM_MMPROJ_MODEL,
+                config.custom_mmproj_model.as_deref().unwrap_or(""),
+            )
+            .await?;
+        self.db
+            .set_setting(
+                SETTING_AI_CUSTOM_WHISPER_MODEL,
+                config.custom_whisper_model.as_deref().unwrap_or(""),
+            )
+            .await
+    }
+
     /// Read persisted preferences, falling back to Phase 4 defaults.
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, DbError> {
         let defaults = WorkspacePreferences::default();
@@ -835,6 +1077,47 @@ impl SpaceStore {
             ai_whisper_cli_path: self
                 .db
                 .get_setting(SETTING_AI_WHISPER_CLI_PATH)
+                .await?
+                .filter(|value| !value.is_empty()),
+            ai_runtime_mode: self
+                .db
+                .get_setting(SETTING_AI_RUNTIME_MODE)
+                .await?
+                .unwrap_or(defaults.ai_runtime_mode),
+            ai_preset: self
+                .db
+                .get_setting(SETTING_AI_PRESET)
+                .await?
+                .unwrap_or(defaults.ai_preset),
+            ai_compute_target: self
+                .db
+                .get_setting(SETTING_AI_COMPUTE_TARGET)
+                .await?
+                .unwrap_or(defaults.ai_compute_target),
+            ai_keep_warm: self.db.get_setting(SETTING_AI_KEEP_WARM).await?.as_deref() == Some("1"),
+            ai_llama_bin: self
+                .db
+                .get_setting(SETTING_AI_LLAMA_BIN)
+                .await?
+                .filter(|value| !value.is_empty()),
+            ai_whisper_bin: self
+                .db
+                .get_setting(SETTING_AI_WHISPER_BIN)
+                .await?
+                .filter(|value| !value.is_empty()),
+            ai_custom_llm_model: self
+                .db
+                .get_setting(SETTING_AI_CUSTOM_LLM_MODEL)
+                .await?
+                .filter(|value| !value.is_empty()),
+            ai_custom_mmproj_model: self
+                .db
+                .get_setting(SETTING_AI_CUSTOM_MMPROJ_MODEL)
+                .await?
+                .filter(|value| !value.is_empty()),
+            ai_custom_whisper_model: self
+                .db
+                .get_setting(SETTING_AI_CUSTOM_WHISPER_MODEL)
                 .await?
                 .filter(|value| !value.is_empty()),
         })
@@ -950,6 +1233,7 @@ fn new_capture(source_id: &str, record: &CaptureRecord, sync_state: &str) -> New
         transcript: record.transcript.clone(),
         ai_status: record.ai_status.clone(),
         ai_discarded_image: record.ai_discarded_image,
+        tags: record.tags.clone(),
         created_label: record.created_label.clone(),
         created_at: record.created_at.clone(),
         remote_id: None,
@@ -1006,7 +1290,8 @@ fn new_collection(source_id: &str, record: &CollectionRecord) -> NewCollection {
 mod tests {
     use super::*;
     use crate::database::SYNC_STATE_PENDING_PUSH;
-    use crate::database::queries::WorkspaceSource;
+    use crate::database::queries::{NewEvent, WorkspaceSource};
+    use crate::services::{AiRuntimeMode, ComputeTarget, ModelPreset};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1062,11 +1347,13 @@ mod tests {
             transcript: None,
             ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
             ai_discarded_image: false,
+            tags: Vec::new(),
             links: Vec::new(),
             collection_ids: Vec::new(),
             related_ids: Vec::new(),
             created_label: "just now".to_owned(),
             created_at: None,
+            deleted_at: None,
         }
     }
 
@@ -1093,7 +1380,7 @@ mod tests {
         let store = mem_store().await;
         let data = store.load_workspace().await.unwrap();
         assert_eq!(data.captures.len(), 28);
-        assert_eq!(data.events.len(), 6);
+        assert!(data.events.is_empty(), "demo events are no longer seeded");
         assert_eq!(data.tasks.len(), 12);
         assert_eq!(data.collections.len(), 5);
         assert_eq!(
@@ -1427,6 +1714,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_ai_preferences_round_trip_with_safe_defaults() {
+        let path = unique_temp_db_path("managed-ai-prefs");
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        // Safe defaults on a brand-new database: Managed / Balanced / Auto,
+        // keep-warm off, no custom binaries.
+        let fresh = store.load_preferences().await.unwrap();
+        assert_eq!(fresh.ai_runtime_mode, "managed");
+        assert_eq!(fresh.ai_preset, "balanced");
+        assert_eq!(fresh.ai_compute_target, "auto");
+        assert!(!fresh.ai_keep_warm);
+        assert_eq!(fresh.ai_llama_bin, None);
+        assert_eq!(fresh.ai_whisper_bin, None);
+        assert_eq!(fresh.ai_custom_llm_model, None);
+        assert_eq!(fresh.ai_custom_mmproj_model, None);
+        assert_eq!(fresh.ai_custom_whisper_model, None);
+
+        let cfg = ManagedAiConfig {
+            mode: AiRuntimeMode::External,
+            preset: ModelPreset::Lite,
+            compute_target: ComputeTarget::GpuVram,
+            keep_warm: true,
+            custom_llama_bin: Some("/opt/llama-server".to_owned()),
+            custom_whisper_bin: None,
+            custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
+            custom_mmproj_model: None,
+            custom_whisper_model: Some("/home/user/models/stt.bin".to_owned()),
+        };
+        store.save_managed_ai_config(&cfg).await.unwrap();
+        let saved = store.load_preferences().await.unwrap();
+        assert_eq!(saved.ai_runtime_mode, "external");
+        assert_eq!(saved.ai_preset, "lite");
+        assert_eq!(saved.ai_compute_target, "gpu");
+        assert!(saved.ai_keep_warm);
+        assert_eq!(saved.ai_llama_bin.as_deref(), Some("/opt/llama-server"));
+        assert_eq!(saved.ai_whisper_bin, None);
+        assert_eq!(
+            saved.ai_custom_llm_model.as_deref(),
+            Some("/home/user/models/custom.gguf")
+        );
+        assert_eq!(saved.ai_custom_mmproj_model, None);
+        assert_eq!(
+            saved.ai_custom_whisper_model.as_deref(),
+            Some("/home/user/models/stt.bin")
+        );
+        store.close().await;
+
+        let reopened = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        let prefs = reopened.load_preferences().await.unwrap();
+        assert_eq!(
+            AiRuntimeMode::from_id(&prefs.ai_runtime_mode),
+            AiRuntimeMode::External
+        );
+        assert_eq!(ModelPreset::from_id(&prefs.ai_preset), ModelPreset::Lite);
+        assert_eq!(
+            ComputeTarget::from_id(&prefs.ai_compute_target),
+            ComputeTarget::GpuVram
+        );
+        assert!(prefs.ai_keep_warm);
+        assert_eq!(prefs.ai_llama_bin.as_deref(), Some("/opt/llama-server"));
+        assert_eq!(
+            prefs.ai_custom_llm_model.as_deref(),
+            Some("/home/user/models/custom.gguf")
+        );
+        assert_eq!(prefs.ai_custom_mmproj_model, None);
+        assert_eq!(
+            prefs.ai_custom_whisper_model.as_deref(),
+            Some("/home/user/models/stt.bin")
+        );
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn custom_preset_gguf_paths_round_trip_across_reopen() {
+        let path = unique_temp_db_path("custom-gguf-prefs");
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        let cfg = ManagedAiConfig {
+            preset: ModelPreset::Custom,
+            custom_llm_model: Some("/home/user/models/vision.gguf".to_owned()),
+            custom_mmproj_model: Some("/home/user/models/mmproj.gguf".to_owned()),
+            custom_whisper_model: Some("/home/user/models/whisper.ggml.bin".to_owned()),
+            ..ManagedAiConfig::default()
+        };
+        store.save_managed_ai_config(&cfg).await.unwrap();
+        store.close().await;
+
+        let reopened = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        let prefs = reopened.load_preferences().await.unwrap();
+        assert_eq!(ModelPreset::from_id(&prefs.ai_preset), ModelPreset::Custom);
+        assert_eq!(
+            prefs.ai_custom_llm_model.as_deref(),
+            Some("/home/user/models/vision.gguf")
+        );
+        assert_eq!(
+            prefs.ai_custom_mmproj_model.as_deref(),
+            Some("/home/user/models/mmproj.gguf")
+        );
+        assert_eq!(
+            prefs.ai_custom_whisper_model.as_deref(),
+            Some("/home/user/models/whisper.ggml.bin")
+        );
+
+        // Saving the default config again stores empty rows that read back
+        // as `None` — clearing a Custom path fully unset it.
+        reopened
+            .save_managed_ai_config(&ManagedAiConfig::default())
+            .await
+            .unwrap();
+        let cleared = reopened.load_preferences().await.unwrap();
+        assert_eq!(cleared.ai_custom_llm_model, None);
+        assert_eq!(cleared.ai_custom_mmproj_model, None);
+        assert_eq!(cleared.ai_custom_whisper_model, None);
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
     async fn snapshot_json_round_trips_losslessly() {
         let store = mem_store().await;
         store.save_theme("dark").await.unwrap();
@@ -1717,6 +2129,7 @@ mod tests {
             transcript: None,
             ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
             ai_discarded_image: false,
+            tags: Vec::new(),
             links: vec![ExtractedLinkRecord {
                 url: "https://example.com/new".to_owned(),
                 title: "New link".to_owned(),
@@ -1726,6 +2139,7 @@ mod tests {
             related_ids: Vec::new(),
             created_label: "edited".to_owned(),
             created_at: None,
+            deleted_at: None,
         };
         store.save_capture(LOCAL_SOURCE_ID, &updated).await.unwrap();
 
@@ -1806,5 +2220,391 @@ mod tests {
             .unwrap()
             .expect("local row survives rollback");
         assert_eq!(local.title, before);
+    }
+
+    #[tokio::test]
+    async fn capture_tags_persist_normalized_and_replace_on_update() {
+        let store = mem_store().await;
+        let base = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .into_iter()
+            .find(|capture| capture.id == "cap-shot-1")
+            .expect("cap-shot-1 seeded");
+        assert!(base.tags.is_empty(), "seeded samples start untagged");
+
+        let tagged = CaptureRecord {
+            tags: vec![
+                "#Design".to_owned(),
+                " studio ".to_owned(),
+                "design".to_owned(),
+                String::new(),
+            ],
+            ..base.clone()
+        };
+        store.save_capture(LOCAL_SOURCE_ID, &tagged).await.unwrap();
+        let saved = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .into_iter()
+            .find(|capture| capture.id == "cap-shot-1")
+            .expect("capture survives save");
+        assert_eq!(
+            saved.tags,
+            vec!["design".to_owned(), "studio".to_owned()],
+            "tags round-trip through SQLite, normalized on write"
+        );
+
+        // A later save replaces the tag set instead of merging into it.
+        let retagged = CaptureRecord {
+            tags: vec!["office".to_owned()],
+            ..saved.clone()
+        };
+        store
+            .save_capture(LOCAL_SOURCE_ID, &retagged)
+            .await
+            .unwrap();
+        let updated = store
+            .load_workspace()
+            .await
+            .unwrap()
+            .captures
+            .into_iter()
+            .find(|capture| capture.id == "cap-shot-1")
+            .expect("capture survives update");
+        assert_eq!(updated.tags, vec!["office".to_owned()]);
+
+        // The snapshot JSON export keeps the tags through a round trip.
+        let snapshot = store.snapshot().await.unwrap();
+        let json = snapshot.to_json().unwrap();
+        let parsed = WorkspaceSnapshot::from_json(&json).unwrap();
+        assert_eq!(parsed, snapshot, "tags survive the JSON round trip");
+    }
+
+    fn demo_event(event_id: &str, location: &str) -> NewEvent {
+        NewEvent {
+            event_id: event_id.to_owned(),
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            title: format!("Sample {event_id}"),
+            time_label: "Today 13:00".to_owned(),
+            location: location.to_owned(),
+            remote_id: None,
+            sync_state: SYNC_STATE_LOCAL_ONLY.to_owned(),
+            remote_updated_at: None,
+            raw_payload_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_event_removes_a_single_local_event_and_stays_quiet() {
+        let store = mem_store().await;
+        store
+            .database()
+            .insert_event(&demo_event("evt-user-1", "Office"))
+            .await
+            .expect("insert");
+        assert!(
+            store
+                .delete_event(LOCAL_SOURCE_ID, "evt-user-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_event(LOCAL_SOURCE_ID, "evt-user-1")
+                .await
+                .unwrap()
+        );
+        assert!(store.load_workspace().await.unwrap().events.is_empty());
+        // Local deletes stay quiet: no pending changes, no outbox entries.
+        assert!(
+            store
+                .database()
+                .list_pending_changes(LOCAL_SOURCE_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_0005_drops_seeded_demo_events_but_keeps_user_events() {
+        let path = std::env::temp_dir().join(format!(
+            "open-essential-mig005-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("wall clock")
+                .subsec_nanos(),
+        ));
+        {
+            // A "pre-0005" database: demo-shaped seeded events (evt-1 ..
+            // evt-6 with `(sample)` locations) plus one user-created event.
+            let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+                .await
+                .expect("open A");
+            store
+                .database()
+                .insert_event(&demo_event("evt-1", "Desk (sample)"))
+                .await
+                .expect("evt-1");
+            store
+                .database()
+                .insert_event(&demo_event("evt-2", "Online (sample)"))
+                .await
+                .expect("evt-2");
+            store
+                .database()
+                .insert_event(&demo_event("evt-3", "Studio (sample)"))
+                .await
+                .expect("evt-3");
+            store
+                .database()
+                .insert_event(&demo_event("evt-user", "Studio"))
+                .await
+                .expect("user event");
+            // Pretend the database predates migration 0005: removing its
+            // bookkeeping row makes the next open re-run that migration.
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 5")
+                .execute(store.database().pool())
+                .await
+                .expect("reset migration bookkeeping");
+        }
+        // Reopening runs the embedded migration set: 0005 drops only the
+        // seeded demo events, the user event survives.
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .expect("open B applies migration 0005");
+        let data = store.load_workspace().await.unwrap();
+        assert_eq!(data.events.len(), 1, "only the user event survives");
+        assert_eq!(data.events[0].id, "evt-user");
+        std::fs::remove_file(&path).expect("temp db cleanup");
+    }
+
+    #[tokio::test]
+    async fn trash_hides_capture_and_linked_task_and_restore_brings_both_back() {
+        let store = mem_store().await;
+        store.load_workspace().await.unwrap();
+        store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &sample_capture("cap-tr1", ServiceCaptureKind::Voice, "quorandex notes"),
+            )
+            .await
+            .unwrap();
+        let mut task = sample_task(
+            "task-tr1",
+            "quorandex follow-up",
+            ServiceTaskStatus::Upcoming,
+            None,
+        );
+        task.capture_id = Some("cap-tr1".to_owned());
+        store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
+
+        assert!(
+            store
+                .trash_capture(LOCAL_SOURCE_ID, "cap-tr1")
+                .await
+                .unwrap()
+        );
+        let data = store.load_workspace().await.unwrap();
+        assert!(
+            !data.captures.iter().any(|c| c.id == "cap-tr1"),
+            "trashed capture leaves the active list"
+        );
+        assert!(
+            !data.tasks.iter().any(|t| t.id == "task-tr1"),
+            "linked task hidden while its capture is trashed"
+        );
+        assert_eq!(data.trashed_captures.len(), 1);
+        assert_eq!(data.trashed_captures[0].id, "cap-tr1");
+        assert!(data.trashed_captures[0].deleted_at.is_some());
+        let hits = store
+            .search(LOCAL_SOURCE_ID, "quorandex", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.capture_ids.is_empty() && hits.task_ids.is_empty(),
+            "trashed capture and its linked task leave search"
+        );
+
+        assert!(
+            store
+                .restore_capture(LOCAL_SOURCE_ID, "cap-tr1")
+                .await
+                .unwrap()
+        );
+        let data = store.load_workspace().await.unwrap();
+        assert!(data.captures.iter().any(|c| c.id == "cap-tr1"));
+        assert!(data.tasks.iter().any(|t| t.id == "task-tr1"));
+        assert!(data.trashed_captures.is_empty());
+        let hits = store
+            .search(LOCAL_SOURCE_ID, "quorandex", 10)
+            .await
+            .unwrap();
+        assert!(hits.capture_ids.contains(&"cap-tr1".to_owned()));
+        assert!(hits.task_ids.contains(&"task-tr1".to_owned()));
+        assert!(
+            !store
+                .trash_capture(LOCAL_SOURCE_ID, "cap-missing")
+                .await
+                .unwrap(),
+            "trashing an unknown capture is a no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn permanently_delete_capture_removes_linked_task_and_media_file() {
+        let store = mem_store().await;
+        store.load_workspace().await.unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .subsec_nanos();
+        let wav_path =
+            std::env::temp_dir().join(format!("oe-trash-wav-{}-{nanos}.wav", std::process::id()));
+        std::fs::write(&wav_path, b"RIFF....WAVEfmt ").expect("write fake wav");
+
+        let mut capture = sample_capture("cap-pg1", ServiceCaptureKind::Voice, "quorandex audio");
+        capture.audio_path = Some(wav_path.display().to_string());
+        store.save_capture(LOCAL_SOURCE_ID, &capture).await.unwrap();
+        let mut task = sample_task(
+            "task-pg1",
+            "quorandex follow-up",
+            ServiceTaskStatus::Upcoming,
+            None,
+        );
+        task.capture_id = Some("cap-pg1".to_owned());
+        store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
+
+        assert!(
+            store
+                .permanently_delete_capture(LOCAL_SOURCE_ID, "cap-pg1")
+                .await
+                .unwrap(),
+            "permanent delete removes the capture"
+        );
+        assert!(!wav_path.exists(), "on-disk WAV media file removed");
+        let data = store.load_workspace().await.unwrap();
+        assert!(
+            !data.captures.iter().any(|c| c.id == "cap-pg1"),
+            "capture row gone"
+        );
+        assert!(
+            !data.tasks.iter().any(|t| t.id == "task-pg1"),
+            "linked task gone"
+        );
+        assert!(data.trashed_captures.is_empty());
+        assert!(
+            !store
+                .permanently_delete_capture(LOCAL_SOURCE_ID, "cap-pg1")
+                .await
+                .unwrap(),
+            "second permanent delete is a no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_trash_auto_purges_on_load_and_empty_trash_purges_all() {
+        let store = mem_store().await;
+        store.load_workspace().await.unwrap();
+        for id in ["cap-x1", "cap-x2"] {
+            store
+                .save_capture(
+                    LOCAL_SOURCE_ID,
+                    &sample_capture(id, ServiceCaptureKind::Note, "quorandex x"),
+                )
+                .await
+                .unwrap();
+        }
+        // Fresh Trash stamp vs. one far older than the 30-day retention.
+        assert!(
+            store
+                .trash_capture(LOCAL_SOURCE_ID, "cap-x1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .database()
+                .trash_capture(LOCAL_SOURCE_ID, "cap-x2", "2020-01-02T08:00:00")
+                .await
+                .unwrap()
+        );
+        let cutoff = datetime::format_local_iso(datetime::now_local() - chrono::Duration::days(30));
+        assert_eq!(
+            store.purge_expired_trash(&cutoff).await.unwrap(),
+            1,
+            "only the expired capture purges"
+        );
+        // load_workspace auto-purges expired trash before lists read.
+        let data = store.load_workspace().await.unwrap();
+        assert!(!data.captures.iter().any(|c| c.id == "cap-x2"));
+        assert_eq!(
+            data.trashed_captures
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>(),
+            vec!["cap-x1"],
+            "fresh trashed capture survives the auto-purge"
+        );
+        assert_eq!(store.empty_trash(LOCAL_SOURCE_ID).await.unwrap(), 1);
+        let data = store.load_workspace().await.unwrap();
+        assert!(data.trashed_captures.is_empty());
+        assert!(!data.captures.iter().any(|c| c.id == "cap-x1"));
+    }
+
+    #[tokio::test]
+    async fn update_capture_content_edits_title_body_and_search() {
+        let store = mem_store().await;
+        store.load_workspace().await.unwrap();
+        let mut capture = sample_capture("cap-ed1", ServiceCaptureKind::Note, "quorandex draft");
+        capture.body = "quorandex prose".to_owned();
+        store.save_capture(LOCAL_SOURCE_ID, &capture).await.unwrap();
+
+        assert!(
+            store
+                .update_capture_content(
+                    LOCAL_SOURCE_ID,
+                    "cap-ed1",
+                    "zephuroline edit",
+                    "edited body text"
+                )
+                .await
+                .unwrap(),
+            "inline edit updates the row"
+        );
+        assert!(
+            !store
+                .update_capture_content(LOCAL_SOURCE_ID, "cap-ghost", "x", "y")
+                .await
+                .unwrap(),
+            "editing an unknown capture is a no-op"
+        );
+        let data = store.load_workspace().await.unwrap();
+        let record = data
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-ed1")
+            .expect("edited capture present");
+        assert_eq!(record.title, "zephuroline edit");
+        assert_eq!(record.body, "edited body text");
+        let hits = store
+            .search(LOCAL_SOURCE_ID, "quorandex", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.capture_ids.is_empty(),
+            "FTS rebuilt: pre-edit words no longer match"
+        );
+        let hits = store
+            .search(LOCAL_SOURCE_ID, "zephuroline", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.capture_ids, vec!["cap-ed1".to_owned()]);
     }
 }

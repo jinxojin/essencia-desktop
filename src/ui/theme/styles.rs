@@ -7,8 +7,14 @@
 //! switch to `surface_raised`.
 
 use iced::widget::button::Status as ButtonStatus;
+use iced::widget::overlay::menu::Style as MenuStyle;
+use iced::widget::pick_list::{Status as PickListStatus, Style as PickListStyle};
 use iced::widget::rule::FillMode;
 use iced::widget::scrollable::{AutoScroll, Rail, Scrollbar, Scroller, Status as ScrollStatus};
+use iced::widget::slider::{
+    Handle as SliderHandle, HandleShape, Rail as SliderRail, Status as SliderStatus,
+    Style as SliderStyle,
+};
 use iced::widget::text_input::Status as InputStatus;
 use iced::widget::{button, container, rule, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
@@ -274,6 +280,98 @@ pub fn ai_dot_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Co
         },
         shadow: no_shadow(),
         snap: false,
+    }
+}
+
+/// The component lifecycle badge pill (`components::state::state_badge`):
+/// `background` fill with `foreground` ink, a same-color 1px hairline at
+/// `PILL` radius, zero shadow. Colors come from the `ComponentState` token
+/// mapping at the call site — geometry only lives here.
+pub fn state_badge_style(
+    foreground: Color,
+    background: Color,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| container::Style {
+        text_color: Some(foreground),
+        background: Some(Background::Color(background)),
+        border: Border {
+            color: background,
+            width: 1.0,
+            radius: radius::PILL.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Streaming model-download progress track (Milestone C3): `surface_raised`
+/// fill, a 1px `divider_subtle` hairline, radius `PILL`, zero shadow. The
+/// fill portion rides inside as a [`download_progress_fill_style`] child on
+/// a `FillPortion` width, so no layout hacks are needed.
+pub fn download_progress_track_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| container::Style {
+        text_color: None,
+        background: Some(Background::Color(parse_hex(tokens.surface_raised))),
+        border: token_border(tokens.divider_subtle, 1.0, radius::PILL),
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Essential Yellow fill portion of a [`download_progress_track_style`]
+/// bar: solid `essential_yellow` fill, borderless, radius `PILL`, zero shadow.
+pub fn download_progress_fill_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let fill = parse_hex(tokens.essential_yellow);
+    move |_| container::Style {
+        text_color: Some(fill),
+        background: Some(Background::Color(fill)),
+        border: Border {
+            color: fill,
+            width: 0.0,
+            radius: radius::PILL.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Inline voice memo scrub bar (Detail Inspector): the passed rail rides in
+/// `essential_yellow` over a `surface_raised` track with a `divider_subtle`
+/// hairline, and the circular handle matches the download-fill language —
+/// `essential_yellow` fill with an `essential_yellow_ink` outline, no
+/// shadows, no gradients. Drag/Hover emphasis deepens the outline only.
+pub fn audio_seek_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, SliderStatus) -> SliderStyle + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let fill = parse_hex(tokens.essential_yellow);
+    let ink = parse_hex(tokens.essential_yellow_ink);
+    let rail_fill = parse_hex(tokens.surface_raised);
+    move |_theme, status| SliderStyle {
+        rail: SliderRail {
+            backgrounds: (Background::Color(rail_fill), Background::Color(fill)),
+            width: 4.0,
+            border: Border {
+                color: parse_hex(tokens.divider_subtle),
+                width: 1.0,
+                radius: radius::PILL.into(),
+            },
+        },
+        handle: SliderHandle {
+            shape: HandleShape::Circle { radius: 7.0 },
+            background: Background::Color(fill),
+            border_width: match status {
+                SliderStatus::Active => 1.0,
+                SliderStatus::Hovered | SliderStatus::Dragged => 2.0,
+            },
+            border_color: ink,
+        },
     }
 }
 
@@ -1160,6 +1258,61 @@ pub fn scrollable_style_from_theme(theme: &Theme, status: ScrollStatus) -> scrol
     scrollable_style(mode)(theme, status)
 }
 
+/// Pick list field chrome: `surface` fill, 1px `divider_strong` hairline
+/// (`small` radius), `text_primary` value / `text_muted` placeholder /
+/// `text_secondary` handle. Hovered or open lifts the hairline to
+/// `text_muted`. Token-derived, zero shadows (the field style carries none).
+pub fn pick_list_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, PickListStatus) -> PickListStyle + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_, status| {
+        let border_hex = match status {
+            PickListStatus::Active => tokens.divider_strong,
+            PickListStatus::Hovered | PickListStatus::Opened { .. } => tokens.text_muted,
+        };
+        PickListStyle {
+            text_color: parse_hex(tokens.text_primary),
+            placeholder_color: parse_hex(tokens.text_muted),
+            handle_color: parse_hex(tokens.text_secondary),
+            background: Background::Color(parse_hex(tokens.surface)),
+            border: token_border(border_hex, 1.0, radius::SMALL),
+        }
+    }
+}
+
+/// Dropdown menu of a [`pick_list_style`] field: flat `surface` panel with a
+/// 1px `divider_strong` hairline, `text_secondary` option copy, and the
+/// selected option marked by a `surface_raised` fill with `text_primary`
+/// ink — never the red accent, and zero shadows per the design system.
+pub fn pick_list_menu_style(mode: ThemeMode) -> impl Fn(&Theme) -> MenuStyle + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| MenuStyle {
+        background: Background::Color(parse_hex(tokens.surface)),
+        border: token_border(tokens.divider_strong, 1.0, radius::SMALL),
+        text_color: parse_hex(tokens.text_secondary),
+        selected_text_color: parse_hex(tokens.text_primary),
+        selected_background: Background::Color(parse_hex(tokens.surface_raised)),
+        shadow: no_shadow(),
+    }
+}
+
+/// 1.5px-outlined open container used as the Trash icon's bin body: no
+/// background, ink hairline, `small` radius, zero shadows.
+pub fn icon_bin_body_style(ink: Color) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| container::Style {
+        text_color: Some(ink),
+        background: None,
+        border: Border {
+            color: ink,
+            width: 1.5,
+            radius: radius::SMALL.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1895,6 +2048,45 @@ mod tests {
                 dragged.vertical_rail.scroller.background,
                 Background::Color(hex(tokens.text_primary))
             );
+        }
+    }
+
+    #[test]
+    fn pick_list_field_and_menu_styles_are_token_derived_and_shadowless() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let idle = pick_list_style(mode)(&theme, PickListStatus::Active);
+            assert_eq!(idle.background, Background::Color(hex(tokens.surface)));
+            assert_eq!(idle.border.color, hex(tokens.divider_strong));
+            assert_eq!(idle.border.width, 1.0);
+            assert_eq!(idle.text_color, hex(tokens.text_primary));
+            assert_eq!(idle.placeholder_color, hex(tokens.text_muted));
+            assert_eq!(idle.handle_color, hex(tokens.text_secondary));
+            let opened =
+                pick_list_style(mode)(&theme, PickListStatus::Opened { is_hovered: false });
+            assert_eq!(opened.border.color, hex(tokens.text_muted));
+
+            let menu = pick_list_menu_style(mode)(&theme);
+            assert_eq!(menu.shadow, no_shadow());
+            assert_eq!(menu.background, Background::Color(hex(tokens.surface)));
+            assert_eq!(menu.border.color, hex(tokens.divider_strong));
+            assert_eq!(menu.text_color, hex(tokens.text_secondary));
+            assert_eq!(menu.selected_text_color, hex(tokens.text_primary));
+            assert_eq!(
+                menu.selected_background,
+                Background::Color(hex(tokens.surface_raised))
+            );
+            assert_ne!(
+                menu.selected_background,
+                Background::Color(hex(tokens.error))
+            );
+
+            let bin = icon_bin_body_style(hex(tokens.text_secondary))(&theme);
+            assert_eq!(bin.border.width, 1.5);
+            assert_eq!(bin.border.color, hex(tokens.text_secondary));
+            assert_eq!(bin.background, None);
+            assert_eq!(bin.shadow, no_shadow());
         }
     }
 }

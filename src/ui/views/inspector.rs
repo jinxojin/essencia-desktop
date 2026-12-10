@@ -1,29 +1,47 @@
 //! Right-side Detail Inspector (Task 4D): selected capture summary, original
 //! content, honest media cues, extracted links, linked tasks, collection
-//! membership toggles, related captures, and a destructive delete action.
+//! membership toggles, related captures, and the neutral Edit/Trash icon
+//! action pair (soft delete, never red).
 //!
 //! Never renders fabricated screenshot pixels or fake audio playback — voice
 //! memos show a duration cue, screenshots show a bordered frame with the
 //! caption text, web captures show real domains.
 
 use iced::ContentFit;
-use iced::widget::{Column, Row, button, column, container, image, text};
+use iced::widget::{Column, Row, button, column, container, image, slider, text};
 use iced::{Alignment, Element, Length};
 
-use crate::app::{self, AppMessage, AppState, Capture, CaptureKind, TaskStatus};
+use crate::app::{
+    self, AppMessage, AppState, Capture, CaptureKind, TaskStatus, ThemeMode, format_mm_ss,
+};
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, checkbox_glyph_animated, icon_button, toggle_switch,
+    ButtonVariant, action_button, checkbox_glyph_animated, clickable_chip, edit_icon_button,
+    icon_button, labeled_input, toggle_switch, trash_icon_button,
 };
 use crate::ui::components::feedback::ai_processing_badge;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
 use super::{
     AI_PROCESSING_STATUS, kind_title, list_row_button, meta_row, owned_row, scroll_body,
     section_label,
 };
+
+/// Pure trigger gate for Slice 2B: the screenshot preview button dispatches
+/// `AppMessage::OpenImageLightbox` only when the capture carries an image
+/// asset that resolves through `media::sample_image_handle` (embedded
+/// sample key or readable disk path).
+pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
+    let path = capture.image_asset.as_deref()?;
+    super::media::sample_image_handle(path)?;
+    Some(AppMessage::OpenImageLightbox {
+        path: path.to_owned(),
+        title: capture.title.clone(),
+        caption: capture.image_caption.clone(),
+    })
+}
 
 /// Honest footer copy: connected MCP reports its own mode; a store-backed
 /// local space persists immediately (so no pending counter); an in-memory
@@ -55,19 +73,93 @@ fn footer_note(state: &AppState) -> String {
 
 /// The inspector body for a selected capture. Settled-form delegation of
 /// [`inspector_with_motion`] — checkbox endpoints render exactly as before.
-pub fn inspector(state: &AppState, capture: &Capture) -> Element<'static, AppMessage> {
+/// The element borrows `state` because inline editing mounts `text_input`s
+/// bound to the title/body drafts living in [`AppState`].
+pub fn inspector<'a>(state: &'a AppState, capture: &Capture) -> Element<'a, AppMessage> {
     inspector_with_motion(state, capture, &MotionState::from_state(state))
 }
 
-/// The inspector body with spring-animated linked-task checkboxes driven by
-/// `MotionState::task_check_progress`.
-pub fn inspector_with_motion(
+/// Inline voice memo player (slice 2A): Play/Pause button, a seekable scrub
+/// bar whose slider drags send [`AppMessage::AudioSeek`], and a monospace
+/// `MM:SS / MM:SS` elapsed/total readout. Rendered only for captures with a
+/// locally saved WAV; position and total mirror [`AppState::audio_playback`],
+/// which the frame loop reconciles against the live cpal telemetry. Style
+/// comes exclusively from [`styles::audio_seek_style`] — no inline style
+/// closures, hex literals, shadows, or gradients.
+fn voice_memo_player(
+    mode: ThemeMode,
     state: &AppState,
     capture: &Capture,
+    path: &str,
+) -> Row<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let loaded = state.audio_playback.path.as_deref() == Some(path)
+        && state.audio_playback.capture_id.as_deref() == Some(capture.id.as_str());
+    let playing = loaded && state.audio_playback.is_playing();
+    let fraction = if loaded {
+        state.audio_playback.position_fraction()
+    } else {
+        0.0
+    };
+    let elapsed_label = format_mm_ss(if loaded {
+        state.audio_playback.position_ms
+    } else {
+        0
+    });
+    let total_label = if loaded && state.audio_playback.duration_ms > 0 {
+        format_mm_ss(state.audio_playback.duration_ms)
+    } else {
+        capture
+            .audio_duration
+            .clone()
+            .unwrap_or_else(|| "00:00".to_owned())
+    };
+    Row::new()
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(action_button(
+            mode,
+            if playing {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Primary
+            },
+            if playing { "Pause" } else { "Play" },
+            Some(AppMessage::AudioTogglePlay {
+                capture_id: capture.id.clone(),
+                path: path.to_owned(),
+            }),
+        ))
+        .push(
+            slider(0.0f32..=1.0f32, fraction, |fraction| {
+                AppMessage::AudioSeek { fraction }
+            })
+            .step(0.001_f32)
+            .style(styles::audio_seek_style(mode))
+            .width(Length::Fill),
+        )
+        .push(
+            text(format!("{elapsed_label} / {total_label}"))
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted)),
+        )
+}
+
+/// The inspector body with spring-animated linked-task checkboxes driven by
+/// `MotionState::task_check_progress`. While `state.editing_capture_id`
+/// matches this capture, the ORIGINAL panel becomes an inline editor: title
+/// and body `text_input`s bound to the core drafts, Save (`Primary`) and
+/// Cancel (`Ghost`) — no second Execute fill anywhere in the region.
+pub fn inspector_with_motion<'a>(
+    state: &'a AppState,
+    capture: &Capture,
     motion: &MotionState,
-) -> Element<'static, AppMessage> {
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
+    let editing = state.editing_capture_id.as_deref() == Some(capture.id.as_str());
 
     let mut header_children: Vec<Element<'static, AppMessage>> =
         vec![section_label(mode, "DETAIL")];
@@ -87,119 +179,217 @@ pub fn inspector_with_motion(
     let summary = surface_raised_panel(
         mode,
         text(capture.summary.clone().to_uppercase())
-            .font(DISPLAY_FONT)
+            .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
             .width(Length::Fill),
     )
     .width(Length::Fill);
 
-    let mut original: Column<'static, AppMessage> = column![
-        section_label(
+    // Compact monochrome tag chip row (Slice 3B): clicking a chip opens the
+    // Spotlight Search overlay prefilled with that tag. Empty tag lists
+    // render nothing rather than an empty panel.
+    let tag_chips: Option<Element<'static, AppMessage>> = if capture.tags.is_empty() {
+        None
+    } else {
+        let chips: Vec<Element<'static, AppMessage>> = capture
+            .tags
+            .iter()
+            .map(|tag| {
+                clickable_chip(
+                    mode,
+                    format!("#{tag}"),
+                    false,
+                    AppMessage::SearchByTag(tag.clone()),
+                )
+            })
+            .collect();
+        Some(
+            surface_panel(
+                mode,
+                column![
+                    section_label(mode, "TAGS"),
+                    Row::with_children(chips).wrap()
+                ]
+                .spacing(spacing::XS),
+            )
+            .width(Length::Fill)
+            .into(),
+        )
+    };
+
+    // Inline edit mode (Slice 3): the ORIGINAL panel swaps to title/body
+    // fields bound to the core drafts — Save applies + persists, Cancel
+    // discards. No Execute fill: this is a routine edit, monochrome Primary.
+    let original: Element<'a, AppMessage> = if editing {
+        surface_panel(
             mode,
-            match capture.kind {
-                CaptureKind::Note => "ORIGINAL · TEXT",
-                CaptureKind::Voice => "ORIGINAL · VOICE MEMO",
-                CaptureKind::Screenshot => "ORIGINAL · SCREENSHOT",
-                CaptureKind::Web => "ORIGINAL · WEB LINK",
-            }
-        ),
-        text(capture.title.clone())
-            .font(UI_FONT)
-            .size(typography::LG)
-            .color(parse_hex(tokens.text_display)),
-    ];
-    if !capture.body.is_empty() {
-        original = original.push(
-            text(capture.body.clone())
-                .font(UI_FONT)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-        );
-    }
-    if capture.ai_discarded_image {
-        original = original.push(
-            text("Screen discarded — unrelated to note")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill),
-        );
-    }
-    if let Some(transcript) = capture.transcript.as_deref()
-        && !transcript.trim().is_empty()
-    {
-        original = original.push(section_label(mode, "TRANSCRIPT"));
-        original = original.push(
-            text(transcript.to_owned())
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-        );
-    }
-    if let Some(duration) = &capture.audio_duration {
-        // A local WAV memo copied into the media directory plays honestly:
-        // say it is saved locally instead of blaming a missing MCP server.
-        let cue = if capture.audio_path.is_some() {
-            format!("{duration} voice memo · saved locally")
-        } else if state.sync_status.connected {
-            format!("{duration} recording · audio download not exposed by Essential MCP v1.0")
-        } else {
-            format!("{duration} voice memo · audio playback needs an MCP server")
-        };
-        original = original.push(
-            text(cue)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill),
-        );
-    }
-    if let Some(handle) = capture
-        .image_asset
-        .as_deref()
-        .and_then(super::media::sample_image_handle)
-    {
-        original = original.push(
-            image(handle)
-                .width(Length::Fill)
-                .height(Length::Fixed(220.0))
-                .content_fit(ContentFit::Contain),
-        );
-    }
-    if capture.kind == CaptureKind::Screenshot {
-        if capture.image_asset.is_none() {
+            column![
+                section_label(mode, "EDIT CAPTURE"),
+                labeled_input(
+                    mode,
+                    "TITLE",
+                    "Capture title",
+                    &state.edit_title_draft,
+                    AppMessage::EditTitleChanged,
+                    None,
+                    false,
+                ),
+                labeled_input(
+                    mode,
+                    "BODY",
+                    "Body text",
+                    &state.edit_body_draft,
+                    AppMessage::EditBodyChanged,
+                    None,
+                    false,
+                ),
+                owned_row(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Primary,
+                        "Save",
+                        Some(AppMessage::SaveCaptureEdit),
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Cancel",
+                        Some(AppMessage::CancelCaptureEdit),
+                    )
+                    .into(),
+                ])
+                .spacing(spacing::SM),
+            ]
+            .spacing(spacing::SM),
+        )
+        .width(Length::Fill)
+        .into()
+    } else {
+        let mut original: Column<'static, AppMessage> = column![
+            section_label(
+                mode,
+                match capture.kind {
+                    CaptureKind::Note => "ORIGINAL · TEXT",
+                    CaptureKind::Voice => "ORIGINAL · VOICE MEMO",
+                    CaptureKind::Screenshot => "ORIGINAL · SCREENSHOT",
+                    CaptureKind::Web => "ORIGINAL · WEB LINK",
+                }
+            ),
+            text(capture.title.clone())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::MD)
+                .color(parse_hex(tokens.text_display)),
+        ];
+        if !capture.body.is_empty() {
             original = original.push(
-                container(text("SNO — screen".to_owned()))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(96.0))
-                    .padding(spacing::MD)
-                    .style(styles::media_frame_style(mode)),
-            );
-        }
-        if let Some(caption) = &capture.image_caption {
-            original = original.push(
-                text(caption.clone())
-                    .font(EDITORIAL_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary)),
-            );
-        }
-    }
-    if capture.kind == CaptureKind::Web {
-        for link in &capture.links {
-            original = original.push(
-                text(format!("{} — {}", link.domain, link.title))
-                    .font(MONO_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
+                text(capture.body.clone())
+                    .font(UI_FONT)
+                    .size(typography::BODY)
+                    .color(parse_hex(tokens.text_primary))
                     .width(Length::Fill),
             );
         }
-    }
-    let original = surface_panel(mode, original.spacing(spacing::SM)).width(Length::Fill);
+        if capture.ai_discarded_image {
+            original = original.push(
+                text("Screen discarded — unrelated to note")
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            );
+        }
+        if let Some(transcript) = capture.transcript.as_deref()
+            && !transcript.trim().is_empty()
+        {
+            original = original.push(section_label(mode, "TRANSCRIPT"));
+            original = original.push(
+                text(transcript.to_owned())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+            );
+        }
+        if let Some(duration) = &capture.audio_duration {
+            // A local WAV memo copied into the media directory plays honestly:
+            // say it is saved locally instead of blaming a missing MCP server.
+            let cue = if capture.audio_path.is_some() {
+                format!("{duration} voice memo · saved locally")
+            } else if state.sync_status.connected {
+                format!("{duration} recording · audio download not exposed by Essential MCP v1.0")
+            } else {
+                format!("{duration} voice memo · audio playback needs an MCP server")
+            };
+            original = original.push(
+                text(cue)
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            );
+        }
+        if let Some(path) = &capture.audio_path {
+            original = original.push(voice_memo_player(mode, state, capture, path));
+        }
+        if let Some(trigger) = image_preview_trigger(capture)
+            && let Some(handle) = capture
+                .image_asset
+                .as_deref()
+                .and_then(super::media::sample_image_handle)
+        {
+            // Slice 2B: the preview is a clean ghost button — clicking it raises
+            // the centered image lightbox. Zero inline Style closures: the frame
+            // rides on `media_frame_style`, the button on `ghost_button`.
+            let preview = container(
+                image(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(220.0))
+                    .content_fit(ContentFit::Contain),
+            )
+            .style(styles::media_frame_style(mode));
+            original = original.push(
+                button(preview)
+                    .width(Length::Fill)
+                    .padding(0)
+                    .style(styles::ghost_button(mode))
+                    .on_press(trigger),
+            );
+        }
+        if capture.kind == CaptureKind::Screenshot {
+            if capture.image_asset.is_none() {
+                original = original.push(
+                    container(text("SNO — screen".to_owned()))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(96.0))
+                        .padding(spacing::MD)
+                        .style(styles::media_frame_style(mode)),
+                );
+            }
+            if let Some(caption) = &capture.image_caption {
+                original = original.push(
+                    text(caption.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary)),
+                );
+            }
+        }
+        if capture.kind == CaptureKind::Web {
+            for link in &capture.links {
+                original = original.push(
+                    text(format!("{} — {}", link.domain, link.title))
+                        .font(MONO_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill),
+                );
+            }
+        }
+        let original = surface_panel(mode, original.spacing(spacing::SM)).width(Length::Fill);
+        original.into()
+    };
 
     let linked: Vec<&crate::app::SpaceTask> = app::tasks_for_capture(state, &capture.id);
     let can_delete_tasks = !state.sync_status.connected;
@@ -219,7 +409,7 @@ pub fn inspector_with_motion(
                         checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
                         text(task.title.clone())
                             .font(UI_FONT)
-                            .size(typography::SMALL)
+                            .size(typography::BODY)
                             .color(ink)
                             .width(Length::Fill)
                             .into(),
@@ -402,7 +592,7 @@ pub fn inspector_with_motion(
         }
         if !detail.attachments.is_empty() {
             let mut items: Vec<Element<'static, AppMessage>> =
-                vec![section_label(mode, "ATTACHMENTS · METADATA")];
+                vec![section_label(mode, "ATTACHMENTS")];
             items.extend(detail.attachments.iter().map(|att| {
                 text(att.clone())
                     .font(MONO_FONT)
@@ -421,7 +611,7 @@ pub fn inspector_with_motion(
             let can_write = state.sync_status.capabilities.can_write_todos;
             let mut items: Vec<Element<'static, AppMessage>> = vec![
                 Row::with_children(vec![
-                    section_label(mode, "AI SUGGESTED TODOS"),
+                    section_label(mode, "SUGGESTED TASKS"),
                     ai_processing_badge(mode, "AI SUGGESTED"),
                 ])
                 .align_y(Alignment::Center)
@@ -446,7 +636,7 @@ pub fn inspector_with_motion(
                     .into(),
                     action_button(
                         mode,
-                        ButtonVariant::Execute,
+                        ButtonVariant::Primary,
                         "Accept",
                         if can_write {
                             Some(AppMessage::McpAcceptTodoSuggestion {
@@ -520,32 +710,38 @@ pub fn inspector_with_motion(
         );
     }
 
-    // Full-width destructive button (hidden when connected MCP source is read-only for captures).
-    let delete_section: Element<'static, AppMessage> =
-        if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+    // Slice 3 (UI polish): the soft-delete region is a neutral side-by-side
+    // icon pair — pencil `Edit capture` on the LEFT, bin `Move to Trash`
+    // beside it. Trash is reversible (`TrashCapture`, 30-day undo window;
+    // permanent purge lives in the Trash view), so neither button carries
+    // the red `Destructive` fill. Hidden while the inline editor is open
+    // (don't trash mid-edit); a read-only MCP source swaps the bin for an
+    // honest read-only note while Edit stays available (local editing).
+    let mut action_children: Vec<Element<'static, AppMessage>> = vec![edit_icon_button(
+        mode,
+        Some(AppMessage::StartEditCapture(capture.id.clone())),
+    )];
+    if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+        action_children.push(
             text("Recordings and notes are read-only in Essential MCP v1.0.")
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into()
-        } else {
-            button(
-                container(
-                    text("Delete capture".to_owned())
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::BODY)
-                        .align_x(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([spacing::SM, spacing::MLG])
-            .style(ButtonVariant::Destructive.style_fn(mode))
-            .on_press(AppMessage::DeleteCapture(capture.id.clone()))
-            .into()
-        };
+                .into(),
+        );
+    } else {
+        action_children.push(trash_icon_button(
+            mode,
+            Some(AppMessage::TrashCapture(capture.id.clone())),
+        ));
+    }
+    let delete_section: Element<'static, AppMessage> = container(
+        Row::with_children(action_children)
+            .spacing(spacing::SM)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .into();
 
     // Quiet honesty footer: the SQLite workspace persists immediately, so a
     // store-backed local space never shows a pending-changes counter.
@@ -554,16 +750,21 @@ pub fn inspector_with_motion(
         .size(typography::CAPTION)
         .color(parse_hex(tokens.text_muted));
 
-    let mut sections: Vec<Element<'static, AppMessage>> =
-        vec![header.into(), summary.into(), original.into()];
+    let mut sections: Vec<Element<'a, AppMessage>> = vec![header.into(), summary.into()];
+    if let Some(tags) = tag_chips {
+        sections.push(tags);
+    }
+    sections.push(original);
     sections.extend(mcp_panels);
     sections.push(tasks.into());
     sections.push(related.into());
     if !state.collections.is_empty() {
         sections.push(collections.into());
     }
-    sections.push(divider_subtle(mode).into());
-    sections.push(delete_section);
+    if !editing {
+        sections.push(divider_subtle(mode).into());
+        sections.push(delete_section);
+    }
     sections.push(honesty.into());
 
     scroll_body(Column::with_children(sections).spacing(spacing::MD))
@@ -586,8 +787,40 @@ mod tests {
             for id in ["cap-note-1", "cap-voice-1", "cap-shot-1", "cap-web-1"] {
                 let state = with_selection(mode, id);
                 let capture = app::selected_capture(&state).unwrap();
-                let _element: Element<'static, AppMessage> = inspector(&state, capture);
+                let _element: Element<'_, AppMessage> = inspector(&state, capture);
             }
+        }
+    }
+
+    #[test]
+    fn inspector_preview_trigger_opens_lightbox_only_for_resolvable_assets() {
+        // Slice 2B: the pure gate fires only when the capture's image asset
+        // resolves, and dispatching the trigger raises the lightbox with the
+        // capture's title and caption.
+        let state = with_selection(ThemeMode::Light, "cap-shot-1");
+        let capture = app::selected_capture(&state).expect("screenshot selected");
+        let trigger = image_preview_trigger(capture).expect("preview trigger");
+        let want_path = capture.image_asset.clone().expect("screenshot asset");
+        let want_title = capture.title.clone();
+        let want_caption = capture.image_caption.clone();
+        let mut opened = state;
+        update(&mut opened, trigger);
+        let lightbox = opened
+            .image_lightbox
+            .clone()
+            .expect("clicking the preview raises the lightbox");
+        assert_eq!(lightbox.path, want_path);
+        assert_eq!(lightbox.title, want_title);
+        assert_eq!(lightbox.caption, want_caption);
+        // A capture without an image asset offers no trigger at all.
+        let voice = with_selection(ThemeMode::Light, "cap-voice-1");
+        let voice_capture = app::selected_capture(&voice).unwrap();
+        assert!(image_preview_trigger(voice_capture).is_none());
+        // The clickable preview still constructs in both themes.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let shot = with_selection(mode, "cap-shot-1");
+            let shot_capture = app::selected_capture(&shot).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&shot, shot_capture);
         }
     }
 
@@ -608,7 +841,7 @@ mod tests {
                 capture.transcript = Some("  typed-once transcript line  ".to_owned());
             }
             let capture = app::selected_capture(&themed).unwrap();
-            let _element: Element<'static, AppMessage> = inspector(&themed, capture);
+            let _element: Element<'_, AppMessage> = inspector(&themed, capture);
         }
         assert!(state.captures.iter().any(|c| c.ai_discarded_image));
 
@@ -618,7 +851,7 @@ mod tests {
             capture.transcript = Some("   ".to_owned());
         }
         let capture = app::selected_capture(&blank).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&blank, capture);
+        let _element: Element<'_, AppMessage> = inspector(&blank, capture);
 
         // A locally saved memo shows the honest copy, not the MCP placeholder.
         let mut voice = with_selection(ThemeMode::Light, "cap-voice-1");
@@ -628,7 +861,45 @@ mod tests {
         }
         let capture = app::selected_capture(&voice).unwrap();
         assert!(capture.audio_path.is_some() && capture.audio_duration.is_some());
-        let _element: Element<'static, AppMessage> = inspector(&voice, capture);
+        let _element: Element<'_, AppMessage> = inspector(&voice, capture);
+    }
+
+    #[test]
+    fn inspector_inline_player_constructs_across_idle_playing_and_paused_states() {
+        // Slice 2A: the inline cpal player renders in all three transport
+        // states (idle = nothing loaded, playing = live telemetry, paused =
+        // held cursor, e.g. after EOF auto-pause) in both themes.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = with_selection(mode, "cap-voice-1");
+            if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+                capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
+                capture.audio_duration = Some("0:12".to_owned());
+            }
+            let capture = app::selected_capture(&state).cloned().unwrap();
+
+            // Idle: no take loaded.
+            assert!(!state.audio_playback.is_active());
+            let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+            // Playing: the take is loaded and the frame poll advances it.
+            state.audio_playback = app::AudioPlaybackState {
+                playing: true,
+                capture_id: Some("cap-voice-1".to_owned()),
+                path: Some("/tmp/media/memo.wav".to_owned()),
+                position_ms: 5_000,
+                duration_ms: 12_000,
+            };
+            let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+            // Paused at end of memo (EOF auto-pause keeps the cursor).
+            state.audio_playback.playing = false;
+            state.audio_playback.position_ms = 12_000;
+            let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+            // A different capture's take loaded: this memo shows idle state.
+            state.audio_playback.capture_id = Some("cap-note-1".to_owned());
+            let _: Element<'_, AppMessage> = inspector(&state, &capture);
+        }
     }
 
     #[test]
@@ -649,7 +920,7 @@ mod tests {
         let task_id = state.tasks[0].id.clone();
         update(&mut state, AppMessage::ToggleTaskComplete(task_id));
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
     }
 
     #[test]
@@ -666,11 +937,10 @@ mod tests {
                 "linked-task check must be mid-draw-in"
             );
             let capture = app::selected_capture(&state).unwrap();
-            let _element: Element<'static, AppMessage> =
-                inspector_with_motion(&state, capture, &motion);
+            let _element: Element<'_, AppMessage> = inspector_with_motion(&state, capture, &motion);
         }
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
     }
 
     #[test]
@@ -681,7 +951,7 @@ mod tests {
                 state.collections.iter().any(|c| c.smart),
                 "sample workspace seeds a smart collection"
             );
-            let _element: Element<'static, AppMessage> =
+            let _element: Element<'_, AppMessage> =
                 inspector(&state, app::selected_capture(&state).unwrap());
         }
 
@@ -695,14 +965,14 @@ mod tests {
             "store footer must be quiet: {note}"
         );
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
 
         // Connected MCP: footer is just the mode label, delete affordance hidden.
         let mut connected = with_selection(ThemeMode::Dark, "cap-note-1");
         connected.sync_status.connected = true;
         assert_eq!(footer_note(&connected), connected.sync_status.mode_label);
         let capture = app::selected_capture(&connected).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&connected, capture);
+        let _element: Element<'_, AppMessage> = inspector(&connected, capture);
 
         // In-memory local mode with a queued change keeps the honest counter.
         let mut memory = with_selection(ThemeMode::Dark, "cap-voice-1");
@@ -723,11 +993,11 @@ mod tests {
             .id
             .clone();
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _: Element<'_, AppMessage> = inspector(&state, capture);
         update(&mut state, AppMessage::DeleteTask(task.clone()));
         assert!(!state.tasks.iter().any(|t| t.id == task));
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
     }
 
     #[test]
@@ -759,6 +1029,120 @@ mod tests {
             },
         );
         let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'static, AppMessage> = inspector(&state, capture);
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
+    }
+
+    #[test]
+    fn inspector_tag_chips_render_in_every_theme_and_search_by_tag() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = with_selection(mode, "cap-note-1");
+            if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+                capture.tags = vec!["design".to_owned(), "meeting".to_owned()];
+            }
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+        // Untagged captures render without a chip row rather than an empty panel.
+        let state = with_selection(ThemeMode::Light, "cap-note-1");
+        let capture = app::selected_capture(&state).unwrap();
+        assert!(capture.tags.is_empty(), "seeded captures start untagged");
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        // The chip's click message opens Spotlight prefilled with the tag.
+        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        update(&mut state, AppMessage::SearchByTag("design".to_owned()));
+        assert!(state.search_open);
+        assert_eq!(state.search_query, "design");
+    }
+
+    #[test]
+    fn inspector_inline_edit_mode_constructs_saves_and_cancels() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = with_selection(mode, "cap-note-1");
+            update(
+                &mut state,
+                AppMessage::StartEditCapture("cap-note-1".to_owned()),
+            );
+            assert_eq!(state.editing_capture_id.as_deref(), Some("cap-note-1"));
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+
+        // Typing edits the drafts; Save applies them to the capture.
+        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        let original_title = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap()
+            .title
+            .clone();
+        update(
+            &mut state,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::EditTitleChanged("Renamed Note".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::EditBodyChanged("edited body".to_owned()),
+        );
+        let capture = app::selected_capture(&state).unwrap();
+        let _: Element<'_, AppMessage> = inspector(&state, capture);
+        update(&mut state, AppMessage::SaveCaptureEdit);
+        assert!(state.editing_capture_id.is_none(), "Save leaves edit mode");
+        let saved = state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap();
+        assert_eq!(saved.title, "Renamed Note");
+        assert_eq!(saved.body, "edited body");
+        let _element: Element<'_, AppMessage> = inspector(&state, saved);
+
+        // Cancel discards the drafts and exits edit mode untouched.
+        let mut cancel = with_selection(ThemeMode::Dark, "cap-note-1");
+        update(
+            &mut cancel,
+            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        );
+        update(
+            &mut cancel,
+            AppMessage::EditTitleChanged("Discarded".to_owned()),
+        );
+        update(&mut cancel, AppMessage::CancelCaptureEdit);
+        assert!(cancel.editing_capture_id.is_none());
+        let untouched = cancel
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap();
+        assert_eq!(untouched.title, original_title);
+        let _element: Element<'_, AppMessage> = inspector(&cancel, untouched);
+    }
+
+    #[test]
+    fn inspector_move_to_trash_dispatches_trash_capture() {
+        // The destructive row is the soft delete: Move to Trash -> TrashCapture.
+        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        let capture = app::selected_capture(&state).unwrap();
+        let _: Element<'_, AppMessage> = inspector(&state, capture);
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-note-1".to_owned()),
+        );
+        assert!(state.captures.iter().all(|c| c.id != "cap-note-1"));
+        assert!(state.trashed_captures.iter().any(|c| c.id == "cap-note-1"));
+        assert!(
+            state
+                .trashed_captures
+                .iter()
+                .find(|c| c.id == "cap-note-1")
+                .unwrap()
+                .deleted_at
+                .is_some(),
+            "Trash carries a deleted_at stamp for the 30-day countdown"
+        );
     }
 }

@@ -123,6 +123,41 @@ pub fn sidebar_nav_item<'a, Message: Clone + 'a>(
     }
 }
 
+/// A sidebar navigation entry with an optional count badge placed INSIDE the
+/// nav button box: the label sits left, a `Fill` spacer pushes the badge to
+/// the right edge of the same button row, so the badge never escapes the
+/// item's own hit/hover box. Identical chrome to [`sidebar_nav_item`].
+pub fn sidebar_nav_item_with_badge<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    label: impl Into<Cow<'a, str>>,
+    active: bool,
+    on_press: Option<Message>,
+    badge: Option<Element<'a, Message>>,
+) -> iced::widget::Button<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = vec![
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .into(),
+        container(Space::new()).width(Length::Fill).into(),
+    ];
+    if let Some(badge) = badge {
+        children.push(badge);
+    }
+    let item = button(
+        iced::widget::Row::with_children(children)
+            .spacing(spacing::SM)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SM, spacing::MD])
+    .style(nav_item_appearance(mode, active));
+    match on_press {
+        Some(message) => item.on_press(message),
+        None => item,
+    }
+}
+
 /// A flat row of cells on the base surface tier, separated hairlines handled
 /// by the caller via [`divider_subtle`].
 pub fn data_row<'a, Message: Clone + 'a>(
@@ -461,6 +496,41 @@ mod tests {
                     divider_subtle(mode).into(),
                 ],
             );
+        }
+    }
+
+    #[test]
+    fn nav_item_badge_lives_inside_the_button_row() {
+        for mode in MODES {
+            // Badge inside the same press target as the label (right-aligned
+            // row child), not a sibling outside the nav box.
+            let badge: Element<'static, AppMessage> =
+                text("3").font(MONO_FONT).size(typography::CAPTION).into();
+            let _with_badge: iced::widget::Button<'static, AppMessage> =
+                sidebar_nav_item_with_badge(
+                    mode,
+                    "Trash",
+                    true,
+                    Some(AppMessage::ToggleTheme),
+                    Some(badge),
+                );
+            let _quiet: iced::widget::Button<'static, AppMessage> = sidebar_nav_item_with_badge(
+                mode,
+                "Trash",
+                false,
+                Some(AppMessage::ToggleTheme),
+                None,
+            );
+            // Same chrome as the plain nav item: active fill/border come from
+            // `nav_item_appearance`, so the badge never changes the box.
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let active = nav_item_appearance(mode, true)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                active.background,
+                Some(Background::Color(parse_hex(tokens.surface_raised)))
+            );
+            assert_eq!(active.shadow.color, Color::TRANSPARENT);
         }
     }
 

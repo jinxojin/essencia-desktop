@@ -11,6 +11,48 @@ THIRD_PARTY_NOTICES.md).
 Source of truth: `design/TOKENS.toml`, mirrored in `src/ui/theme/mod.rs`.
 Both must stay in sync.
 
+## 0. Hard rules — enforce these mechanically in every UI pass
+
+Violation of any rule below is a bug, not a taste decision. Each rule is
+checkable by grep/inspection alone.
+
+1. **Execute budget.** `ButtonVariant::Execute` (Essential Yellow fill) is
+   the single strongest action on a screen: **max 1 per screen, per modal,
+   per inspector region**. Reserved for primary capture ("Capture"),
+   AI-proceed ("Process with AI", "Run"), and one irreversible-forward
+   action ("Download model"). DO use monochrome `Primary` for routine
+   saves/creates/edits/exports/downloads of non-AI artifacts, and
+   `Secondary`/`Ghost` for alternates. DON'T make every primary button
+   Execute; two yellow fills in one region means one of them is wrong.
+2. **Doto budget.** `DISPLAY_FONT` (Doto) is for hero headlines and hero
+   metrics **at >=28px only** (token `xl=28` or `display=36`), weight 400–500,
+   max one per screen. NEVER render Doto at 18–22px (`md`/`lg`).
+   View/inspector/modal/lightbox titles use `UI_FONT_SEMIBOLD`
+   (titles `md=18`, panel headers `body=14`). An 18–22px `DISPLAY_FONT`
+   text is a violation.
+3. **Per-screen font budget.** Max 2 families (3 only when the Doto metric
+   is present), max 3 sizes, max 2 weights. An inspector region using all
+   four families or >3 sizes must be split or demoted to `ui`.
+4. **4px spacing grid.** All gaps/padding/widths come from `spacing::*`
+   tokens (xs=4 … xxxl=64) or are multiples of 4 justified as layout
+   (`Length::Fill`, `FillPortion`). No raw odd literals (`spacing(2)`,
+   `gap 2px`, magic widths). Stroke exceptions: 1px hairlines, 2px
+   focus-ring outset, 2px dot-matrix dots — strokes are not spacing.
+5. **Zero inline Style closures.** No `container(...).style(|theme, ...| ...)`
+   and no hand-rolled `button(...).style(...)` in views. Every visual comes
+   from `styles::*`, a `ButtonVariant::style_fn`, or a component helper. A
+   new look is added to `src/ui/theme/styles.rs` first, then reused.
+   Build controls with `components::controls::{action_button, icon_button,
+   chip, clickable_chip, ...}` — never raw `iced::widget::button`.
+6. **Section labels.** `section_label` copy is 1–3 plain words
+   ("LOCAL AI", "STORAGE"). NO tech jargon ("SQLITE + FTS5" as a label
+   belongs in body copy), NO hardcoded model names ("GEMMA 4 E2B" — the
+   model identity comes from runtime config, not label text).
+7. **No dev-only panels in production views.** Load-state previews,
+   simulated failures, and showcase fixtures live only in
+   `examples/design_showcase.rs` (and the Settings About tab by explicit
+   design). Production views render real state or the honest EmptyState.
+
 ## 1. Color — solid surface tiers, hairlines, no effects
 
 Three full palettes — Light, Dark, Extra Dark (OLED) — share token names;
@@ -31,7 +73,7 @@ zero gradients** — any widget needing a shadow to read as raised is a bug in
 its tier assignment. Text tiers: `text_display` (headlines), `text_primary`
 (default), `text_secondary` (supporting), `text_muted` (metadata, captions).
 
-## 2. Red as a signal, not decoration
+## 2. Red signal and Essential Yellow — role-scoped fills
 
 `accent` (#D71921) and its mode-local text variants (`accent_text`:
 #C2141C light / #FF4438 dark) carry meaning only: destructive actions,
@@ -50,14 +92,24 @@ on `essential_yellow_surface` with `essential_yellow_text` labels — darkened
 to #7A5900 in light mode so 11px labels pass WCAG AA on #FDF6D8 (see
 docs/ACCESSIBILITY.md). Yellow never signals destruction or error.
 
+Budget (see §0.1): at most one yellow Execute fill per screen/modal/region.
+The AI badge/dot on yellow surface is not the CTA fill and does not consume
+the budget, but a region with a yellow badge **and** a yellow Execute
+button must demote the button to Primary.
+
 ## 3. Typography — roles and per-screen budget
 
-Role-based families (SIL OFL-1.1; bundled in Phase 3):
+Role-based families (SIL OFL-1.1; bundled):
 
-- `ui` = Geist — body, labels, controls
-- `mono` = Geist Mono — data, IDs, metrics, dot-matrix output
-- `display` = Doto — headline metric only, weight 400–500, **>=28px only**
-- `editorial` = Newsreader — long-form reading, onboarding prose
+- `ui` = Geist (`UI_FONT`) — body, labels, controls
+- `ui` emphasis = Geist Semibold (`UI_FONT_SEMIBOLD`) — titles, buttons,
+  emphasized body; same family, counts as the `ui` family
+- `mono` = Geist Mono (`MONO_FONT`) — data, IDs, timestamps, due labels,
+  metrics, dot-matrix output
+- `display` = Doto (`DISPLAY_FONT`) — hero headline/metric only, weight
+  400–500, **>=28px only**; never on 18–22px titles (§0.2)
+- `editorial` = Newsreader (`EDITORIAL_FONT`) — long-form reading,
+  onboarding prose only
 
 Desktop scale: display=36, xl=28, lg=22, md=18, body=14, small=13,
 caption=11. Line heights: heading 1.2, body 1.5.
@@ -66,10 +118,17 @@ caption=11. Line heights: heading 1.2, body 1.5.
 used), max 3 sizes, max 2 weights.** Screens that exceed the budget must be
 split or demoted to the ui family.
 
+Row typography is unified across views: row/entry **titles use
+`UI_FONT` `body=14`**, row **metadata (time, due, IDs, source labels) uses
+`MONO_FONT` `caption=11` `text_muted`** — same in For You, Library, and
+the Inspector. Do not style one view's rows with `UI_FONT_SEMIBOLD small`
+and another's with `MONO caption`.
+
 ## 4. Spacing & radius
 
 4px-based scale: xs=4, sm=8, smd=12, md=16, mlg=20, lg=24, xl=32, xxl=48,
-xxxl=64. Radius: `none`=0, `small`=6 (controls), `medium`=8 (cards/panels —
+xxxl=64. Every gap/padding is a `spacing::*` token — no raw literals
+(§0.4). Radius: `none`=0, `small`=6 (controls), `medium`=8 (cards/panels —
 **the maximum; no 16px cards**), `pill`=9999 (switches, chips, filter tags,
 pills). Dense desktop layouts favor sm/md gutters over generous padding.
 
@@ -127,7 +186,7 @@ never rely on hue alone.
 - Pointer targets >=32px tall; keyboard focus always visible via
   `focus_ring`, 2px outset.
 - Density: body 14px, rows 32–40px; sidebar navigation uses `md` indent.
-- Red signals are rare on purpose: a screen with more than one simultaneous
-  red element should consolidate them.
+- Signal density: ≤1 red element and ≤1 yellow Execute fill per region;
+  a screen exceeding either must consolidate.
 
 Component specs live in docs/COMPONENTS.md.

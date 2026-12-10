@@ -7,10 +7,12 @@
 use std::path::PathBuf;
 
 use crate::services::{
-    AiConfig, AiHealthStatus, CaptureDetailRecord, CapturePipelineOutput, CaptureRecord,
-    ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord, ExtractedTaskSpec,
-    McpWorkspaceSnapshot, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode,
-    SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord, WorkspaceData,
+    AiConfig, AiHealthStatus, AiRuntimeMode, CaptureDetailRecord, CapturePipelineOutput,
+    CaptureRecord, ClipboardRecord, CollectionRecord, ComputeTarget, EventRecord,
+    ExtractedLinkRecord, ExtractedTaskSpec, ManagedAiConfig, ManagedAiSnapshot,
+    McpWorkspaceSnapshot, ModelPreset, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus,
+    StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
+    WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -30,6 +32,56 @@ pub enum WorkspaceView {
     Search,
     /// Application settings (including MCP connection and sync status).
     Settings,
+    /// Trash: captures soft-deleted for 30 days before auto-purge (Slice 2).
+    Trash,
+}
+
+/// Navigation destination of the Essential Space shell sidebar.
+///
+/// Alias of [`WorkspaceView`] so navigation-facing code (and Slice 3's
+/// sidebar) can speak in `NavDestination` terms without a second enum.
+pub type NavDestination = WorkspaceView;
+
+/// Sub-menu destination inside the Settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    /// Theme, nested Extra Dark (OLED), and motion preferences.
+    #[default]
+    Appearance,
+    /// Hardware probe, curated local model presets, and compute offload.
+    LocalAi,
+    /// Desktop Essential Key and workspace shortcut reference.
+    Hotkeys,
+    /// Local SQLite + FTS5 storage location and workspace reset/clear controls.
+    Storage,
+    /// Optional Nothing Essential Space MCP connection and sync log.
+    Integrations,
+    /// Independent GPL-3.0 local-first info and dev load-state previews.
+    About,
+}
+
+impl SettingsTab {
+    /// Ordered list of all Settings sub-menu tabs.
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::LocalAi,
+        Self::Hotkeys,
+        Self::Storage,
+        Self::Integrations,
+        Self::About,
+    ];
+
+    /// Human-readable label shown in the Settings sub-menu rail.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::LocalAi => "Local AI",
+            Self::Hotkeys => "Hotkeys",
+            Self::Storage => "Storage",
+            Self::Integrations => "Integrations",
+            Self::About => "About",
+        }
+    }
 }
 
 /// The kind of a capture in the library.
@@ -116,6 +168,8 @@ pub struct Capture {
     pub ai_status: String,
     /// `true` when an AI pass discarded its image input.
     pub ai_discarded_image: bool,
+    /// Normalized topical tags from the AI pipeline (lowercased, deduped).
+    pub tags: Vec<String>,
     /// Links extracted from the capture.
     pub links: Vec<ExtractedLink>,
     /// Assigned collection identifiers.
@@ -126,6 +180,10 @@ pub struct Capture {
     pub created_label: String,
     /// Structured creation timestamp (`YYYY-MM-DDTHH:MM:SS`, floating local).
     pub created_at: Option<String>,
+    /// Trash stamp (`YYYY-MM-DDTHH:MM:SS`, floating local): `Some` while the
+    /// capture sits in Trash, hidden from active lists, search, and linked
+    /// task visibility until restored or purged (Slice 2).
+    pub deleted_at: Option<String>,
 }
 
 impl From<CaptureRecord> for Capture {
@@ -143,11 +201,13 @@ impl From<CaptureRecord> for Capture {
             transcript: record.transcript,
             ai_status: record.ai_status,
             ai_discarded_image: record.ai_discarded_image,
+            tags: record.tags,
             links: record.links.into_iter().map(ExtractedLink::from).collect(),
             collection_ids: record.collection_ids,
             related_ids: record.related_ids,
             created_label: record.created_label,
             created_at: record.created_at,
+            deleted_at: record.deleted_at,
         }
     }
 }
@@ -334,6 +394,41 @@ pub struct RecordedVoiceClip {
     pub duration_ms: u64,
 }
 
+/// Opened image lightbox modal (Slice 2B): the centered dark-scrim viewer
+/// raised when a Detail Inspector screenshot preview is clicked.
+/// Presentation-only — never a pending sync change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLightboxState {
+    /// Image asset path (or embedded sample key) being viewed full-size.
+    pub path: String,
+    /// Capture title shown in the lightbox header bar.
+    pub title: String,
+    /// Optional image caption shown in the footer bar above the filename.
+    pub caption: Option<String>,
+}
+
+/// What a right-click context menu targets (Slice 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    /// A capture (active or trashed) by identifier.
+    Capture(String),
+    /// A collection by identifier.
+    Collection(String),
+}
+
+/// Open right-click context menu: the target, the viewport `(x, y)` anchor
+/// of the opening cursor, and whether the Share submenu is expanded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenuState {
+    /// Menu target (capture or collection).
+    pub target: ContextMenuTarget,
+    /// Viewport anchor of the cursor at open time.
+    pub anchor: (f32, f32),
+    /// `true` while the Share submenu (Copy as Plain Text / Markdown) is
+    /// expanded.
+    pub share_expanded: bool,
+}
+
 /// App-domain Local AI endpoint configuration (mirrors the service
 /// [`AiConfig`] without exposing service/integration types to Layer 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +472,86 @@ impl From<AiConfig> for AiConfigData {
             whisper_model: config.whisper_model,
             whisper_cli_path: config.whisper_cli_path,
         }
+    }
+}
+
+/// App-domain mirror of the service-layer [`ManagedAiConfig`] (Milestone
+/// C2): runtime mode, curated preset, compute target, keep-warm flag, and
+/// optional custom engine paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAiConfigData {
+    /// Managed vs externally-hosted engines.
+    pub mode: AiRuntimeMode,
+    /// Curated preset the engines load.
+    pub preset: ModelPreset,
+    /// Where inference should run.
+    pub compute_target: ComputeTarget,
+    /// Keep engines warm after use instead of auto-unloading them.
+    pub keep_warm: bool,
+    /// Explicit `llama-server` path overriding discovery.
+    pub custom_llama_bin: Option<String>,
+    /// Explicit `whisper-server`/`whisper-cli` path overriding discovery.
+    pub custom_whisper_bin: Option<String>,
+    /// `ModelPreset::Custom`: path to the user-supplied LLM `.gguf` model.
+    pub custom_llm_model: Option<String>,
+    /// `ModelPreset::Custom`: optional vision projector `.gguf`
+    /// (`--mmproj`); blank means the model runs text-only.
+    pub custom_mmproj_model: Option<String>,
+    /// `ModelPreset::Custom`: optional whisper.cpp GGML `.bin` STT
+    /// model; blank means the Custom preset runs without speech-to-text.
+    pub custom_whisper_model: Option<String>,
+}
+
+impl Default for ManagedAiConfigData {
+    fn default() -> Self {
+        ManagedAiConfig::default().into()
+    }
+}
+
+impl From<&ManagedAiConfigData> for ManagedAiConfig {
+    fn from(config: &ManagedAiConfigData) -> Self {
+        ManagedAiConfig {
+            mode: config.mode,
+            preset: config.preset,
+            compute_target: config.compute_target,
+            keep_warm: config.keep_warm,
+            custom_llama_bin: config.custom_llama_bin.clone(),
+            custom_whisper_bin: config.custom_whisper_bin.clone(),
+            custom_llm_model: config.custom_llm_model.clone(),
+            custom_mmproj_model: config.custom_mmproj_model.clone(),
+            custom_whisper_model: config.custom_whisper_model.clone(),
+        }
+    }
+}
+
+impl From<ManagedAiConfig> for ManagedAiConfigData {
+    fn from(config: ManagedAiConfig) -> Self {
+        ManagedAiConfigData {
+            mode: config.mode,
+            preset: config.preset,
+            compute_target: config.compute_target,
+            keep_warm: config.keep_warm,
+            custom_llama_bin: config.custom_llama_bin,
+            custom_whisper_bin: config.custom_whisper_bin,
+            custom_llm_model: config.custom_llm_model,
+            custom_mmproj_model: config.custom_mmproj_model,
+            custom_whisper_model: config.custom_whisper_model,
+        }
+    }
+}
+
+/// App-domain wrapper of the service-layer [`ManagedAiSnapshot`]: live
+/// hardware (RAM + free VRAM), binary discovery, preset install status,
+/// and engine lifecycle states for the managed-AI settings screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAiStatusData {
+    /// The full status snapshot produced by `AiSupervisor::inspect_status`.
+    pub snapshot: ManagedAiSnapshot,
+}
+
+impl From<ManagedAiSnapshot> for ManagedAiStatusData {
+    fn from(snapshot: ManagedAiSnapshot) -> Self {
+        ManagedAiStatusData { snapshot }
     }
 }
 
@@ -450,6 +625,8 @@ pub struct AiProcessedCapture {
     pub ai_discarded_image: bool,
     /// Structured task candidates with resolved due dates.
     pub extracted_tasks: Vec<AiExtractedTask>,
+    /// Normalized topical tags produced by the pipeline.
+    pub tags: Vec<String>,
 }
 
 impl From<CapturePipelineOutput> for AiProcessedCapture {
@@ -468,6 +645,7 @@ impl From<CapturePipelineOutput> for AiProcessedCapture {
                 .into_iter()
                 .map(AiExtractedTask::from)
                 .collect(),
+            tags: output.tags,
         }
     }
 }
@@ -669,6 +847,9 @@ pub struct LocalWorkspaceData {
     pub events: Vec<SpaceEvent>,
     /// Local collections with capture memberships.
     pub collections: Vec<Collection>,
+    /// Trash captures (`deleted_at` set), newest trashed first; never part
+    /// of `captures` (Slice 2).
+    pub trashed_captures: Vec<Capture>,
     /// Clipboard preview, `None` when the active workspace source does not
     /// provide one (a loaded SQLite store never fabricates a mock banner).
     pub clipboard_preview: Option<ClipboardPreview>,
@@ -682,6 +863,8 @@ pub struct LocalWorkspaceData {
     pub reduced_motion: bool,
     /// Persisted Local AI endpoint configuration.
     pub ai_config: AiConfigData,
+    /// Persisted managed-AI configuration (Milestone C2).
+    pub managed_ai: ManagedAiConfigData,
     /// Human-readable database location (`<path>` or `"in-memory"`).
     pub db_location: String,
 }
@@ -695,6 +878,11 @@ impl LocalWorkspaceData {
             tasks: data.tasks.into_iter().map(SpaceTask::from).collect(),
             events: data.events.into_iter().map(SpaceEvent::from).collect(),
             collections: data.collections.into_iter().map(Collection::from).collect(),
+            trashed_captures: data
+                .trashed_captures
+                .into_iter()
+                .map(Capture::from)
+                .collect(),
             clipboard_preview: data.clipboard.map(ClipboardPreview::from),
             theme: ThemeMode::from_label(&data.preferences.theme),
             extra_dark_preferred: data.preferences.extra_dark,
@@ -706,6 +894,17 @@ impl LocalWorkspaceData {
                 whisper_base_url: data.preferences.ai_whisper_base_url,
                 whisper_model: data.preferences.ai_whisper_model,
                 whisper_cli_path: data.preferences.ai_whisper_cli_path,
+            },
+            managed_ai: ManagedAiConfigData {
+                mode: AiRuntimeMode::from_id(&data.preferences.ai_runtime_mode),
+                preset: ModelPreset::from_id(&data.preferences.ai_preset),
+                compute_target: ComputeTarget::from_id(&data.preferences.ai_compute_target),
+                keep_warm: data.preferences.ai_keep_warm,
+                custom_llama_bin: data.preferences.ai_llama_bin.clone(),
+                custom_whisper_bin: data.preferences.ai_whisper_bin.clone(),
+                custom_llm_model: data.preferences.ai_custom_llm_model.clone(),
+                custom_mmproj_model: data.preferences.ai_custom_mmproj_model.clone(),
+                custom_whisper_model: data.preferences.ai_custom_whisper_model.clone(),
             },
             db_location,
         }
@@ -729,6 +928,7 @@ impl From<&Capture> for CaptureRecord {
             transcript: capture.transcript.clone(),
             ai_status: capture.ai_status.clone(),
             ai_discarded_image: capture.ai_discarded_image,
+            tags: capture.tags.clone(),
             links: capture
                 .links
                 .iter()
@@ -742,6 +942,7 @@ impl From<&Capture> for CaptureRecord {
             related_ids: capture.related_ids.clone(),
             created_label: capture.created_label.clone(),
             created_at: capture.created_at.clone(),
+            deleted_at: capture.deleted_at.clone(),
         }
     }
 }
