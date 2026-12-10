@@ -660,7 +660,7 @@ mod tests {
             .clone()
             .expect("conflict copy");
         assert!(feedback.contains("CTRL+N"));
-        assert!(feedback.contains("Essential Key"));
+        assert!(feedback.contains("Quick Capture"));
 
         // Esc (via CloseOverlay) cancels capture mode.
         let _ = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));

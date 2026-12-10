@@ -1168,7 +1168,7 @@ impl HotkeyAction {
     /// Human label shown in the Settings row / conflict copy.
     pub fn label(self) -> &'static str {
         match self {
-            Self::EssentialKey => "Essential Key (Tap & Hold)",
+            Self::EssentialKey => "Quick Capture (Tap & Hold)",
             Self::LongVoice => "Long Voice Recording",
             Self::PasteIntoCapture => "Paste into Quick Capture",
             Self::Search => "Spotlight Search",

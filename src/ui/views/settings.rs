@@ -374,7 +374,7 @@ fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppM
     let global_rows: [(GlobalHotkeyAction, &'static str); 3] = [
         (
             GlobalHotkeyAction::Capture,
-            "Global Essential Key: screen grab + capture bar from any window.",
+            "Global Quick Capture: screen grab + capture bar from any window.",
         ),
         (
             GlobalHotkeyAction::Voice,
@@ -1923,9 +1923,7 @@ pub fn settings_with_motion<'a>(
                         "Dark mode, Extra Dark (OLED), reduced motion, and clipboard auto-detect"
                     }
                     SettingsTab::LocalAi => "Hardware probe, model presets, and GPU/CPU offload",
-                    SettingsTab::Hotkeys => {
-                        "Essential Key tap/hold capture and workspace shortcuts"
-                    }
+                    SettingsTab::Hotkeys => "Quick Capture tap/hold and workspace shortcuts",
                     SettingsTab::Storage => {
                         "Local SQLite database, reset sample data, and clear workspace"
                     }

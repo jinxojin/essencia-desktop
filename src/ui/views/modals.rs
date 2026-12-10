@@ -185,7 +185,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let voice_mode = state.quick_capture.voice_mode;
 
     let header = Row::with_children(vec![
-        text("ESSENTIAL CAPTURE")
+        text("ESSENCIA CAPTURE")
             .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
