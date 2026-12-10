@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai;
 pub mod ai_supervisor;
+pub mod core;
 pub mod datetime;
 pub mod export;
 pub mod mcp;

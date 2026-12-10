@@ -2970,7 +2970,10 @@ mod tests {
             .run(&pool)
             .await
             .expect("0007 upgrades a database that already ran 0006");
-        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
 
         let survivors = sqlx::query_scalar::<_, String>(
             "SELECT collection_id FROM collections ORDER BY collection_id",
@@ -2994,7 +2997,7 @@ mod tests {
         let db = mem_db().await;
         assert_eq!(
             migration_versions(db.pool()).await,
-            vec![1, 2, 3, 4, 5, 6, 7]
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
         for (table, column) in [
             ("captures", "created_at"),
@@ -3062,7 +3065,10 @@ mod tests {
             .run(&pool)
             .await
             .expect("0002 upgrades an already-migrated 0001 database");
-        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
 
         let db = crate::database::Database {
             pool: pool.clone(),

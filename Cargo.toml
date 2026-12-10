@@ -12,6 +12,10 @@ arboard = "3"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 cpal = "0.15"
+# ADR-0008: shared Essencia core (domain/crypto/sync/pairing), pure build —
+# `store` (rusqlite) and `ffi` (uniffi) stay off so no SQLite/FFI link
+# conflicts enter this sqlx-based desktop binary.
+essencia-core = { path = "../essencia-mobile/crates/essencia-core", default-features = false }
 global-hotkey = "0.11"
 iced = { version = "0.14", features = ["image", "svg", "tokio"] }
 keyring = "4.2"
@@ -24,7 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 
 # ADR-0007: Wayland portal global shortcuts (Tier 2). Pure-Rust zbus + tokio,
 # no GTK; only the portal interfaces we actually use are compiled.

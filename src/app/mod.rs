@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 
 use chrono::{NaiveDateTime, Timelike};
 use tracing::debug;
+use uuid::Uuid;
 
 pub use ai_runtime::AiRuntime;
 pub use domain::{
@@ -1473,11 +1474,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 effects.push(AppEffect::McpCreateTodo { content, due_hint });
                 return effects;
             }
-            let id = next_unique_id(
-                "cap-local-",
-                state.captures.len() + 1,
-                state.captures.iter().map(|c| c.id.as_str()),
-            );
+            let id = new_local_id();
             let now = now_local();
             let created_at = Some(format_local_iso(now));
             let created_label = format_created_label(now, now);
@@ -1521,11 +1518,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 capture: Box::new(capture),
             });
             if !due.is_empty() {
-                let task_id = next_unique_id(
-                    "task-local-",
-                    state.tasks.len() + 1,
-                    state.tasks.iter().map(|t| t.id.as_str()),
-                );
+                let task_id = new_local_id();
                 // Parse the natural due input (both word orders) against the
                 // local clock; a due that already lies in the past opens as
                 // Overdue immediately instead of pretending to be upcoming.
@@ -1572,11 +1565,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             };
             state.clipboard_handled_text = Some(preview.text.clone());
             let now = now_local();
-            let id = next_unique_id(
-                "cap-clipboard-",
-                state.captures.len() + 1,
-                state.captures.iter().map(|c| c.id.as_str()),
-            );
+            let id = new_local_id();
             let capture = Capture {
                 id: id.clone(),
                 kind: CaptureKind::Note,
@@ -3163,11 +3152,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     typed
                 }
             };
-            let id = next_unique_id(
-                "cap-voice-",
-                state.captures.len() + 1,
-                state.captures.iter().map(|c| c.id.as_str()),
-            );
+            let id = new_local_id();
             let summary = if note.is_empty() {
                 title.clone()
             } else {
@@ -3292,11 +3277,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 return effects;
             }
             let now = now_local();
-            let id = next_unique_id(
-                "cap-local-",
-                state.captures.len() + 1,
-                state.captures.iter().map(|c| c.id.as_str()),
-            );
+            let id = new_local_id();
             let final_title = if title.is_empty() {
                 if state.store_backed {
                     UNTITLED_NOTE_TITLE.to_owned()
@@ -3393,11 +3374,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             let push_todos =
                 state.sync_status.connected && state.sync_status.capabilities.can_write_todos;
             for extracted in processed.extracted_tasks {
-                let task_id = next_unique_id(
-                    "task-local-",
-                    state.tasks.len() + 1,
-                    state.tasks.iter().map(|t| t.id.as_str()),
-                );
+                let task_id = new_local_id();
                 let task = SpaceTask {
                     id: task_id,
                     title: extracted.title.clone(),
@@ -3555,21 +3532,13 @@ fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
     }
 }
 
-/// Allocate a deterministic, collision-free local identifier (`<prefix><n>`),
-/// skipping any id already present after deletions or reloads.
-fn next_unique_id<'a>(
-    prefix: &str,
-    start: usize,
-    existing: impl Iterator<Item = &'a str> + Clone,
-) -> String {
-    let mut n = start.max(1);
-    loop {
-        let candidate = format!("{prefix}{n}");
-        if !existing.clone().any(|id| id == candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
+/// Mint a fresh local entity identifier (ADR-0008 §5): UUIDv7, so ids minted
+/// across devices sort by creation time — the canonical id `essencia-core`
+/// uses for new entities (`ids::new_entity_id()`). Seeded sample/mock ids
+/// (`cap-note-1`, `task-1`, `evt-1`, …) are display fixtures and are never
+/// re-minted; only newly created local entities get UUIDv7 ids.
+fn new_local_id() -> String {
+    Uuid::now_v7().to_string()
 }
 
 /// Format a recording length as `MM:SS` (or `H:MM:SS` past an hour),
@@ -3614,11 +3583,7 @@ fn create_collection(state: &mut AppState, name: String) -> String {
     if name.is_empty() {
         return String::new();
     }
-    let id = next_unique_id(
-        "col-local-",
-        state.collections.len() + 1,
-        state.collections.iter().map(|c| c.id.as_str()),
-    );
+    let id = new_local_id();
     state.collections.push(Collection {
         id: id.clone(),
         name,
@@ -5977,6 +5942,65 @@ mod tests {
         assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
     }
 
+    fn is_uuidv7(id: &str) -> bool {
+        Uuid::parse_str(id).is_ok_and(|u| u.get_version() == Some(uuid::Version::SortRand))
+    }
+
+    #[test]
+    fn new_local_entities_mint_uuidv7_ids() {
+        // Every local mint path shares `new_local_id` (ADR-0008 §5):
+        // notes, clipboard notes, voice captures, extracted/due tasks, and
+        // manual collections all produce UUIDv7 (Version::SortRand).
+        for _ in 0..8 {
+            let id = super::new_local_id();
+            assert!(is_uuidv7(&id), "{id} is not a UUIDv7 string");
+        }
+
+        let baseline = boot();
+        let mut state = boot();
+        // Quick capture with a due date mints a UUIDv7 capture and task.
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Uuid idea".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureDueChanged("tomorrow".to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        let capture_id = state.captures.last().unwrap().id.clone();
+        assert!(is_uuidv7(&capture_id), "capture id {capture_id}");
+        assert!(
+            state.tasks.iter().any(|t| is_uuidv7(&t.id)),
+            "due task must carry a UUIDv7 id"
+        );
+
+        // Clipboard capture (mock handoff preview).
+        update(&mut state, AppMessage::CaptureClipboard);
+        assert!(is_uuidv7(&state.captures.last().unwrap().id.clone()));
+
+        // Manual collection.
+        update(
+            &mut state,
+            AppMessage::CreateCollection("Uuid pile".to_owned()),
+        );
+        let collection_id = state.collections.last().unwrap().id.clone();
+        assert!(is_uuidv7(&collection_id), "collection id {collection_id}");
+
+        // Sample/mock ids stay as they are — they are never re-minted, and
+        // exactly the three new local entities were appended.
+        assert!(!is_uuidv7(&state.captures[0].id));
+        assert_eq!(state.captures.len(), baseline.captures.len() + 2);
+        assert_eq!(state.tasks.len(), baseline.tasks.len() + 1);
+        assert_eq!(state.collections.len(), baseline.collections.len() + 1);
+        assert!(
+            baseline
+                .captures
+                .iter()
+                .all(|c| !is_uuidv7(&c.id) && c.collection_ids.iter().all(|id| !is_uuidv7(id)))
+        );
+    }
+
     #[test]
     fn local_mutations_emit_store_effects() {
         let mut state = boot();
@@ -5986,13 +6010,20 @@ mod tests {
         );
         let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
         assert_eq!(fx.len(), 1);
+        let quick_id = state.captures.last().unwrap().id.clone();
+        assert!(is_uuidv7(&quick_id), "quick capture id {quick_id}");
         assert!(
-            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == "cap-local-29")
+            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == quick_id)
         );
 
         let fx = update_with_effects(&mut state, AppMessage::CaptureClipboard);
+        let clipboard_id = state.captures.last().unwrap().id.clone();
         assert!(
-            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == "cap-clipboard-30")
+            is_uuidv7(&clipboard_id),
+            "clipboard capture id {clipboard_id}"
+        );
+        assert!(
+            matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == clipboard_id)
         );
 
         let fx = update_with_effects(
@@ -6027,14 +6058,11 @@ mod tests {
             }]
         );
 
-        let fx = update_with_effects(
-            &mut state,
-            AppMessage::DeleteCapture("cap-local-29".to_owned()),
-        );
+        let fx = update_with_effects(&mut state, AppMessage::DeleteCapture(quick_id.clone()));
         assert_eq!(
             fx,
             vec![AppEffect::StoreDeleteCapture {
-                capture_id: "cap-local-29".to_owned()
+                capture_id: quick_id
             }]
         );
 

@@ -210,6 +210,8 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/services/mcp.rs",
         "src/services/store.rs",
         "src/services/datetime.rs",
+        "src/services/core.rs",
+        "src/services/export.rs",
     ] {
         let services = strip_comment_lines(&read_source(rel));
         assert!(!services.contains("use iced") && !services.contains("iced::"));
@@ -570,4 +572,154 @@ fn library_filter_helper_narrows_grid_from_pure_state() {
     let shots = library_filtered_captures(&state);
     assert_eq!(shots.len(), 7);
     assert_eq!(shots[0].kind, CaptureKind::Screenshot);
+}
+
+/// Recursively list every `.rs` file under a repo-relative directory,
+/// sorted, so new files are covered automatically (no hardcoded-list blind
+/// spot). Paths are normalized to forward slashes.
+fn list_rs_files(rel_dir: &str) -> Vec<String> {
+    let root = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), rel_dir);
+    let mut files = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(&root)];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()))
+        {
+            let entry = entry.unwrap_or_else(|err| panic!("dir entry error: {err}"));
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let rel = path
+                    .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// ADR-0008 layer gate: the shared `essencia-core` crate is reachable only
+/// from the services (L5) and integrations (L4) layers. `ui`, `app`,
+/// `database`, `platform`, and the crate roots must never import it.
+#[test]
+fn essencia_core_is_reachable_only_from_services_and_integrations() {
+    let files = list_rs_files("src");
+    let sweep_total = files.len();
+    assert!(
+        sweep_total >= 40,
+        "source sweep found only {sweep_total} files"
+    );
+    let mut scanned = 0;
+    for rel in files {
+        if rel.starts_with("src/services/") || rel.starts_with("src/integrations/") {
+            continue;
+        }
+        let source = strip_comment_lines(&read_source(&rel));
+        assert!(
+            !source.contains("essencia_core"),
+            "{rel} must not import the shared essencia-core crate — only \
+             src/services and src/integrations may (ADR-0008 layer gate)"
+        );
+        scanned += 1;
+    }
+    assert!(scanned >= 30, "isolation sweep covered {scanned} files");
+}
+
+fn hex_color_literals(source: &str) -> Vec<String> {
+    source
+        .match_indices('#')
+        .filter_map(|(idx, _)| {
+            let rest = &source[idx + 1..];
+            let hex_len = rest.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+            (hex_len == 6 || hex_len == 8).then(|| source[idx..idx + 1 + hex_len].to_owned())
+        })
+        .collect()
+}
+
+fn inline_style_closures(source: &str) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut line = 1;
+    let mut from = 0;
+    while let Some(idx) = source[from..].find(".style(") {
+        let abs = from + idx;
+        line += source[from..abs].matches('\n').count();
+        let after = &source[abs + ".style(".len()..];
+        if after.trim_start().starts_with('|') {
+            hits.push(line);
+        }
+        from = abs + ".style(".len();
+    }
+    hits
+}
+
+fn display_font_sizes_below_28(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut bad = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        if !line.contains("DISPLAY_FONT") {
+            continue;
+        }
+        let lo = n.saturating_sub(3);
+        let hi = (n + 3).min(lines.len());
+        for window in &lines[lo..hi] {
+            let mut from = 0;
+            while let Some(idx) = window[from..].find(".size(") {
+                let rest = &window[from + idx + ".size(".len()..];
+                let digits: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                if let Ok(size) = digits.parse::<f32>()
+                    && size < 28.0
+                {
+                    bad.push(format!(
+                        "line {}: DISPLAY_FONT chained with .size({digits})",
+                        n + 1
+                    ));
+                }
+                from += idx + ".size(".len();
+            }
+        }
+    }
+    bad
+}
+
+/// Desktop §0 design rules (AGENTS.md rule 5 + essential-design skill):
+/// views carry no hardcoded colors, no inline style closures, and the Doto
+/// display face never renders below 28px. Scans the whole views tree so new
+/// files are covered automatically.
+#[test]
+fn views_follow_desktop_zero_design_rules() {
+    let files = list_rs_files("src/ui/views");
+    let views_total = files.len();
+    assert!(
+        views_total >= 10,
+        "views sweep found only {views_total} files"
+    );
+    for rel in files {
+        let source = strip_comment_lines(&read_source(&rel));
+        let hexes = hex_color_literals(&source);
+        assert!(
+            hexes.is_empty(),
+            "{rel}: hardcoded hex color literals {hexes:?} — colors come from \
+             design/TOKENS.toml via parse_hex(tokens.*) (AGENTS.md rule 5)"
+        );
+        let styles = inline_style_closures(&source);
+        assert!(
+            styles.is_empty(),
+            "{rel}: inline `.style(| ...)` closures at lines {styles:?} — widget \
+             styles belong in src/ui/theme/styles.rs (AGENTS.md rule 5)"
+        );
+        let small = display_font_sizes_below_28(&source);
+        assert!(
+            small.is_empty(),
+            "{rel}: DISPLAY_FONT (Doto) used below 28px — {small:?} (Doto rule: \
+             weight 400-500, size >= 28px only)"
+        );
+    }
 }

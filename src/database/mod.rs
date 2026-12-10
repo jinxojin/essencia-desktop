@@ -75,6 +75,14 @@ const MIGRATION_0007_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
     "../../migrations/0007_drop_seeded_smart_collections.sql"
 ));
 
+/// Migration 0008 SQL — adopted verbatim (ADR-0008 §4) from the mobile
+/// core's `0008_sync_columns.sql`: HLC stamp triple + AI-group stamps on
+/// every synced table, plus the `sync_events` log, `paired_devices`, and
+/// `vault_meta`. Byte-parity against the sibling source is asserted by
+/// `migration_0008_matches_mobile_sibling_byte_for_byte` below.
+const MIGRATION_0008_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0008_sync_columns.sql"));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
@@ -128,6 +136,13 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0007_drop_seeded_smart_collections"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0007_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                8,
+                std::borrow::Cow::Borrowed("0008_sync_columns"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0008_SQL.clone(),
                 false,
             ),
         ])
@@ -265,4 +280,209 @@ impl DatabaseConfig {
     pub const PLACEHOLDER: Self = Self {
         filename: "essencia.db",
     };
+}
+
+#[cfg(test)]
+mod migration_tests {
+    // Version ledger assertions read sqlx's `_sqlx_migrations` table: sqlx
+    // does not maintain `PRAGMA user_version` (rusqlite's ledger convention,
+    // used by the mobile store). See ADR-0008 §4.
+    use super::*;
+    use sqlx::Row;
+
+    async fn migration_versions(pool: &SqlitePool) -> Vec<i64> {
+        sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn has_table(pool: &SqlitePool, name: &str) -> bool {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 1
+    }
+
+    async fn column_names(pool: &SqlitePool, table: &str) -> Vec<String> {
+        // `table` only ever comes from the literal lists below — dynamic SQL
+        // is safe here, hence the explicit audit marker sqlx requires.
+        sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect()
+    }
+
+    fn migration(version: i64, name: &'static str, sql: sqlx::SqlStr) -> sqlx::migrate::Migration {
+        sqlx::migrate::Migration::new(
+            version,
+            std::borrow::Cow::Borrowed(name),
+            sqlx::migrate::MigrationType::Simple,
+            sql.clone(),
+            false,
+        )
+    }
+
+    /// Migrations 0001..0007 only — the pre-0008 state an upgraded desktop DB
+    /// would be in before this adoption lands.
+    fn pre_0008_migrator() -> sqlx::migrate::Migrator {
+        sqlx::migrate::Migrator::with_migrations(vec![
+            migration(1, "0001_initial", MIGRATION_0001_SQL.clone()),
+            migration(2, "0002_timestamps", MIGRATION_0002_SQL.clone()),
+            migration(3, "0003_capture_media_and_ai", MIGRATION_0003_SQL.clone()),
+            migration(4, "0004_capture_tags", MIGRATION_0004_SQL.clone()),
+            migration(
+                5,
+                "0005_drop_seeded_demo_events",
+                MIGRATION_0005_SQL.clone(),
+            ),
+            migration(6, "0006_capture_trash", MIGRATION_0006_SQL.clone()),
+            migration(
+                7,
+                "0007_drop_seeded_smart_collections",
+                MIGRATION_0007_SQL.clone(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn fresh_database_migrates_through_0008() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let pool = db.pool();
+        assert_eq!(
+            migration_versions(pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            "fresh DB runs migrations 0001..0008"
+        );
+
+        for table in ["sync_events", "paired_devices", "vault_meta"] {
+            assert!(has_table(pool, table).await, "missing table: {table}");
+        }
+        let capture_cols = column_names(pool, "captures").await;
+        for col in [
+            "hlc",
+            "origin_device",
+            "deleted",
+            "ai_hlc",
+            "ai_origin_device",
+            "audio_asset",
+        ] {
+            assert!(
+                capture_cols.contains(&col.to_owned()),
+                "captures.{col} missing"
+            );
+        }
+        for table in ["tasks", "events", "collections"] {
+            let cols = column_names(pool, table).await;
+            for col in ["hlc", "origin_device", "deleted"] {
+                assert!(
+                    cols.contains(&col.to_owned()),
+                    "{table}.{col} missing after 0008"
+                );
+            }
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_0007_to_0008_preserves_existing_rows() {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        pre_0008_migrator().run(&pool).await.unwrap();
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7],
+            "pre-upgrade DB sits at migration 0007"
+        );
+
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, body) \
+             VALUES ('cap-upg-1', 'local', 'note', 'kept row', 'kept body')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tasks (task_id, source_id, title) VALUES ('task-upg-1', 'local', 'kept task')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The embedded full migrator sees 0001..0007 already applied and adds
+        // only 0008 — the real desktop upgrade path.
+        embedded_migrations().run(&pool).await.unwrap();
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            "upgrade lands migration version 8"
+        );
+
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT title FROM captures WHERE capture_id = 'cap-upg-1'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept.as_deref(),
+            Some("kept row"),
+            "capture row survived 0008"
+        );
+        let kept_task: Option<String> =
+            sqlx::query_scalar("SELECT title FROM tasks WHERE task_id = 'task-upg-1'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept_task.as_deref(),
+            Some("kept task"),
+            "task row survived 0008"
+        );
+
+        // Legacy rows upgrade losslessly: NULL stamps, deleted = 0.
+        let row = sqlx::query(
+            "SELECT hlc, origin_device, deleted, ai_hlc FROM captures WHERE capture_id = 'cap-upg-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(row.get::<Option<String>, _>("hlc").is_none());
+        assert!(row.get::<Option<String>, _>("origin_device").is_none());
+        assert_eq!(row.get::<i64, _>("deleted"), 0);
+        assert!(row.get::<Option<String>, _>("ai_hlc").is_none());
+
+        assert!(has_table(&pool, "sync_events").await);
+        pool.close().await;
+    }
+
+    #[test]
+    fn migration_0008_matches_mobile_sibling_byte_for_byte() {
+        // ADR-0008 §4: 0008 is adopted verbatim from the mobile core; this is
+        // the desktop-side tripwire (mobile's desktop_compat is the mirror).
+        let sibling = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../essencia-mobile/crates/essencia-core/migrations/0008_sync_columns.sql");
+        let Ok(raw) = std::fs::read_to_string(&sibling) else {
+            eprintln!("skipping 0008 byte-parity: sibling migration not found at {sibling:?}");
+            return;
+        };
+        let embedded = include_str!("../../migrations/0008_sync_columns.sql");
+        assert_eq!(
+            embedded.as_bytes(),
+            raw.as_bytes(),
+            "desktop migrations/0008_sync_columns.sql drifted from the mobile core source"
+        );
+    }
 }
