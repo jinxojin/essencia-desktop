@@ -8,6 +8,23 @@
   iced's wayland fractional-scale handling.
 - **X11:** supported via iced's x11 backend (default feature set includes
   x11). No extra configuration needed.
+- **OS global hotkeys (ADR-0007, three tiers — `src/platform/global_hotkeys.rs`):**
+  - **Tier 1 · Native** (`global-hotkey` crate): Windows, macOS, and X11 register
+    `Super+Alt+E/R/K` (Capture/Voice/Search) directly; saved rebinds re-register
+    live from Settings → Hotkeys.
+  - **Tier 2 · Wayland portal** (`ashpd` XDG `GlobalShortcuts`): tried first on
+    every Wayland session (KDE, GNOME, COSMIC, wlroots); the Settings card shows
+    a `Configure Global Shortcuts` button that opens the desktop's own dialog —
+    portal bindings stay user-owned.
+  - **Tier 3 · Compositor IPC** (always the fallback): Niri, Hyprland, Sway, KDE
+    and GNOME config snippets are generated live from the current bindings and
+    copied via the Settings card, calling back through the single-instance IPC
+    socket (`open-essential --trigger capture|voice|search`). On Niri the card
+    additionally offers an **opt-in** `Apply to ~/.config/niri/config.kdl`
+    button that replaces a clearly marked managed block and keeps a `.bak`
+    backup — never applied automatically.
+  - The card's `BACKEND` badge reports the detected tier + session
+    (e.g. `NATIVE OS HOTKEYS`, `WAYLAND PORTAL`, `COMPOSITOR CONFIG · NIRI`).
 - **Secrets:** Phase 6 adoption of `keyring` 4.2.0 defaults to the Secret
   Service API over zbus (GNOME Keyring, KWallet via seahorse/kde). Desktops
   without a Secret Service daemon need one installed (e.g. `gnome-keyring`

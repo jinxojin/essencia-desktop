@@ -4,6 +4,7 @@
 //! zero gradients (design/TOKENS.toml `motion`).
 
 use crate::app::{AppMessage, ThemeMode};
+use crate::ui::components::controls::ButtonVariant;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{self, no_shadow, status_emphasis};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
@@ -187,6 +188,37 @@ pub fn keycap(mode: ThemeMode, label: &'static str) -> Element<'static, AppMessa
     .padding([2.0, spacing::SM])
     .style(styles::keycap_style(mode))
     .into()
+}
+
+/// Clickable keyboard keycap badge for the click-to-rebind rows in
+/// Settings → Hotkeys: the keycap typography of [`keycap`] driven by the
+/// token [`ButtonVariant`] styles (`Secondary`, or `Execute` while a rebind
+/// is capturing), fixed to the 164px keycap slot the static rows use.
+pub fn keycap_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    label: impl Into<Cow<'a, str>>,
+    on_press: Option<Message>,
+    active: bool,
+) -> iced::widget::Button<'a, Message> {
+    let label: Cow<'a, str> = label.into();
+    let variant = if active {
+        ButtonVariant::Execute
+    } else {
+        ButtonVariant::Secondary
+    };
+    let button = iced::widget::button(
+        text(label)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::Fixed(164.0))
+    .padding([2.0, spacing::SM])
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => button.on_press(message),
+        None => button,
+    }
 }
 
 /// Wide selectable card (`width: Fill`, `LG` padding) driven by

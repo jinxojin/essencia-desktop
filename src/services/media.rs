@@ -126,3 +126,12 @@ pub async fn read_clipboard_media(stem: &str) -> Result<ClipboardMediaPayload, S
         Err(err) => Err(err.to_string()),
     }
 }
+
+/// Probe the live clipboard for text only: no image handling and no disk
+/// writes. The adapter trims and caps the text; an empty clipboard (or no
+/// backend) comes back as an `Err` string so callers can stay quiet.
+pub async fn probe_clipboard_text() -> Result<String, String> {
+    clipboard::probe_clipboard_text()
+        .await
+        .map_err(|err| err.to_string())
+}

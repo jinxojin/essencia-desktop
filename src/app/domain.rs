@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::services::{
     AiConfig, AiHealthStatus, AiRuntimeMode, CaptureDetailRecord, CapturePipelineOutput,
     CaptureRecord, ClipboardRecord, CollectionRecord, ComputeTarget, EventRecord,
@@ -861,6 +863,15 @@ pub struct LocalWorkspaceData {
     pub sidebar_mode: SidebarMode,
     /// Persisted reduced-motion preference.
     pub reduced_motion: bool,
+    /// Persisted clipboard auto-detect toggle (`true` = suggest capture on
+    /// window focus; unset settings rows load as `true`).
+    pub clipboard_suggest_enabled: bool,
+    /// Persisted customisable hotkey table (an unset settings row decodes
+    /// to the bundled defaults).
+    pub hotkeys: HotkeyBindings,
+    /// Persisted OS global shortcut table (ADR-0007; an unset settings row
+    /// decodes to the `Super+Alt+E/R/K` defaults).
+    pub global_hotkeys: GlobalHotkeyBindings,
     /// Persisted Local AI endpoint configuration.
     pub ai_config: AiConfigData,
     /// Persisted managed-AI configuration (Milestone C2).
@@ -888,6 +899,9 @@ impl LocalWorkspaceData {
             extra_dark_preferred: data.preferences.extra_dark,
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
+            clipboard_suggest_enabled: data.preferences.clipboard_suggest_enabled,
+            hotkeys: HotkeyBindings::decode(&data.preferences.hotkeys),
+            global_hotkeys: GlobalHotkeyBindings::decode(&data.preferences.global_hotkeys),
             ai_config: AiConfigData {
                 llm_base_url: data.preferences.ai_llm_base_url,
                 llm_model: data.preferences.ai_llm_model,
@@ -1047,6 +1061,551 @@ pub enum ViewLoadState {
     Error(String),
 }
 
+/// One customisable in-app shortcut: a normalised key label plus the
+/// modifier flags it must be pressed with. Labels are lowercase: single
+/// characters (`"n"`, `","`) or named-key words (`"space"`, `"f5"`),
+/// produced by the Layer 2 key normalisation in `crate::ui::keyboard`.
+/// Combos serialize to JSON for snapshot payloads; payloads written before
+/// `super_key` existed deserialize with `super_key = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyCombo {
+    /// `true` when Ctrl (Linux/Windows) or Cmd (macOS) must be held.
+    pub command: bool,
+    /// `true` when the Super key (Windows/Cmd key) must be held. Global
+    /// shortcuts (ADR-0007) lead with this modifier.
+    #[serde(default)]
+    pub super_key: bool,
+    /// `true` when Alt/Option must be held.
+    pub alt: bool,
+    /// `true` when Shift must be held.
+    pub shift: bool,
+    /// Normalised lowercase key label.
+    pub key: String,
+}
+
+/// Esc stays reserved: it cancels rebind capture and closes overlays.
+pub const RESERVED_ESCAPE_LABEL: &str = "escape";
+
+impl HotkeyCombo {
+    /// Keycap display copy, e.g. `SUPER+ALT+E` or `CTRL+SHIFT+R`.
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.super_key {
+            parts.push("super");
+        }
+        if self.command {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        parts.push(&self.key);
+        // Keycap copy uppercases every part; punctuation such as `,` survives.
+        parts.join("+").to_uppercase()
+    }
+
+    /// Rebind validation: a combo must carry Ctrl/Cmd or Alt, and the two
+    /// reserved families (Esc, plain Ctrl+digit workspace navigation) can
+    /// never be bound. Errors carry user-facing conflict copy.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.command && !self.alt && !self.super_key {
+            return Err(
+                "A hotkey needs Ctrl/Cmd, Alt, or Super — plain keys stay in the focused input."
+                    .to_owned(),
+            );
+        }
+        if self.key == RESERVED_ESCAPE_LABEL {
+            return Err("Esc stays reserved: it cancels rebinding and closes overlays.".to_owned());
+        }
+        if self.command
+            && !self.alt
+            && !self.shift
+            && self.key.chars().count() == 1
+            && let Some(digit) = self.key.chars().next()
+            && ('1'..='9').contains(&digit)
+        {
+            return Err(format!(
+                "Ctrl+{digit} stays reserved for workspace navigation (Ctrl+1 to Ctrl+N)."
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A user-rebindable in-app shortcut (Settings → Hotkeys). `Ctrl+1..=N`
+/// workspace navigation, `Esc`, and the compositor global-shortcut IPC are
+/// deliberately NOT part of this enum — they stay fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    /// Essential Key tap/hold gesture (tap = text capture, hold = voice).
+    EssentialKey,
+    /// Long Voice Recording toggle.
+    LongVoice,
+    /// Paste clipboard into the open Quick Capture bar.
+    PasteIntoCapture,
+    /// Spotlight Search toggle.
+    Search,
+    /// Sidebar dock/undock cycle.
+    ToggleSidebar,
+    /// Open Settings.
+    Settings,
+}
+
+impl HotkeyAction {
+    /// Every rebindable action, in Settings → Hotkeys render order.
+    pub const ALL: [Self; 6] = [
+        Self::EssentialKey,
+        Self::LongVoice,
+        Self::PasteIntoCapture,
+        Self::Search,
+        Self::ToggleSidebar,
+        Self::Settings,
+    ];
+
+    /// Human label shown in the Settings row / conflict copy.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EssentialKey => "Essential Key (Tap & Hold)",
+            Self::LongVoice => "Long Voice Recording",
+            Self::PasteIntoCapture => "Paste into Quick Capture",
+            Self::Search => "Spotlight Search",
+            Self::ToggleSidebar => "Dock / Undock Sidebar",
+            Self::Settings => "Open Settings",
+        }
+    }
+
+    /// Stable settings-encoding entry name for one persisted binding.
+    fn entry(self) -> &'static str {
+        match self {
+            Self::EssentialKey => "essential",
+            Self::LongVoice => "long_voice",
+            Self::PasteIntoCapture => "paste",
+            Self::Search => "search",
+            Self::ToggleSidebar => "sidebar",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+/// The full table of user-customisable in-app shortcuts. The `Default`
+/// implementation matches the original hardcoded shell shortcuts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBindings {
+    /// Essential Key tap/hold combo (press + release share this key).
+    pub essential_key: HotkeyCombo,
+    /// Long Voice Recording toggle combo.
+    pub long_voice: HotkeyCombo,
+    /// Paste-into-Quick-Capture combo.
+    pub paste: HotkeyCombo,
+    /// Spotlight Search toggle combo.
+    pub search: HotkeyCombo,
+    /// Sidebar dock/undock combo.
+    pub sidebar: HotkeyCombo,
+    /// Open Settings combo.
+    pub settings: HotkeyCombo,
+}
+
+fn command_combo(key: &str) -> HotkeyCombo {
+    HotkeyCombo {
+        command: true,
+        super_key: false,
+        alt: false,
+        shift: false,
+        key: key.to_owned(),
+    }
+}
+
+fn command_shift_combo(key: &str) -> HotkeyCombo {
+    HotkeyCombo {
+        command: true,
+        super_key: false,
+        alt: false,
+        shift: true,
+        key: key.to_owned(),
+    }
+}
+
+impl Default for HotkeyBindings {
+    /// Bundled defaults: the exact shortcuts the shell hardcoded before
+    /// hotkeys became customisable.
+    fn default() -> Self {
+        Self {
+            essential_key: command_combo("n"),
+            long_voice: command_shift_combo("r"),
+            paste: command_combo("v"),
+            search: command_combo("k"),
+            sidebar: command_combo("b"),
+            settings: command_combo(","),
+        }
+    }
+}
+
+impl HotkeyBindings {
+    /// The combo currently bound to one action.
+    pub fn combo(&self, action: HotkeyAction) -> &HotkeyCombo {
+        match action {
+            HotkeyAction::EssentialKey => &self.essential_key,
+            HotkeyAction::LongVoice => &self.long_voice,
+            HotkeyAction::PasteIntoCapture => &self.paste,
+            HotkeyAction::Search => &self.search,
+            HotkeyAction::ToggleSidebar => &self.sidebar,
+            HotkeyAction::Settings => &self.settings,
+        }
+    }
+
+    /// Bind one action to a combo (already validated by the caller).
+    pub fn set(&mut self, action: HotkeyAction, combo: HotkeyCombo) {
+        match action {
+            HotkeyAction::EssentialKey => self.essential_key = combo,
+            HotkeyAction::LongVoice => self.long_voice = combo,
+            HotkeyAction::PasteIntoCapture => self.paste = combo,
+            HotkeyAction::Search => self.search = combo,
+            HotkeyAction::ToggleSidebar => self.sidebar = combo,
+            HotkeyAction::Settings => self.settings = combo,
+        }
+    }
+
+    /// First OTHER action already using this exact combo — the collision
+    /// check run during rebind (the action being rebound is excluded).
+    pub fn find_conflict(
+        &self,
+        combo: &HotkeyCombo,
+        for_action: HotkeyAction,
+    ) -> Option<HotkeyAction> {
+        HotkeyAction::ALL
+            .into_iter()
+            .find(|action| *action != for_action && self.combo(*action) == combo)
+    }
+
+    /// Deterministic settings-row encoding: `name=mods+key` entries joined
+    /// with `|`, modifiers in ctrl/alt/shift order. Written verbatim into
+    /// the SQLite settings table by `SpaceStore::save_hotkeys`.
+    pub fn encode(&self) -> String {
+        HotkeyAction::ALL
+            .iter()
+            .map(|action| format!("{}={}", action.entry(), encode_combo(self.combo(*action))))
+            .collect::<Vec<String>>()
+            .join("|")
+    }
+
+    /// Lenient decode: unknown, missing, or malformed entries fall back to
+    /// the bundled default for THAT action only, so a partial or corrupted
+    /// settings row never wipes the whole table. An empty string decodes to
+    /// the full defaults.
+    pub fn decode(raw: &str) -> Self {
+        let mut bindings = Self::default();
+        for entry in raw.split('|') {
+            if let Some((action, combo)) = parse_binding_entry(entry) {
+                bindings.set(action, combo);
+            }
+        }
+        bindings
+    }
+}
+
+/// One rebindable OS-level global shortcut (ADR-0007). These fire through
+/// the Layer-4 three-tier runtime (`Super+Alt+E/R/K` defaults) and arrive as
+/// `TriggerCommand` IPC values; they never shadow in-app `HotkeyAction`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalHotkeyAction {
+    /// Global Essential Key tap: screen grab + quick capture.
+    Capture,
+    /// Global long-voice recording toggle.
+    Voice,
+    /// Global spotlight search toggle.
+    Search,
+}
+
+impl GlobalHotkeyAction {
+    /// Every global action, in Settings → Hotkeys render order.
+    pub const ALL: [Self; 3] = [Self::Capture, Self::Voice, Self::Search];
+
+    /// Human label shown in the Settings row / conflict copy.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capture => "Global Capture",
+            Self::Voice => "Global Voice Recording",
+            Self::Search => "Global Search",
+        }
+    }
+
+    /// Stable settings-encoding entry name for one persisted binding.
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Voice => "voice",
+            Self::Search => "search",
+        }
+    }
+}
+
+/// The user-customisable OS global shortcut table (Settings → Hotkeys,
+/// ADR-0007). Defaults: Capture `Super+Alt+E`, Voice `Super+Alt+R`,
+/// Search `Super+Alt+K`. Global combos must lead with Super and never use
+/// Ctrl — the Layer-4 runtime cannot express Ctrl-only global grabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalHotkeyBindings {
+    /// Global Essential Key tap combo.
+    pub capture: HotkeyCombo,
+    /// Global long-voice toggle combo.
+    pub voice: HotkeyCombo,
+    /// Global spotlight search toggle combo.
+    pub search: HotkeyCombo,
+}
+
+fn super_alt_combo(key: &str) -> HotkeyCombo {
+    HotkeyCombo {
+        command: false,
+        super_key: true,
+        alt: true,
+        shift: false,
+        key: key.to_owned(),
+    }
+}
+
+impl Default for GlobalHotkeyBindings {
+    /// Bundled defaults requested by the product: Super+Alt+E/R/K.
+    fn default() -> Self {
+        Self {
+            capture: super_alt_combo("e"),
+            voice: super_alt_combo("r"),
+            search: super_alt_combo("k"),
+        }
+    }
+}
+
+impl GlobalHotkeyBindings {
+    /// The combo currently bound to one global action.
+    pub fn combo(&self, action: GlobalHotkeyAction) -> &HotkeyCombo {
+        match action {
+            GlobalHotkeyAction::Capture => &self.capture,
+            GlobalHotkeyAction::Voice => &self.voice,
+            GlobalHotkeyAction::Search => &self.search,
+        }
+    }
+
+    /// Bind one global action to a combo (already validated by the caller).
+    pub fn set(&mut self, action: GlobalHotkeyAction, combo: HotkeyCombo) {
+        match action {
+            GlobalHotkeyAction::Capture => self.capture = combo,
+            GlobalHotkeyAction::Voice => self.voice = combo,
+            GlobalHotkeyAction::Search => self.search = combo,
+        }
+    }
+
+    /// First OTHER global action already using this exact combo.
+    pub fn find_conflict(
+        &self,
+        combo: &HotkeyCombo,
+        for_action: GlobalHotkeyAction,
+    ) -> Option<GlobalHotkeyAction> {
+        GlobalHotkeyAction::ALL
+            .into_iter()
+            .find(|action| *action != for_action && self.combo(*action) == combo)
+    }
+
+    /// Validate a candidate global combo: it must pass the base rebind
+    /// validation (never Esc, never Ctrl+digit), lead with Super, avoid
+    /// Ctrl (unsupported by the Layer-4 runtime), and carry Alt or Shift so
+    /// it cannot shadow a plain typing key. Errors carry user-facing copy.
+    pub fn validate_combo(combo: &HotkeyCombo) -> Result<(), String> {
+        combo.validate()?;
+        if !combo.super_key {
+            return Err(
+                "A global shortcut must lead with Super — the OS global-key modifier.".to_owned(),
+            );
+        }
+        if combo.command {
+            return Err(
+                "Global shortcuts can't use Ctrl/Cmd — pick a Super+Alt or Super+Shift combo."
+                    .to_owned(),
+            );
+        }
+        if !combo.alt && !combo.shift {
+            return Err(
+                "A global shortcut also needs Alt or Shift so it can't shadow typing.".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Deterministic settings-row encoding shared with [`HotkeyBindings`]:
+    /// `name=super+alt+key` entries joined with `|`. Written verbatim into
+    /// the SQLite settings row `global_hotkey_bindings`.
+    pub fn encode(&self) -> String {
+        GlobalHotkeyAction::ALL
+            .iter()
+            .map(|action| format!("{}={}", action.entry(), encode_combo(self.combo(*action))))
+            .collect::<Vec<String>>()
+            .join("|")
+    }
+
+    /// Lenient decode: entries that fail global validation or are malformed
+    /// fall back to the bundled default for THAT action only; an empty
+    /// string decodes to the full defaults.
+    pub fn decode(raw: &str) -> Self {
+        let mut bindings = Self::default();
+        for entry in raw.split('|') {
+            let Some((name, value)) = entry.split_once('=') else {
+                continue;
+            };
+            let Some(action) = GlobalHotkeyAction::ALL
+                .iter()
+                .copied()
+                .find(|a| a.entry() == name)
+            else {
+                continue;
+            };
+            let parts: Vec<&str> = value.split('+').collect();
+            let Some(key) = parts.last() else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            let mut combo = HotkeyCombo {
+                command: false,
+                super_key: false,
+                alt: false,
+                shift: false,
+                key: (*key).to_owned(),
+            };
+            for part in &parts[..parts.len() - 1] {
+                match *part {
+                    "ctrl" => combo.command = true,
+                    "super" => combo.super_key = true,
+                    "alt" => combo.alt = true,
+                    "shift" => combo.shift = true,
+                    _ => {
+                        combo = bindings.combo(action).clone();
+                        break;
+                    }
+                }
+            }
+            if Self::validate_combo(&combo).is_ok() {
+                bindings.set(action, combo);
+            }
+        }
+        bindings
+    }
+}
+
+/// Which Layer-4 backend currently serves the OS global shortcuts
+/// (ADR-0007). `Inactive` until the runtime reports its capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalHotkeyBackend {
+    /// Native OS hotkeys: Windows / macOS / Linux X11 (Tier 1).
+    Native,
+    /// XDG Desktop Portal GlobalShortcuts on Wayland (Tier 2).
+    WaylandPortal,
+    /// Compositor configuration + `--trigger` IPC fallback (Tier 3).
+    CompositorConfig,
+    /// No runtime has reported a capability yet.
+    Inactive,
+}
+
+impl GlobalHotkeyBackend {
+    /// Stable display label for the Settings → Hotkeys status row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native OS hotkeys",
+            Self::WaylandPortal => "Wayland portal",
+            Self::CompositorConfig => "Compositor config",
+            Self::Inactive => "Inactive",
+        }
+    }
+}
+
+/// Runtime-reported status of the global hotkey backend. `detail` carries
+/// the concrete compositor for `CompositorConfig` (e.g. `"niri"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalHotkeyStatus {
+    /// The active backend tier.
+    pub backend: GlobalHotkeyBackend,
+    /// Optional backend detail (compositor name).
+    pub detail: Option<String>,
+}
+
+impl Default for GlobalHotkeyStatus {
+    fn default() -> Self {
+        Self {
+            backend: GlobalHotkeyBackend::Inactive,
+            detail: None,
+        }
+    }
+}
+
+impl GlobalHotkeyStatus {
+    /// One-line Settings display, e.g. `Wayland portal` or
+    /// `Compositor config · niri`.
+    pub fn summary(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{} · {}", self.backend.label(), detail),
+            None => self.backend.label().to_owned(),
+        }
+    }
+}
+
+fn encode_combo(combo: &HotkeyCombo) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if combo.super_key {
+        parts.push("super");
+    }
+    if combo.command {
+        parts.push("ctrl");
+    }
+    if combo.alt {
+        parts.push("alt");
+    }
+    if combo.shift {
+        parts.push("shift");
+    }
+    parts.push(&combo.key);
+    parts.join("+")
+}
+
+fn parse_binding_entry(entry: &str) -> Option<(HotkeyAction, HotkeyCombo)> {
+    let (name, value) = entry.split_once('=')?;
+    let action = HotkeyAction::ALL
+        .iter()
+        .copied()
+        .find(|a| a.entry() == name)?;
+    let mut parts: Vec<&str> = value.split('+').collect();
+    let key = parts.pop()?;
+    if key.is_empty() {
+        return None;
+    }
+    let mut command = false;
+    let mut super_key = false;
+    let mut alt = false;
+    let mut shift = false;
+    for part in parts {
+        match part {
+            "ctrl" => command = true,
+            "super" => super_key = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            _ => return None,
+        }
+    }
+    let combo = HotkeyCombo {
+        command,
+        super_key,
+        alt,
+        shift,
+        key: key.to_owned(),
+    };
+    // Persisted rows must also satisfy the live rebind validation, so a
+    // hand-edited reserved combo decodes back to its default.
+    if combo.validate().is_err() {
+        return None;
+    }
+    Some((action, combo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1730,283 @@ mod tests {
             local.clipboard_preview.as_ref().map(|p| p.text.as_str()),
             Some("copied snippet")
         );
+    }
+
+    #[test]
+    fn default_hotkeys_match_the_original_hardcoded_shell_shortcuts() {
+        let bindings = HotkeyBindings::default();
+        assert_eq!(bindings.combo(HotkeyAction::EssentialKey).label(), "CTRL+N");
+        assert_eq!(
+            bindings.combo(HotkeyAction::LongVoice).label(),
+            "CTRL+SHIFT+R"
+        );
+        assert_eq!(
+            bindings.combo(HotkeyAction::PasteIntoCapture).label(),
+            "CTRL+V"
+        );
+        assert_eq!(bindings.combo(HotkeyAction::Search).label(), "CTRL+K");
+        assert_eq!(
+            bindings.combo(HotkeyAction::ToggleSidebar).label(),
+            "CTRL+B"
+        );
+        assert_eq!(bindings.combo(HotkeyAction::Settings).label(), "CTRL+,");
+    }
+
+    #[test]
+    fn hotkey_validation_requires_a_modifier_and_rejects_reserved_combos() {
+        let ok = HotkeyCombo {
+            command: true,
+            super_key: false,
+            alt: false,
+            shift: false,
+            key: "j".to_owned(),
+        };
+        assert!(ok.validate().is_ok());
+        let alt_only = HotkeyCombo {
+            command: false,
+            super_key: false,
+            alt: true,
+            shift: false,
+            key: "j".to_owned(),
+        };
+        assert!(alt_only.validate().is_ok());
+        // Plain keys without Ctrl/Cmd or Alt are rejected.
+        let plain = HotkeyCombo {
+            command: false,
+            super_key: false,
+            alt: false,
+            shift: false,
+            key: "j".to_owned(),
+        };
+        assert!(plain.validate().is_err());
+        // Esc stays reserved for overlay/rebind cancel.
+        let esc = HotkeyCombo {
+            command: true,
+            super_key: false,
+            alt: false,
+            shift: false,
+            key: "escape".to_owned(),
+        };
+        assert!(esc.validate().is_err());
+        // Ctrl+1..=9 stay reserved for workspace navigation.
+        for digit in ["1", "4", "9"] {
+            let nav = HotkeyCombo {
+                command: true,
+                super_key: false,
+                alt: false,
+                shift: false,
+                key: digit.to_owned(),
+            };
+            assert!(nav.validate().is_err(), "Ctrl+{digit} must be rejected");
+        }
+        // Ctrl+0 is outside the nav range and binds fine.
+        let zero = HotkeyCombo {
+            command: true,
+            super_key: false,
+            alt: false,
+            shift: false,
+            key: "0".to_owned(),
+        };
+        assert!(zero.validate().is_ok());
+    }
+
+    #[test]
+    fn hotkey_conflict_detection_excludes_the_rebinding_action() {
+        let bindings = HotkeyBindings::default();
+        // Ctrl+K collides with Search when rebinding anything else.
+        assert_eq!(
+            bindings.find_conflict(&command_combo("k"), HotkeyAction::EssentialKey),
+            Some(HotkeyAction::Search)
+        );
+        // The action already owning the combo is never reported.
+        assert_eq!(
+            bindings.find_conflict(&command_combo("k"), HotkeyAction::Search),
+            None
+        );
+        // A free combo conflicts with nothing.
+        assert_eq!(
+            bindings.find_conflict(&command_combo("j"), HotkeyAction::Settings),
+            None
+        );
+    }
+
+    #[test]
+    fn hotkey_encoding_round_trips_and_decodes_leniently() {
+        let encoded = HotkeyBindings::default().encode();
+        assert_eq!(HotkeyBindings::decode(&encoded), HotkeyBindings::default());
+        // Empty settings rows (pre-feature snapshots) decode to defaults.
+        assert_eq!(HotkeyBindings::decode(""), HotkeyBindings::default());
+        // A rebound table round-trips exactly.
+        let mut rebound = HotkeyBindings::default();
+        rebound.set(
+            HotkeyAction::EssentialKey,
+            HotkeyCombo {
+                command: true,
+                super_key: false,
+                alt: false,
+                shift: false,
+                key: "space".to_owned(),
+            },
+        );
+        rebound.set(
+            HotkeyAction::Settings,
+            HotkeyCombo {
+                command: false,
+                super_key: false,
+                alt: true,
+                shift: false,
+                key: "f12".to_owned(),
+            },
+        );
+        assert_eq!(HotkeyBindings::decode(&rebound.encode()), rebound);
+        // Malformed or reserved entries fall back per-action, never wholesale.
+        let partial = format!("{encoded}|essential=ctrl+1|bogus=ctrl+x|search=ctrl+q|garbage");
+        let decoded = HotkeyBindings::decode(&partial);
+        assert_eq!(decoded.search.key, "q", "the one valid entry survives");
+        assert_eq!(
+            decoded.essential_key,
+            HotkeyBindings::default().essential_key,
+            "a reserved Ctrl+1 entry decodes back to the default"
+        );
+    }
+
+    #[test]
+    fn hotkey_combo_label_renders_super_and_stays_backward_compatible() {
+        let combo = HotkeyCombo {
+            command: false,
+            super_key: true,
+            alt: true,
+            shift: false,
+            key: "e".to_owned(),
+        };
+        assert_eq!(combo.label(), "SUPER+ALT+E");
+        // Payloads saved before `super_key` existed decode with Super off.
+        let legacy = r#"{"command":true,"alt":false,"shift":false,"key":"n"}"#;
+        let decoded: HotkeyCombo = serde_json::from_str(legacy).expect("legacy combo");
+        assert!(!decoded.super_key);
+        assert_eq!(decoded.label(), "CTRL+N");
+    }
+
+    #[test]
+    fn global_hotkey_defaults_are_super_alt_e_r_k() {
+        let bindings = GlobalHotkeyBindings::default();
+        assert_eq!(bindings.capture.label(), "SUPER+ALT+E");
+        assert_eq!(bindings.voice.label(), "SUPER+ALT+R");
+        assert_eq!(bindings.search.label(), "SUPER+ALT+K");
+        assert_eq!(
+            bindings.encode(),
+            "capture=super+alt+e|voice=super+alt+r|search=super+alt+k"
+        );
+        assert_eq!(GlobalHotkeyBindings::decode(&bindings.encode()), bindings);
+    }
+
+    #[test]
+    fn global_hotkey_validation_requires_super_and_rejects_ctrl_or_bare_combos() {
+        assert!(
+            GlobalHotkeyBindings::validate_combo(&HotkeyCombo {
+                command: false,
+                super_key: true,
+                alt: true,
+                shift: false,
+                key: "e".to_owned(),
+            })
+            .is_ok()
+        );
+        // Missing Super (an in-app-style combo) is not a valid global combo.
+        assert!(
+            GlobalHotkeyBindings::validate_combo(&HotkeyCombo {
+                command: true,
+                super_key: false,
+                alt: false,
+                shift: false,
+                key: "n".to_owned(),
+            })
+            .is_err()
+        );
+        // Ctrl is unsupported by the Layer-4 global runtime.
+        assert!(
+            GlobalHotkeyBindings::validate_combo(&HotkeyCombo {
+                command: true,
+                super_key: true,
+                alt: true,
+                shift: false,
+                key: "e".to_owned(),
+            })
+            .is_err()
+        );
+        // Super alone could shadow typing.
+        assert!(
+            GlobalHotkeyBindings::validate_combo(&HotkeyCombo {
+                command: false,
+                super_key: true,
+                alt: false,
+                shift: false,
+                key: "e".to_owned(),
+            })
+            .is_err()
+        );
+        // Reserved combos stay reserved even with Super.
+        assert!(
+            GlobalHotkeyBindings::validate_combo(&HotkeyCombo {
+                command: false,
+                super_key: true,
+                alt: true,
+                shift: false,
+                key: "escape".to_owned(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn global_hotkey_conflict_detection_excludes_the_rebinding_action() {
+        let bindings = GlobalHotkeyBindings::default();
+        assert_eq!(
+            bindings.find_conflict(
+                &HotkeyCombo {
+                    command: false,
+                    super_key: true,
+                    alt: true,
+                    shift: false,
+                    key: "r".to_owned(),
+                },
+                GlobalHotkeyAction::Capture
+            ),
+            Some(GlobalHotkeyAction::Voice)
+        );
+        assert_eq!(
+            bindings.find_conflict(
+                bindings.combo(GlobalHotkeyAction::Voice),
+                GlobalHotkeyAction::Voice
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn global_hotkey_encoding_decodes_leniently_per_action() {
+        let partial = "capture=super+shift+e|voice=ctrl+alt+d|bogus=super+alt+x|garbage";
+        let decoded = GlobalHotkeyBindings::decode(partial);
+        assert_eq!(decoded.capture.label(), "SUPER+SHIFT+E");
+        assert_eq!(
+            decoded.voice,
+            GlobalHotkeyBindings::default().voice,
+            "a ctrl-bearing entry falls back to the default"
+        );
+        assert_eq!(decoded.search, GlobalHotkeyBindings::default().search);
+        assert_eq!(
+            GlobalHotkeyBindings::decode("").search,
+            GlobalHotkeyBindings::default().search
+        );
+    }
+
+    #[test]
+    fn global_hotkey_status_summary_is_stable() {
+        assert_eq!(GlobalHotkeyStatus::default().summary(), "Inactive");
+        let status = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackend::CompositorConfig,
+            detail: Some("niri".to_owned()),
+        };
+        assert_eq!(status.summary(), "Compositor config · niri");
     }
 }

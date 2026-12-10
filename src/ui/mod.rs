@@ -9,15 +9,20 @@ pub mod motion;
 pub mod theme;
 pub mod views;
 
-use crate::app::{
-    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, IpcServer, McpRuntime,
-    QuickCaptureField, SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode, TriggerCommand,
-    VoiceCaptureMode, WorkspaceView, default_ipc_socket_path, trigger_to_app_message,
+use crate::app::ipc_runtime::{
+    RebindOutcome, next_hotkey_trigger, open_global_shortcut_portal, rebind_global_hotkeys,
+    start_global_hotkey_runtime,
 };
-use crate::ui::keyboard::keyboard_event_to_message;
+use crate::app::{
+    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, GlobalHotkeyBackend,
+    GlobalHotkeyBindings, HotkeyCombo, IpcServer, McpRuntime, QuickCaptureField, SidebarMode,
+    StoreOpenTarget, StoreRuntime, ThemeMode, TriggerCommand, VoiceCaptureMode, WorkspaceView,
+    default_ipc_socket_path, trigger_to_app_message,
+};
+use crate::ui::keyboard::{keyboard_event_to_message, sidebar_nav_shortcut};
 use crate::ui::motion::{MotionState, is_active_pulse};
-use iced::Element;
-use iced::Task;
+use iced::window::{self, Event as WindowEventKind, Id as WindowId, Settings as WindowSettings};
+use iced::{Element, Size, Task};
 use std::time::{Duration, Instant};
 
 /// Parsed command-line launch options for the desktop shell.
@@ -389,6 +394,23 @@ pub struct ShellState {
     /// (`$XDG_RUNTIME_DIR/open-essential.sock`, OS data-dir fallback).
     /// Zero-IO on construction: env resolution only.
     pub ipc_socket_path: std::path::PathBuf,
+    /// `true` once the Layer-4 global hotkey runtime boot has been
+    /// dispatched (ADR-0007), so a repeated `WorkspaceLoaded` never starts a
+    /// second manager (one process-global native hotkey bridge per process).
+    global_hotkey_runtime_started: bool,
+    /// The opaque [`iced::window::Id`] of the main application window, opened
+    /// at boot through the `iced::daemon` multi-window API (`None` in pure
+    /// unit tests, which never run a runtime).
+    pub main_window: Option<WindowId>,
+    /// `true` while the MAIN window currently holds keyboard focus, tracked
+    /// via per-window `iced::window::events()`. A global trigger arriving
+    /// while the main window is unfocused opens the compact floating popup
+    /// instead of stealing focus from the user's current workspace.
+    pub main_window_focused: bool,
+    /// The compact floating popup window opened for an unfocused global
+    /// trigger (`None` = no overlay). Closing it — on modal dismissal or a
+    /// close request — clears this field without quitting the daemon.
+    pub overlay_window: Option<WindowId>,
 }
 
 impl ShellState {
@@ -408,6 +430,10 @@ impl ShellState {
             essential_key_down: false,
             essential_promoted_to_hold: false,
             ipc_socket_path: default_ipc_socket_path(),
+            global_hotkey_runtime_started: false,
+            main_window: None,
+            main_window_focused: false,
+            overlay_window: None,
         }
     }
 
@@ -453,12 +479,17 @@ pub enum UiMessage {
     PointerMoved(f32),
     /// The cursor left the window while undocked; hides a peeking drawer.
     PointerLeft,
-    /// Essential Key (`Ctrl/Cmd+N`) press: arms the hold timer and resolves
-    /// into a tap or a promoted hold on release.
+    /// Essential Key press (the combo bound in `app.hotkey_bindings`): arms
+    /// the hold timer and resolves into a tap or a promoted hold on release.
     EssentialKeyPressed,
     /// Essential Key release: tap (< threshold) opens the text capture bar,
     /// hold (>= threshold) finishes the hold recording.
     EssentialKeyReleased,
+    /// A key lift with its normalised label (emitted for every releasable
+    /// key by the subscription): the shell resolves it against the Essential
+    /// Key binding and ignores every other label, so tap-vs-hold keeps
+    /// working on whatever key Essential Key is rebound to.
+    KeyReleaseLabel(String),
     /// The hold threshold elapsed for `seq`; a stale `seq` (the key was
     /// released or re-pressed meanwhile) is dropped.
     EssentialKeyHoldThreshold(u64),
@@ -475,6 +506,11 @@ pub enum UiMessage {
     /// over the single-instance IPC socket: focus the window and apply the
     /// mapped app transition ([`trigger_to_app_message`]).
     IpcTrigger(TriggerCommand),
+    /// A per-window event from `iced::window::events()`: main-window focus
+    /// tracking, close requests, and the clean `iced::exit()` path. Tagged
+    /// with the originating [`iced::window::Id`] so a floating overlay
+    /// losing focus never aborts a capture the MAIN window holds.
+    WindowEvent(WindowId, WindowEventKind),
 }
 
 /// Hold duration (ms) after which an Essential Key press promotes from tap
@@ -487,6 +523,15 @@ pub const ESSENTIAL_HOLD_THRESHOLD_MS: u64 = 300;
 /// mouse-move overhead.
 pub fn should_track_sidebar_hover(shell: &ShellState) -> bool {
     shell.app.sidebar_mode != SidebarMode::Docked
+}
+
+/// Focus-time clipboard auto-probing dispatches only on the MAIN window's
+/// `Focused` window event while the persisted `clipboard_suggest_enabled`
+/// toggle is on; the predicate reads the app state OUTSIDE the mapping
+/// closure so the closure stays zero-sized, and the disabled case produces
+/// no effects on focus.
+pub fn should_probe_clipboard_on_focus(shell: &ShellState) -> bool {
+    shell.app.clipboard_suggest_enabled
 }
 
 /// Width of the left-edge hot zone that reveals the undocked sidebar.
@@ -557,6 +602,106 @@ fn dispatch_app(shell: &mut ShellState, message: AppMessage) -> Task<UiMessage> 
     dispatch_hover(shell, Some(message))
 }
 
+/// Arm the Essential Key hold timer for THIS press; the release resolves
+/// the gesture either way, and the threshold only promotes while the same
+/// press is still held (`seq` guards stale timer replies).
+fn essential_press(shell: &mut ShellState) -> Task<UiMessage> {
+    shell.essential_key_down = true;
+    shell.essential_promoted_to_hold = false;
+    shell.essential_hold_seq += 1;
+    let seq = shell.essential_hold_seq;
+    // The sleep is created INSIDE the async block (deferred): calling
+    // `tokio::time::sleep` eagerly would need a live reactor and panic
+    // in headless unit tests — polled by Iced's tokio runtime in the
+    // real shell.
+    Task::perform(
+        async move {
+            tokio::time::sleep(Duration::from_millis(ESSENTIAL_HOLD_THRESHOLD_MS)).await;
+            UiMessage::EssentialKeyHoldThreshold(seq)
+        },
+        |message| message,
+    )
+}
+
+/// Resolve an Essential Key lift: tap (< threshold) opens the text capture
+/// bar, hold (>= threshold) finishes the hold recording. A lift while no
+/// gesture is armed is a plain keystroke — dropped untouched.
+fn essential_release(shell: &mut ShellState) -> Task<UiMessage> {
+    if !shell.essential_key_down {
+        // Plain key typed into an input: no gesture was armed.
+        return Task::none();
+    }
+    shell.essential_key_down = false;
+    if shell.essential_promoted_to_hold {
+        shell.essential_promoted_to_hold = false;
+        dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+    } else if shell.app.quick_capture_open
+        && shell.app.quick_capture.voice_mode == VoiceCaptureMode::Idle
+    {
+        // Tap toggle: a second tap closes an open Idle text bar.
+        dispatch_app(shell, AppMessage::CloseOverlay)
+    } else {
+        dispatch_app(shell, AppMessage::EssentialKeyTapText)
+    }
+}
+
+/// Resolve a Command/Alt hotkey candidate against `shell.app.hotkey_bindings`
+/// (the binding table lives in app state, so this lives in the shell — the
+/// subscription closure stays zero-sized): rebind capture intercepts every
+/// candidate first, then the Essential Key gesture, the focus-gated paste,
+/// the fixed dynamic `Ctrl+1..=N` sidebar navigation, and finally the four
+/// remaining workspace shortcuts. Unbound combos touch nothing.
+fn route_hotkey_candidate(shell: &mut ShellState, combo: &HotkeyCombo) -> Task<UiMessage> {
+    if shell.app.rebinding_global_hotkey.is_some() {
+        // Global rebind capture outranks live dispatch: the captured combo
+        // (Super combos included) commits through app-core validation, which
+        // owns the conflict feedback copy.
+        return dispatch_app(
+            shell,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: combo.clone(),
+            },
+        );
+    }
+    if shell.app.rebinding_hotkey.is_some() {
+        return dispatch_app(
+            shell,
+            AppMessage::HotkeyCandidate {
+                combo: combo.clone(),
+            },
+        );
+    }
+    if *combo == shell.app.hotkey_bindings.essential_key {
+        return essential_press(shell);
+    }
+    if *combo == shell.app.hotkey_bindings.paste {
+        return if shell.app.quick_capture_open {
+            dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
+        } else {
+            Task::none()
+        };
+    }
+    if combo.command
+        && !combo.alt
+        && !combo.shift
+        && let Some(view) = sidebar_nav_shortcut(&combo.key)
+    {
+        return dispatch_app(shell, AppMessage::SelectNav(view));
+    }
+    let target = if *combo == shell.app.hotkey_bindings.long_voice {
+        AppMessage::ToggleLongVoice
+    } else if *combo == shell.app.hotkey_bindings.search {
+        AppMessage::ToggleSearch
+    } else if *combo == shell.app.hotkey_bindings.sidebar {
+        AppMessage::ToggleSidebar
+    } else if *combo == shell.app.hotkey_bindings.settings {
+        AppMessage::SelectNav(WorkspaceView::Settings)
+    } else {
+        return Task::none();
+    };
+    dispatch_app(shell, target)
+}
+
 /// True while opening Settings must immediately probe hardware & preset
 /// installs: the shell dispatches a follow-up `AiRefreshManagedStatus`
 /// exactly when a `SelectNav(WorkspaceView::Settings)` lands while the live
@@ -564,6 +709,57 @@ fn dispatch_app(shell: &mut ShellState, message: AppMessage) -> Task<UiMessage> 
 pub fn should_probe_managed_status(message: &AppMessage, state: &AppState) -> bool {
     matches!(message, AppMessage::SelectNav(WorkspaceView::Settings))
         && state.managed_ai_status.is_none()
+}
+
+/// True exactly when the shell boots the Layer-4 global hotkey runtime
+/// (ADR-0007): once when a `WorkspaceLoaded` settles (success or failure —
+/// the built-in defaults are still a valid binding table to register).
+pub fn should_start_global_hotkey_runtime(message: &AppMessage, started: bool) -> bool {
+    matches!(message, AppMessage::WorkspaceLoaded(_)) && !started
+}
+
+/// True when a saved global rebind/Reset changed the binding table while the
+/// native runtime is live — the shell re-registers the OS hotkeys in place
+/// (executing "ApplyGlobalHotkeys"). Wayland-portal bindings are user-owned
+/// (the Configure button opens the portal dialog) and Tier-3 snippets
+/// regenerate live in Settings, so neither re-applies here; the Tier-3
+/// `config.kdl` write stays behind the explicit opt-in Apply button.
+pub fn should_reapply_global_hotkeys(
+    before: &GlobalHotkeyBindings,
+    state: &AppState,
+    started: bool,
+) -> bool {
+    started
+        && state.global_hotkey_status.backend == GlobalHotkeyBackend::Native
+        && *before != state.global_hotkey_bindings
+}
+
+/// Pure outcome mapping for [`AppEffect::ApplyNiriGlobalHotkeys`]: decode
+/// the persisted binding table, apply the managed Niri block through the
+/// live runtime, and report it as [`AppMessage::NiriConfigApplied`] (the
+/// feedback copy lives in app-core). A runtime that never started maps to
+/// honest failure feedback instead of a silent no-op.
+pub fn niri_apply_followup(encoded: &str) -> AppMessage {
+    let bindings = GlobalHotkeyBindings::decode(encoded);
+    match rebind_global_hotkeys(&bindings) {
+        Some(Ok(RebindOutcome::Snippets { applied, .. })) => AppMessage::NiriConfigApplied {
+            applied: applied.is_some(),
+            detail: applied
+                .map(|outcome| format!("Niri global hotkey block applied ({outcome:?}).")),
+        },
+        Some(Ok(_)) => AppMessage::NiriConfigApplied {
+            applied: false,
+            detail: Some("this backend does not write the Niri config".to_owned()),
+        },
+        Some(Err(err)) => AppMessage::NiriConfigApplied {
+            applied: false,
+            detail: Some(err),
+        },
+        None => AppMessage::NiriConfigApplied {
+            applied: false,
+            detail: Some("global hotkey runtime is not running in this window".to_owned()),
+        },
+    }
 }
 
 /// True exactly while the shell must subscribe to `iced::window::frames()`:
@@ -575,29 +771,133 @@ pub fn should_request_frames(shell: &ShellState) -> bool {
     (shell.motion.is_animating() || is_active_pulse(&shell.app)) && !shell.app.reduced_motion
 }
 
+/// Which compact floating popup a global trigger opens while the MAIN window
+/// is unfocused. `Focus` raises the existing window and never opens one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// Quick Capture / Voice popup (`Open Essential Quick Capture`).
+    QuickCapture,
+    /// Spotlight Search popup (`Open Essential Search`).
+    Search,
+}
+
+/// Pure trigger→overlay mapping so tests can pin the routing without a
+/// runtime: Capture and Voice share the Quick Capture popup, Search opens
+/// the Spotlight popup, Focus opens nothing.
+pub fn overlay_kind_for_trigger(cmd: TriggerCommand) -> Option<OverlayKind> {
+    match cmd {
+        TriggerCommand::Capture | TriggerCommand::Voice => Some(OverlayKind::QuickCapture),
+        TriggerCommand::Search => Some(OverlayKind::Search),
+        TriggerCommand::Focus => None,
+    }
+}
+
+/// Popup window widths/heights — multiples of 4 so the window rides the
+/// 4px grid. Quick Capture/Voice gets 640x400 (image thumbnail + voice meter
+/// fit comfortably without clipping), Spotlight Search gets 680x480.
+pub const OVERLAY_QUICK_CAPTURE_WIDTH: f32 = 640.0;
+pub const OVERLAY_QUICK_CAPTURE_HEIGHT: f32 = 400.0;
+pub const OVERLAY_SEARCH_WIDTH: f32 = 680.0;
+pub const OVERLAY_SEARCH_HEIGHT: f32 = 480.0;
+
+/// Compact popup size per [`OverlayKind`].
+pub fn overlay_size_for(kind: OverlayKind) -> Size {
+    match kind {
+        OverlayKind::QuickCapture => {
+            Size::new(OVERLAY_QUICK_CAPTURE_WIDTH, OVERLAY_QUICK_CAPTURE_HEIGHT)
+        }
+        OverlayKind::Search => Size::new(OVERLAY_SEARCH_WIDTH, OVERLAY_SEARCH_HEIGHT),
+    }
+}
+
+/// Settings for the floating popup: centered on the user's current monitor,
+/// always on top, borderless, fixed size, and owned by the shell lifecycle —
+/// a close request must never auto-exit the daemon (the overlay is closed
+/// through `UiMessage::WindowEvent` instead).
+pub fn overlay_window_settings(kind: OverlayKind) -> WindowSettings {
+    WindowSettings {
+        size: overlay_size_for(kind),
+        position: window::Position::Centered,
+        level: window::Level::AlwaysOnTop,
+        decorations: false,
+        resizable: false,
+        exit_on_close_request: false,
+        ..WindowSettings::default()
+    }
+}
+
+/// The main application window: standard decorations and size, but
+/// `exit_on_close_request = false` because the daemon owns termination —
+/// closing the main window routes through [`UiMessage::WindowEvent`] and
+/// exits via `iced::exit()`.
+pub fn main_window_settings() -> WindowSettings {
+    WindowSettings {
+        exit_on_close_request: false,
+        ..WindowSettings::default()
+    }
+}
+
+/// True once both modal dialogs are closed: the floating popup's reason to
+/// exist is gone, so the shell closes the overlay window itself.
+pub fn overlay_should_close(app: &AppState) -> bool {
+    !app.quick_capture_open && !app.search_open
+}
+
+/// Per-window daemon title: the main window keeps [`APP_TITLE`], the
+/// floating popup shows which standalone modal it renders. The two popup
+/// titles are exactly what the Niri floating window-rule matches
+/// (`^Open Essential (Quick Capture|Search)$`).
+pub fn window_title(shell: &ShellState, window: WindowId) -> String {
+    if shell.overlay_window == Some(window) {
+        if shell.app.search_open {
+            "Open Essential Search".to_owned()
+        } else {
+            "Open Essential Quick Capture".to_owned()
+        }
+    } else {
+        APP_TITLE.to_owned()
+    }
+}
+
 /// Runs the Iced application with default launch options (Light theme,
 /// For-you view). Kept for compatibility with the Phase 1 entry point.
 pub fn run() -> iced::Result {
     run_with_options(LaunchOptions::default())
 }
 
-/// Root view mapped into shell messages: the `fn` item (rather than a
-/// closure) keeps the output lifetime general over every `&ShellState`
-/// borrow, which `iced::application`'s `ViewFn` requires.
-fn root_mapped(shell: &ShellState) -> Element<'_, UiMessage> {
-    views::root_with_motion(&shell.app, &shell.motion).map(UiMessage::App)
+/// Root view mapped into shell messages, per window: the floating popup
+/// renders ONLY the standalone modal card (zero dim backdrop, no duplicate
+/// in-app modal), while the main window renders the full root with its
+/// modal overlay suppressed whenever the popup is open. The `fn` item
+/// (rather than a closure) keeps the output lifetime general over every
+/// `&ShellState` borrow, which the daemon's `ViewFn` requires.
+fn root_mapped(shell: &ShellState, window: WindowId) -> Element<'_, UiMessage> {
+    if shell.overlay_window == Some(window) {
+        return views::overlay_window_view(&shell.app, &shell.motion).map(UiMessage::App);
+    }
+    views::root_main_window(&shell.app, &shell.motion, shell.overlay_window.is_some())
+        .map(UiMessage::App)
 }
 
-/// Runs the Iced application with explicit launch options: the bundled OFL
-/// fonts are registered, the token-derived theme is wired to state, keyboard
-/// shortcuts (`Esc`, `Ctrl/Cmd+K`, `Ctrl/Cmd+N`, `Ctrl/Cmd+B`) drive overlays
-/// and the sidebar layout, spring frames are subscribed only while
-/// [`should_request_frames`] holds, and Geist stays the default family.
+/// Runs the Iced 0.14 multi-window [`iced::daemon`]: no window exists until
+/// the boot task opens the main one, so a global trigger arriving while the
+/// user works in another app can open a compact floating popup WITHOUT
+/// stealing focus. The bundled OFL fonts are registered, the token-derived
+/// theme is wired to state, keyboard shortcuts (`Esc`, `Ctrl/Cmd+K`,
+/// `Ctrl/Cmd+N`, `Ctrl/Cmd+B`) drive overlays and the sidebar layout, spring
+/// frames are subscribed only while [`should_request_frames`] holds, and
+/// Geist stays the default family. Closing the main window exits the daemon
+/// via `iced::exit()`; closing the overlay only clears overlay state.
 pub fn run_with_options(options: LaunchOptions) -> iced::Result {
-    let mut app = iced::application(
+    let mut app = iced::daemon(
         move || {
-            let shell = ShellState::with_live_runtimes(options.boot(), &options);
-            let mut boot_tasks = vec![options.boot_task().map(UiMessage::App)];
+            let mut shell = ShellState::with_live_runtimes(options.boot(), &options);
+            let (main_id, open_main) = window::open(main_window_settings());
+            shell.main_window = Some(main_id);
+            let mut boot_tasks = vec![
+                open_main.map(|_| UiMessage::Noop),
+                options.boot_task().map(UiMessage::App),
+            ];
             if let Some(mcp) = shell.mcp.clone() {
                 boot_tasks.push(Task::perform(mcp.boot_auto_sync(), |opt| {
                     opt.map_or(UiMessage::Noop, UiMessage::App)
@@ -608,7 +908,7 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
             }
             if let Some(cmd) = options.trigger {
                 // No running instance handled `--trigger`, so this fresh
-                // window runs it on startup through the same IPC path.
+                // daemon runs it on startup through the same IPC path.
                 boot_tasks.push(Task::perform(
                     std::future::ready(cmd),
                     UiMessage::IpcTrigger,
@@ -620,8 +920,8 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
         root_mapped,
     )
     .subscription(subscription)
-    .theme(|shell: &ShellState| theme::theme_for(shell.app.theme))
-    .title(APP_TITLE);
+    .theme(|shell: &ShellState, _window: WindowId| theme::theme_for(shell.app.theme))
+    .title(window_title);
 
     for font_bytes in theme::fonts::ALL_FONTS {
         app = app.font(*font_bytes);
@@ -673,10 +973,22 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     if should_request_frames(shell) {
         subscriptions.push(iced::window::frames().map(UiMessage::Frame));
     }
+    // Per-window events (Iced 0.14 multi-window `iced::daemon`): MAIN-window
+    // focus tracking + the focus-time clipboard auto-probe (gated on the
+    // persisted toggle inside `update_shell`), overlay close-request/close
+    // handling, and the clean `iced::exit()` path when the main window
+    // closes. The mapping closure is ZST (variant construction only).
+    subscriptions.push(iced::window::events().map(|(id, event)| UiMessage::WindowEvent(id, event)));
     subscriptions.push(
         iced::Subscription::run_with(shell.ipc_socket_path.clone(), ipc_trigger_stream)
             .map(UiMessage::IpcTrigger),
     );
+    // OS global hotkeys (ADR-0007): runtime presses arrive on the same
+    // `TriggerCommand` channel as socket IPC triggers, so they reuse the
+    // `IpcTrigger` routing. The stream is process-global (one native hotkey
+    // bridge per process), so an extra window's stream simply parks until a
+    // runtime exists in this process.
+    subscriptions.push(iced::Subscription::run(hotkey_trigger_stream).map(UiMessage::IpcTrigger));
     iced::Subscription::batch(subscriptions)
 }
 
@@ -713,6 +1025,17 @@ fn ipc_trigger_stream(
                 .await
                 .map(|cmd| (cmd, Some(server)))
         }
+    })
+}
+
+/// Streams OS global hotkey presses from the Layer-4 runtime (ADR-0007).
+/// The receiver slot is filled asynchronously by the boot task, so this
+/// stream parks on [`next_hotkey_trigger`] until a runtime exists — it never
+/// registers native hotkeys inside the subscription itself. Zero-capture
+/// builder, satisfying Iced 0.14's non-capturing closure rule.
+fn hotkey_trigger_stream() -> impl iced::futures::Stream<Item = TriggerCommand> + use<> {
+    iced::futures::stream::unfold((), |()| async move {
+        next_hotkey_trigger().await.map(|cmd| (cmd, ()))
     })
 }
 
@@ -893,6 +1216,21 @@ fn batch_effects(
     Task::batch(tasks)
 }
 
+/// Abort an armed Essential Key press / in-flight hold recording so a stray
+/// capture never dangles when the window actually HOLDING the capture loses
+/// focus (the main window, or the floating popup while one is open).
+fn abort_capture_hold(shell: &mut ShellState) -> Task<UiMessage> {
+    if shell.essential_key_down
+        || shell.app.quick_capture.voice_mode == VoiceCaptureMode::HoldRecording
+    {
+        shell.essential_key_down = false;
+        shell.essential_promoted_to_hold = false;
+        dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+    } else {
+        Task::none()
+    }
+}
+
 /// Shell transition: [`UiMessage::App`] forwards through [`update_app`] and then
 /// syncs every spring target from the evolved app state (interruptible —
 /// running springs redirect without losing momentum), [`UiMessage::Frame`]
@@ -906,10 +1244,37 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         UiMessage::Noop => Task::none(),
         UiMessage::IpcTrigger(cmd) => {
             // A global desktop hotkey fired from an external `--trigger`
-            // process: raise/focus the existing window (Wayland compositors
-            // only honor focus requests from the app itself), then dispatch
-            // the mapped core transition, if any.
-            let focus = iced::window::oldest().and_then(iced::window::gain_focus::<UiMessage>);
+            // process. While the MAIN window is unfocused the user works in
+            // another app/workspace, and Wayland compositors never honor
+            // `gain_focus` from a background window — so instead open (or
+            // reuse/resize) the compact floating popup and render the modal
+            // there. Only the focused main window raises itself.
+            if let Some(kind) = overlay_kind_for_trigger(cmd)
+                && !shell.main_window_focused
+            {
+                let mut tasks: Vec<Task<UiMessage>> = Vec::new();
+                match shell.overlay_window {
+                    Some(existing) => {
+                        tasks.push(window::resize::<UiMessage>(
+                            existing,
+                            overlay_size_for(kind),
+                        ));
+                        tasks.push(window::gain_focus::<UiMessage>(existing));
+                    }
+                    None => {
+                        let (id, open) = window::open(overlay_window_settings(kind));
+                        shell.overlay_window = Some(id);
+                        tasks.push(open.map(|_| UiMessage::Noop));
+                    }
+                }
+                if let Some(message) = trigger_to_app_message(cmd, &shell.app) {
+                    tasks.push(dispatch_app(shell, message));
+                }
+                return Task::batch(tasks);
+            }
+            // Focused main window (or a `Focus` trigger): raise/focus the
+            // existing window and dispatch the mapped core transition.
+            let focus = window::oldest().and_then(window::gain_focus::<UiMessage>);
             match trigger_to_app_message(cmd, &shell.app) {
                 Some(message) => Task::batch(vec![focus, dispatch_app(shell, message)]),
                 None => focus,
@@ -957,26 +1322,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             let target = sidebar_hover_transition(&shell.app, f32::INFINITY);
             dispatch_hover(shell, target)
         }
-        UiMessage::EssentialKeyPressed => {
-            // Arm the hold timer for THIS press; the release resolves the
-            // gesture either way, and the threshold only promotes while the
-            // same press is still held (`seq` guards stale timer replies).
-            shell.essential_key_down = true;
-            shell.essential_promoted_to_hold = false;
-            shell.essential_hold_seq += 1;
-            let seq = shell.essential_hold_seq;
-            // The sleep is created INSIDE the async block (deferred): calling
-            // `tokio::time::sleep` eagerly would need a live reactor and panic
-            // in headless unit tests — polled by Iced's tokio runtime in the
-            // real shell.
-            Task::perform(
-                async move {
-                    tokio::time::sleep(Duration::from_millis(ESSENTIAL_HOLD_THRESHOLD_MS)).await;
-                    UiMessage::EssentialKeyHoldThreshold(seq)
-                },
-                |message| message,
-            )
-        }
+        UiMessage::EssentialKeyPressed => essential_press(shell),
         UiMessage::EssentialKeyHoldThreshold(seq) => {
             if shell.essential_key_down
                 && seq == shell.essential_hold_seq
@@ -988,38 +1334,76 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 Task::none()
             }
         }
-        UiMessage::EssentialKeyReleased => {
-            if !shell.essential_key_down {
-                // Plain `n` typed into an input: no gesture was armed.
-                return Task::none();
+        UiMessage::EssentialKeyReleased => essential_release(shell),
+        UiMessage::WindowUnfocused => abort_capture_hold(shell),
+        UiMessage::WindowEvent(id, event) => match event {
+            WindowEventKind::Focused => {
+                if shell.main_window == Some(id) {
+                    shell.main_window_focused = true;
+                    // The focus-time clipboard auto-probe fires only when the
+                    // MAIN window gains focus (never the floating popup), and
+                    // stays gated by the persisted toggle.
+                    if should_probe_clipboard_on_focus(shell) {
+                        dispatch_app(shell, AppMessage::ClipboardProbeRequested)
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                }
             }
-            shell.essential_key_down = false;
-            if shell.essential_promoted_to_hold {
-                shell.essential_promoted_to_hold = false;
-                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
-            } else if shell.app.quick_capture_open
-                && shell.app.quick_capture.voice_mode == VoiceCaptureMode::Idle
-            {
-                // Tap toggle: a second tap closes an open Idle text bar.
-                dispatch_app(shell, AppMessage::CloseOverlay)
-            } else {
-                dispatch_app(shell, AppMessage::EssentialKeyTapText)
+            WindowEventKind::Unfocused => {
+                if shell.main_window == Some(id) {
+                    shell.main_window_focused = false;
+                }
+                // The Essential Key hold aborts only when the window HOLDING
+                // the capture (the popup while one is open, else the main
+                // window) is the one that lost focus.
+                let capture_window = shell.overlay_window.or(shell.main_window);
+                if Some(id) == capture_window {
+                    abort_capture_hold(shell)
+                } else {
+                    Task::none()
+                }
             }
-        }
-        UiMessage::WindowUnfocused => {
-            if shell.essential_key_down
-                || shell.app.quick_capture.voice_mode == VoiceCaptureMode::HoldRecording
-            {
-                shell.essential_key_down = false;
-                shell.essential_promoted_to_hold = false;
-                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+            WindowEventKind::CloseRequested => {
+                // Neither window auto-exits (`exit_on_close_request` is
+                // false): the CloseRequested→Closed round trip routes through
+                // the arm below, where MAIN closes exit the daemon and popup
+                // closes only clear overlay state.
+                if shell.main_window == Some(id) || shell.overlay_window == Some(id) {
+                    window::close::<UiMessage>(id)
+                } else {
+                    Task::none()
+                }
+            }
+            WindowEventKind::Closed => {
+                if shell.main_window == Some(id) {
+                    iced::exit::<UiMessage>()
+                } else if shell.overlay_window == Some(id) {
+                    shell.overlay_window = None;
+                    Task::none()
+                } else {
+                    Task::none()
+                }
+            }
+            _ => Task::none(),
+        },
+        UiMessage::ClipboardPasteHotkey => {
+            if shell.app.quick_capture_open {
+                dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
             } else {
                 Task::none()
             }
         }
-        UiMessage::ClipboardPasteHotkey => {
-            if shell.app.quick_capture_open {
-                dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
+        UiMessage::App(AppMessage::HotkeyCandidate { combo }) => {
+            route_hotkey_candidate(shell, &combo)
+        }
+        UiMessage::KeyReleaseLabel(label) => {
+            // Tap-vs-hold on whatever key Essential Key is bound to: only a
+            // lift of the bound key while a gesture is armed resolves.
+            if shell.essential_key_down && label == shell.app.hotkey_bindings.essential_key.key {
+                essential_release(shell)
             } else {
                 Task::none()
             }
@@ -1037,6 +1421,16 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // Settings with an unknown managed status probes hardware & preset
             // installs immediately instead of waiting for a manual Refresh.
             let probe_managed_status = should_probe_managed_status(&message, &shell.app);
+            // Also captured BEFORE the core transition so a saved global
+            // rebind/Reset can be diffed against the previous binding table,
+            // and the Layer-4 runtime boot is decided once (Slice 3, ADR-0007).
+            let hotkey_bindings_before = shell.app.global_hotkey_bindings.clone();
+            let start_hotkey_runtime =
+                should_start_global_hotkey_runtime(&message, shell.global_hotkey_runtime_started);
+            // Captured BEFORE the core transition moves `message`: activating
+            // a Spotlight hit hands keyboard focus back to the main window
+            // once the floating popup closes.
+            let search_hit_activated = matches!(message, AppMessage::OpenSearchResult(_));
             let (ui_task, effects) = update_app(&mut shell.app, message);
             if workspace_loaded_ok && (shell.cli.dark || shell.cli.no_motion) {
                 // Session-only CLI overrides beat the persisted preferences
@@ -1051,22 +1445,68 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // Resync after any override; reduced motion snaps so the boot
             // load never plays an intro animation.
             shell.motion.sync_targets(&shell.app);
-            let task = batch_effects(
+            // Layer-2 execution of Hotkey-family effects (Slice 3, ADR-0007):
+            // the portal dialog runs against the live runtime, and the Niri
+            // Apply maps its outcome back into app-core feedback.
+            let mut tasks: Vec<Task<UiMessage>> = Vec::new();
+            // Overlay lifecycle: once BOTH modal dialogs are closed (Esc,
+            // Close, Submit, voice stop-and-process, or an activated Search
+            // hit), the standalone card the popup renders is gone, so the
+            // popup window closes itself and `overlay_window` clears without
+            // quitting the daemon. An activated Search hit additionally
+            // focuses the main window.
+            if shell.overlay_window.is_some()
+                && overlay_should_close(&shell.app)
+                && let Some(id) = shell.overlay_window.take()
+            {
+                tasks.push(window::close::<UiMessage>(id));
+            }
+            if search_hit_activated && let Some(main) = shell.main_window {
+                tasks.push(window::gain_focus::<UiMessage>(main));
+            }
+            for effect in effects.iter().filter(|effect| effect.is_hotkey()) {
+                if matches!(effect, AppEffect::OpenGlobalShortcutPortal) {
+                    tasks.push(Task::perform(open_global_shortcut_portal(), |outcome| {
+                        if let Err(err) = outcome {
+                            tracing::warn!(%err, "global shortcut portal request failed");
+                        }
+                        UiMessage::Noop
+                    }));
+                } else if let AppEffect::ApplyNiriGlobalHotkeys { bindings } = effect {
+                    tasks.push(dispatch_app(shell, niri_apply_followup(bindings)));
+                }
+            }
+            // ApplyGlobalHotkeys semantics: a saved rebind/Reset that landed
+            // while the native runtime is live re-registers the OS hotkeys in
+            // place. Tier 2 bindings are user-owned; Tier 3 regenerates its
+            // snippet live in Settings (opt-in Apply runs through the effect).
+            if should_reapply_global_hotkeys(
+                &hotkey_bindings_before,
+                &shell.app,
+                shell.global_hotkey_runtime_started,
+            ) && let Some(Err(err)) = rebind_global_hotkeys(&shell.app.global_hotkey_bindings)
+            {
+                tracing::warn!(%err, "global hotkey re-register failed");
+            }
+            if start_hotkey_runtime {
+                shell.global_hotkey_runtime_started = true;
+                tasks.push(Task::perform(
+                    start_global_hotkey_runtime(shell.app.global_hotkey_bindings.clone()),
+                    |status| UiMessage::App(AppMessage::GlobalHotkeyStatusUpdated(status)),
+                ));
+            }
+            tasks.push(batch_effects(
                 shell.mcp.as_ref(),
                 shell.store.as_ref(),
                 &shell.ai_runtime,
                 ui_task.map(UiMessage::App),
                 effects,
                 start_loopback,
-            );
+            ));
             if probe_managed_status {
-                Task::batch(vec![
-                    task,
-                    dispatch_app(shell, AppMessage::AiRefreshManagedStatus),
-                ])
-            } else {
-                task
+                tasks.push(dispatch_app(shell, AppMessage::AiRefreshManagedStatus));
             }
+            Task::batch(tasks)
         }
     }
 }
@@ -2013,6 +2453,8 @@ mod tests {
         reduced_motion: bool,
     ) -> Box<LocalWorkspaceData> {
         Box::new(LocalWorkspaceData {
+            hotkeys: crate::app::HotkeyBindings::default(),
+            global_hotkeys: crate::app::GlobalHotkeyBindings::default(),
             captures: Vec::new(),
             tasks: Vec::new(),
             events: Vec::new(),
@@ -2026,6 +2468,7 @@ mod tests {
             extra_dark_preferred: theme == ThemeMode::ExtraDark,
             sidebar_mode,
             reduced_motion,
+            clipboard_suggest_enabled: true,
             ai_config: crate::app::AiConfigData::default(),
             managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),
@@ -2120,6 +2563,44 @@ mod tests {
             UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
         );
         assert_eq!(live.app.tasks[0].status, app::TaskStatus::Completed);
+    }
+
+    #[test]
+    fn clipboard_focus_probe_subscribed_only_while_auto_detect_enabled() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(
+            shell.app.clipboard_suggest_enabled,
+            "auto-detect defaults on, so focus probing is subscribed"
+        );
+        assert!(should_probe_clipboard_on_focus(&shell));
+        shell.app.clipboard_suggest_enabled = false;
+        assert!(
+            !should_probe_clipboard_on_focus(&shell),
+            "off releases the focus subscription on the next rebuild"
+        );
+    }
+
+    #[test]
+    fn focus_probe_dispatch_routes_media_effect_and_off_never_advances_seq() {
+        // Enabled: the probe effect routes through the media runtime and the
+        // probe sequence advances, so the reply will be accepted.
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let task = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::ClipboardProbeRequested),
+        );
+        assert_eq!(shell.app.clipboard_probe_seq, 1);
+        assert!(task.units() > 0, "probe effect produced a runtime task");
+
+        // Disabled: no effect, no task, and the sequence never advances.
+        let mut off = ShellState::new(LaunchOptions::default().boot());
+        off.app.clipboard_suggest_enabled = false;
+        let task = update_shell(
+            &mut off,
+            UiMessage::App(AppMessage::ClipboardProbeRequested),
+        );
+        assert_eq!(off.app.clipboard_probe_seq, 0);
+        assert_eq!(task.units(), 0, "disabled probe produces no task");
     }
 
     #[test]
@@ -2251,5 +2732,392 @@ mod tests {
             task.units() > 0,
             "clipboard write + core effects are dispatched"
         );
+    }
+
+    #[test]
+    fn shell_hotkey_candidates_follow_saved_bindings_and_ignores_are_inert() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        // Rebind Search to Ctrl+J through the shell routing itself.
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::BeginHotkeyRebind(
+                crate::app::HotkeyAction::Search,
+            )),
+        );
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::HotkeyCandidate {
+                combo: HotkeyCombo {
+                    command: true,
+                    alt: false,
+                    super_key: false,
+                    shift: false,
+                    key: "j".to_owned(),
+                },
+            }),
+        );
+        assert_eq!(shell.app.hotkey_bindings.search.key, "j");
+        // The new combo opens Search; the old default is inert.
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::HotkeyCandidate {
+                combo: HotkeyCombo {
+                    command: true,
+                    alt: false,
+                    super_key: false,
+                    shift: false,
+                    key: "j".to_owned(),
+                },
+            }),
+        );
+        assert!(shell.app.search_open);
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::HotkeyCandidate {
+                combo: HotkeyCombo {
+                    command: true,
+                    alt: false,
+                    super_key: false,
+                    shift: false,
+                    key: "k".to_owned(),
+                },
+            }),
+        );
+        assert!(
+            shell.app.search_open,
+            "Ctrl+K is no longer bound — toggle must not fire"
+        );
+        // A lift label that does not match the Essential Key binding is inert.
+        let _ = update_shell(&mut shell, UiMessage::KeyReleaseLabel("x".to_owned()));
+        assert!(!shell.app.quick_capture_open);
+    }
+
+    #[test]
+    fn workspace_loaded_boots_the_global_hotkey_runtime_once() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(!shell.global_hotkey_runtime_started);
+        let task = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::WorkspaceLoaded(Err("offline".to_owned()))),
+        );
+        assert!(
+            shell.global_hotkey_runtime_started,
+            "a failed load still registers the built-in defaults"
+        );
+        assert!(task.units() > 0, "the runtime boot task was dispatched");
+        assert!(!should_start_global_hotkey_runtime(
+            &AppMessage::WorkspaceLoaded(Err("offline".to_owned())),
+            true
+        ));
+        assert!(should_start_global_hotkey_runtime(
+            &AppMessage::WorkspaceLoaded(Err("offline".to_owned())),
+            false
+        ));
+        assert!(!should_start_global_hotkey_runtime(
+            &AppMessage::ToggleSearch,
+            false
+        ));
+    }
+
+    #[test]
+    fn global_hotkey_status_message_updates_the_backend_state() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::GlobalHotkeyStatusUpdated(
+                crate::app::GlobalHotkeyStatus {
+                    backend: crate::app::GlobalHotkeyBackend::CompositorConfig,
+                    detail: Some("niri".to_owned()),
+                },
+            )),
+        );
+        assert_eq!(
+            shell.app.global_hotkey_status.summary(),
+            "Compositor config · niri"
+        );
+    }
+
+    #[test]
+    fn portal_and_niri_messages_dispatch_hotkey_family_tasks() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let task = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::OpenGlobalShortcutPortal),
+        );
+        assert!(task.units() > 0, "portal effect dispatches a runtime task");
+        assert_eq!(
+            shell.app.global_hotkey_status,
+            crate::app::GlobalHotkeyStatus::default()
+        );
+        // Niri Apply without a live runtime must land as honest feedback in
+        // app-core state — never a silent no-op, never a config write.
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::ApplyNiriGlobalHotkeys),
+        );
+        let feedback = shell
+            .app
+            .global_hotkey_rebind_feedback
+            .clone()
+            .expect("apply feedback");
+        assert!(feedback.contains("not running"));
+    }
+
+    #[test]
+    fn reapply_predicate_only_fires_for_native_backend_on_saved_changes() {
+        let state = LaunchOptions::default().boot();
+        let before = state.global_hotkey_bindings.clone();
+        assert!(!should_reapply_global_hotkeys(&before, &state, false));
+        let mut state = state;
+        state.global_hotkey_status.backend = crate::app::GlobalHotkeyBackend::Native;
+        assert!(
+            !should_reapply_global_hotkeys(&before, &state, true),
+            "unchanged table → no re-register"
+        );
+        state.global_hotkey_bindings.set(
+            crate::app::GlobalHotkeyAction::Search,
+            HotkeyCombo {
+                command: false,
+                super_key: true,
+                alt: true,
+                shift: false,
+                key: "j".to_owned(),
+            },
+        );
+        assert!(should_reapply_global_hotkeys(&before, &state, true));
+        state.global_hotkey_status.backend = crate::app::GlobalHotkeyBackend::WaylandPortal;
+        assert!(
+            !should_reapply_global_hotkeys(&before, &state, true),
+            "portal bindings stay user-owned until Configure opens the dialog"
+        );
+    }
+
+    #[test]
+    fn unfocused_ipc_trigger_opens_floating_overlay_instead_of_stealing_focus() {
+        let main = iced::window::Id::unique();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(main);
+        shell.main_window_focused = false;
+        let task = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Capture));
+        assert!(task.units() > 0, "popup open + capture dispatch tasks");
+        assert!(shell.overlay_window.is_some(), "compact popup opens");
+        assert!(shell.app.quick_capture_open, "Quick Capture card active");
+        assert!(
+            shell.app.quick_capture.screen_capturing,
+            "screen grab still armed"
+        );
+        assert_eq!(
+            window_title(&shell, shell.overlay_window.expect("overlay")),
+            "Open Essential Quick Capture",
+        );
+        assert_eq!(window_title(&shell, main), APP_TITLE);
+    }
+
+    #[test]
+    fn second_unfocused_trigger_reuses_and_resizes_the_existing_popup() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(iced::window::Id::unique());
+        shell.main_window_focused = false;
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Capture));
+        let overlay = shell.overlay_window.expect("capture popup");
+        let task = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
+        assert!(task.units() > 0, "resize + gain_focus + ToggleSearch tasks");
+        assert_eq!(shell.overlay_window, Some(overlay), "popup reused");
+        assert!(shell.app.search_open, "Spotlight card active");
+        assert_eq!(window_title(&shell, overlay), "Open Essential Search");
+    }
+
+    #[test]
+    fn focused_trigger_keeps_in_app_modal_behavior_and_never_opens_a_popup() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(iced::window::Id::unique());
+        shell.main_window_focused = true;
+        let task = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Voice));
+        assert!(task.units() > 0, "focus raise + dictation dispatch tasks");
+        assert!(
+            shell.overlay_window.is_none(),
+            "focused main keeps the in-app modal",
+        );
+        assert_eq!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::LongRecording,
+            "Voice trigger starts long dictation in-app",
+        );
+    }
+
+    #[test]
+    fn focus_trigger_never_opens_an_overlay() {
+        assert_eq!(overlay_kind_for_trigger(TriggerCommand::Focus), None);
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window_focused = false;
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Focus));
+        assert!(shell.overlay_window.is_none());
+    }
+
+    #[test]
+    fn overlay_settings_are_compact_borderless_always_on_top_on_the_grid() {
+        let capture = overlay_window_settings(OverlayKind::QuickCapture);
+        assert_eq!(capture.size, Size::new(640.0, 400.0));
+        let search = overlay_window_settings(OverlayKind::Search);
+        assert_eq!(search.size, Size::new(680.0, 480.0));
+        for settings in [capture, search] {
+            assert!(!settings.decorations, "borderless popup");
+            assert!(!settings.resizable, "fixed compact size");
+            assert_eq!(settings.level, window::Level::AlwaysOnTop);
+            assert!(matches!(settings.position, window::Position::Centered));
+            assert!(
+                !settings.exit_on_close_request,
+                "overlay close is shell-owned, never auto-exits the daemon"
+            );
+            for dim in [settings.size.width, settings.size.height] {
+                assert_eq!(dim % 4.0, 0.0, "window size rides the 4px grid");
+            }
+        }
+        assert!(
+            !main_window_settings().exit_on_close_request,
+            "MAIN close routes through UiMessage::WindowEvent + iced::exit()"
+        );
+    }
+
+    #[test]
+    fn modal_dismissal_closes_the_overlay_window_and_never_quits() {
+        let main = iced::window::Id::unique();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(main);
+        shell.main_window_focused = false;
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
+        assert!(shell.overlay_window.is_some());
+        // Esc (CloseOverlay) closes the Spotlight card → the popup closes
+        // with it and overlay state clears WITHOUT exiting the daemon.
+        let task = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));
+        assert!(!shell.app.search_open);
+        assert!(task.units() > 0, "popup close task emitted");
+        assert!(shell.overlay_window.is_none(), "overlay state cleared");
+        assert!(overlay_should_close(&shell.app));
+    }
+
+    #[test]
+    fn activating_a_search_hit_closes_the_overlay_and_refocuses_main() {
+        let main = iced::window::Id::unique();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(main);
+        shell.main_window_focused = false;
+        let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
+        let overlay = shell.overlay_window.expect("search popup");
+        let task = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::OpenSearchResult("hit-1".to_owned())),
+        );
+        assert!(!shell.app.search_open, "hit activation closes Spotlight");
+        assert!(
+            shell.overlay_window.is_none(),
+            "popup closed with the modal"
+        );
+        assert!(
+            task.units() > 0,
+            "popup close + gain_focus(main) tasks emitted",
+        );
+        assert_ne!(overlay, main);
+    }
+
+    #[test]
+    fn per_window_focus_events_track_main_and_abort_holds_only_for_the_holder() {
+        let main = iced::window::Id::unique();
+        let overlay = iced::window::Id::unique();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(main);
+        shell.overlay_window = Some(overlay);
+        shell.app.quick_capture.voice_mode = VoiceCaptureMode::HoldRecording;
+        // With the popup OPEN the capture lives there: the popup IS the
+        // holder, so ITS unfocus aborts the in-flight hold recording
+        // (per-window stream, gated on the window HOLDING the capture).
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(overlay, WindowEventKind::Unfocused),
+        );
+        assert!(
+            task.units() > 0,
+            "popup holds the capture → unfocus releases the hold recording",
+        );
+        assert_ne!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording,
+            "hold recording released",
+        );
+        assert!(!shell.main_window_focused, "popup focus never touches main");
+        // With the popup gone, the MAIN window is the capture holder again:
+        // its unfocus flips the flag AND aborts a freshly promoted hold.
+        shell.overlay_window = None;
+        shell.main_window_focused = true;
+        shell.app.quick_capture.voice_mode = VoiceCaptureMode::HoldRecording;
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(main, WindowEventKind::Unfocused),
+        );
+        assert!(!shell.main_window_focused);
+        assert!(task.units() > 0, "capture-holding window aborts the hold");
+        assert_ne!(
+            shell.app.quick_capture.voice_mode,
+            VoiceCaptureMode::HoldRecording,
+            "hold recording released",
+        );
+        // MAIN regains focus: tracked again + clipboard auto-probe dispatched
+        // (toggle defaults ON in `LaunchOptions::boot()` state).
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(main, WindowEventKind::Focused),
+        );
+        assert!(shell.main_window_focused);
+        assert!(
+            task.units() > 0,
+            "main-window focus triggers clipboard probe"
+        );
+        // Popup focus changes nothing.
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(overlay, WindowEventKind::Focused),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(shell.main_window_focused, "popup focus does not unset main");
+    }
+
+    #[test]
+    fn main_window_close_exits_the_daemon_and_overlay_close_only_clears_state() {
+        let main = iced::window::Id::unique();
+        let overlay = iced::window::Id::unique();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.main_window = Some(main);
+        shell.overlay_window = Some(overlay);
+        // CloseRequested is answered with a close task for either window.
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(overlay, WindowEventKind::CloseRequested),
+        );
+        assert!(task.units() > 0, "overlay close request honored");
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(overlay, WindowEventKind::Closed),
+        );
+        assert_eq!(task.units(), 0, "overlay Closed must NOT exit the daemon");
+        assert!(shell.overlay_window.is_none(), "overlay state cleared");
+        assert_eq!(shell.main_window, Some(main), "main window untouched");
+        let task = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(main, WindowEventKind::Closed),
+        );
+        assert!(task.units() > 0, "main-window Closed emits the exit task");
+    }
+
+    #[test]
+    fn overlay_close_predicate_follows_both_modal_dialogs() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(overlay_should_close(&shell.app), "boot state has no modals");
+        shell.app.quick_capture_open = true;
+        assert!(!overlay_should_close(&shell.app));
+        shell.app.quick_capture_open = false;
+        shell.app.search_open = true;
+        assert!(!overlay_should_close(&shell.app));
+        shell.app.search_open = false;
+        assert!(overlay_should_close(&shell.app));
     }
 }

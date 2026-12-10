@@ -202,6 +202,21 @@ pub fn resolve_ngl(target: ComputeTarget, hw: &SystemHardware) -> u32 {
     }
 }
 
+/// Detect GPU out-of-memory errors in `llama-server` startup stderr so the
+/// supervisor can automatically retry on CPU (`-ngl 0 --no-mmproj-offload`)
+/// when another workload (e.g. a local coding LLM) is occupying VRAM.
+pub fn is_gpu_oom_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("erroroutofdevicememory")
+        || lower.contains("out of device memory")
+        || lower.contains("out of memory")
+        || lower.contains("failed to allocate vulkan")
+        || lower.contains("failed to allocate cuda")
+        || lower.contains("failed to allocate metal")
+        || lower.contains("failed to allocate buffer for kv cache")
+        || lower.contains("failed to fit params to free device memory")
+}
+
 /// Build the `llama-server` argument vector (pure, unit-tested).
 pub fn llama_server_args(
     model: &Path,
@@ -602,8 +617,28 @@ impl AiSupervisor {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| llm_path.display().to_string());
-            self.launch_llm(&llama_bin, &args, &label, ngl, base_ai_cfg)
-                .await?;
+            if let Err(err) = self
+                .launch_llm(&llama_bin, &args, &label, ngl, base_ai_cfg)
+                .await
+            {
+                if ngl > 0 && is_gpu_oom_error(&err) {
+                    tracing::warn!(
+                        ngl,
+                        "llama-server hit GPU OOM; retrying on CPU (-ngl 0 --no-mmproj-offload)"
+                    );
+                    let cpu_args = llama_server_args(
+                        &llm_path,
+                        mmproj_path.as_deref(),
+                        port,
+                        0,
+                        DEFAULT_CTX_SIZE,
+                    );
+                    self.launch_llm(&llama_bin, &cpu_args, &label, 0, base_ai_cfg)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
 
         let mut config = base_ai_cfg.clone();
@@ -2285,5 +2320,20 @@ mod tests {
             ))
         );
         std::fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn is_gpu_oom_error_detects_vulkan_and_kv_cache_oom_stderr() {
+        let vulkan_stderr = "\
+0.00.424.223 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
+0.00.731.216 E llama_init_from_model: failed to initialize the context: failed to allocate buffer for kv cache";
+        assert!(is_gpu_oom_error(vulkan_stderr));
+        assert!(is_gpu_oom_error(
+            "failed to allocate CUDA0 buffer of size 100"
+        ));
+        assert!(!is_gpu_oom_error(
+            "error loading model: file not found '/tmp/missing.gguf'"
+        ));
     }
 }

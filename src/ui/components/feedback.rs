@@ -134,29 +134,38 @@ pub fn metric_display<'a, Message: Clone + 'a>(
     stack.into()
 }
 
-/// Calm empty placeholder: geometric glyph, title, editorial hint line.
+/// Calm empty placeholder: geometric glyph, title, editorial hint line —
+/// centered in a full-width container with balanced token padding (vertical
+/// `spacing::LG`, horizontal `spacing::MD`) so empty sections read as
+/// intentional whitespace in every view (For You, Library, Collections,
+/// Trash, Search).
 pub fn empty_state<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     title: &'a str,
     hint: &'a str,
 ) -> Element<'a, Message> {
     let tokens = tokens_for(mode);
-    column![
-        text(ComponentState::NeedsInput.shape_glyph())
-            .font(UI_FONT)
-            .size(typography::LG)
-            .color(parse_hex(tokens.text_muted)),
-        text(title)
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::MD)
-            .color(parse_hex(tokens.text_secondary)),
-        text(hint)
-            .font(EDITORIAL_FONT)
-            .size(typography::BODY)
-            .color(parse_hex(tokens.text_muted)),
-    ]
-    .spacing(spacing::SM)
+    container(
+        column![
+            text(ComponentState::NeedsInput.shape_glyph())
+                .font(UI_FONT)
+                .size(typography::LG)
+                .color(parse_hex(tokens.text_muted)),
+            text(title)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::MD)
+                .color(parse_hex(tokens.text_secondary)),
+            text(hint)
+                .font(EDITORIAL_FONT)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_muted)),
+        ]
+        .spacing(spacing::SM)
+        .align_x(iced::Alignment::Center),
+    )
+    .width(Length::Fill)
     .align_x(iced::Alignment::Center)
+    .padding([spacing::LG, spacing::MD])
     .into()
 }
 

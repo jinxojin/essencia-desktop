@@ -57,6 +57,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
             "Create",
             Some(AppMessage::SubmitCollectionDraft),
         )
+        .padding([spacing::SMD, spacing::MLG])
         .into(),
     ])
     .align_y(Alignment::End)

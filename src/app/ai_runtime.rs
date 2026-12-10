@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
     CaptureProcessor, LocalAiProcessor, ManagedAiConfig, VoiceRecorderHandle, capture_screen_file,
-    check_ai_health, open_voice_player, read_clipboard_media,
+    check_ai_health, open_voice_player, probe_clipboard_text, read_clipboard_media,
 };
 use tracing::debug;
 
@@ -128,6 +128,10 @@ impl AiRuntime {
                     });
                 Some(AppMessage::QuickCaptureClipboardReady { seq, result })
             }
+            AppEffect::ProbeClipboard { seq } => Some(AppMessage::ClipboardProbeReady {
+                seq,
+                result: probe_clipboard_text().await,
+            }),
             AppEffect::MediaStartVoice { stem } => {
                 let mut slot = self.recorder.lock().await;
                 if slot.is_some() {
@@ -252,6 +256,9 @@ impl AiRuntime {
             | AppEffect::StoreSaveExtraDark { .. }
             | AppEffect::StoreSaveSidebarMode { .. }
             | AppEffect::StoreSaveReducedMotion { .. }
+            | AppEffect::StoreSaveClipboardSuggest { .. }
+            | AppEffect::StoreSaveHotkeys { .. }
+            | AppEffect::StoreSaveGlobalHotkeys { .. }
             | AppEffect::StoreSaveAiConfig { .. }
             | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::StoreClearWorkspace
@@ -278,7 +285,11 @@ impl AiRuntime {
             | AppEffect::McpCreateTodo { .. }
             | AppEffect::McpToggleTodo { .. }
             | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. } => unreachable!("checked by EffectFamily::Media"),
+            | AppEffect::McpDeleteTodo { .. }
+            | AppEffect::OpenGlobalShortcutPortal
+            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
+                unreachable!("checked by EffectFamily::Media")
+            }
         }
     }
 
@@ -397,6 +408,7 @@ impl AiRuntime {
             // compile error until it is routed.
             AppEffect::MediaCaptureScreen { .. }
             | AppEffect::MediaPasteClipboard { .. }
+            | AppEffect::ProbeClipboard { .. }
             | AppEffect::MediaStartVoice { .. }
             | AppEffect::MediaStopVoice { .. }
             | AppEffect::MediaAudioPlay { .. }
@@ -423,6 +435,9 @@ impl AiRuntime {
             | AppEffect::StoreSaveExtraDark { .. }
             | AppEffect::StoreSaveSidebarMode { .. }
             | AppEffect::StoreSaveReducedMotion { .. }
+            | AppEffect::StoreSaveClipboardSuggest { .. }
+            | AppEffect::StoreSaveHotkeys { .. }
+            | AppEffect::StoreSaveGlobalHotkeys { .. }
             | AppEffect::StoreSaveAiConfig { .. }
             | AppEffect::StoreClearWorkspace
             | AppEffect::StoreResetSampleData
@@ -441,7 +456,11 @@ impl AiRuntime {
             | AppEffect::McpCreateTodo { .. }
             | AppEffect::McpToggleTodo { .. }
             | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. } => unreachable!("checked by EffectFamily::Ai"),
+            | AppEffect::McpDeleteTodo { .. }
+            | AppEffect::OpenGlobalShortcutPortal
+            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
+                unreachable!("checked by EffectFamily::Ai")
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ use iced::widget::slider::{
     Handle as SliderHandle, HandleShape, Rail as SliderRail, Status as SliderStatus,
     Style as SliderStyle,
 };
+use iced::widget::svg::{self, Status as SvgStatus};
 use iced::widget::text_input::Status as InputStatus;
 use iced::widget::{button, container, rule, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
@@ -586,42 +587,16 @@ pub fn transparent_button_style()
     }
 }
 
-/// The lens ring of the geometric search icon: a 10.5x10.5 circle outline in
-/// the given ink color. Built from plain containers so it renders identically
-/// regardless of which font file is loaded (no Unicode glyph involved).
-pub fn search_ring_style(
-    ink: Color,
-) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: None,
-        border: Border {
-            color: ink,
-            width: 1.75,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
-}
-
-/// A single handle pixel of the geometric search icon: a 2x2 filled square
-/// dot at full opacity in the given ink color. The radius is `SMALL`, which
-/// iced clamps to 1px at this footprint — a softly rounded dot.
-pub fn search_handle_style(
-    ink: Color,
-) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(ink)),
-        border: Border {
-            color: ink,
-            width: 0.0,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+/// Monochrome ink tint for the bundled SVG icon glyphs. Iced 0.14 applies
+/// `svg::Style.color` as a rasterization-time color filter: both render
+/// backends (`iced_wgpu` and `iced_tiny_skia`) replace every rendered
+/// pixel's RGB with this color while preserving its alpha (verified in the
+/// vendored `image/vector.rs` / `vector.rs`), so a black-stroke monochrome
+/// SVG re-tints cleanly to any theme ink in Light, Dark, and ExtraDark.
+/// Hover keeps the same ink — emphasis is carried by the surrounding
+/// button chrome, never by the glyph.
+pub fn svg_icon_style(ink: Color) -> impl Fn(&Theme, SvgStatus) -> svg::Style + Copy + 'static {
+    move |_, _| svg::Style { color: Some(ink) }
 }
 
 /// The sidebar Search action button: idle it sits on `surface` with a
@@ -1297,22 +1272,6 @@ pub fn pick_list_menu_style(mode: ThemeMode) -> impl Fn(&Theme) -> MenuStyle + C
     }
 }
 
-/// 1.5px-outlined open container used as the Trash icon's bin body: no
-/// background, ink hairline, `small` radius, zero shadows.
-pub fn icon_bin_body_style(ink: Color) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
-    move |_| container::Style {
-        text_color: Some(ink),
-        background: None,
-        border: Border {
-            color: ink,
-            width: 1.5,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,16 +1622,6 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let theme = theme_for(mode);
             let tokens = tokens_for(mode);
-            let ink = hex(tokens.text_secondary);
-
-            let ring = search_ring_style(ink)(&theme);
-            assert_eq!(ring.border.width, 1.75);
-            assert_eq!(ring.border.color, ink);
-            assert_eq!(ring.border.radius, radius::PILL.into());
-            assert_eq!(ring.background, None);
-            let handle = search_handle_style(ink)(&theme);
-            assert_eq!(handle.background, Some(Background::Color(ink)));
-            assert_eq!(handle.border.radius, radius::SMALL.into());
 
             let idle = search_action_button_style(mode, false)(&theme, ButtonStatus::Active);
             assert_eq!(
@@ -1706,9 +1655,7 @@ mod tests {
             assert_eq!(keycap.border.color, hex(tokens.divider_strong));
             assert_eq!(keycap.border.radius, radius::SMALL.into());
             assert_eq!(keycap.text_color, Some(hex(tokens.text_muted)));
-            for style in [ring, handle, keycap] {
-                assert_eq!(style.shadow, no_shadow());
-            }
+            assert_eq!(keycap.shadow, no_shadow());
             assert_eq!(idle.shadow, no_shadow());
             assert_eq!(active.shadow, no_shadow());
         }
@@ -2081,12 +2028,18 @@ mod tests {
                 menu.selected_background,
                 Background::Color(hex(tokens.error))
             );
+        }
+    }
 
-            let bin = icon_bin_body_style(hex(tokens.text_secondary))(&theme);
-            assert_eq!(bin.border.width, 1.5);
-            assert_eq!(bin.border.color, hex(tokens.text_secondary));
-            assert_eq!(bin.background, None);
-            assert_eq!(bin.shadow, no_shadow());
+    #[test]
+    fn svg_icon_style_tints_every_status_with_the_given_ink() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let ink = hex(tokens_for(mode).text_secondary);
+            let idle = svg_icon_style(ink)(&theme, SvgStatus::Idle);
+            let hovered = svg_icon_style(ink)(&theme, SvgStatus::Hovered);
+            assert_eq!(idle.color, Some(ink), "idle must tint with the ink");
+            assert_eq!(hovered.color, Some(ink), "hover keeps the same ink");
         }
     }
 }

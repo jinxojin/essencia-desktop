@@ -12,7 +12,8 @@ arboard = "3"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 cpal = "0.15"
-iced = { version = "0.14", features = ["image", "tokio"] }
+global-hotkey = "0.11"
+iced = { version = "0.14", features = ["image", "svg", "tokio"] }
 keyring = "4.2"
 reqwest = { version = "0.13", features = ["json", "form", "multipart"] }
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +25,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+# ADR-0007: Wayland portal global shortcuts (Tier 2). Pure-Rust zbus + tokio,
+# no GTK; only the portal interfaces we actually use are compiled.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
 
 # Keep third-party GUI/rendering/image/text-shaping crates optimized in dev
 # builds for smooth 120fps animations while keeping open-essential's own

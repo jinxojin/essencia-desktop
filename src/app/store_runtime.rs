@@ -289,6 +289,27 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save reduced motion",
             ),
+            AppEffect::StoreSaveClipboardSuggest { on } => quiet(
+                store
+                    .save_clipboard_suggest(on)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save clipboard suggest",
+            ),
+            AppEffect::StoreSaveHotkeys { bindings } => quiet(
+                store
+                    .save_hotkeys(&bindings)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save hotkeys",
+            ),
+            AppEffect::StoreSaveGlobalHotkeys { bindings } => quiet(
+                store
+                    .save_global_hotkeys(&bindings)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save global hotkeys",
+            ),
             AppEffect::StoreSaveAiConfig { config } => quiet(
                 store
                     .save_ai_config(&AiConfig::from(&*config))
@@ -351,6 +372,7 @@ impl StoreRuntime {
             | AppEffect::McpDeleteTodo { .. }
             | AppEffect::MediaCaptureScreen { .. }
             | AppEffect::MediaPasteClipboard { .. }
+            | AppEffect::ProbeClipboard { .. }
             | AppEffect::MediaStartVoice { .. }
             | AppEffect::MediaStopVoice { .. }
             | AppEffect::MediaAudioPlay { .. }
@@ -365,7 +387,9 @@ impl StoreRuntime {
             | AppEffect::AiCancelDownload
             | AppEffect::AiDeletePreset { .. }
             | AppEffect::AiStartManaged { .. }
-            | AppEffect::AiStopManaged { .. } => {
+            | AppEffect::AiStopManaged { .. }
+            | AppEffect::OpenGlobalShortcutPortal
+            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
                 unreachable!("checked by EffectFamily::Store")
             }
         }
@@ -390,8 +414,8 @@ fn quiet(result: Result<(), String>, action: &str) -> Option<AppMessage> {
 mod tests {
     use super::*;
     use crate::app::{
-        AppMessage, Capture, CaptureKind, LocalWorkspaceData, SidebarMode, StoreOpenTarget,
-        ThemeMode,
+        AppMessage, Capture, CaptureKind, GlobalHotkeyBindings, LocalWorkspaceData, SidebarMode,
+        StoreOpenTarget, ThemeMode,
     };
 
     fn sample_capture(id: &str, title: &str) -> Capture {
@@ -448,7 +472,7 @@ mod tests {
         assert_eq!(data.captures.len(), 28);
         assert_eq!(data.tasks.len(), 12);
         assert!(data.events.is_empty(), "demo events are no longer seeded");
-        assert_eq!(data.collections.len(), 5);
+        assert_eq!(data.collections.len(), 3);
         assert_eq!(data.db_location, "in-memory");
         assert_eq!(data.theme, ThemeMode::Light);
         assert_eq!(data.sidebar_mode, SidebarMode::Docked);
@@ -631,6 +655,33 @@ mod tests {
         );
         let data = loaded(runtime.boot_load().await);
         assert_eq!(data.sidebar_mode, SidebarMode::Hidden);
+    }
+
+    #[tokio::test]
+    async fn global_hotkey_table_persists_and_reloads_through_effects() {
+        let runtime = runtime();
+        let encoded = "capture=super+shift+e|voice=super+alt+r|search=super+alt+k";
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreSaveGlobalHotkeys {
+                    bindings: encoded.to_owned()
+                })
+                .await,
+            None,
+            "silent success for a persisted global hotkey row"
+        );
+        let data = loaded(runtime.clone().boot_load().await);
+        assert_eq!(data.global_hotkeys.encode(), encoded);
+        // Re-saving (e.g. Reset to defaults) replaces the row.
+        runtime
+            .clone()
+            .execute(AppEffect::StoreSaveGlobalHotkeys {
+                bindings: GlobalHotkeyBindings::default().encode(),
+            })
+            .await;
+        let data = loaded(runtime.boot_load().await);
+        assert_eq!(data.global_hotkeys, GlobalHotkeyBindings::default());
     }
 
     #[tokio::test]

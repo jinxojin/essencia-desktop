@@ -8,7 +8,7 @@
 //! caption text, web captures show real domains.
 
 use iced::ContentFit;
-use iced::widget::{Column, Row, button, column, container, image, slider, text};
+use iced::widget::{Column, Row, Space, button, column, container, image, slider, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
@@ -43,25 +43,24 @@ pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
     })
 }
 
-/// Honest footer copy: connected MCP reports its own mode; a store-backed
-/// local space persists immediately (so no pending counter); an in-memory
-/// local space shows the queued-change count or states that nothing is queued.
+/// Honest footer copy — never echoes `sync_status.mode_label`, which lives
+/// only in the Sidebar brand header and Settings → Integrations
+/// (DESIGN_SYSTEM rule 8). A connected MCP reports its own connection
+/// truth; a store-backed local space persists immediately (so no pending
+/// counter); an in-memory local space shows the queued-change count or
+/// states that nothing is queued.
 fn footer_note(state: &AppState) -> String {
     if state.sync_status.connected {
-        return state.sync_status.mode_label.to_owned();
+        return "Connected to Essential Space MCP".to_owned();
     }
     if state.store_backed {
-        return format!(
-            "{} · local SQLite · changes persist immediately",
-            state.sync_status.mode_label
-        );
+        return "local SQLite · changes persist immediately".to_owned();
     }
     if state.pending_changes.is_empty() {
-        return format!("{} · no pending changes", state.sync_status.mode_label);
+        return "local space · no pending changes".to_owned();
     }
     format!(
-        "{} · {} pending local change{}",
-        state.sync_status.mode_label,
+        "local space · {} pending local change{}",
         state.pending_changes.len(),
         if state.pending_changes.len() == 1 {
             ""
@@ -79,19 +78,20 @@ pub fn inspector<'a>(state: &'a AppState, capture: &Capture) -> Element<'a, AppM
     inspector_with_motion(state, capture, &MotionState::from_state(state))
 }
 
-/// Inline voice memo player (slice 2A): Play/Pause button, a seekable scrub
-/// bar whose slider drags send [`AppMessage::AudioSeek`], and a monospace
-/// `MM:SS / MM:SS` elapsed/total readout. Rendered only for captures with a
-/// locally saved WAV; position and total mirror [`AppState::audio_playback`],
-/// which the frame loop reconciles against the live cpal telemetry. Style
-/// comes exclusively from [`styles::audio_seek_style`] — no inline style
-/// closures, hex literals, shadows, or gradients.
+/// Inline voice memo player (slice 2A), stacked in two rows for the narrow
+/// 340px inspector: Row 1 carries the Play/Pause button and the monospace
+/// `MM:SS / MM:SS` readout behind a Fill spacer, Row 2 the full-width seek
+/// slider whose drags send [`AppMessage::AudioSeek`]. Rendered only for
+/// captures with a locally saved WAV; position and total mirror
+/// [`AppState::audio_playback`], which the frame loop reconciles against the
+/// live cpal telemetry. Style comes exclusively from [`styles::audio_seek_style`]
+/// — no inline style closures, hex literals, shadows, or gradients.
 fn voice_memo_player(
     mode: ThemeMode,
     state: &AppState,
     capture: &Capture,
     path: &str,
-) -> Row<'static, AppMessage> {
+) -> Column<'static, AppMessage> {
     let tokens = tokens_for(mode);
     let loaded = state.audio_playback.path.as_deref() == Some(path)
         && state.audio_playback.capture_id.as_deref() == Some(capture.id.as_str());
@@ -114,23 +114,35 @@ fn voice_memo_player(
             .clone()
             .unwrap_or_else(|| "00:00".to_owned())
     };
-    Row::new()
+    Column::new()
         .spacing(spacing::SM)
-        .align_y(Alignment::Center)
         .width(Length::Fill)
-        .push(action_button(
-            mode,
-            if playing {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Primary
-            },
-            if playing { "Pause" } else { "Play" },
-            Some(AppMessage::AudioTogglePlay {
-                capture_id: capture.id.clone(),
-                path: path.to_owned(),
-            }),
-        ))
+        .push(
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    if playing {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                    if playing { "Pause" } else { "Play" },
+                    Some(AppMessage::AudioTogglePlay {
+                        capture_id: capture.id.clone(),
+                        path: path.to_owned(),
+                    }),
+                )
+                .into(),
+                Space::new().width(Length::Fill).into(),
+                text(format!("{elapsed_label} / {total_label}"))
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM),
+        )
         .push(
             slider(0.0f32..=1.0f32, fraction, |fraction| {
                 AppMessage::AudioSeek { fraction }
@@ -138,12 +150,6 @@ fn voice_memo_player(
             .step(0.001_f32)
             .style(styles::audio_seek_style(mode))
             .width(Length::Fill),
-        )
-        .push(
-            text(format!("{elapsed_label} / {total_label}"))
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted)),
         )
 }
 
@@ -209,7 +215,7 @@ pub fn inspector_with_motion<'a>(
                 mode,
                 column![
                     section_label(mode, "TAGS"),
-                    Row::with_children(chips).wrap()
+                    Row::with_children(chips).spacing(spacing::XS).wrap()
                 ]
                 .spacing(spacing::XS),
             )
@@ -280,7 +286,8 @@ pub fn inspector_with_motion<'a>(
             text(capture.title.clone())
                 .font(UI_FONT_SEMIBOLD)
                 .size(typography::MD)
-                .color(parse_hex(tokens.text_display)),
+                .color(parse_hex(tokens.text_display))
+                .width(Length::Fill),
         ];
         if !capture.body.is_empty() {
             original = original.push(
@@ -372,7 +379,8 @@ pub fn inspector_with_motion<'a>(
                     text(caption.clone())
                         .font(UI_FONT)
                         .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_secondary)),
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill),
                 );
             }
         }
@@ -393,40 +401,68 @@ pub fn inspector_with_motion<'a>(
 
     let linked: Vec<&crate::app::SpaceTask> = app::tasks_for_capture(state, &capture.id);
     let can_delete_tasks = !state.sync_status.connected;
-    let tasks = Column::with_children(
-        std::iter::once(section_label(mode, "LINKED TASKS"))
-            .chain(linked.iter().enumerate().map(|(index, task)| {
+    // Narrow panel: an empty LINKED TASKS card populates a quiet honest line
+    // instead of rendering a hollow header-only panel.
+    let task_rows: Vec<Element<'static, AppMessage>> = if linked.is_empty() {
+        vec![
+            text("No tasks linked to this capture.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        ]
+    } else {
+        linked
+            .iter()
+            .enumerate()
+            .map(|(index, task)| {
                 let completed = task.status == TaskStatus::Completed;
                 let ink = parse_hex(if completed {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 });
+                // Narrow panel: the MONO due label stacks below the
+                // checkbox+title line, indented one `md`, instead of
+                // crowding the row's right edge.
                 let row = list_row_button(
                     mode,
                     false,
-                    Row::with_children(vec![
-                        checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
-                        text(task.title.clone())
-                            .font(UI_FONT)
-                            .size(typography::BODY)
-                            .color(ink)
-                            .width(Length::Fill)
-                            .into(),
-                        text(task.due_label.clone())
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(if task.status == TaskStatus::Overdue {
-                                tokens.error
-                            } else if completed {
-                                tokens.text_muted
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .into(),
+                    Column::with_children(vec![
+                        Row::with_children(vec![
+                            checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
+                            text(task.title.clone())
+                                .font(UI_FONT)
+                                .size(typography::BODY)
+                                .color(ink)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .align_y(Alignment::Center)
+                        .spacing(spacing::MD)
+                        .into(),
+                        container(
+                            text(task.due_label.clone())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(if task.status == TaskStatus::Overdue {
+                                    tokens.error
+                                } else if completed {
+                                    tokens.text_muted
+                                } else {
+                                    tokens.text_secondary
+                                })),
+                        )
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: spacing::MD,
+                        })
+                        .into(),
                     ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::MD),
+                    .spacing(spacing::XS),
                     Some(AppMessage::ToggleTaskComplete(task.id.clone())),
                 );
                 let row = if can_delete_tasks {
@@ -452,7 +488,12 @@ pub fn inspector_with_motion<'a>(
                 } else {
                     row.into()
                 }
-            }))
+            })
+            .collect()
+    };
+    let tasks = Column::with_children(
+        std::iter::once(section_label(mode, "LINKED TASKS"))
+            .chain(task_rows)
             .collect::<Vec<Element<AppMessage>>>(),
     )
     .spacing(spacing::XS);
@@ -467,6 +508,7 @@ pub fn inspector_with_motion<'a>(
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
                 .into(),
         );
     } else {
@@ -513,9 +555,10 @@ pub fn inspector_with_motion<'a>(
             .chain(state.collections.iter().map(|collection| {
                 if collection.smart {
                     // Rule-driven membership: no manual toggle to mislead —
-                    // an honest status line with the live member count.
+                    // an honest status line with the live member count,
+                    // stacked below the name for the narrow panel.
                     let members = app::captures_in_collection(state, &collection.id).len();
-                    owned_row(vec![
+                    Column::with_children(vec![
                         text(collection.name.clone())
                             .font(UI_FONT_SEMIBOLD)
                             .size(typography::SMALL)
@@ -530,10 +573,11 @@ pub fn inspector_with_motion<'a>(
                         .font(MONO_FONT)
                         .size(typography::CAPTION)
                         .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
                         .into(),
                     ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::SM)
+                    .spacing(spacing::XS)
+                    .width(Length::Fill)
                     .into()
                 } else {
                     let capture_id = capture.id.clone();
@@ -727,6 +771,7 @@ pub fn inspector_with_motion<'a>(
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
                 .into(),
         );
     } else {
@@ -744,11 +789,13 @@ pub fn inspector_with_motion<'a>(
     .into();
 
     // Quiet honesty footer: the SQLite workspace persists immediately, so a
-    // store-backed local space never shows a pending-changes counter.
+    // store-backed local space never shows a pending-changes counter, and no
+    // branch echoes the sync mode label (DESIGN_SYSTEM rule 8).
     let honesty = text(footer_note(state))
         .font(MONO_FONT)
         .size(typography::CAPTION)
-        .color(parse_hex(tokens.text_muted));
+        .color(parse_hex(tokens.text_muted))
+        .width(Length::Fill);
 
     let mut sections: Vec<Element<'a, AppMessage>> = vec![header.into(), summary.into()];
     if let Some(tags) = tag_chips {
@@ -967,10 +1014,16 @@ mod tests {
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
 
-        // Connected MCP: footer is just the mode label, delete affordance hidden.
+        // Connected MCP: the footer states the connection truth without
+        // echoing the sync mode label (rule 8); delete affordance hidden.
         let mut connected = with_selection(ThemeMode::Dark, "cap-note-1");
         connected.sync_status.connected = true;
-        assert_eq!(footer_note(&connected), connected.sync_status.mode_label);
+        let connected_note = footer_note(&connected);
+        assert_eq!(connected_note, "Connected to Essential Space MCP");
+        assert!(
+            !connected_note.contains(connected.sync_status.mode_label),
+            "footer must not duplicate the sync mode label: {connected_note}"
+        );
         let capture = app::selected_capture(&connected).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&connected, capture);
 

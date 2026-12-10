@@ -70,6 +70,11 @@ const MIGRATION_0005_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
 const MIGRATION_0006_SQL: sqlx::SqlStr =
     sqlx::SqlStr::from_static(include_str!("../../migrations/0006_capture_trash.sql"));
 
+/// Migration 0007 SQL embedded at compile time from `migrations/`.
+const MIGRATION_0007_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
+    "../../migrations/0007_drop_seeded_smart_collections.sql"
+));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
@@ -116,6 +121,13 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0006_capture_trash"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0006_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                7,
+                std::borrow::Cow::Borrowed("0007_drop_seeded_smart_collections"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0007_SQL.clone(),
                 false,
             ),
         ])

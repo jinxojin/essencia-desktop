@@ -20,6 +20,7 @@ use iced::widget::tooltip::Position;
 use iced::widget::{
     Column, Row, Space, button, container, mouse_area, stack, text, text_input, toggler, tooltip,
 };
+use iced::widget::{svg, svg::Handle as SvgHandle};
 use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
 
 use std::borrow::Cow;
@@ -389,55 +390,23 @@ pub const COMPACT_CLOSE_SIZE: f32 = 28.0;
 /// inside [`search_icon_button`].
 pub const SEARCH_ICON_BOX_SIZE: f32 = 16.0;
 
-/// Exact visual span of the magnifying-glass glyph: the 10x10 lens sits at the
-/// stack origin `(0, 0)` and the last handle dot ends at
-/// `(11.5 + 2.0, 11.5 + 2.0) = (13.5, 13.5)`, so centering the glyph inside
-/// [`SEARCH_ICON_BOX_SIZE`] leaves a symmetric `1.25px` margin on every side.
-pub const SEARCH_ICON_GLYPH_SIZE: f32 = 13.5;
+/// Bundled crisp monochrome 24x24 stroke glyphs, embedded at compile time
+/// via `include_bytes!` — zero runtime file I/O, shipped inside the binary.
+/// [`styles::svg_icon_style`] re-tints them to any requested ink, so one
+/// asset serves Light, Dark, and ExtraDark identically.
+const SEARCH_SVG: &[u8] = include_bytes!("../../../assets/icons/search.svg");
+const PENCIL_SVG: &[u8] = include_bytes!("../../../assets/icons/pencil.svg");
+const TRASH_SVG: &[u8] = include_bytes!("../../../assets/icons/trash.svg");
 
-/// Crisp 16x16 geometric magnifying-glass icon built purely from standard
-/// Iced containers (circle lens + 3-dot stepped 45-degree handle) so it
-/// renders identically on every platform without missing font glyphs or
-/// extra features. The glyph stack is centered inside the 16x16 box on both
-/// axes, keeping the icon optically dead-center in [`search_icon_button`].
+/// Crisp magnifying-glass icon: the bundled 24x24 stroke SVG (circle lens +
+/// 45-degree handle) rendered inside [`SEARCH_ICON_BOX_SIZE`] and tinted to
+/// `ink` via [`styles::svg_icon_style`] — vector-sharp at every DPI,
+/// replacing the old 2x2px container-dot stack.
 pub fn search_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    let lens = container(
-        container(Space::new())
-            .width(10.0)
-            .height(10.0)
-            .style(styles::search_ring_style(ink)),
-    );
-
-    let handle_dot = |x: f32, y: f32| -> Element<'a, Message> {
-        container(
-            container(Space::new())
-                .width(2.0)
-                .height(2.0)
-                .style(styles::search_handle_style(ink)),
-        )
-        .padding(Padding {
-            top: y,
-            right: 0.0,
-            bottom: 0.0,
-            left: x,
-        })
-        .into()
-    };
-
-    let glyph = stack![
-        lens,
-        handle_dot(8.5, 8.5),
-        handle_dot(10.0, 10.0),
-        handle_dot(11.5, 11.5),
-    ]
-    .width(SEARCH_ICON_GLYPH_SIZE)
-    .height(SEARCH_ICON_GLYPH_SIZE);
-
-    container(glyph)
+    svg(SvgHandle::from_memory(SEARCH_SVG))
         .width(SEARCH_ICON_BOX_SIZE)
         .height(SEARCH_ICON_BOX_SIZE)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
+        .style(styles::svg_icon_style(ink))
         .into()
 }
 
@@ -703,108 +672,27 @@ pub fn sidebar_dock_button(
 /// [`trash_icon_button`] — the same 16px box as [`sidebar_panel_icon`].
 pub const NEUTRAL_GLYPH_BOX_SIZE: f32 = SIDEBAR_ICON_SIZE;
 
-/// Pencil glyph span: the 2x2 dot matrix runs from x `2.0` to the eraser
-/// cap's right edge at `14.0` (span `12.0`) and from the cap top `3.0` to
-/// the tip bottom `13.0` (span `10.0`), leaving symmetric margins of
-/// `2.0`/`3.0` inside [`NEUTRAL_GLYPH_BOX_SIZE`].
-pub const EDIT_GLYPH_SPAN_WIDTH: f32 = 12.0;
-pub const EDIT_GLYPH_SPAN_HEIGHT: f32 = 10.0;
-
-/// Trash glyph span: the lid bar runs x `3.0..13.0` (span `10.0`) and the
-/// glyph occupies y `1.0..15.0` (span `14.0`), leaving symmetric margins of
-/// `3.0`/`1.0` inside [`NEUTRAL_GLYPH_BOX_SIZE`].
-pub const TRASH_GLYPH_SPAN_WIDTH: f32 = 10.0;
-pub const TRASH_GLYPH_SPAN_HEIGHT: f32 = 14.0;
-
-/// Crisp 16x16 geometric pencil: a 45-degree stepped 2x2 dot-matrix shaft
-/// (same construction as the [`search_icon`] handle dots) capped by a 3x3
-/// eraser block, centered optically in the glyph box. Pure containers —
-/// no font glyph, so it renders identically on every platform.
+/// Crisp pencil icon: the bundled 24x24 stroke SVG (sharp tip at the lower
+/// left, 45-degree shaft, ferrule line, rounded joins) rendered inside
+/// [`NEUTRAL_GLYPH_BOX_SIZE`] and tinted to `ink` via
+/// [`styles::svg_icon_style`] — replacing the old dot-matrix shaft stack.
 pub fn edit_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    let dot = |x: f32, y: f32| -> Element<'a, Message> {
-        container(
-            container(Space::new())
-                .width(2.0)
-                .height(2.0)
-                .style(styles::search_handle_style(ink)),
-        )
-        .padding(Padding {
-            top: y,
-            right: 0.0,
-            bottom: 0.0,
-            left: x,
-        })
-        .into()
-    };
-    let eraser = container(
-        container(Space::new())
-            .width(3.0)
-            .height(3.0)
-            .style(styles::search_handle_style(ink)),
-    )
-    .padding(Padding {
-        top: 3.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 11.0,
-    });
-    let glyph = stack![
-        dot(2.0, 11.0),
-        dot(4.0, 9.0),
-        dot(6.0, 7.0),
-        dot(8.0, 5.0),
-        dot(10.0, 3.0),
-        eraser,
-    ]
-    .width(NEUTRAL_GLYPH_BOX_SIZE)
-    .height(NEUTRAL_GLYPH_BOX_SIZE);
-    container(glyph)
+    svg(SvgHandle::from_memory(PENCIL_SVG))
         .width(NEUTRAL_GLYPH_BOX_SIZE)
         .height(NEUTRAL_GLYPH_BOX_SIZE)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
+        .style(styles::svg_icon_style(ink))
         .into()
 }
 
-/// Crisp 16x16 geometric trash bin: a 4x1.5 lid knob, a 10x1.5 lid bar, and
-/// an 8x7.5 bin body outlined with a 1.5px `icon_bin_body_style` hairline —
-/// straight neutral strokes, no font glyph.
+/// Crisp trash-bin icon: the bundled 24x24 stroke SVG (lid bar, lid knob,
+/// slightly tapered bin outline, two inner ribs) rendered inside
+/// [`NEUTRAL_GLYPH_BOX_SIZE`] and tinted to `ink` via
+/// [`styles::svg_icon_style`] — replacing the old bar/body container stack.
 pub fn trash_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    let bar = |w: f32, x: f32, y: f32| -> Element<'a, Message> {
-        container(
-            container(Space::new())
-                .width(w)
-                .height(1.5)
-                .style(styles::segment_cell_style(ink)),
-        )
-        .padding(Padding {
-            top: y,
-            right: 0.0,
-            bottom: 0.0,
-            left: x,
-        })
-        .into()
-    };
-    let body = container(
-        container(Space::new())
-            .width(8.0)
-            .height(7.5)
-            .style(styles::icon_bin_body_style(ink)),
-    )
-    .padding(Padding {
-        top: 7.5,
-        right: 0.0,
-        bottom: 0.0,
-        left: 4.0,
-    });
-    let glyph = stack![bar(4.0, 6.0, 1.0), bar(10.0, 3.0, 4.0), body,]
-        .width(NEUTRAL_GLYPH_BOX_SIZE)
-        .height(NEUTRAL_GLYPH_BOX_SIZE);
-    container(glyph)
+    svg(SvgHandle::from_memory(TRASH_SVG))
         .width(NEUTRAL_GLYPH_BOX_SIZE)
         .height(NEUTRAL_GLYPH_BOX_SIZE)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
+        .style(styles::svg_icon_style(ink))
         .into()
 }
 
@@ -978,18 +866,26 @@ mod tests {
     }
 
     #[test]
-    fn search_icon_glyph_is_symmetrically_centered_in_its_box() {
-        // The glyph spans exactly 13.5px inside the 16px box, so the lens at
-        // `(0, 0)` and the last dot ending at `(13.5, 13.5)` leave a symmetric
-        // 1.25px margin on every side — no up-left drift inside the 36x36
-        // [`search_icon_button`].
+    fn bundled_svg_icons_embed_at_compile_time_with_stable_distinct_handles() {
+        // Icon boxes keep the 16px grid footprint.
         assert_eq!(SEARCH_ICON_BOX_SIZE, 16.0);
-        assert_eq!(SEARCH_ICON_GLYPH_SIZE, 13.5);
-        let margin = (SEARCH_ICON_BOX_SIZE - SEARCH_ICON_GLYPH_SIZE) / 2.0;
-        assert!((margin - 1.25).abs() < 1e-6);
+        assert_eq!(NEUTRAL_GLYPH_BOX_SIZE, 16.0);
+        // `include_bytes!` embedding: handles are content-hashed, stable per
+        // asset, and distinct across the three glyphs.
+        let search = SvgHandle::from_memory(SEARCH_SVG);
+        let pencil = SvgHandle::from_memory(PENCIL_SVG);
+        let trash = SvgHandle::from_memory(TRASH_SVG);
+        assert_eq!(
+            search,
+            SvgHandle::from_memory(SEARCH_SVG),
+            "handle ids are content-stable"
+        );
+        assert_ne!(search.id(), pencil.id());
+        assert_ne!(pencil.id(), trash.id());
+        assert_ne!(search.id(), trash.id());
         for mode in MODES {
-            let _icon: Element<'static, AppMessage> =
-                search_icon(parse_hex(tokens_for(mode).text_secondary));
+            let ink = parse_hex(tokens_for(mode).text_secondary);
+            let _icon: Element<'static, AppMessage> = search_icon(ink);
             let _button: Element<'static, AppMessage> = search_icon_button(mode, false);
         }
     }
@@ -1235,34 +1131,14 @@ mod tests {
     }
 
     #[test]
-    fn neutral_edit_and_trash_icons_are_optically_centered_and_never_red() {
+    fn neutral_edit_and_trash_icons_never_take_the_error_red() {
         for mode in MODES {
             let theme = crate::ui::theme::theme_for(mode);
             let tokens = tokens_for(mode);
             let ink = parse_hex(tokens.text_secondary);
             let _pencil: Element<'static, AppMessage> = edit_icon(ink);
             let _bin: Element<'static, AppMessage> = trash_icon(ink);
-            // Symmetric margins inside the 16x16 box (optical centering).
-            assert_eq!(
-                (NEUTRAL_GLYPH_BOX_SIZE - EDIT_GLYPH_SPAN_WIDTH) / 2.0,
-                2.0,
-                "pencil horizontal margin"
-            );
-            assert_eq!(
-                (NEUTRAL_GLYPH_BOX_SIZE - EDIT_GLYPH_SPAN_HEIGHT) / 2.0,
-                3.0,
-                "pencil vertical margin"
-            );
-            assert_eq!(
-                (NEUTRAL_GLYPH_BOX_SIZE - TRASH_GLYPH_SPAN_WIDTH) / 2.0,
-                3.0,
-                "trash horizontal margin"
-            );
-            assert_eq!(
-                (NEUTRAL_GLYPH_BOX_SIZE - TRASH_GLYPH_SPAN_HEIGHT) / 2.0,
-                1.0,
-                "trash vertical margin"
-            );
+            assert_ne!(ink, parse_hex(tokens.error), "icon ink is neutral");
             // Both buttons ride the neutral Ghost chrome (no fill, transparent
             // border) — the soft delete must never take the red fill.
             let ghost = styles::ghost_button(mode)(&theme, ButtonStatus::Active);

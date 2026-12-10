@@ -22,12 +22,14 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, Capture, CaptureKind, ContextMenuState, ContextMenuTarget, SidebarMode,
-    ViewLoadState, WorkspaceView,
+    AppMessage, AppState, Capture, CaptureKind, ClipboardPreview, ContextMenuState,
+    ContextMenuTarget, SidebarMode, ViewLoadState, WorkspaceView,
 };
+use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::{
     ai_processing_badge, copyable_error_banner, empty_state, loading_state,
 };
+use crate::ui::components::surfaces::surface_raised_panel;
 pub use crate::ui::components::{
     ModalAnchor, card_button, checkbox_glyph, divider_subtle, list_row_button, modal_overlay,
 };
@@ -37,7 +39,7 @@ use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 pub use modals::{
     QUICK_CAPTURE_DETAILS_ID, QUICK_CAPTURE_DUE_ID, QUICK_CAPTURE_TITLE_ID, SEARCH_INPUT_ID,
-    SEARCH_RESULTS_SCROLL_ID, quick_capture_details_id, quick_capture_due_id,
+    SEARCH_RESULTS_SCROLL_ID, overlay_window_view, quick_capture_details_id, quick_capture_due_id,
     quick_capture_title_id, search_input_id, search_results_scroll_id,
 };
 
@@ -78,12 +80,16 @@ pub const VIEWS: [WorkspaceView; 5] = [
     WorkspaceView::Settings,
 ];
 
-/// Core Essential Space navigation destinations in the main sidebar list.
-/// (`Search` lives beside Quick capture; `Settings` sits in the bottom footer.)
-pub const SIDEBAR_VIEWS: [WorkspaceView; 3] = [
+/// Canonical sidebar main-nav destinations in render order — the single
+/// source of truth shared by the sidebar list, the dynamic `Ctrl/Cmd+1..=N`
+/// shortcuts in [`crate::ui::keyboard`], and the Settings hotkey reference.
+/// `Trash` is the last main entry; (`Search` lives beside Quick capture;
+/// `Settings` sits in the bottom footer.)
+pub const SIDEBAR_NAV_VIEWS: [WorkspaceView; 4] = [
     WorkspaceView::ForYou,
     WorkspaceView::Library,
     WorkspaceView::Collections,
+    WorkspaceView::Trash,
 ];
 
 /// Display label for a workspace view.
@@ -136,6 +142,18 @@ fn capture_by_id<'a>(state: &'a AppState, capture_id: &str) -> Option<&'a Captur
 /// `styles::progress_non_negative` (never negative) and every alpha through
 /// the internal `[0.0, 1.0]` clamps.
 pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Element<'a, AppMessage> {
+    root_main_window(state, motion, false)
+}
+
+/// Root for the MAIN application window of the multi-window daemon.
+/// `suppress_modal_overlay` hides the in-app Quick Capture / Spotlight modal
+/// overlay while the standalone floating popup window renders the same modal
+/// card, so the card never appears twice on screen.
+pub fn root_main_window<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+    suppress_modal_overlay: bool,
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
 
     let mut main: Column<'_, AppMessage> = Column::new();
@@ -250,33 +268,34 @@ pub fn root_with_motion<'a>(state: &'a AppState, motion: &MotionState) -> Elemen
         base
     };
 
-    let modal_layer: Element<'_, AppMessage> =
-        if state.quick_capture_open || motion.quick_capture_modal.value() > 0.0 {
-            modal_overlay_animated(
-                mode,
-                base,
-                modals::quick_capture_panel(state),
-                ModalAnchor::Center,
-                560.0,
-                spacing::LG.into(),
-                motion.quick_capture_modal.clamped(),
-            )
-        } else if state.search_open || motion.search_modal.value() > 0.0 {
-            // Spotlight Search: one constant frame anchored dead-middle, so the
-            // card never resizes or re-pads while typing — results only ever
-            // expand strictly downward (see `ModalAnchor::SpotlightMiddle`).
-            modal_overlay_animated(
-                mode,
-                base,
-                modals::search_dialog_with_motion(state, motion),
-                ModalAnchor::SpotlightMiddle,
-                SEARCH_MODAL_WIDTH,
-                SEARCH_MODAL_PADDING,
-                motion.search_modal.clamped(),
-            )
-        } else {
-            base
-        };
+    let modal_layer: Element<'_, AppMessage> = if !suppress_modal_overlay
+        && (state.quick_capture_open || motion.quick_capture_modal.value() > 0.0)
+    {
+        modal_overlay_animated(
+            mode,
+            base,
+            modals::quick_capture_panel(state),
+            ModalAnchor::Center,
+            560.0,
+            spacing::LG.into(),
+            motion.quick_capture_modal.clamped(),
+        )
+    } else if !suppress_modal_overlay && (state.search_open || motion.search_modal.value() > 0.0) {
+        // Spotlight Search: one constant frame anchored dead-middle, so the
+        // card never resizes or re-pads while typing — results only ever
+        // expand strictly downward (see `ModalAnchor::SpotlightMiddle`).
+        modal_overlay_animated(
+            mode,
+            base,
+            modals::search_dialog_with_motion(state, motion),
+            ModalAnchor::SpotlightMiddle,
+            SEARCH_MODAL_WIDTH,
+            SEARCH_MODAL_PADDING,
+            motion.search_modal.clamped(),
+        )
+    } else {
+        base
+    };
 
     // Slice 2B: the image lightbox floats above EVERYTHING else — modal
     // overlays included — while open. Its scrim closes on backdrop click,
@@ -482,10 +501,14 @@ pub fn meta_pair(mode: ThemeMode, left: String, right: String) -> Row<'static, A
             .color(parse_hex(tokens.text_primary))
             .width(Length::Fill)
             .into(),
+        // Both halves get Fill: long MONO values (hardware lines, health
+        // details, status readouts) wrap inside their own half instead of
+        // colliding with or clipping the label (DESIGN_SYSTEM rule 10).
         text(right)
             .font(MONO_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill)
             .into(),
     ])
     .align_y(Alignment::Center)
@@ -495,6 +518,82 @@ pub fn meta_pair(mode: ThemeMode, left: String, right: String) -> Row<'static, A
 /// Row helper with an owned trailing element (keeps rows `'static`).
 pub fn owned_row(children: Vec<Element<'static, AppMessage>>) -> Row<'static, AppMessage> {
     Row::with_children(children).align_y(Alignment::Center)
+}
+
+/// Display cap for the clipboard suggestion banner preview (chars, not
+/// bytes); the full text stays intact in `AppState::clipboard_preview` for
+/// `CaptureClipboard`.
+pub const CLIPBOARD_PREVIEW_DISPLAY_CHARS: usize = 240;
+
+/// Truncate clipboard preview text for banner display, appending an ASCII
+/// ellipsis marker once the char budget is exceeded. Char-based so multibyte
+/// text is never split mid-codepoint; pure so tests can pin the behavior.
+pub fn clipboard_preview_display(text: &str) -> String {
+    if text.chars().count() <= CLIPBOARD_PREVIEW_DISPLAY_CHARS {
+        return text.to_owned();
+    }
+    let mut shown: String = text.chars().take(CLIPBOARD_PREVIEW_DISPLAY_CHARS).collect();
+    shown.push_str("...");
+    shown
+}
+
+/// Shared CLIPBOARD DETECTED suggestion banner (rendered in both For You
+/// and Library): source label on the header row, preview text capped for
+/// display, and Capture/Dismiss actions. `Capture to library` uses
+/// `Secondary` — the sidebar "+ Quick capture" is the shell's single
+/// `Execute` fill (DESIGN_SYSTEM §0.1), so the banner never adds a second
+/// yellow on screen.
+pub fn clipboard_banner(
+    mode: ThemeMode,
+    preview: &ClipboardPreview,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let clipboard_header: Element<'static, AppMessage> = owned_row(vec![
+        // The source label rides right-aligned on the header row so it
+        // never wraps into fragments beside the buttons.
+        section_label(mode, "CLIPBOARD DETECTED"),
+        container(text("")).width(Length::Fill).into(),
+        text(preview.source_label.clone())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .into(),
+    ])
+    .into();
+    surface_raised_panel(
+        mode,
+        column![
+            clipboard_header,
+            container(
+                text(clipboard_preview_display(&preview.text))
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+            ),
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Capture to library",
+                    Some(AppMessage::CaptureClipboard),
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Dismiss",
+                    Some(AppMessage::DismissClipboardBanner),
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill)
+    .into()
 }
 
 /// Scrollable content region filling the main column, capped and centered at
@@ -733,6 +832,50 @@ mod tests {
     const FRAME: f32 = 1.0 / 60.0;
 
     #[test]
+    fn root_main_window_suppresses_in_app_modal_only_while_overlay_is_open() {
+        for mode in MODES {
+            let mut state = boot_with_theme(mode);
+            update(&mut state, AppMessage::ToggleQuickCapture);
+            let motion = MotionState::from_state(&state);
+            let _ = root_main_window(&state, &motion, false);
+            let _ = root_main_window(&state, &motion, true);
+            update(&mut state, AppMessage::ToggleSearch);
+            let motion = MotionState::from_state(&state);
+            let _ = root_main_window(&state, &motion, false);
+            let _ = root_main_window(&state, &motion, true);
+            // `root_with_motion` keeps the unsuppressed in-app behavior.
+            let _ = root_with_motion(&state, &motion);
+        }
+    }
+
+    #[test]
+    fn clipboard_preview_display_caps_at_char_budget() {
+        assert_eq!(clipboard_preview_display("short snippet"), "short snippet");
+        let exact = "a".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS);
+        assert_eq!(
+            clipboard_preview_display(&exact),
+            exact,
+            "at budget renders intact"
+        );
+        let over = "字".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS + 7);
+        let shown = clipboard_preview_display(&over);
+        assert_eq!(shown.chars().count(), CLIPBOARD_PREVIEW_DISPLAY_CHARS + 3);
+        assert!(shown.ends_with("..."), "over-budget text marks truncation");
+        assert!(shown.starts_with(&"字".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS)));
+    }
+
+    #[test]
+    fn shared_clipboard_banner_constructs_in_both_themes() {
+        let preview = ClipboardPreview {
+            text: "copied snippet".to_owned(),
+            source_label: "Clipboard".to_owned(),
+        };
+        for mode in MODES {
+            let _element: Element<'static, AppMessage> = clipboard_banner(mode, &preview);
+        }
+    }
+
+    #[test]
     fn root_constructs_for_every_view_in_both_themes() {
         for mode in MODES {
             for view in VIEWS {
@@ -922,8 +1065,11 @@ mod tests {
             labels,
             ["For you", "Library", "Collections", "Search", "Settings"]
         );
-        let sidebar_labels: Vec<&str> = SIDEBAR_VIEWS.iter().map(|v| view_label(*v)).collect();
-        assert_eq!(sidebar_labels, ["For you", "Library", "Collections"]);
+        let sidebar_labels: Vec<&str> = SIDEBAR_NAV_VIEWS.iter().map(|v| view_label(*v)).collect();
+        assert_eq!(
+            sidebar_labels,
+            ["For you", "Library", "Collections", "Trash"]
+        );
     }
 
     #[test]

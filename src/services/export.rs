@@ -607,7 +607,7 @@ mod tests {
         );
         assert_eq!(summary.captures, 28);
         assert_eq!(summary.tasks, 12);
-        assert_eq!(summary.collections, 5);
+        assert_eq!(summary.collections, 3);
         assert_eq!(summary.events, 0);
 
         let backup_json = std::fs::read_to_string(summary.folder.join(BACKUP_JSON_FILENAME))

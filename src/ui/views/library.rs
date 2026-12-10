@@ -4,19 +4,17 @@
 //! tall screenshot card never leaves an empty vertical gap beside a short one,
 //! matching the mobile app's independent vertical alignment.
 
-use iced::widget::{Column, Row, column, container, scrollable, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
+use iced::widget::{Column, Row, column, container, scrollable};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{self, AppMessage, AppState, Capture, CaptureKind};
-use crate::ui::components::controls::{ButtonVariant, action_button, clickable_chip};
+use crate::ui::components::controls::clickable_chip;
 use crate::ui::components::feedback::empty_state;
-use crate::ui::components::surfaces::surface_raised_panel;
-use crate::ui::theme::fonts::MONO_FONT;
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::theme::{spacing, styles};
 
 use super::{
-    LIBRARY_MAX_WIDTH, capture_card, kind_title, owned_row, scroll_body_with_max_width,
-    section_label,
+    LIBRARY_MAX_WIDTH, capture_card, clipboard_banner, kind_title, scroll_body_with_max_width,
 };
 
 /// Approximate rendered card height used only to balance the two masonry
@@ -61,61 +59,11 @@ pub fn masonry_columns<T: Clone>(items: &[T], height_of: impl Fn(&T) -> f32) -> 
 /// The Library workspace body.
 pub fn library(state: &AppState) -> Element<'static, AppMessage> {
     let mode = state.theme;
-    let tokens = tokens_for(mode);
 
     let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
 
     if let Some(preview) = &state.clipboard_preview {
-        let preview_text = preview.text.clone();
-        let source = preview.source_label.clone();
-        let clipboard_header: Element<'static, AppMessage> = owned_row(vec![
-            // The source label rides right-aligned on the header row so it
-            // never wraps into fragments beside the buttons.
-            section_label(mode, "CLIPBOARD DETECTED"),
-            container(text("")).width(Length::Fill).into(),
-            text(source)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .into(),
-        ])
-        .into();
-        body.push(
-            surface_raised_panel(
-                mode,
-                column![
-                    clipboard_header,
-                    container(
-                        text(preview_text)
-                            .font(MONO_FONT)
-                            .size(typography::SMALL)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill),
-                    ),
-                    Row::with_children(vec![
-                        action_button(
-                            mode,
-                            ButtonVariant::Execute,
-                            "Capture to library",
-                            Some(AppMessage::CaptureClipboard),
-                        )
-                        .into(),
-                        action_button(
-                            mode,
-                            ButtonVariant::Ghost,
-                            "Dismiss",
-                            Some(AppMessage::DismissClipboardBanner),
-                        )
-                        .into(),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::MD),
-                ]
-                .spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
+        body.push(clipboard_banner(mode, preview));
     }
 
     let counts = app::library_source_counts(state);
@@ -147,10 +95,20 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
     )
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
+    let chips_row = container(chips).padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: spacing::SM,
+        left: 0.0,
+    });
     body.push(
-        scrollable(chips)
+        scrollable(chips_row)
+            .direction(ScrollDirection::Horizontal(
+                Scrollbar::new().width(3).scroller_width(3).spacing(0),
+            ))
             .width(Length::Fill)
             .height(Length::Shrink)
+            .style(styles::scrollable_style(mode))
             .into(),
     );
 

@@ -96,6 +96,66 @@ pub async fn read_clipboard(
     }
 }
 
+/// Maximum characters kept by [`probe_clipboard_text`] (chars, not bytes).
+pub const CLIPBOARD_PROBE_CHAR_CAP: usize = 4_096;
+
+/// Trim clipboard text and cap it to [`CLIPBOARD_PROBE_CHAR_CAP`] chars so
+/// a huge buffer never flows into UI state. `None` for text that is empty
+/// or whitespace-only after trimming; the cap is char-based, so multibyte
+/// text is never split mid-codepoint.
+pub fn normalize_clipboard_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(CLIPBOARD_PROBE_CHAR_CAP).collect())
+}
+
+/// Text-only live clipboard probe: Wayland `wl-paste` text first, then
+/// arboard. Unlike [`read_clipboard`] this never touches images and never
+/// writes to disk; empty/whitespace content maps to
+/// [`ClipboardError::NoContent`] so callers can stay quiet.
+pub async fn probe_clipboard_text() -> Result<String, ClipboardError> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Some(text) = wayland_text_probe().await
+        && let Some(normalized) = normalize_clipboard_text(&text)
+    {
+        return Ok(normalized);
+    }
+
+    match arboard::Clipboard::new() {
+        Ok(mut clipboard) => match clipboard.get_text() {
+            Ok(text) => normalize_clipboard_text(&text).ok_or(ClipboardError::NoContent),
+            Err(_) => Err(ClipboardError::NoContent),
+        },
+        Err(err) => {
+            // arboard cannot open (e.g. a headless session): retry Wayland.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && let Some(text) = wayland_text_probe().await
+                && let Some(normalized) = normalize_clipboard_text(&text)
+            {
+                return Ok(normalized);
+            }
+            Err(ClipboardError::Platform(err.to_string()))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wayland_text_probe() -> Option<String> {
+    let output = tokio::process::Command::new("wl-paste")
+        .args(wl_paste_text_args())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 async fn wayland_image_payload(media_dir: &Path, stem: &str) -> Option<ClipboardPayload> {
     let output = tokio::process::Command::new("wl-paste")
@@ -219,8 +279,25 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, crc32, encode_png_rgba, png_signature_ok, wl_paste_image_args, wl_paste_text_args,
+        CLIPBOARD_PROBE_CHAR_CAP, adler32, crc32, encode_png_rgba, normalize_clipboard_text,
+        png_signature_ok, wl_paste_image_args, wl_paste_text_args,
     };
+
+    #[test]
+    fn normalize_clipboard_text_trims_caps_and_rejects_blank() {
+        assert_eq!(normalize_clipboard_text("  hi \n"), Some("hi".to_owned()));
+        assert_eq!(normalize_clipboard_text("   "), None);
+        assert_eq!(normalize_clipboard_text(""), None);
+        let long = "x".repeat(CLIPBOARD_PROBE_CHAR_CAP + 10);
+        let capped = normalize_clipboard_text(&long).expect("capped ascii");
+        assert_eq!(capped.chars().count(), CLIPBOARD_PROBE_CHAR_CAP);
+        // Char-based cap: multibyte text is truncated at a codepoint
+        // boundary, never mid-sequence.
+        let multibyte = "é".repeat(CLIPBOARD_PROBE_CHAR_CAP + 5);
+        let capped = normalize_clipboard_text(&multibyte).expect("capped multibyte");
+        assert_eq!(capped.chars().count(), CLIPBOARD_PROBE_CHAR_CAP);
+        assert!(capped.is_char_boundary(capped.len()));
+    }
 
     #[test]
     fn wl_paste_argument_lists_match_contract() {

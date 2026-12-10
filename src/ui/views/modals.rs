@@ -167,19 +167,22 @@ pub fn format_voice_duration(elapsed_ms: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
-/// Compact Essential Quick Capture floating bar: an `ESSENTIAL CAPTURE`
-/// header with the gesture hint, a visual context row (in-flight screen
-/// capture copy, crisp screen thumbnail with 1-click `Discard image`, and a
-/// compact `Paste (Ctrl+V)`), then a body that switches on
+/// Compact Essential Quick Capture floating bar: a clean `ESSENTIAL CAPTURE`
+/// header (title + close only — hotkey copy lives in Settings → Hotkeys), a
+/// visual context row (in-flight screen capture copy, crisp screen thumbnail
+/// with 1-click `Discard image`, and a plain `Paste` button that is hidden
+/// while recording), then a body that switches on
 /// `quick_capture.voice_mode`: a single auto-focused natural-language input
 /// (bound to the exact field [`AppMessage::QuickCaptureTextChanged`] /
 /// [`AppMessage::QuickCaptureSubmit`] use — the draft `body`) with
 /// `Long voice` / `Cancel` / `Process` in text mode, or a live Essential
-/// Yellow recording strip (badge, `MM:SS` duration, segmented RMS meter,
-/// mode hint, `Stop & Process` / `Discard`) while recording.
+/// Yellow recording strip stacked in two full-width rows while recording:
+/// Row 1 badge + live `MM:SS` + segmented RMS meter, Row 2 `Discard` (Ghost)
+/// and `Stop & Process` (Execute) at full natural width.
 pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
+    let voice_mode = state.quick_capture.voice_mode;
 
     let header = Row::with_children(vec![
         text("ESSENTIAL CAPTURE")
@@ -188,11 +191,6 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             .color(parse_hex(tokens.text_display))
             .into(),
         Space::new().width(Length::Fill).into(),
-        text("HOLD CTRL+N VOICE · CTRL+SHIFT+R LONG")
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .into(),
         modal_close_control(mode).into(),
     ])
     .align_y(Alignment::Center)
@@ -238,20 +236,22 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             .into(),
         );
     }
-    context_children.push(
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Paste (Ctrl+V)",
-            Some(AppMessage::QuickCapturePasteClipboard),
-        )
-        .into(),
-    );
+    // The clipboard paste affordance only helps while typing a text
+    // capture — it stays out of the recording strip entirely.
+    if voice_mode == VoiceCaptureMode::Idle {
+        context_children.push(
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Paste",
+                Some(AppMessage::QuickCapturePasteClipboard),
+            )
+            .into(),
+        );
+    }
     let context = column(context_children)
         .spacing(spacing::SM)
         .width(Length::Fill);
-
-    let voice_mode = state.quick_capture.voice_mode;
     let body: Element<'_, AppMessage> = if voice_mode == VoiceCaptureMode::Idle {
         // Text mode: one borderless input carrying the draft body — the
         // exact field QuickCaptureTextChanged/QuickCaptureSubmit read —
@@ -329,17 +329,14 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         )
         .spacing(spacing::XS)
         .align_y(Alignment::Center);
-        let hint = if hold {
-            "Release Ctrl+N to finish & process"
-        } else {
-            "Press Ctrl+Shift+R or click Stop when done"
-        };
         let stop_message = if hold {
             AppMessage::EssentialKeyHoldVoiceRelease
         } else {
             AppMessage::ToggleLongVoice
         };
-        Row::with_children(vec![
+        // Row 1: badge + live MM:SS + the segmented RMS meter, with the
+        // remaining width left as breathing room — no hint essay.
+        let telemetry = Row::with_children(vec![
             ai_processing_badge(mode, strip_label),
             text(format_voice_duration(state.quick_capture.voice_elapsed_ms))
                 .font(MONO_FONT)
@@ -348,18 +345,13 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 .into(),
             meter.into(),
             Space::new().width(Length::Fill).into(),
-            text(hint)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .into(),
-            action_button(
-                mode,
-                ButtonVariant::Execute,
-                "Stop & Process",
-                Some(stop_message),
-            )
-            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .width(Length::Fill);
+        // Row 2: Discard (Ghost) left, Stop & Process (Execute) right behind
+        // a Fill spacer — both at full natural width, never squished.
+        let actions = Row::with_children(vec![
             action_button(
                 mode,
                 ButtonVariant::Ghost,
@@ -367,10 +359,19 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 Some(AppMessage::CloseOverlay),
             )
             .into(),
+            Space::new().width(Length::Fill).into(),
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                "Stop & Process",
+                Some(stop_message),
+            )
+            .into(),
         ])
         .align_y(Alignment::Center)
         .spacing(spacing::SM)
-        .into()
+        .width(Length::Fill);
+        column![telemetry, actions].spacing(spacing::MD).into()
     };
 
     column![header, divider_subtle(mode), context, body]
@@ -816,12 +817,69 @@ pub fn image_lightbox_modal<'a>(
     .into()
 }
 
+/// Width of the standalone Quick Capture card inside the floating popup
+/// window — the same 560px column `modal_overlay_animated` gives the in-app
+/// modal, so the card layout is identical in both hosts.
+pub const OVERLAY_CAPTURE_CARD_WIDTH: f32 = 560.0;
+
+/// Standalone modal card for the floating popup window opened when a global
+/// trigger fires while the main window is unfocused: NO dim scrim — the
+/// borderless popup window itself is the frame, so only the card rides a
+/// flat page-background surface. Reuses [`quick_capture_panel`] /
+/// [`search_dialog_with_motion`] unchanged, zero inline style closures.
+pub fn overlay_window_view<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let card: Element<'_, AppMessage> = if state.search_open {
+        search_dialog_with_motion(state, motion)
+    } else {
+        quick_capture_panel(state)
+    };
+    let card_width = if state.search_open {
+        super::SEARCH_MODAL_WIDTH
+    } else {
+        OVERLAY_CAPTURE_CARD_WIDTH
+    };
+    let card_slot: Element<'_, AppMessage> =
+        container(card).width(Length::Fixed(card_width)).into();
+    container(card_slot)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .padding(spacing::MD)
+        .style(styles::shell_panel_style(mode))
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::{ThemeMode, boot_with_theme, update};
 
     const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+
+    #[test]
+    fn overlay_window_view_constructs_capture_and_search_cards_in_both_themes() {
+        for mode in MODES {
+            // Quick Capture / Voice trigger state: standalone capture card.
+            let mut capture_state = boot_with_theme(mode);
+            update(&mut capture_state, AppMessage::ToggleQuickCapture);
+            let motion = MotionState::from_state(&capture_state);
+            let _ = overlay_window_view(&capture_state, &motion);
+            // Spotlight trigger: standalone search card, zero scrim.
+            let mut search_state = boot_with_theme(mode);
+            update(&mut search_state, AppMessage::ToggleSearch);
+            update(
+                &mut search_state,
+                AppMessage::SearchQueryChanged("voice".to_owned()),
+            );
+            let motion = MotionState::from_state(&search_state);
+            let _ = overlay_window_view(&search_state, &motion);
+        }
+    }
 
     #[test]
     fn image_lightbox_modal_constructs_in_all_three_theme_tiers() {

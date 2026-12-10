@@ -152,10 +152,7 @@ pub fn recommend_hardware(hw: &SystemHardware) -> HardwareRecommendation {
             suggested_preset_id: "lite",
             effective_ngl: 0,
             sequential_execution: true,
-            reason: format!(
-                "very low RAM ({} MB total, {} MB available): smallest preset, serialized execution",
-                hw.total_ram_mb, hw.available_ram_mb
-            ),
+            reason: format!("Low RAM ({} MB free) · CPU mode", hw.available_ram_mb),
         };
     }
 
@@ -166,18 +163,21 @@ pub fn recommend_hardware(hw: &SystemHardware) -> HardwareRecommendation {
             suggested_preset_id: "quality",
             effective_ngl: 99,
             sequential_execution: false,
-            reason: format!("{free_vram} MB free VRAM: full GPU offload, quality preset"),
+            reason: format!(
+                "{:.1} GB free VRAM · GPU offload",
+                free_vram as f32 / 1024.0
+            ),
         };
     }
-    if hw.total_ram_mb >= 24_000 {
+    if cfg!(target_os = "macos") && !hw.has_discrete_gpu() && hw.total_ram_mb >= 24_000 {
         return HardwareRecommendation {
             tier: HardwareTier::HighSpec,
             suggested_preset_id: "balanced",
             effective_ngl: 99,
             sequential_execution: false,
             reason: format!(
-                "{} MB total RAM (large unified memory): high-spec tier, balanced preset",
-                hw.total_ram_mb
+                "{:.0} GB unified memory · GPU offload",
+                hw.total_ram_mb as f32 / 1024.0
             ),
         };
     }
@@ -188,7 +188,8 @@ pub fn recommend_hardware(hw: &SystemHardware) -> HardwareRecommendation {
             effective_ngl: 20,
             sequential_execution: true,
             reason: format!(
-                "{free_vram} MB free VRAM: partial offload (-ngl 20), sequential execution"
+                "{:.1} GB free VRAM · partial GPU offload",
+                free_vram as f32 / 1024.0
             ),
         };
     }
@@ -199,11 +200,9 @@ pub fn recommend_hardware(hw: &SystemHardware) -> HardwareRecommendation {
         "lite"
     };
     let reason = if hw.has_discrete_gpu() {
-        format!(
-            "discrete GPU VRAM too busy ({free_vram} MB free): CPU/RAM fallback (-ngl 0), {preset} preset"
-        )
+        format!("GPU VRAM busy ({free_vram} MB free) · CPU mode")
     } else {
-        format!("no usable GPU VRAM: CPU/RAM inference (-ngl 0), {preset} preset")
+        format!("{:.0} GB RAM · CPU mode", hw.total_ram_mb as f32 / 1024.0)
     };
     HardwareRecommendation {
         tier: HardwareTier::Constrained,
@@ -255,6 +254,7 @@ async fn probe_macos_memory(hw: &mut SystemHardware) {
 async fn run_capped<const N: usize>(bin: &str, args: [&str; N]) -> Option<String> {
     let child = tokio::process::Command::new(bin)
         .args(args)
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
@@ -461,8 +461,35 @@ mod tests {
             available_ram_mb: 18_000,
             gpus: vec![],
         });
-        assert_eq!(unified.tier, HardwareTier::HighSpec);
         assert_eq!(unified.suggested_preset_id, "balanced");
-        assert_eq!(unified.effective_ngl, 99);
+        if cfg!(target_os = "macos") {
+            assert_eq!(unified.tier, HardwareTier::HighSpec);
+            assert_eq!(unified.effective_ngl, 99);
+        } else {
+            // Linux/Windows systems with >=24 GB system RAM and no GPU are
+            // CPU-only machines, not unified-memory Apple Silicon.
+            assert_eq!(unified.tier, HardwareTier::Constrained);
+            assert_eq!(unified.effective_ngl, 0);
+        }
+
+        // Regression: a desktop with >=24 GB system RAM AND a discrete GPU
+        // whose VRAM is busy (e.g. 603 MB free on an RTX 2080 Ti) is NOT a
+        // unified-memory machine and must fall back to CPU (-ngl 0).
+        let busy_desktop = recommend_hardware(&SystemHardware {
+            total_ram_mb: 32_768,
+            available_ram_mb: 16_000,
+            gpus: vec![gpu("NVIDIA GeForce RTX 2080 Ti", 11_264, 603, false)],
+        });
+        assert_eq!(busy_desktop.tier, HardwareTier::Constrained);
+        assert_eq!(busy_desktop.effective_ngl, 0);
+        assert_eq!(busy_desktop.suggested_preset_id, "balanced");
+    }
+
+    #[tokio::test]
+    async fn run_capped_captures_stdout_from_spawned_child() {
+        // Regression: Command::spawn inherits stdout unless Stdio::piped() is
+        // set, which silently broke nvidia-smi probing.
+        let out = run_capped("echo", ["rtx-probe-ok"]).await;
+        assert_eq!(out.as_deref().map(str::trim), Some("rtx-probe-ok"));
     }
 }

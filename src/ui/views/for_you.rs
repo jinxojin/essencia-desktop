@@ -12,7 +12,9 @@ use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
-use super::{capture_card, list_row_button, owned_row, scroll_body, section_label};
+use super::{
+    capture_card, clipboard_banner, list_row_button, owned_row, scroll_body, section_label,
+};
 
 /// Task deletion is a local-store operation: hidden while Essential MCP is
 /// connected, where the app layer rejects `AppMessage::DeleteTask` anyway.
@@ -62,10 +64,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
             .color(parse_hex(tokens.text_display))
             .width(Length::Fill),
             text(format!(
-                "{} capture{} in this local space — {}.",
+                "{} capture{} in this local space.",
                 state.captures.len(),
                 if state.captures.len() == 1 { "" } else { "s" },
-                state.sync_status.mode_label
             ))
             .font(UI_FONT)
             .size(typography::SMALL)
@@ -232,9 +233,17 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
     }
     let recent = column(recent_children).spacing(spacing::SM);
 
-    scroll_body(
-        column![hero, schedule, checklist, divider_subtle(mode), recent].spacing(spacing::MD),
-    )
+    let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
+    if let Some(preview) = &state.clipboard_preview {
+        body.push(clipboard_banner(mode, preview));
+    }
+    body.push(hero.into());
+    body.push(schedule.into());
+    body.push(checklist.into());
+    body.push(divider_subtle(mode).into());
+    body.push(recent.into());
+
+    scroll_body(column(body).spacing(spacing::MD))
 }
 
 #[cfg(test)]
@@ -257,6 +266,37 @@ mod tests {
             );
             let _element: Element<'static, AppMessage> = for_you(&toggled);
         }
+    }
+
+    #[test]
+    fn for_you_shows_and_clears_the_shared_clipboard_banner() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        assert!(
+            state.clipboard_preview.is_some(),
+            "boot preview renders the shared banner on For You"
+        );
+        let _element: Element<'static, AppMessage> = for_you(&state);
+        update(&mut state, AppMessage::DismissClipboardBanner);
+        assert!(state.clipboard_preview.is_none());
+        let _element: Element<'static, AppMessage> = for_you(&state);
+        // Live probe text re-shows the banner branch on the next build.
+        update(&mut state, AppMessage::ClipboardProbeRequested);
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 1,
+                result: Ok("fresh copy".to_owned()),
+            },
+        );
+        let _element: Element<'static, AppMessage> = for_you(&state);
+        assert_eq!(
+            state
+                .clipboard_preview
+                .as_ref()
+                .expect("re-shown banner")
+                .text,
+            "fresh copy"
+        );
     }
 
     #[test]

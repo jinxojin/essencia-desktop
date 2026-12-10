@@ -26,7 +26,7 @@ use crate::ui::components::surfaces::{
 use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
-use super::{SIDEBAR_VIEWS, view_label, wordmark};
+use super::{SIDEBAR_NAV_VIEWS, view_label, wordmark};
 
 /// Shared height for the `+ Quick capture` button and companion Search icon.
 const ACTION_ROW_HEIGHT: f32 = 36.0;
@@ -80,15 +80,14 @@ pub fn trash_count_badge(mode: ThemeMode, count: usize) -> Option<Element<'stati
     )
 }
 
-/// The main nav group's labels in render order: the three core Essential
-/// Space destinations plus `Trash` grouped directly under them (Settings
-/// stays in the bottom utility footer, never in this group).
+/// The main nav group's labels in render order, straight from the canonical
+/// [`SIDEBAR_NAV_VIEWS`] list (Settings stays in the bottom utility footer,
+/// never in this group).
 #[cfg(test)]
 fn main_nav_labels() -> Vec<&'static str> {
-    SIDEBAR_VIEWS
+    SIDEBAR_NAV_VIEWS
         .iter()
         .map(|view| view_label(*view))
-        .chain(std::iter::once(view_label(WorkspaceView::Trash)))
         .collect()
 }
 
@@ -137,34 +136,33 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     .spacing(spacing::SM)
     .align_y(Alignment::Center);
 
-    // The main destinations group: the three core views, then `Trash`
+    // The main destinations group renders straight from the canonical
+    // `SIDEBAR_NAV_VIEWS` list: For you, Library, Collections, then `Trash`
     // directly under `Collections` — still above the Fill spacer and the
     // Settings footer. The badge renders INSIDE the nav item box via
     // `sidebar_nav_item_with_badge` (right-aligned row child).
-    let mut nav_children: Vec<Element<'static, AppMessage>> = SIDEBAR_VIEWS
+    let nav_children: Vec<Element<'static, AppMessage>> = SIDEBAR_NAV_VIEWS
         .iter()
         .map(|view| {
-            sidebar_nav_item(
-                mode,
-                view_label(*view),
-                state.view == *view,
-                Some(AppMessage::SelectNav(*view)),
-            )
-            .width(Length::Fill)
-            .into()
+            let item = if *view == WorkspaceView::Trash {
+                sidebar_nav_item_with_badge(
+                    mode,
+                    view_label(*view),
+                    state.view == *view,
+                    Some(AppMessage::SelectNav(*view)),
+                    trash_count_badge(mode, state.trashed_captures.len()),
+                )
+            } else {
+                sidebar_nav_item(
+                    mode,
+                    view_label(*view),
+                    state.view == *view,
+                    Some(AppMessage::SelectNav(*view)),
+                )
+            };
+            item.width(Length::Fill).into()
         })
         .collect();
-    nav_children.push(
-        sidebar_nav_item_with_badge(
-            mode,
-            view_label(WorkspaceView::Trash),
-            state.view == WorkspaceView::Trash,
-            Some(AppMessage::SelectNav(WorkspaceView::Trash)),
-            trash_count_badge(mode, state.trashed_captures.len()),
-        )
-        .width(Length::Fill)
-        .into(),
-    );
     let nav = Column::with_children(nav_children).spacing(spacing::XS);
 
     let settings_item = sidebar_nav_item(

@@ -101,6 +101,7 @@ fn app_layer_stays_pure_rust() {
         "src/app/mcp_runtime.rs",
         "src/app/store_runtime.rs",
         "src/app/ai_runtime.rs",
+        "src/app/ipc_runtime.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(
@@ -171,6 +172,7 @@ fn platform_layer_never_imports_upper_layers() {
         "src/platform/audio.rs",
         "src/platform/clipboard.rs",
         "src/platform/hardware.rs",
+        "src/platform/global_hotkeys.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(

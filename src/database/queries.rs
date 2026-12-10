@@ -2872,9 +2872,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_0007_drops_seeded_smart_collections_only() {
+        let pool = bare_memory_pool().await;
+        let prior = sqlx::migrate::Migrator::with_migrations(vec![
+            sqlx::migrate::Migration::new(
+                1,
+                std::borrow::Cow::Borrowed("0001_initial"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0001_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                2,
+                std::borrow::Cow::Borrowed("0002_timestamps"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0002_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                3,
+                std::borrow::Cow::Borrowed("0003_capture_media_and_ai"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0003_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                4,
+                std::borrow::Cow::Borrowed("0004_capture_tags"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0004_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                5,
+                std::borrow::Cow::Borrowed("0005_drop_seeded_demo_events"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0005_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                6,
+                std::borrow::Cow::Borrowed("0006_capture_trash"),
+                sqlx::migrate::MigrationType::Simple,
+                crate::database::MIGRATION_0006_SQL.clone(),
+                false,
+            ),
+        ]);
+        prior.run(&pool).await.expect("migrations 0001..0006");
+        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6]);
+
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             created_label, sync_state) VALUES ('cap-seed', 'local', 'note', 'Seeded note', \
+             '', '', 'today', 'local_only')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy capture");
+        for (id, name) in [
+            ("col-smart-1", "Sample auto: linked captures"),
+            ("col-smart-2", "Sample auto: picture captures"),
+        ] {
+            sqlx::query(
+                "INSERT INTO collections (collection_id, source_id, name, kind, rule) \
+                 VALUES (?, 'local', ?, 'smart', 'sample rule')",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .expect("seeded smart collection");
+            sqlx::query(
+                "INSERT INTO collection_captures (collection_id, capture_id) \
+                 VALUES (?, 'cap-seed')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("seeded membership");
+        }
+        sqlx::query(
+            "INSERT INTO collections (collection_id, source_id, name, kind) \
+             VALUES ('col-user-1', 'local', 'My reading pile', 'manual')",
+        )
+        .execute(&pool)
+        .await
+        .expect("user collection");
+        sqlx::query(
+            "INSERT INTO collection_captures (collection_id, capture_id) \
+             VALUES ('col-user-1', 'cap-seed')",
+        )
+        .execute(&pool)
+        .await
+        .expect("user membership");
+
+        crate::database::embedded_migrations()
+            .run(&pool)
+            .await
+            .expect("0007 upgrades a database that already ran 0006");
+        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        let survivors = sqlx::query_scalar::<_, String>(
+            "SELECT collection_id FROM collections ORDER BY collection_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("surviving collections");
+        assert_eq!(survivors, vec!["col-user-1".to_owned()]);
+        let memberships = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM collection_captures")
+            .fetch_one(&pool)
+            .await
+            .expect("membership count");
+        assert_eq!(
+            memberships, 1,
+            "seeded memberships leave via FK cascade, user membership survives"
+        );
+    }
+
+    #[tokio::test]
     async fn migration_0002_applies_on_fresh_database() {
         let db = mem_db().await;
-        assert_eq!(migration_versions(db.pool()).await, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            migration_versions(db.pool()).await,
+            vec![1, 2, 3, 4, 5, 6, 7]
+        );
         for (table, column) in [
             ("captures", "created_at"),
             ("tasks", "due_at"),
@@ -2941,7 +3062,7 @@ mod tests {
             .run(&pool)
             .await
             .expect("0002 upgrades an already-migrated 0001 database");
-        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(migration_versions(&pool).await, vec![1, 2, 3, 4, 5, 6, 7]);
 
         let db = crate::database::Database {
             pool: pool.clone(),

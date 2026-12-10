@@ -52,6 +52,32 @@ checkable by grep/inspection alone.
    simulated failures, and showcase fixtures live only in
    `examples/design_showcase.rs` (and the Settings About tab by explicit
    design). Production views render real state or the honest EmptyState.
+8. **One sync-status statement per screen.** `state.sync_status.mode_label`
+   (`LOCAL · MCP OFFLINE`) lives in the Sidebar brand header and Settings →
+   Integrations only; view heroes, sublines, and section headers must never
+   duplicate it. Empty sections use the shared `empty_state` primitive —
+   full-width centered container, `spacing::LG` vertical / `spacing::MD`
+   horizontal token padding — never a hand-rolled left-aligned placeholder.
+9. **Narrow-panel stacking.** In the 340px Detail Inspector (and any panel
+   narrower than ~300px inner width), a title-plus-metadata pair stacks the
+   metadata BELOW the title in a `Column` — never side-by-side in one Row.
+   Every wrapping text carries `width(Length::Fill)`; multi-chip rows use
+   `wrap()` with `spacing::XS` in both directions. A narrow panel never
+   hosts a 3-item horizontal row. Recording strips and audio players are
+   two-row stacks: controls + readout on Row 1, meter/slider full-width on
+   Row 2.
+
+10. **Form panels.** In Settings form panels (Local AI and friends): every
+    key-value row (`meta_pair`) gives BOTH halves `width(Length::Fill)` so
+    long MONO values wrap inside their own half — a value may never collide
+    with or clip against its label. Selectable options are chips in a
+    `.wrap()`ed row at `spacing::SM`; multi-button action rows also
+    `.wrap()`. PickList dropdowns carry `padding([spacing::SM,
+    spacing::MD])` plus `pick_list_style`/`pick_list_menu_style`; option
+    labels are clean copy (no raw CLI flags like `-ngl` — those belong in
+    MONO status readouts only). Body/description text is UI_FONT at
+    `typography::SMALL`; `CAPTION` sizes are reserved for MONO data lines
+    and section labels.
 
 ## 1. Color — solid surface tiers, hairlines, no effects
 
@@ -188,5 +214,22 @@ never rely on hue alone.
 - Density: body 14px, rows 32–40px; sidebar navigation uses `md` indent.
 - Signal density: ≤1 red element and ≤1 yellow Execute fill per region;
   a screen exceeding either must consolidate.
+- Icons are the bundled monochrome stroke SVGs (`assets/icons/`, embedded
+  via `include_bytes!`) re-tinted through `styles::svg_icon_style` — never
+  font glyph characters the bundled fonts cannot render.
+- Keyboard: the six in-app hotkeys (Essential Key tap/hold, Long Voice,
+  Paste into Quick Capture, Search, Sidebar cycle, Settings) are
+  **user-customisable** — Settings → Hotkeys click-to-rebind with
+  app-core validation (Ctrl/Cmd or Alt required; `Esc` and plain
+  `Ctrl+1–9` reserved; duplicate combos rejected with conflict copy),
+  persisted in the SQLite `hotkey_bindings` settings row. `Ctrl+1–N`
+  workspace navigation stays dynamic against the canonical sidebar list
+  and is never rebindable; `Esc` stays the universal overlay/rebind cancel;
+  compositor global shortcuts stay external IPC (`--trigger`) and are
+  documented read-only.
+- The clipboard suggestion banner is one shared primitive rendered by
+  For You and Library alike — views never hand-roll their own clipboard
+  chrome, and the Library filter pills scroll horizontally in a dedicated
+  viewport instead of wrapping.
 
 Component specs live in docs/COMPONENTS.md.

@@ -64,7 +64,10 @@ monochrome inversion (fill `text_primary`, label `background`). Removable
 chips show an icon-button ×. Filter chips toggle immediately (micro
 motion); **never red**. Tag chips in the Inspector render `#tag` and click
 through to Spotlight Search prefilled with the tag; empty tag lists render
-nothing, not an empty panel.
+nothing, not an empty panel. The Library kind-filter is a **horizontal
+scrollable pill strip**: the chip `Row` rides inside
+`scrollable(...).direction(Horizontal)` so pills stay single-line and never
+wrap or clip when the Inspector narrows the viewport.
 
 ## ToggleSwitch
 
@@ -138,9 +141,15 @@ times in another; pick the spec above and share the row helper.
 
 ## EmptyState
 
-Centered column: dot-matrix glyph (allowed here) or outline icon, one
-editorial 18–22px line (Newsreader), one ghost CTA. Max one matrix per
-screen; copy explains what fills the state, not what failed.
+Full-width (`Length::Fill`) container with `align_x(Center)` and balanced
+token padding — vertical `spacing::LG` (24), horizontal `spacing::MD` (16).
+Inside: centered column (`spacing::SM`) with dot-matrix glyph (allowed
+here), title `UI_FONT_SEMIBOLD` md 18 `text_secondary`, and one editorial
+hint line (Newsreader, body 14, `text_muted`). Max one matrix per screen;
+copy explains what fills the state, not what failed. Views never left-align
+or re-wrap EmptyState in a narrow column — the shared primitive's centered
+geometry applies everywhere it renders (For You, Library, Collections,
+Trash, Search).
 
 ## LoadingState
 
@@ -181,6 +190,71 @@ hardcoded model names) + `meta_pair` rows — no deeper nesting levels.
 Section labels describe the function ("LOCAL AI"), not the current model
 identity, which comes from runtime config.
 
+## SvgIcon (bundled stroke glyphs)
+
+`search_icon`, `edit_icon`, and `trash_icon` render the bundled 24x24
+monochrome stroke SVGs in `assets/icons/` (search, pencil, trash), embedded
+at compile time via `include_bytes!` — zero runtime file I/O, shipped inside
+the binary. `styles::svg_icon_style(ink)` re-tints the `currentColor`
+strokes to any token ink, so one asset serves Light, Dark, and Extra Dark;
+explicit fixed `width`/`height` keep the glyphs from stretching to `Fill`.
+They replace the old 2x2 container-dot stacks — vector-sharp at every DPI.
+
+## ClipboardBanner (shared clipboard suggestion)
+
+One shared primitive (`views::clipboard_banner`) rendered by **both** For
+You and Library whenever `state.clipboard_preview` is live (focus-time
+auto-detect, gated by the persisted Appearance toggle). Anatomy:
+`CLIPBOARD DETECTED` section label with the source label right-aligned on
+the header row, preview text in MONO capped for display, and
+Capture/Dismiss actions — `Capture to library` is `Secondary` because the
+sidebar "+ Quick capture" is the shell's single `Execute` fill, so the
+banner never adds a second yellow on screen.
+
+## KeycapBadge / KeycapButton (hotkey rows)
+
+`keycap(mode, label)` is the read-only badge: mono caption on `surface`
+with a `divider_strong` hairline, radius `SMALL`, no shadow, fixed 164px
+slot. `keycap_button` is the interactive twin for click-to-rebind rows:
+same slot and typography driven by `ButtonVariant::Secondary`, switching to
+`Execute` only while that row is capturing a new combo — and only one row
+can capture at a time, so the Execute budget (≤1 per screen) holds.
+
+## HotkeyRow (Settings → Hotkeys)
+
+Six customisable shortcuts (Essential Key tap & hold, Long Voice, Paste
+into Quick Capture, Spotlight Search, Sidebar cycle, Open Settings) render
+`KeycapButton` + title/detail: the keycap shows the live binding
+(`CTRL+SHIFT+R` keycap copy) or `PRESS KEYS...` while rebinding. Clicking a
+keycap opens rebind capture; the next Command/Alt combo press saves it
+through app-core validation (Ctrl/Cmd-or-Alt required; `Esc` and plain
+`Ctrl+1–9` reserved; duplicates rejected with conflict copy in the `error`
+token colour), `Esc` cancels, and a Ghost `Reset to defaults` button
+restores the bundled table. Bindings persist in the SQLite settings row
+`hotkey_bindings`. The dynamic `CTRL+1–N` navigation row and `ESC` row stay
+fixed and read-only.
+
+## GlobalShortcutsCard (Settings → Hotkeys, ADR-0007)
+
+The right-hand `GLOBAL SHORTCUTS` card is the interactive three-tier surface
+for the OS-level actions (Global Capture / Voice / Search, defaults
+`SUPER+ALT+E/R/K` persisting in the `global_hotkey_bindings` settings row):
+a `BACKEND` badge (`MONO_FONT` caption) shows the detected runtime
+(`NATIVE OS HOTKEYS`, `WAYLAND PORTAL`, `COMPOSITOR CONFIG · NIRI` …); the
+three rows use the same `keycap_button` click-to-rebind anatomy as the
+in-app rows (`PRESS KEYS...` while capturing — still ≤1 Execute per screen,
+so the in-app Reset region keeps its single Ghost affordance and the card
+adds at most one Secondary action), with conflict/validation copy in the
+`error` token colour and a Ghost `Reset to defaults`. Tier-conditional
+affordances: on Wayland portal a Secondary `Configure Global Shortcuts`
+button opens the desktop portal dialog; on Compositor IPC the card shows the
+live-generated snippet (`global_compositor_snippet`, MONO caption) +
+`compact_copy_button`, and on Niri additionally an **opt-in** Secondary
+`Apply to ~/.config/niri/config.kdl` button whose result feedback (including
+honest "runtime not running" copy) lands in app-core's
+`global_hotkey_rebind_feedback`. The card renders zero inline style closures
+and no hex literals — everything goes through `styles::*` tokens.
+
 ## AudioPlayerBar
 
 Inline voice-memo player (`voice_memo_player`), rendered only for captures
@@ -204,6 +278,61 @@ honest EmptyState, never fabricated pixels. Footer: caption small
 `text_muted`. Close via scrim click outside the card, ×, or `Esc`
 (`AppMessage::CloseImageLightbox` / app-layer `CloseOverlay`).
 
+## QuickCaptureStrip (Essential tap bar)
+
+`modals::quick_capture_panel`: the header carries only `ESSENTIAL CAPTURE`
+(`UI_FONT_SEMIBOLD` md + Ghost × close) — no hotkey banners; hotkey copy
+lives in Settings → Hotkeys. The context row keeps the screen thumbnail with
+1-click `Discard image` and a plain `Paste` Secondary button that is hidden
+while recording. The recording strip stacks two full-width rows: Row 1 —
+Essential Yellow badge, live `MM:SS` (MONO body 14), segmented RMS meter
+with `Space::Fill` breathing room; Row 2 — `Discard` (Ghost) left and
+`Stop & Process` (Execute) right behind `Space::Fill`, both at full natural
+width. No hint essays in the strip; exactly one Execute fill per modal.
+
+## Inspector narrow panel (340px)
+
+The Detail Inspector is fixed at `INSPECTOR_WIDTH = 340` (~260–280px inner
+width inside surface panels), so no single-row multi-column cramping:
+- Every wrapping text block carries `width(Length::Fill)` — title, body,
+  caption, transcript, links, key points, footer.
+- Tag chips wrap with `spacing::XS` gaps in both directions (wrap rows).
+- Linked tasks stack the MONO due label below the checkbox+title line,
+  indented one `md`; empty LINKED TASKS renders a quiet "No tasks linked
+  to this capture." line, never a hollow header-only card.
+- Smart-collection rule metadata (`rule '…' · N live · read-only`) stacks
+  below the collection name instead of sharing one row.
+- The voice player is two rows: Play/Pause + `MM:SS / MM:SS` readout on
+  Row 1, full-width seek slider on Row 2.
+- Footer states the persistence truth (`local SQLite · …`, pending count,
+  or `Connected to Essential Space MCP`) without echoing
+  `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
+  stay neutral icon buttons — never red.
+
+## SettingsFormPanel (Settings -> Local AI)
+Surface panel wrapping the Managed/External mode chips, hardware & engine
+readout, compute-target chips, preset dropdown, download flow, engine
+controls, and custom path fields (src/ui/views/settings.rs).
+
+- Geometry: full-width Fill text everywhere; mode and compute-target chips
+  live in `.wrap()`ed rows at `spacing::SM`; engine action row (Start /
+  Stop / Test) wraps too. `meta_pair` key-value rows give label and value
+  each `width(Length::Fill)` — long hardware/health/status values wrap in
+  their own half, never colliding horizontally.
+- Dropdown: PickList with `pick_list_style` + `pick_list_menu_style`,
+  `padding([spacing::SM, spacing::MD])`, `width(Length::Fill)`. Four
+  options (Lite / Balanced / Quality / Custom); the hardware-probed tier
+  gets a lowercase ` (recommended)` suffix, stripped back on selection.
+- Copy: chip labels are plain ("CPU / RAM", "GPU VRAM") — no CLI jargon;
+  `-ngl` values appear only in MONO engine/hardware readouts. Preset status
+  reads `2 / 3 files · 4074 MB` style. Descriptions are UI_FONT SMALL
+  (`CAPTION` stays for MONO lines / section labels).
+- Actions: exactly one Execute fill per screen — the preset Download
+  button; Delete is Destructive-outlined, Start engine Primary, Stop /
+  Test / Cancel / Refresh Secondary or Ghost. Download progress =
+  DOWNLOADING badge, `· N%` MONO line, 7px yellow pill bar, Ghost Cancel,
+  stacked vertically.
+
 ## Composition notes
 - Every interactive component exposes accessible names and focus order.
 - Signal budget per region: ≤1 red element, ≤1 Execute (yellow) fill.
@@ -211,5 +340,8 @@ honest EmptyState, never fabricated pixels. Footer: caption small
   `button()` with custom styles, no inline `container::Style` closures.
 - Row typography is the DataRow spec everywhere (UI body title, MONO
   caption metadata), shared across views.
+- Sync status (`sync_status.mode_label`, `LOCAL · MCP OFFLINE`) is stated in
+  exactly two places — the Sidebar brand header and Settings → Integrations.
+  View heroes and sublines (For You included) never duplicate it.
 - New components must add specs here + tokens usage before implementation;
   no one-off colors or off-scale sizes.

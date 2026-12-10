@@ -26,6 +26,15 @@ pub use crate::platform::default_exports_dir;
 // above this layer (app/ui/main) reach Unix-socket triggers through here.
 pub use crate::platform::ipc::{IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger};
 
+// Layer-5 re-export of the Layer-4 three-tier global hotkey runtime
+// (ADR-0007): consumers above this layer reach the runtime, capability,
+// handle, and shortcut specs through here without importing platform.
+pub use crate::platform::global_hotkeys::{
+    DesktopSession, GlobalHotkeyCapability, GlobalHotkeyHandle, GlobalHotkeyRuntime,
+    GlobalShortcutSpec, PortalConfigOutcome, RebindOutcome, compositor_snippet,
+    default_global_shortcuts, detect_desktop_session_live,
+};
+
 pub use crate::integrations::ai::catalog::{ComputeTarget, ModelPreset};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
@@ -52,7 +61,8 @@ pub use mcp::{
 };
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, RecordedVoiceData,
-    VoiceRecorderHandle, capture_screen_file, open_voice_player, read_clipboard_media,
+    VoiceRecorderHandle, capture_screen_file, open_voice_player, probe_clipboard_text,
+    read_clipboard_media,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,

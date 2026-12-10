@@ -49,6 +49,15 @@ pub const SETTING_SIDEBAR_MODE: &str = "sidebar_mode";
 pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
 /// Settings key for the nested Extra Dark (OLED) preference.
 pub const SETTING_EXTRA_DARK: &str = "extra_dark";
+/// Settings key for the clipboard auto-detect suggestion toggle.
+pub const SETTING_CLIPBOARD_SUGGEST: &str = "clipboard_suggest_enabled";
+/// Settings key for the encoded customisable hotkey table (written by the
+/// app layer's `HotkeyBindings::encode`; unset rows decode to defaults).
+pub const SETTING_HOTKEYS: &str = "hotkey_bindings";
+/// Settings key for the encoded OS global shortcut table (ADR-0007; written
+/// by the app layer's `GlobalHotkeyBindings::encode`; unset rows decode to
+/// the `Super+Alt+E/R/K` defaults).
+pub const SETTING_GLOBAL_HOTKEYS: &str = "global_hotkey_bindings";
 /// Settings key for the Local AI LLM base URL (includes `/v1`).
 pub const SETTING_AI_LLM_BASE_URL: &str = "ai_llm_base_url";
 /// Settings key for the Local AI LLM model name.
@@ -127,6 +136,20 @@ pub struct WorkspacePreferences {
     pub sidebar_mode: String,
     /// `true` when motion reduction is on.
     pub reduced_motion: bool,
+    /// Clipboard auto-detect toggle (`true` = suggest capture on focus).
+    /// Snapshots written before this field existed deserialize as `true`.
+    #[serde(default = "clipboard_suggest_enabled_default")]
+    pub clipboard_suggest_enabled: bool,
+    /// Encoded customisable hotkey table; unset rows and pre-feature
+    /// snapshots deserialize as `""`, which the app layer decodes back to
+    /// the bundled default bindings.
+    #[serde(default)]
+    pub hotkeys: String,
+    /// Encoded OS global shortcut table (ADR-0007); unset rows and
+    /// pre-feature snapshots deserialize as `""`, which the app layer
+    /// decodes back to the `Super+Alt+E/R/K` defaults.
+    #[serde(default)]
+    pub global_hotkeys: String,
     /// OpenAI-compatible base URL for the local vision+text LLM.
     pub ai_llm_base_url: String,
     /// Model name sent to the local LLM (Gemma 4 E2B by default).
@@ -158,6 +181,12 @@ pub struct WorkspacePreferences {
     pub ai_custom_whisper_model: Option<String>,
 }
 
+/// Clipboard auto-detect defaults to on for preference payloads written
+/// before the field existed.
+fn clipboard_suggest_enabled_default() -> bool {
+    true
+}
+
 impl Default for WorkspacePreferences {
     fn default() -> Self {
         let ai = AiConfig::default();
@@ -167,6 +196,9 @@ impl Default for WorkspacePreferences {
             extra_dark: false,
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
+            clipboard_suggest_enabled: true,
+            hotkeys: String::new(),
+            global_hotkeys: String::new(),
             ai_llm_base_url: ai.llm_base_url,
             ai_llm_model: ai.llm_model,
             ai_whisper_base_url: ai.whisper_base_url,
@@ -328,9 +360,11 @@ impl SpaceStore {
                 .await?;
         }
 
-        // Pass 2: memberships, relations, and tasks. Demo events are no
-        // longer seeded — they stay mock-only (`mock::sample_events()`).
-        for collection in service.collections() {
+        // Pass 2: memberships, relations, and tasks. Demo events and the
+        // sample smart collections are no longer seeded — they stay
+        // mock-only (`mock::sample_events()` and the smart entries of
+        // `mock::sample_collections()`).
+        for collection in service.collections().into_iter().filter(|c| !c.smart) {
             self.db
                 .insert_collection_tx(tx, &new_collection(LOCAL_SOURCE_ID, &collection))
                 .await?;
@@ -959,6 +993,25 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist the clipboard auto-detect suggestion toggle.
+    pub async fn save_clipboard_suggest(&self, on: bool) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_CLIPBOARD_SUGGEST, if on { "1" } else { "0" })
+            .await
+    }
+
+    /// Persist the encoded customisable hotkey table (opaque settings string
+    /// produced by the app layer's `HotkeyBindings::encode`).
+    pub async fn save_hotkeys(&self, bindings: &str) -> Result<(), DbError> {
+        self.db.set_setting(SETTING_HOTKEYS, bindings).await
+    }
+
+    /// Persist the encoded OS global shortcut table (opaque settings string
+    /// produced by the app layer's `GlobalHotkeyBindings::encode`, ADR-0007).
+    pub async fn save_global_hotkeys(&self, bindings: &str) -> Result<(), DbError> {
+        self.db.set_setting(SETTING_GLOBAL_HOTKEYS, bindings).await
+    }
+
     /// Persist all five Local AI settings rows; an unset `whisper-cli` path
     /// is stored as the empty string and reads back as `None`.
     pub async fn save_ai_config(&self, config: &AiConfig) -> Result<(), DbError> {
@@ -1054,6 +1107,21 @@ impl SpaceStore {
                 .await?
                 .as_deref()
                 == Some("1"),
+            clipboard_suggest_enabled: self
+                .db
+                .get_setting(SETTING_CLIPBOARD_SUGGEST)
+                .await?
+                .is_none_or(|value| value != "0"),
+            hotkeys: self
+                .db
+                .get_setting(SETTING_HOTKEYS)
+                .await?
+                .unwrap_or(defaults.hotkeys),
+            global_hotkeys: self
+                .db
+                .get_setting(SETTING_GLOBAL_HOTKEYS)
+                .await?
+                .unwrap_or(defaults.global_hotkeys),
             ai_llm_base_url: self
                 .db
                 .get_setting(SETTING_AI_LLM_BASE_URL)
@@ -1382,7 +1450,11 @@ mod tests {
         assert_eq!(data.captures.len(), 28);
         assert!(data.events.is_empty(), "demo events are no longer seeded");
         assert_eq!(data.tasks.len(), 12);
-        assert_eq!(data.collections.len(), 5);
+        assert_eq!(data.collections.len(), 3);
+        assert!(
+            data.collections.iter().all(|c| !c.smart),
+            "sample smart collections are no longer seeded"
+        );
         assert_eq!(
             store
                 .database()
@@ -1397,7 +1469,7 @@ mod tests {
             .iter()
             .find(|c| c.id == "cap-shot-1")
             .expect("cap-shot-1 seeded");
-        assert_eq!(shot.collection_ids.len(), 4);
+        assert_eq!(shot.collection_ids.len(), 2);
         assert!(
             shot.related_ids
                 .iter()
@@ -1709,6 +1781,54 @@ mod tests {
         assert_eq!(prefs.sidebar_mode, SIDEBAR_MODE_HIDDEN);
         assert!(prefs.reduced_motion);
         assert_eq!(reopened.load_workspace().await.unwrap().captures.len(), 28);
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn clipboard_suggest_toggle_defaults_on_and_persists() {
+        let path = unique_temp_db_path("clipboard-suggest");
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        // Unset rows read back as the default (on).
+        assert!(
+            store
+                .load_preferences()
+                .await
+                .unwrap()
+                .clipboard_suggest_enabled
+        );
+        store.save_clipboard_suggest(false).await.unwrap();
+        assert!(
+            !store
+                .load_preferences()
+                .await
+                .unwrap()
+                .clipboard_suggest_enabled,
+            "disabled toggle reads back before reopen"
+        );
+        store.close().await;
+
+        let reopened = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        assert!(
+            !reopened
+                .load_preferences()
+                .await
+                .unwrap()
+                .clipboard_suggest_enabled,
+            "disabled toggle survives reopen"
+        );
+        reopened.save_clipboard_suggest(true).await.unwrap();
+        assert!(
+            reopened
+                .load_preferences()
+                .await
+                .unwrap()
+                .clipboard_suggest_enabled
+        );
         reopened.close().await;
         cleanup_db_files(&path);
     }
@@ -2606,5 +2726,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits.capture_ids, vec!["cap-ed1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn hotkey_binding_table_round_trips_through_settings() {
+        let store = SpaceStore::open(StoreOpenMode::InMemory).await.unwrap();
+        // Unset settings rows read as the empty string (defaults live in
+        // the app layer's lenient decoder).
+        let prefs = store.load_preferences().await.unwrap();
+        assert_eq!(prefs.hotkeys, "");
+        let encoded = "essential=ctrl+space|long_voice=ctrl+shift+r|paste=ctrl+v|search=ctrl+j|sidebar=ctrl+b|settings=alt+f12";
+        store.save_hotkeys(encoded).await.unwrap();
+        assert_eq!(store.load_preferences().await.unwrap().hotkeys, encoded);
+        // Re-saving replaces the row rather than appending duplicates.
+        store.save_hotkeys("essential=ctrl+n").await.unwrap();
+        assert_eq!(
+            store.load_preferences().await.unwrap().hotkeys,
+            "essential=ctrl+n"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_hotkey_binding_table_round_trips_through_settings() {
+        let store = SpaceStore::open(StoreOpenMode::InMemory).await.unwrap();
+        // Unset settings rows read as the empty string; the app layer's
+        // lenient decoder turns that into the Super+Alt+E/R/K defaults.
+        let prefs = store.load_preferences().await.unwrap();
+        assert_eq!(prefs.global_hotkeys, "");
+        let encoded = "capture=super+alt+e|voice=super+alt+r|search=super+alt+k";
+        store.save_global_hotkeys(encoded).await.unwrap();
+        assert_eq!(
+            store.load_preferences().await.unwrap().global_hotkeys,
+            encoded
+        );
+        // Re-saving replaces the row rather than appending duplicates, and
+        // the in-app hotkey row is untouched.
+        store
+            .save_global_hotkeys("capture=super+shift+e|voice=super+alt+r|search=super+alt+k")
+            .await
+            .unwrap();
+        let prefs = store.load_preferences().await.unwrap();
+        assert_eq!(
+            prefs.global_hotkeys,
+            "capture=super+shift+e|voice=super+alt+r|search=super+alt+k"
+        );
+        assert_eq!(prefs.hotkeys, "");
     }
 }

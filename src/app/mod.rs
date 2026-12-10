@@ -27,11 +27,13 @@ pub use ai_runtime::AiRuntime;
 pub use domain::{
     AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, Capture, CaptureDetail,
     CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection,
-    ContextMenuState, ContextMenuTarget, ExtractedLink, ImageLightboxState, LocalSearchHits,
-    LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData,
-    NavDestination, PendingChange, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent,
-    SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData,
-    ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+    ContextMenuState, ContextMenuTarget, ExtractedLink, GlobalHotkeyAction, GlobalHotkeyBackend,
+    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
+    ImageLightboxState, LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData,
+    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PendingChange,
+    QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget,
+    SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -333,6 +335,66 @@ pub enum AppMessage {
     SearchActivateSelected,
     /// Hide the clipboard quick-add card without capturing it.
     DismissClipboardBanner,
+    /// A window gained focus: probe the live OS clipboard for text to
+    /// suggest. No-op (no effect emitted) while `clipboard_suggest_enabled`
+    /// is off; the probe itself runs in the media runtime.
+    ClipboardProbeRequested,
+    /// Live clipboard text reply: a reply with a stale `seq` is dropped, and
+    /// text that was already captured or dismissed stays deduplicated until
+    /// the clipboard content actually changes.
+    ClipboardProbeReady {
+        /// Probe sequence id this reply answers.
+        seq: u64,
+        /// Probe result (`Ok(text)` is already trimmed and capped).
+        result: Result<String, String>,
+    },
+    /// Turn clipboard auto-detect on/off; persisted via SQLite settings.
+    /// Turning it off immediately clears any active suggestion banner.
+    SetClipboardSuggestEnabled(bool),
+    /// Click-to-rebind: open rebind capture mode for one customisable
+    /// in-app hotkey (Settings → Hotkeys keycap click).
+    BeginHotkeyRebind(HotkeyAction),
+    /// A normalised Command/Alt combo emitted by the keyboard mapper. The
+    /// shell resolves live dispatch against `hotkey_bindings`; app-core owns
+    /// rebind capture: validate, reject reserved combos and conflicts with
+    /// feedback copy, or save and persist. Inert while nothing rebinds.
+    HotkeyCandidate {
+        /// The captured combo (normalised key label + modifier flags).
+        combo: HotkeyCombo,
+    },
+    /// Restore the bundled default hotkeys and persist them.
+    ResetHotkeyBindings,
+    /// Begin rebinding one OS global shortcut (Settings → Hotkeys, ADR-0007).
+    /// Cancels any in-app rebind capture in progress.
+    BeginGlobalHotkeyRebind(GlobalHotkeyAction),
+    /// Validate and persist the captured combo for the global shortcut being
+    /// rebound, or keep capture mode and show conflict/rejection feedback.
+    /// Inert while no global rebind is active.
+    CommitGlobalHotkeyRebind {
+        /// The captured combo (normalised key label + modifier flags).
+        combo: HotkeyCombo,
+    },
+    /// Cancel the global rebind capture without changes (Esc).
+    CancelGlobalHotkeyRebind,
+    /// Restore the bundled `Super+Alt+E/R/K` global defaults and persist them.
+    ResetGlobalHotkeyBindings,
+    /// The Layer-4 global hotkey runtime reported its active capability
+    /// (ADR-0007 tier), surfaced as the Settings → Hotkeys status row.
+    GlobalHotkeyStatusUpdated(GlobalHotkeyStatus),
+    /// Ask the user to open the XDG portal's own GlobalShortcuts
+    /// configuration dialog (Tier 2 rebinds are portal-owned; ADR-0007).
+    OpenGlobalShortcutPortal,
+    /// Opt-in Tier 3 action: write the global-hotkey bind block into the
+    /// user's Niri config via the Layer-4 idempotent apply (ADR-0007).
+    ApplyNiriGlobalHotkeys,
+    /// Outcome of [`AppMessage::ApplyNiriGlobalHotkeys`], reported by the
+    /// Layer-2 hotkey runtime once the Layer-4 apply finished.
+    NiriConfigApplied {
+        /// `true` when the config block was written (or already current).
+        applied: bool,
+        /// Optional detail (error copy or apply summary).
+        detail: Option<String>,
+    },
     /// Select a collection in the Collections view (`None` clears the choice).
     SelectCollection(Option<String>),
     /// Edit the new-collection name draft.
@@ -690,6 +752,23 @@ pub enum AppEffect {
         /// `true` when motion reduction is on.
         on: bool,
     },
+    /// Persist the clipboard auto-detect suggestion toggle.
+    StoreSaveClipboardSuggest {
+        /// `true` when focus-time clipboard probing should suggest captures.
+        on: bool,
+    },
+    /// Persist the full customisable hotkey table (encoded settings string,
+    /// see `HotkeyBindings::encode`).
+    StoreSaveHotkeys {
+        /// Encoded binding string.
+        bindings: String,
+    },
+    /// Persist the full OS global shortcut table (encoded settings string,
+    /// see `GlobalHotkeyBindings::encode`, ADR-0007).
+    StoreSaveGlobalHotkeys {
+        /// Encoded binding string.
+        bindings: String,
+    },
     /// Delete all local workspace rows (never re-seeding).
     StoreClearWorkspace,
     /// Restore the pristine synthetic samples inside the store.
@@ -728,6 +807,13 @@ pub enum AppEffect {
         seq: u64,
         /// File stem for a clipboard image PNG.
         stem: String,
+    },
+    /// Probe the live OS clipboard for text only (executed by [`AiRuntime`],
+    /// never writing to disk). The reply arrives as
+    /// [`AppMessage::ClipboardProbeReady`] carrying the same `seq`.
+    ProbeClipboard {
+        /// Probe sequence id echoed back in the reply.
+        seq: u64,
     },
     /// Start the microphone recorder writing `<media dir>/{stem}.wav` on
     /// stop.
@@ -813,6 +899,16 @@ pub enum AppEffect {
         /// Managed configuration context for the follow-up status refresh.
         config: Box<ManagedAiConfigData>,
     },
+    /// Ask the user to open the XDG portal GlobalShortcuts configuration
+    /// dialog (Tier 2; the portal keeps shortcuts user-owned — ADR-0007).
+    OpenGlobalShortcutPortal,
+    /// Render the encoded global bindings into a compositor snippet and
+    /// apply it to the Niri config (Tier 3, opt-in — ADR-0007). Executed by
+    /// the Layer-2 hotkey runtime wiring added in Slice 3.
+    ApplyNiriGlobalHotkeys {
+        /// Encoded global binding string (`GlobalHotkeyBindings::encode`).
+        bindings: String,
+    },
 }
 
 /// Which async runtime family owns an [`AppEffect`].
@@ -830,6 +926,10 @@ pub enum EffectFamily {
     Media,
     /// Local AI pipeline + health effects, executed by [`AiRuntime`].
     Ai,
+    /// OS global hotkey runtime effects (ADR-0007), executed by the
+    /// Layer-2 hotkey runtime wiring that consumes [`crate::app::ipc_runtime`]
+    /// bridge helpers; never routed through the Store/Media/AI runtimes.
+    Hotkey,
 }
 
 impl AppEffect {
@@ -869,6 +969,9 @@ impl AppEffect {
             | Self::StoreSaveExtraDark { .. }
             | Self::StoreSaveSidebarMode { .. }
             | Self::StoreSaveReducedMotion { .. }
+            | Self::StoreSaveClipboardSuggest { .. }
+            | Self::StoreSaveHotkeys { .. }
+            | Self::StoreSaveGlobalHotkeys { .. }
             | Self::StoreClearWorkspace
             | Self::StoreResetSampleData
             | Self::StoreReloadWorkspace
@@ -877,6 +980,7 @@ impl AppEffect {
             | Self::StoreSaveManagedAiConfig { .. } => EffectFamily::Store,
             Self::MediaCaptureScreen { .. }
             | Self::MediaPasteClipboard { .. }
+            | Self::ProbeClipboard { .. }
             | Self::MediaStartVoice { .. }
             | Self::MediaStopVoice { .. }
             | Self::MediaAudioPlay { .. }
@@ -892,6 +996,9 @@ impl AppEffect {
             | Self::AiDeletePreset { .. }
             | Self::AiStartManaged { .. }
             | Self::AiStopManaged { .. } => EffectFamily::Ai,
+            Self::OpenGlobalShortcutPortal | Self::ApplyNiriGlobalHotkeys { .. } => {
+                EffectFamily::Hotkey
+            }
         }
     }
 
@@ -913,6 +1020,12 @@ impl AppEffect {
     /// `true` when the effect belongs to [`AiRuntime`] (Local AI pipeline).
     pub fn is_ai(&self) -> bool {
         self.family() == EffectFamily::Ai
+    }
+
+    /// `true` when the effect belongs to the Layer-2 hotkey runtime wiring
+    /// (ADR-0007 OS global hotkey effects, executed via `crate::app::ipc_runtime`).
+    pub fn is_hotkey(&self) -> bool {
+        self.family() == EffectFamily::Hotkey
     }
 }
 
@@ -992,6 +1105,16 @@ pub struct AppState {
     pub collections: Vec<Collection>,
     /// Current clipboard preview (`None` after it has been captured).
     pub clipboard_preview: Option<ClipboardPreview>,
+    /// Clipboard auto-detect toggle: when on, window focus triggers a
+    /// text-only OS clipboard probe that suggests a capture. Persisted in
+    /// SQLite settings (default `true`).
+    pub clipboard_suggest_enabled: bool,
+    /// Text of the last dismissed or captured clipboard snippet: the live
+    /// probe never re-suggests identical content until the clipboard
+    /// actually changes.
+    pub clipboard_handled_text: Option<String>,
+    /// Monotonic focus-probe id; replies carrying an older `seq` are dropped.
+    pub clipboard_probe_seq: u64,
     /// Draft body for a quick capture about to be saved.
     pub quick_capture: QuickCaptureDraft,
     /// Which Quick Capture input field holds Tab focus while the modal is
@@ -1095,6 +1218,26 @@ pub struct AppState {
     /// Last pointer position `(x, y)` in viewport pixels — the anchor used
     /// when a right-click raises the context menu.
     pub cursor_position: (f32, f32),
+    /// User-customisable in-app hotkeys, persisted in the SQLite settings
+    /// table (same pattern as `theme` / `clipboard_suggest_enabled`).
+    pub hotkey_bindings: HotkeyBindings,
+    /// Hotkey action whose keycap is currently recording a new combo
+    /// (`None` = no rebind capture mode). Session-only: never persisted.
+    pub rebinding_hotkey: Option<HotkeyAction>,
+    /// Inline validation/conflict copy shown while rebinding (`None` = idle).
+    pub hotkey_rebind_feedback: Option<String>,
+    /// User-customisable OS global shortcuts (Settings → Hotkeys, ADR-0007),
+    /// persisted in the SQLite settings row `global_hotkey_bindings`.
+    pub global_hotkey_bindings: GlobalHotkeyBindings,
+    /// Global action whose keycap is currently recording a new combo
+    /// (`None` = no global rebind capture mode). Session-only. Exactly one
+    /// of `rebinding_hotkey` / `rebinding_global_hotkey` can be active.
+    pub rebinding_global_hotkey: Option<GlobalHotkeyAction>,
+    /// Inline validation/conflict copy for the global rebind row.
+    pub global_hotkey_rebind_feedback: Option<String>,
+    /// Runtime-reported global hotkey backend (ADR-0007 tier) shown in
+    /// Settings → Hotkeys; `Inactive` until the runtime reports otherwise.
+    pub global_hotkey_status: GlobalHotkeyStatus,
 }
 
 /// Initial honest status line for the offline space.
@@ -1161,6 +1304,9 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
             .map(Collection::from)
             .collect(),
         clipboard_preview: Some(ClipboardPreview::from(service.clipboard_preview())),
+        clipboard_suggest_enabled: true,
+        clipboard_handled_text: None,
+        clipboard_probe_seq: 0,
         quick_capture: QuickCaptureDraft::default(),
         quick_capture_field: QuickCaptureField::Title,
         search_query: String::new(),
@@ -1206,6 +1352,13 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         edit_body_draft: String::new(),
         context_menu: None,
         cursor_position: (0.0, 0.0),
+        hotkey_bindings: HotkeyBindings::default(),
+        rebinding_hotkey: None,
+        hotkey_rebind_feedback: None,
+        global_hotkey_bindings: GlobalHotkeyBindings::default(),
+        rebinding_global_hotkey: None,
+        global_hotkey_rebind_feedback: None,
+        global_hotkey_status: GlobalHotkeyStatus::default(),
     }
 }
 
@@ -1417,6 +1570,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             let Some(preview) = state.clipboard_preview.take() else {
                 return effects;
             };
+            state.clipboard_handled_text = Some(preview.text.clone());
             let now = now_local();
             let id = next_unique_id(
                 "cap-clipboard-",
@@ -1658,6 +1812,18 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::CloseOverlay => {
+            if state.rebinding_global_hotkey.take().is_some() {
+                // Global rebind capture shares the top Esc tier with in-app
+                // rebind: Esc cancels it before touching any overlay.
+                state.global_hotkey_rebind_feedback = None;
+                return effects;
+            }
+            if state.rebinding_hotkey.take().is_some() {
+                // Esc cancels rebind capture before it touches any overlay
+                // tier, so a stray Esc never closes Settings behind the row.
+                state.hotkey_rebind_feedback = None;
+                return effects;
+            }
             state.search_selected_index = 0;
             state.quick_capture_field = QuickCaptureField::Title;
             if state.context_menu.is_some() {
@@ -1822,7 +1988,158 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::DismissClipboardBanner => {
-            state.clipboard_preview = None;
+            state.clipboard_handled_text =
+                state.clipboard_preview.take().map(|preview| preview.text);
+        }
+        AppMessage::ClipboardProbeRequested => {
+            if !state.clipboard_suggest_enabled {
+                return effects;
+            }
+            state.clipboard_probe_seq += 1;
+            effects.push(AppEffect::ProbeClipboard {
+                seq: state.clipboard_probe_seq,
+            });
+        }
+        AppMessage::ClipboardProbeReady { seq, result } => {
+            if seq != state.clipboard_probe_seq {
+                return effects;
+            }
+            let Ok(text) = result else {
+                return effects;
+            };
+            // Defensive trim: the platform probe already trims, but core
+            // state must never show whitespace-only suggestions.
+            let text = text.trim().to_owned();
+            if text.is_empty() || Some(&text) == state.clipboard_handled_text.as_ref() {
+                return effects;
+            }
+            state.clipboard_preview = Some(ClipboardPreview {
+                text,
+                source_label: "Clipboard".to_owned(),
+            });
+        }
+        AppMessage::SetClipboardSuggestEnabled(on) => {
+            state.clipboard_suggest_enabled = on;
+            if !on {
+                state.clipboard_preview = None;
+            }
+            debug!(
+                clipboard_suggest_enabled = on,
+                "clipboard auto-detect toggled"
+            );
+            effects.push(AppEffect::StoreSaveClipboardSuggest { on });
+        }
+        AppMessage::BeginHotkeyRebind(action) => {
+            // Exactly one rebind capture may be live at a time: starting an
+            // in-app rebind cancels a pending global rebind and vice versa.
+            state.rebinding_global_hotkey = None;
+            state.global_hotkey_rebind_feedback = None;
+            state.rebinding_hotkey = Some(action);
+            state.hotkey_rebind_feedback = None;
+        }
+        AppMessage::HotkeyCandidate { combo } => {
+            let Some(action) = state.rebinding_hotkey else {
+                return effects;
+            };
+            match combo.validate() {
+                Err(reason) => {
+                    // Reserved or modifier-less combos: stay in rebind mode
+                    // and surface the rejection copy on the row.
+                    state.hotkey_rebind_feedback = Some(reason);
+                }
+                Ok(()) => {
+                    if let Some(other) = state.hotkey_bindings.find_conflict(&combo, action) {
+                        state.hotkey_rebind_feedback = Some(format!(
+                            "{} is already bound to {} — pick another combo.",
+                            combo.label(),
+                            other.label(),
+                        ));
+                    } else {
+                        state.hotkey_bindings.set(action, combo);
+                        state.rebinding_hotkey = None;
+                        state.hotkey_rebind_feedback = None;
+                        effects.push(AppEffect::StoreSaveHotkeys {
+                            bindings: state.hotkey_bindings.encode(),
+                        });
+                    }
+                }
+            }
+        }
+        AppMessage::ResetHotkeyBindings => {
+            state.hotkey_bindings = HotkeyBindings::default();
+            state.rebinding_hotkey = None;
+            state.hotkey_rebind_feedback = None;
+            effects.push(AppEffect::StoreSaveHotkeys {
+                bindings: state.hotkey_bindings.encode(),
+            });
+        }
+        AppMessage::BeginGlobalHotkeyRebind(action) => {
+            // Mutually exclusive with in-app rebind capture, same as the
+            // in-app begin path mirrored above.
+            state.rebinding_hotkey = None;
+            state.hotkey_rebind_feedback = None;
+            state.rebinding_global_hotkey = Some(action);
+            state.global_hotkey_rebind_feedback = None;
+        }
+        AppMessage::CommitGlobalHotkeyRebind { combo } => {
+            let Some(action) = state.rebinding_global_hotkey else {
+                return effects;
+            };
+            match GlobalHotkeyBindings::validate_combo(&combo) {
+                Err(reason) => {
+                    // Not Super-led, Ctrl-bearing, bare, or reserved: stay
+                    // in capture mode and show the rejection copy on the row.
+                    state.global_hotkey_rebind_feedback = Some(reason);
+                }
+                Ok(()) => {
+                    if let Some(other) = state.global_hotkey_bindings.find_conflict(&combo, action)
+                    {
+                        state.global_hotkey_rebind_feedback = Some(format!(
+                            "{} is already bound to {} — pick another combo.",
+                            combo.label(),
+                            other.label(),
+                        ));
+                    } else {
+                        state.global_hotkey_bindings.set(action, combo);
+                        state.rebinding_global_hotkey = None;
+                        state.global_hotkey_rebind_feedback = None;
+                        effects.push(AppEffect::StoreSaveGlobalHotkeys {
+                            bindings: state.global_hotkey_bindings.encode(),
+                        });
+                    }
+                }
+            }
+        }
+        AppMessage::CancelGlobalHotkeyRebind => {
+            state.rebinding_global_hotkey = None;
+            state.global_hotkey_rebind_feedback = None;
+        }
+        AppMessage::ResetGlobalHotkeyBindings => {
+            state.global_hotkey_bindings = GlobalHotkeyBindings::default();
+            state.rebinding_global_hotkey = None;
+            state.global_hotkey_rebind_feedback = None;
+            effects.push(AppEffect::StoreSaveGlobalHotkeys {
+                bindings: state.global_hotkey_bindings.encode(),
+            });
+        }
+        AppMessage::GlobalHotkeyStatusUpdated(status) => {
+            state.global_hotkey_status = status;
+        }
+        AppMessage::OpenGlobalShortcutPortal => {
+            effects.push(AppEffect::OpenGlobalShortcutPortal);
+        }
+        AppMessage::ApplyNiriGlobalHotkeys => {
+            effects.push(AppEffect::ApplyNiriGlobalHotkeys {
+                bindings: state.global_hotkey_bindings.encode(),
+            });
+        }
+        AppMessage::NiriConfigApplied { applied, detail } => {
+            state.global_hotkey_rebind_feedback = Some(match (applied, detail) {
+                (true, Some(detail)) => detail,
+                (true, None) => "Niri global hotkey block applied — backup saved.".to_owned(),
+                (false, Some(detail)) => detail,
+                (false, None) => "Applying the Niri global hotkey block failed.".to_owned(),
+            });
         }
         AppMessage::SelectCollection(id) => {
             state.selected_collection =
@@ -2008,11 +2325,39 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             let Some(capture) = state.captures.iter().find(|c| c.id == id) else {
                 return effects;
             };
+            let title = capture.title.clone();
+            let body = capture.body.clone();
+            let kind = capture.kind;
+            // Opening inline edit from the right-click context menu must also
+            // open the detail inspector for that capture (and stop any audio
+            // playing for a previously inspected capture).
+            if state.audio_playback.is_active()
+                && state.audio_playback.capture_id.as_deref() != Some(id.as_str())
+            {
+                state.audio_playback.clear();
+                effects.push(AppEffect::MediaAudioStop);
+            }
+            state.selected_capture = Some(id.clone());
             state.editing_capture_id = Some(id.clone());
-            state.edit_title_draft = capture.title.clone();
-            state.edit_body_draft = capture.body.clone();
+            state.edit_title_draft = title;
+            state.edit_body_draft = body;
             state.context_menu = None;
             debug!("inline capture edit started");
+            if state.sync_status.connected && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
+            {
+                let needs_fetch = state
+                    .capture_details
+                    .get(&id)
+                    .is_none_or(|d| !d.loaded && !d.loading);
+                if needs_fetch {
+                    let entry = state.capture_details.entry(id.clone()).or_default();
+                    entry.loading = true;
+                    effects.push(AppEffect::McpFetchDetail {
+                        capture_id: id,
+                        kind,
+                    });
+                }
+            }
         }
         AppMessage::EditTitleChanged(title) => {
             if state.editing_capture_id.is_some() {
@@ -2228,6 +2573,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             } else {
                 Some(ClipboardPreview::from(state.service.clipboard_preview()))
             };
+            state.clipboard_handled_text = None;
+            state.clipboard_probe_seq = 0;
             state.quick_capture = QuickCaptureDraft::default();
             state.quick_capture_field = QuickCaptureField::Title;
             close_search(state);
@@ -2239,6 +2586,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 // (sidebar mode, motion, db location) survive the reset.
                 state.sidebar_mode = SidebarMode::Docked;
                 state.reduced_motion = false;
+                state.clipboard_suggest_enabled = true;
                 state.db_location = String::new();
             }
             state.selected_collection = None;
@@ -2595,6 +2943,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.extra_dark_preferred = data.extra_dark_preferred;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
+                state.clipboard_suggest_enabled = data.clipboard_suggest_enabled;
+                state.hotkey_bindings = data.hotkeys;
+                state.global_hotkey_bindings = data.global_hotkeys;
                 state.ai_config = data.ai_config;
                 state.managed_ai = data.managed_ai;
                 state.db_location = data.db_location;
@@ -4632,6 +4983,117 @@ mod tests {
     }
 
     #[test]
+    fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
+        let mut state = boot();
+        state.clipboard_preview = None;
+        let fx = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+        assert_eq!(fx, vec![AppEffect::ProbeClipboard { seq: 1 }]);
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 1,
+                result: Ok("  copied snippet \n".to_owned()),
+            },
+        );
+        let preview = state.clipboard_preview.clone().expect("live banner");
+        assert_eq!(preview.text, "copied snippet");
+        assert_eq!(preview.source_label, "Clipboard");
+
+        // Dismissed text stays gone while the clipboard content is unchanged.
+        update(&mut state, AppMessage::DismissClipboardBanner);
+        assert!(state.clipboard_preview.is_none());
+        let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 2,
+                result: Ok("copied snippet".to_owned()),
+            },
+        );
+        assert!(state.clipboard_preview.is_none(), "dismissed text dedups");
+
+        // Changed clipboard content suggests again.
+        let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 3,
+                result: Ok("new snippet".to_owned()),
+            },
+        );
+        assert_eq!(
+            state.clipboard_preview.as_ref().expect("new banner").text,
+            "new snippet"
+        );
+
+        // Captured text dedups the same way.
+        update(&mut state, AppMessage::CaptureClipboard);
+        assert_eq!(state.clipboard_handled_text.as_deref(), Some("new snippet"));
+        let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 4,
+                result: Ok("new snippet".to_owned()),
+            },
+        );
+        assert!(state.clipboard_preview.is_none(), "captured text dedups");
+    }
+
+    #[test]
+    fn stale_and_failed_clipboard_probe_replies_are_dropped() {
+        let mut state = boot();
+        state.clipboard_preview = None;
+        state.clipboard_probe_seq = 5;
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 4,
+                result: Ok("stale".to_owned()),
+            },
+        );
+        assert!(state.clipboard_preview.is_none(), "stale seq dropped");
+        update(
+            &mut state,
+            AppMessage::ClipboardProbeReady {
+                seq: 5,
+                result: Err("no clipboard backend".to_owned()),
+            },
+        );
+        assert!(
+            state.clipboard_preview.is_none(),
+            "probe failure stays quiet"
+        );
+    }
+
+    #[test]
+    fn focus_probe_is_skipped_while_auto_detect_is_off() {
+        let mut state = boot();
+        state.clipboard_suggest_enabled = false;
+        let fx = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+        assert!(fx.is_empty(), "no probe effect while disabled");
+        assert_eq!(
+            state.clipboard_probe_seq, 0,
+            "disabled probe never advances seq"
+        );
+    }
+
+    #[test]
+    fn clipboard_auto_detect_toggle_persists_and_off_clears_banner() {
+        let mut state = boot();
+        assert!(state.clipboard_suggest_enabled, "toggle defaults on");
+        let fx = update_with_effects(&mut state, AppMessage::SetClipboardSuggestEnabled(false));
+        assert_eq!(fx, vec![AppEffect::StoreSaveClipboardSuggest { on: false }]);
+        assert!(
+            state.clipboard_preview.is_none(),
+            "turning auto-detect off clears the banner"
+        );
+        let fx = update_with_effects(&mut state, AppMessage::SetClipboardSuggestEnabled(true));
+        assert_eq!(fx, vec![AppEffect::StoreSaveClipboardSuggest { on: true }]);
+        assert!(state.clipboard_suggest_enabled);
+    }
+
+    #[test]
     fn collection_draft_submit_creates_and_selects_with_fallback() {
         let mut state = boot();
         update(
@@ -5448,6 +5910,8 @@ mod tests {
 
     fn sample_local_data() -> LocalWorkspaceData {
         LocalWorkspaceData {
+            hotkeys: HotkeyBindings::default(),
+            global_hotkeys: GlobalHotkeyBindings::default(),
             captures: vec![capture("cap-db-1", "From disk")],
             tasks: vec![SpaceTask {
                 id: "task-db-1".to_owned(),
@@ -5470,6 +5934,7 @@ mod tests {
             extra_dark_preferred: false,
             sidebar_mode: SidebarMode::Hidden,
             reduced_motion: true,
+            clipboard_suggest_enabled: true,
             ai_config: crate::app::AiConfigData::default(),
             managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),
@@ -7197,10 +7662,12 @@ mod tests {
             .unwrap()
             .title
             .clone();
+        assert!(state.selected_capture.is_none());
         update(
             &mut state,
             AppMessage::StartEditCapture("cap-note-1".to_owned()),
         );
+        assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
         assert_eq!(state.editing_capture_id.as_deref(), Some("cap-note-1"));
         assert!(state.edit_title_draft == original);
         update(&mut state, AppMessage::EditTitleChanged(String::new()));
@@ -7509,5 +7976,386 @@ mod tests {
         assert!(state.selected_capture.is_some());
         update(&mut state, AppMessage::CloseOverlay);
         assert!(state.selected_capture.is_none());
+    }
+
+    #[test]
+    fn hotkey_rebind_saves_valid_combos_and_persists_them() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        assert_eq!(fx, Vec::new(), "entering rebind mode persists nothing");
+        assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+        let combo = HotkeyCombo {
+            command: true,
+            alt: false,
+            super_key: false,
+            shift: false,
+            key: "j".to_owned(),
+        };
+        let fx = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo });
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveHotkeys {
+                bindings: state.hotkey_bindings.encode(),
+            }]
+        );
+        assert_eq!(state.hotkey_bindings.search.key, "j");
+        assert_eq!(state.hotkey_bindings.search.label(), "CTRL+J");
+        assert_eq!(
+            state.rebinding_hotkey, None,
+            "a successful rebind exits capture mode"
+        );
+        assert_eq!(state.hotkey_rebind_feedback, None);
+    }
+
+    #[test]
+    fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
+        let mut state = boot();
+        // Ctrl+1 is reserved for workspace navigation.
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        let digit = HotkeyCombo {
+            command: true,
+            alt: false,
+            super_key: false,
+            shift: false,
+            key: "1".to_owned(),
+        };
+        let fx = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: digit });
+        assert_eq!(fx, Vec::new(), "a rejected combo persists nothing");
+        let feedback = state
+            .hotkey_rebind_feedback
+            .clone()
+            .expect("reserved combo feedback");
+        assert!(
+            feedback.contains("Ctrl+1"),
+            "feedback names the reserved combo"
+        );
+        assert_eq!(
+            state.rebinding_hotkey,
+            Some(HotkeyAction::Search),
+            "capture mode stays open"
+        );
+        // Esc is reserved.
+        let esc = HotkeyCombo {
+            command: true,
+            alt: false,
+            super_key: false,
+            shift: false,
+            key: "escape".to_owned(),
+        };
+        let _ = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: esc });
+        assert!(
+            state
+                .hotkey_rebind_feedback
+                .as_deref()
+                .unwrap()
+                .contains("Esc")
+        );
+        // Ctrl+K collides with Spotlight Search itself while rebinding Long Voice.
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::LongVoice),
+        );
+        let clash = HotkeyCombo {
+            command: true,
+            alt: false,
+            super_key: false,
+            shift: false,
+            key: "k".to_owned(),
+        };
+        let _ = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: clash });
+        let feedback = state
+            .hotkey_rebind_feedback
+            .clone()
+            .expect("conflict feedback");
+        assert!(
+            feedback.contains("Spotlight Search"),
+            "conflict names the owning action"
+        );
+        assert_eq!(state.hotkey_rebind_feedback, Some(feedback));
+        assert_eq!(
+            state.hotkey_bindings.long_voice.key, "r",
+            "a conflicting combo never overwrites the binding"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_hotkey_rebind_before_touching_overlay_tiers() {
+        let mut state = boot();
+        update_with_effects(&mut state, AppMessage::ToggleSearch);
+        assert!(state.search_open);
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Settings),
+        );
+        state.hotkey_rebind_feedback = Some("stale".to_owned());
+        update_with_effects(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(state.rebinding_hotkey, None, "Esc cancels rebind capture");
+        assert_eq!(
+            state.hotkey_rebind_feedback, None,
+            "conflict copy clears too"
+        );
+        assert!(state.search_open, "the pending overlay stays open");
+    }
+
+    #[test]
+    fn reset_hotkey_bindings_restores_defaults_and_persists() {
+        let mut state = boot();
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+        );
+        let combo = HotkeyCombo {
+            command: false,
+            alt: true,
+            super_key: false,
+            shift: false,
+            key: "b".to_owned(),
+        };
+        update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo });
+        assert!(state.hotkey_bindings.sidebar.alt);
+        let fx = update_with_effects(&mut state, AppMessage::ResetHotkeyBindings);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveHotkeys {
+                bindings: HotkeyBindings::default().encode(),
+            }]
+        );
+        assert_eq!(state.hotkey_bindings, HotkeyBindings::default());
+    }
+
+    fn global_combo(key: &str, alt: bool, shift: bool) -> HotkeyCombo {
+        HotkeyCombo {
+            command: false,
+            super_key: true,
+            alt,
+            shift,
+            key: key.to_owned(),
+        }
+    }
+
+    #[test]
+    fn global_hotkey_rebind_saves_valid_combos_and_persists_them() {
+        let mut state = boot();
+        assert_eq!(state.global_hotkey_bindings.capture.label(), "SUPER+ALT+E");
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Search),
+        );
+        assert_eq!(fx, Vec::new(), "entering rebind mode persists nothing");
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Search)
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: global_combo("k", false, true),
+            },
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveGlobalHotkeys {
+                bindings: state.global_hotkey_bindings.encode(),
+            }]
+        );
+        assert_eq!(state.global_hotkey_bindings.search.label(), "SUPER+SHIFT+K");
+        assert_eq!(state.rebinding_global_hotkey, None);
+        assert_eq!(state.global_hotkey_rebind_feedback, None);
+    }
+
+    #[test]
+    fn global_hotkey_rebind_rejects_bad_combos_and_names_conflicts() {
+        let mut state = boot();
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        );
+        // A Ctrl-bearing combo is unsupported by the global runtime.
+        let ctrl = HotkeyCombo {
+            command: true,
+            super_key: true,
+            alt: true,
+            shift: false,
+            key: "e".to_owned(),
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind { combo: ctrl },
+        );
+        assert_eq!(fx, Vec::new(), "a rejected combo persists nothing");
+        assert!(
+            state
+                .global_hotkey_rebind_feedback
+                .as_deref()
+                .unwrap()
+                .contains("Ctrl"),
+            "feedback names the unsupported modifier"
+        );
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Capture),
+            "capture mode stays open"
+        );
+        // Super+Alt+R already belongs to Global Voice Recording.
+        let clash = global_combo("r", true, false);
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind { combo: clash },
+        );
+        let feedback = state
+            .global_hotkey_rebind_feedback
+            .clone()
+            .expect("conflict feedback");
+        assert!(
+            feedback.contains("Global Voice Recording"),
+            "conflict names the owning action"
+        );
+        assert_eq!(state.global_hotkey_bindings.capture.label(), "SUPER+ALT+E");
+    }
+
+    #[test]
+    fn in_app_and_global_rebind_capture_are_mutually_exclusive() {
+        let mut state = boot();
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Voice),
+        );
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Voice),
+            "the global begin wins"
+        );
+        assert_eq!(
+            state.rebinding_hotkey, None,
+            "the in-app capture was cancelled"
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        assert_eq!(state.rebinding_global_hotkey, None);
+        assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+    }
+
+    #[test]
+    fn esc_and_explicit_cancel_end_global_rebind_without_touching_overlays() {
+        let mut state = boot();
+        update_with_effects(&mut state, AppMessage::ToggleSearch);
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Search),
+        );
+        state.global_hotkey_rebind_feedback = Some("stale".to_owned());
+        update_with_effects(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(
+            state.rebinding_global_hotkey, None,
+            "Esc cancels global capture"
+        );
+        assert_eq!(state.global_hotkey_rebind_feedback, None);
+        assert!(state.search_open, "the pending overlay stays open");
+
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        );
+        update_with_effects(&mut state, AppMessage::CancelGlobalHotkeyRebind);
+        assert_eq!(state.rebinding_global_hotkey, None);
+    }
+
+    #[test]
+    fn reset_global_hotkey_bindings_restores_super_alt_defaults_and_persists() {
+        let mut state = boot();
+        update_with_effects(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: global_combo("t", true, false),
+            },
+        );
+        assert_eq!(state.global_hotkey_bindings.capture.label(), "SUPER+ALT+T");
+        let fx = update_with_effects(&mut state, AppMessage::ResetGlobalHotkeyBindings);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveGlobalHotkeys {
+                bindings: GlobalHotkeyBindings::default().encode(),
+            }]
+        );
+        assert_eq!(
+            state.global_hotkey_bindings,
+            GlobalHotkeyBindings::default()
+        );
+    }
+
+    #[test]
+    fn global_hotkey_status_portal_and_niri_messages_flow() {
+        let mut state = boot();
+        assert_eq!(state.global_hotkey_status.summary(), "Inactive");
+        update_with_effects(
+            &mut state,
+            AppMessage::GlobalHotkeyStatusUpdated(GlobalHotkeyStatus {
+                backend: GlobalHotkeyBackend::CompositorConfig,
+                detail: Some("niri".to_owned()),
+            }),
+        );
+        assert_eq!(
+            state.global_hotkey_status.summary(),
+            "Compositor config · niri"
+        );
+
+        let fx = update_with_effects(&mut state, AppMessage::OpenGlobalShortcutPortal);
+        assert_eq!(fx, vec![AppEffect::OpenGlobalShortcutPortal]);
+
+        let fx = update_with_effects(&mut state, AppMessage::ApplyNiriGlobalHotkeys);
+        assert_eq!(
+            fx,
+            vec![AppEffect::ApplyNiriGlobalHotkeys {
+                bindings: state.global_hotkey_bindings.encode(),
+            }],
+            "the apply effect carries the current encoded table"
+        );
+
+        update_with_effects(
+            &mut state,
+            AppMessage::NiriConfigApplied {
+                applied: true,
+                detail: Some("Niri config updated (backup at config.kdl.bak)".to_owned()),
+            },
+        );
+        assert!(
+            state
+                .global_hotkey_rebind_feedback
+                .as_deref()
+                .unwrap()
+                .contains("backup"),
+            "apply success copy surfaces on the Hotkeys row"
+        );
+        update_with_effects(
+            &mut state,
+            AppMessage::NiriConfigApplied {
+                applied: false,
+                detail: None,
+            },
+        );
+        assert!(
+            state
+                .global_hotkey_rebind_feedback
+                .as_deref()
+                .unwrap()
+                .contains("failed"),
+            "apply failure copy surfaces on the Hotkeys row"
+        );
     }
 }

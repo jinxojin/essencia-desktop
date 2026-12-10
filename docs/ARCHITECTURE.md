@@ -20,7 +20,14 @@ platform (cross-cutting, imported by services only)
      (`capture` → `EssentialKeyTapText`, `voice` → `ToggleLongVoice`,
      `search` → `ToggleSearch`, `focus` → state no-op) onto `AppMessage`s
      and exposes the `TriggerCommand` re-export plus socket path/send
-     helpers from the platform layer.
+     helpers from the platform layer. It is also the **Layer-1 global
+     hotkey runtime bridge** (ADR-0007 slice 3): process-global slots hold
+     the live `GlobalHotkeyHandle` + trigger receiver, and the shell-facing
+     helpers `start_global_hotkey_runtime` (idempotent three-tier boot),
+     `next_hotkey_trigger` (subscription pump), `rebind_global_hotkeys`
+     (in-place native re-register / Niri apply), `open_global_shortcut_portal`,
+     and `global_compositor_snippet` (live Tier-3 snippet) reach Layer 4 only
+     through `crate::services` re-exports — app never names `crate::platform`.
    - Smart-collection rule interpreter (`tag:<name>` / `#<name>` / `voice`
      / `audio` / `image` / `web`, evaluated live against current library
      contents) and the deterministic auto-related-captures ranker
@@ -38,6 +45,23 @@ platform (cross-cutting, imported by services only)
      persistence, managed-AI, engine-launch, whisper-build, and backup
      failures verbatim with a copy-to-clipboard action
      (`AppMessage::CopyToClipboard`).
+   - **Global hotkey shell wiring** (ADR-0007 slice 3) —
+     `src/ui/mod.rs` boots the Layer-4 runtime once per process when a
+     `WorkspaceLoaded` settles (`should_start_global_hotkey_runtime` →
+     `Task::perform(start_global_hotkey_runtime(...))`, status reported back
+     via `GlobalHotkeyStatusUpdated`), pumps runtime presses through a
+     zero-capture `hotkey_trigger_stream` subscription into the same
+     `UiMessage::IpcTrigger` routing as socket triggers, executes the
+     Hotkey-family effects (`OpenGlobalShortcutPortal` dialog task,
+     `ApplyNiriGlobalHotkeys` → pure `niri_apply_followup` feedback), and
+     re-registers the native binding table when a saved rebind changes it
+     (`should_reapply_global_hotkeys`, Tier 1 only — portal bindings stay
+     user-owned, the Niri write stays opt-in).
+     `src/ui/keyboard.rs` forwards `modifiers.logo()` into candidate
+     `super_key`, so Settings can capture `Super + Alt/Shift + letter`
+     global rebinds; `route_hotkey_candidate` sends candidates to
+     `CommitGlobalHotkeyRebind` while a global capture is open, and `Esc`
+     cancels the capture before touching any overlay tier.
    - **Inspector tag chips** — the Detail Inspector renders a compact
      `#tag` chip row; clicking a chip opens Spotlight Search prefilled
      with that tag (`AppMessage::SearchByTag`).

@@ -8,10 +8,11 @@
 //! switch are spring-animated pills driven by `MotionState::theme_toggle` /
 //! `extra_dark_toggle` / `reduced_motion_toggle`.
 
+use crate::app::ipc_runtime::global_compositor_snippet;
 use crate::app::{
     AiConfigData, AiRuntimeMode, AppMessage, AppState, ComputeTarget, EngineRunState,
-    ManagedAiConfigData, McpAuthState, ModelPreset, PresetStatusSummary, SettingsTab, ThemeMode,
-    ViewLoadState,
+    GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction, ManagedAiConfigData, McpAuthState,
+    ModelPreset, PresetStatusSummary, SettingsTab, ThemeMode, ViewLoadState, WorkspaceView,
 };
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, animated_toggle_switch,
@@ -20,7 +21,9 @@ use crate::ui::components::controls::{
 use crate::ui::components::feedback::{
     ai_processing_badge, compact_copy_button, copyable_error_banner,
 };
-use crate::ui::components::surfaces::{divider_subtle, keycap, list_row_button, surface_panel};
+use crate::ui::components::surfaces::{
+    divider_subtle, keycap, keycap_button, list_row_button, surface_panel,
+};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
@@ -28,7 +31,7 @@ use iced::widget::{Column, Row, Space, column, container, pick_list, row, text};
 use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
 
-use super::{meta_pair, scroll_body, section_label};
+use super::{SIDEBAR_NAV_VIEWS, meta_pair, scroll_body, section_label, view_label};
 
 /// Local SQLite + FTS5 storage section embedded inside Settings (Phase 5E):
 /// the active database location plus the persistence error banner (with its
@@ -166,44 +169,166 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .into()
 }
 
-/// Scannable desktop hotkey reference using monochrome keycap badges.
-fn hotkeys_section<'a>(mode: ThemeMode) -> Element<'a, AppMessage> {
+/// Keycap copy for workspace navigation, generated from the canonical
+/// sidebar nav list so the hotkey reference can never drift from the
+/// dynamic `Ctrl/Cmd+1..=N` mapping in [`crate::ui::keyboard`]. Cached in a
+/// `OnceLock` so repeated Settings rebuilds never allocate a new keycap.
+fn nav_shortcut_keycap() -> &'static str {
+    static KEYCAP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEYCAP
+        .get_or_init(|| {
+            let digits: Vec<String> = (1..=SIDEBAR_NAV_VIEWS.len())
+                .map(|n| n.to_string())
+                .collect();
+            format!("CTRL+{} / ,", digits.join(" / "))
+        })
+        .as_str()
+}
+
+/// Detail copy listing every sidebar destination label (Settings last,
+/// reached via `,`), derived from the same canonical list as the keycap.
+fn nav_shortcut_detail() -> &'static str {
+    static DETAIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DETAIL
+        .get_or_init(|| {
+            let mut names: Vec<&'static str> = SIDEBAR_NAV_VIEWS
+                .iter()
+                .map(|view| view_label(*view))
+                .collect();
+            let last = names.pop().unwrap_or("");
+            format!(
+                "Jump directly to {}, or {}. Press , for {}.",
+                names.join(", "),
+                last,
+                view_label(WorkspaceView::Settings)
+            )
+        })
+        .as_str()
+}
+
+/// Scannable, click-to-rebind hotkey settings (customisable hotkeys slice).
+/// Each of the six customisable shortcuts renders its live binding as a
+/// clickable keycap: pressing the keycap enters rebind mode
+/// ([`AppMessage::BeginHotkeyRebind`]), a Command/Alt combo press then saves
+/// it via [`AppMessage::CommitHotkeyCandidate`] (validation + conflict copy
+/// live in app-core), `Esc` cancels, and Reset restores the bundled
+/// defaults. `CTRL+1–N` and `ESC` stay fixed and are rendered read-only.
+/// The GLOBAL SHORTCUTS card (ADR-0007 slice 3) upgrades the old static IPC
+/// cheat-sheet into an interactive three-tier surface: a live backend badge,
+/// Super-combo click-to-rebind keycaps (feedback copy in app-core), Reset,
+/// the Wayland portal Configure button, and the live Tier-3 compositor
+/// snippet with Copy plus the opt-in Niri Apply.
+fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
-    let rows: [(&'static str, &'static str, &'static str); 8] = [
+    let customisable: [(HotkeyAction, &'static str); 6] = [
         (
-            "CTRL+N (TAP)",
-            "Essential Text Capture",
-            "Captures current screen silently and opens the compact note bar.",
+            HotkeyAction::EssentialKey,
+            "Tap opens the Quick Capture text bar; hold records mic + screen, release to transcribe & process.",
         ),
         (
-            "CTRL+N (HOLD)",
-            "Essential Voice Capture",
-            "Captures screen + records mic while held; release to transcribe & process.",
-        ),
-        (
-            "CTRL+SHIFT+R",
-            "Long Voice Recording",
+            HotkeyAction::LongVoice,
             "Toggles hands-free recording for meetings and lectures.",
         ),
         (
-            "CTRL+V",
-            "Paste into Quick Capture",
+            HotkeyAction::PasteIntoCapture,
             "Attaches clipboard screenshot or text inside the open capture bar.",
         ),
         (
-            "CTRL+K",
-            "Spotlight Search",
+            HotkeyAction::Search,
             "Opens instant full-text search across captures and tasks.",
         ),
         (
-            "CTRL+B",
-            "Dock / Undock Sidebar",
+            HotkeyAction::ToggleSidebar,
             "Switches between docked rail and hover-revealed floating drawer.",
         ),
+        (HotkeyAction::Settings, "Opens the Settings workspace."),
+    ];
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "SHORTCUTS"),
+        text("Click a keycap, then press any Ctrl/Cmd or Alt combo to rebind (on macOS, Cmd in place of Ctrl). Esc cancels; plain keys cannot be bound and Ctrl+1–9 stay reserved for workspace navigation.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    for (idx, (action, detail)) in customisable.into_iter().enumerate() {
+        if idx > 0 {
+            body.push(divider_subtle(mode).into());
+        }
+        let rebinding = state.rebinding_hotkey == Some(action);
+        let keycap_label = if rebinding {
+            "PRESS KEYS...".to_owned()
+        } else {
+            state.hotkey_bindings.combo(action).label()
+        };
+        body.push(
+            Row::with_children(vec![
+                keycap_button(
+                    mode,
+                    keycap_label,
+                    Some(AppMessage::BeginHotkeyRebind(action)),
+                    rebinding,
+                )
+                .into(),
+                column![
+                    text(action.label())
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary)),
+                    text(detail)
+                        .font(UI_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted)),
+                ]
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        );
+    }
+    if let Some(feedback) = &state.hotkey_rebind_feedback {
+        body.push(
+            text(feedback)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.error))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    body.push(divider_subtle(mode).into());
+    body.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Reset to defaults",
+                Some(AppMessage::ResetHotkeyBindings),
+            )
+            .into(),
+            text("Restores the original bundled shortcut table.")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD)
+        .into(),
+    );
+
+    // Fixed, non-rebindable reference rows (same badge anatomy as before).
+    let fixed_rows: [(&'static str, &'static str, &'static str); 2] = [
         (
-            "CTRL+1 / 2 / 3 / ,",
+            nav_shortcut_keycap(),
             "Workspace Navigation",
-            "Jump directly to For you, Library, Collections, or Settings.",
+            nav_shortcut_detail(),
         ),
         (
             "ESC",
@@ -211,20 +336,8 @@ fn hotkeys_section<'a>(mode: ThemeMode) -> Element<'a, AppMessage> {
             "Closes active modal, floating sidebar drawer, or detail inspector.",
         ),
     ];
-
-    let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "SHORTCUTS"),
-        text("In-app shortcuts mirror mobile Essential Key gestures (on macOS, use Cmd in place of Ctrl).")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    ];
-    for (idx, (shortcut, title, detail)) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            body.push(divider_subtle(mode).into());
-        }
+    for (shortcut, title, detail) in fixed_rows.into_iter() {
+        body.push(divider_subtle(mode).into());
         body.push(
             Row::with_children(vec![
                 container(keycap(mode, shortcut))
@@ -250,50 +363,218 @@ fn hotkeys_section<'a>(mode: ThemeMode) -> Element<'a, AppMessage> {
         );
     }
 
-    let niri_snippet = r#"Super+E { spawn "open-essential" "--trigger" "capture"; }"#;
-    let ipc_body: Vec<Element<'a, AppMessage>> = vec![
+    // GLOBAL SHORTCUTS card (ADR-0007 slice 3): live runtime badge, the
+    // three OS-level actions as click-to-rebind keycaps (the shell captures
+    // Super combos through `CommitGlobalHotkeyRebind`), Reset to defaults,
+    // and backend-specific affordances — the portal Configure dialog on
+    // Tier 2, and the live-generated compositor snippet + Copy plus the
+    // opt-in Niri Apply on Tier 3. All feedback copy lives in app-core's
+    // `global_hotkey_rebind_feedback`.
+    let status = state.global_hotkey_status.clone();
+    let global_rows: [(GlobalHotkeyAction, &'static str); 3] = [
+        (
+            GlobalHotkeyAction::Capture,
+            "Global Essential Key: screen grab + capture bar from any window.",
+        ),
+        (
+            GlobalHotkeyAction::Voice,
+            "Toggle hands-free long voice recording from any window.",
+        ),
+        (
+            GlobalHotkeyAction::Search,
+            "Open Spotlight search from any window.",
+        ),
+    ];
+    let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
         section_label(mode, "GLOBAL SHORTCUTS"),
-        text("Bind these CLI commands in your compositor (Niri, Hyprland, GNOME, KDE) to trigger Essential Key globally from any window.")
+        text("Click a keycap, then press a Super combo (Super + Alt/Shift + a letter) to rebind; Esc cancels. Ctrl combos are rejected — the OS runtime cannot express them.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
             .width(Length::Fill)
             .into(),
-        meta_pair(
-            mode,
-            "CAPTURE".to_owned(),
-            "open-essential --trigger capture".to_owned(),
-        )
-        .into(),
-        meta_pair(
-            mode,
-            "VOICE".to_owned(),
-            "open-essential --trigger voice".to_owned(),
-        )
-        .into(),
-        meta_pair(
-            mode,
-            "SEARCH".to_owned(),
-            "open-essential --trigger search".to_owned(),
-        )
-        .into(),
-        divider_subtle(mode).into(),
         Row::with_children(vec![
-            text(niri_snippet)
+            text("BACKEND")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .into(),
+            text(status.summary().to_uppercase())
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_primary))
                 .width(Length::Fill)
                 .into(),
-            compact_copy_button(
-                mode,
-                AppMessage::CopyToClipboard(niri_snippet.to_owned()),
-            ),
         ])
         .align_y(Alignment::Center)
-        .spacing(spacing::SM)
+        .spacing(spacing::MD)
         .into(),
     ];
+    for (idx, (action, detail)) in global_rows.into_iter().enumerate() {
+        if idx > 0 {
+            ipc_body.push(divider_subtle(mode).into());
+        }
+        let rebinding = state.rebinding_global_hotkey == Some(action);
+        let keycap_label = if rebinding {
+            "PRESS KEYS...".to_owned()
+        } else {
+            state.global_hotkey_bindings.combo(action).label()
+        };
+        ipc_body.push(
+            Row::with_children(vec![
+                keycap_button(
+                    mode,
+                    keycap_label,
+                    Some(AppMessage::BeginGlobalHotkeyRebind(action)),
+                    rebinding,
+                )
+                .into(),
+                column![
+                    text(action.label())
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary)),
+                    text(detail)
+                        .font(UI_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted)),
+                ]
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        );
+    }
+    if let Some(feedback) = &state.global_hotkey_rebind_feedback {
+        ipc_body.push(
+            text(feedback)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.error))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    ipc_body.push(divider_subtle(mode).into());
+    ipc_body.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Reset to defaults",
+                Some(AppMessage::ResetGlobalHotkeyBindings),
+            )
+            .into(),
+            text("Restores Super+Alt+E (capture), Super+Alt+R (voice), Super+Alt+K (search).")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD)
+        .into(),
+    );
+    ipc_body.push(divider_subtle(mode).into());
+    match status.backend {
+        GlobalHotkeyBackend::Native => ipc_body.push(
+            text("Native OS hotkeys are active — saved rebinds register immediately.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        ),
+        GlobalHotkeyBackend::WaylandPortal => ipc_body.push(
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Configure Global Shortcuts",
+                    Some(AppMessage::OpenGlobalShortcutPortal),
+                )
+                .into(),
+                text("Opens the desktop's own GlobalShortcuts dialog — portal-bound shortcuts stay user-owned.")
+                    .font(UI_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        ),
+        GlobalHotkeyBackend::CompositorConfig => {
+            ipc_body.push(
+                text("This compositor drives global binds itself — copy the generated lines into its config, or trigger the CLI from any binds you already have.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            for (label, command) in [
+                ("CAPTURE", "open-essential --trigger capture"),
+                ("VOICE", "open-essential --trigger voice"),
+                ("SEARCH", "open-essential --trigger search"),
+            ] {
+                ipc_body.push(meta_pair(mode, label.to_owned(), command.to_owned()).into());
+            }
+            if let Some(snippet) =
+                global_compositor_snippet(&status, &state.global_hotkey_bindings)
+            {
+                ipc_body.push(
+                    Row::with_children(vec![
+                        text(snippet.clone())
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_primary))
+                            .width(Length::Fill)
+                            .into(),
+                        compact_copy_button(mode, AppMessage::CopyToClipboard(snippet)),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM)
+                    .into(),
+                );
+            }
+            if status.detail.as_deref() == Some("niri") {
+                ipc_body.push(
+                    Row::with_children(vec![
+                        action_button(
+                            mode,
+                            ButtonVariant::Secondary,
+                            "Apply to ~/.config/niri/config.kdl",
+                            Some(AppMessage::ApplyNiriGlobalHotkeys),
+                        )
+                        .into(),
+                        text("Opt-in: replaces the managed block in your Niri config and keeps a .bak backup.")
+                            .font(UI_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::MD)
+                    .into(),
+                );
+            }
+        }
+        GlobalHotkeyBackend::Inactive => ipc_body.push(
+            text("Detecting the global hotkey backend...")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        ),
+    }
 
     let in_app_card =
         surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
@@ -321,8 +602,9 @@ fn engine_state_label(engine: &EngineRunState) -> String {
     }
 }
 
-/// Install-status line for a curated preset: `3 · 3 · ready` when every
-/// artifact is present, `0 · 3 · 4074 MB` when the download is pending.
+/// Install-status line for a curated preset: `3 / 3 files · ready` when
+/// every artifact is present, `0 / 3 files · 4074 MB` when the download
+/// is pending.
 /// `engine_missing` (the preset bundles Whisper STT but no engine binary
 /// was discovered) is surfaced explicitly — `READY (NO WHISPER)` once the
 /// files are on disk, `ENGINE MISSING` while the download is pending —
@@ -333,18 +615,18 @@ fn preset_status_line(summary: &PresetStatusSummary, engine_missing: bool) -> St
             "READY (NO WHISPER)".to_owned()
         } else {
             format!(
-                "{} · {} · ready",
+                "{} / {} files · ready",
                 summary.installed_files, summary.total_files
             )
         }
     } else if engine_missing {
         format!(
-            "{} · {} · {} MB · ENGINE MISSING",
+            "{} / {} files · {} MB · ENGINE MISSING",
             summary.installed_files, summary.total_files, summary.total_size_mb
         )
     } else {
         format!(
-            "{} · {} · {} MB",
+            "{} / {} files · {} MB",
             summary.installed_files, summary.total_files, summary.total_size_mb
         )
     }
@@ -446,32 +728,33 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
                     mode,
                     "RAM".to_owned(),
                     format!(
-                        "{} / {} MiB free",
-                        snapshot.available_ram_mb, snapshot.total_ram_mb
+                        "{:.1} / {:.1} GB free",
+                        snapshot.available_ram_mb as f32 / 1024.0,
+                        snapshot.total_ram_mb as f32 / 1024.0
                     ),
                 )
                 .into(),
             );
-            body.push(
-                meta_pair(
-                    mode,
-                    "GPU".to_owned(),
-                    format!(
-                        "{} ({} MiB free)",
-                        snapshot.gpu_summary, snapshot.free_vram_mb
-                    ),
+            let gpu_value = if snapshot.free_vram_mb >= 1024 {
+                format!(
+                    "{} ({:.1} GB free)",
+                    snapshot.gpu_summary,
+                    snapshot.free_vram_mb as f32 / 1024.0
                 )
-                .into(),
-            );
+            } else {
+                format!(
+                    "{} ({} MB free)",
+                    snapshot.gpu_summary, snapshot.free_vram_mb
+                )
+            };
+            body.push(meta_pair(mode, "GPU".to_owned(), gpu_value).into());
             body.push(
                 meta_pair(
                     mode,
                     "RECOMMENDED".to_owned(),
                     format!(
-                        "{} ({}) · {}",
-                        snapshot.tier_label,
-                        snapshot.suggested_preset_id,
-                        snapshot.recommendation_reason
+                        "{} · {}",
+                        snapshot.suggested_preset_id, snapshot.recommendation_reason
                     ),
                 )
                 .into(),
@@ -479,16 +762,16 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
             body.push(
                 meta_pair(
                     mode,
-                    "BINARIES".to_owned(),
+                    "ENGINES".to_owned(),
                     format!(
-                        "llama-server: {} · whisper: {}",
+                        "llama: {} · whisper: {}",
                         if snapshot.llama_bin_found {
-                            "found"
+                            "ok"
                         } else {
                             "missing"
                         },
                         if snapshot.whisper_bin_found {
-                            "found"
+                            "ok"
                         } else {
                             "missing"
                         },
@@ -549,8 +832,8 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
     body.push(section_label(mode, "COMPUTE TARGET"));
     let compute_options: [(ComputeTarget, &'static str); 3] = [
         (ComputeTarget::Auto, "Auto (Free VRAM)"),
-        (ComputeTarget::CpuRam, "CPU / RAM (-ngl 0)"),
-        (ComputeTarget::GpuVram, "GPU VRAM (-ngl 99)"),
+        (ComputeTarget::CpuRam, "CPU / RAM"),
+        (ComputeTarget::GpuVram, "GPU VRAM"),
     ];
     body.push(
         Row::with_children(
@@ -571,6 +854,7 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         )
         .align_y(Alignment::Center)
         .spacing(spacing::SM)
+        .wrap()
         .into(),
     );
 
@@ -631,6 +915,7 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         )
         .style(styles::pick_list_style(mode))
         .menu_style(styles::pick_list_menu_style(mode))
+        .padding([spacing::SM, spacing::MD])
         .width(Length::Fill)
         .into(),
     );
@@ -660,7 +945,7 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
                         .is_none_or(|path| Path::new(path).is_file()),
                 )
             } else {
-                "BYO FILES / URLS".to_owned()
+                "AWAITING STATUS".to_owned()
             }
         }
     };
@@ -699,7 +984,7 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
     body.push(
         text(selected_preset.description())
             .font(UI_FONT)
-            .size(typography::CAPTION)
+            .size(typography::SMALL)
             .color(parse_hex(tokens.text_muted))
             .width(Length::Fill)
             .into(),
@@ -835,6 +1120,7 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         ])
         .align_y(Alignment::Center)
         .spacing(spacing::SM)
+        .wrap()
         .into(),
     );
     // The Whisper engine has no separate install action: it builds
@@ -1163,7 +1449,8 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .width(Length::Fill),
             Row::with_children(vec![managed_chip, external_chip])
                 .align_y(Alignment::Center)
-                .spacing(spacing::SM),
+                .spacing(spacing::SM)
+                .wrap(),
             branch,
         ]
         .spacing(spacing::SM),
@@ -1554,6 +1841,17 @@ pub fn settings_with_motion<'a>(
     })
     .into();
 
+    // Bound with an explicit element type: `.into()` inside the column
+    // macro cannot infer the target element (E0283).
+    let clipboard_switch: Element<'_, AppMessage> = toggle_switch(
+        mode,
+        "Auto-detect clipboard",
+        state.clipboard_suggest_enabled,
+        AppMessage::SetClipboardSuggestEnabled,
+    )
+    .width(Length::Fill)
+    .into();
+
     let appearance = surface_panel(
         mode,
         column![
@@ -1573,6 +1871,7 @@ pub fn settings_with_motion<'a>(
                 motion.reduced_motion_toggle.clamped(),
                 |_| AppMessage::ToggleReducedMotion,
             ),
+            clipboard_switch,
             text(format!(
                 "Current theme: {} · {}",
                 match state.theme {
@@ -1620,7 +1919,9 @@ pub fn settings_with_motion<'a>(
                     rows.push(divider_subtle(mode).into());
                 }
                 let subtitle = match tab {
-                    SettingsTab::Appearance => "Dark mode, Extra Dark (OLED), and reduced motion",
+                    SettingsTab::Appearance => {
+                        "Dark mode, Extra Dark (OLED), reduced motion, and clipboard auto-detect"
+                    }
                     SettingsTab::LocalAi => "Hardware probe, model presets, and GPU/CPU offload",
                     SettingsTab::Hotkeys => {
                         "Essential Key tap/hold capture and workspace shortcuts"
@@ -1690,7 +1991,7 @@ pub fn settings_with_motion<'a>(
                 SettingsTab::LocalAi => column![back_header, local_ai_section(state)]
                     .spacing(spacing::MD)
                     .into(),
-                SettingsTab::Hotkeys => column![back_header, hotkeys_section(mode)]
+                SettingsTab::Hotkeys => column![back_header, hotkeys_section(state, mode)]
                     .spacing(spacing::MD)
                     .into(),
                 SettingsTab::Storage => column![back_header, local_storage_section(state)]
@@ -1710,6 +2011,32 @@ pub fn settings_with_motion<'a>(
 mod tests {
     use super::*;
     use crate::app::{ThemeMode, boot_with_theme, update, update_with_effects};
+
+    #[test]
+    fn hotkey_reference_tracks_the_canonical_sidebar_nav_list() {
+        // Keycap enumerates exactly one digit per sidebar entry (4 today).
+        assert_eq!(
+            nav_shortcut_keycap(),
+            format!(
+                "CTRL+{} / ,",
+                (1..=SIDEBAR_NAV_VIEWS.len())
+                    .map(|n| n.to_string())
+                    .collect::<Vec<String>>()
+                    .join(" / ")
+            ),
+        );
+        assert!(nav_shortcut_keycap().contains("4"), "Ctrl+4 must be listed");
+        // Detail copy names every sidebar destination plus Settings.
+        let detail = nav_shortcut_detail();
+        for view in SIDEBAR_NAV_VIEWS.iter() {
+            assert!(
+                detail.contains(view_label(*view)),
+                "hotkey detail must list '{}'",
+                view_label(*view)
+            );
+        }
+        assert!(detail.contains(view_label(WorkspaceView::Settings)));
+    }
 
     #[test]
     fn settings_surfaces_db_location_and_persistence_error_with_dismiss() {
@@ -1811,6 +2138,30 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_auto_detect_switch_toggles_state_and_rebuilds_appearance() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        update(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
+        );
+        assert!(
+            state.clipboard_suggest_enabled,
+            "switch renders on by default"
+        );
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+        update(&mut state, AppMessage::SetClipboardSuggestEnabled(false));
+        assert!(!state.clipboard_suggest_enabled);
+        assert!(
+            state.clipboard_preview.is_none(),
+            "off clears the suggestion banner"
+        );
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+        update(&mut state, AppMessage::SetClipboardSuggestEnabled(true));
+        assert!(state.clipboard_suggest_enabled);
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+    }
+
+    #[test]
     fn nested_extra_dark_switch_is_spring_animated_and_inert_in_light() {
         // Under Dark mode the nested switch drives its own spring.
         let mut state = boot_with_theme(ThemeMode::Dark);
@@ -1896,12 +2247,12 @@ mod tests {
             installed_size_bytes: 0,
             ..ready.clone()
         };
-        assert_eq!(preset_status_line(&ready, false), "3 · 3 · ready");
+        assert_eq!(preset_status_line(&ready, false), "3 / 3 files · ready");
         assert_eq!(preset_status_line(&ready, true), "READY (NO WHISPER)");
-        assert_eq!(preset_status_line(&pending, false), "1 · 3 · 4074 MB");
+        assert_eq!(preset_status_line(&pending, false), "1 / 3 files · 4074 MB");
         assert_eq!(
             preset_status_line(&pending, true),
-            "1 · 3 · 4074 MB · ENGINE MISSING"
+            "1 / 3 files · 4074 MB · ENGINE MISSING"
         );
         assert!(preset_includes_whisper(ModelPreset::Lite));
         assert!(preset_includes_whisper(ModelPreset::Quality));
@@ -2283,6 +2634,257 @@ mod tests {
                 })),
             );
             let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn hotkey_section_renders_live_bindings_rebind_mode_and_feedback() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        // Defaults render the bundled keycaps.
+        state.settings_tab = Some(SettingsTab::Hotkeys);
+        let _ = settings(&state);
+        assert_eq!(state.hotkey_bindings.search.label(), "CTRL+K");
+
+        // Click-to-rebind: the keycap dispatches BeginHotkeyRebind.
+        update(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+        let _ = settings(&state); // "PRESS KEYS..." row builds without panic
+
+        // A combo owned by another action shows conflict copy and the row
+        // stays in capture mode.
+        update(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+        );
+        update(
+            &mut state,
+            AppMessage::HotkeyCandidate {
+                combo: crate::app::HotkeyCombo {
+                    command: true,
+                    alt: false,
+                    super_key: false,
+                    shift: false,
+                    key: "k".to_owned(),
+                },
+            },
+        );
+        let feedback = state
+            .hotkey_rebind_feedback
+            .clone()
+            .expect("conflict feedback");
+        assert!(feedback.contains("Spotlight Search"));
+        assert_eq!(
+            state.rebinding_hotkey,
+            Some(HotkeyAction::ToggleSidebar),
+            "a rejected combo keeps capture mode open"
+        );
+        let _ = settings(&state);
+
+        // A valid combo saves and the section re-renders with the new keycap.
+        update(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        );
+        update(
+            &mut state,
+            AppMessage::HotkeyCandidate {
+                combo: crate::app::HotkeyCombo {
+                    command: true,
+                    alt: false,
+                    super_key: false,
+                    shift: false,
+                    key: "j".to_owned(),
+                },
+            },
+        );
+        assert_eq!(state.hotkey_bindings.search.label(), "CTRL+J");
+        assert_eq!(state.rebinding_hotkey, None);
+        let _ = settings(&state);
+    }
+
+    #[test]
+    fn hotkey_reset_and_escape_cancel_round_trip_through_the_view() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        state.settings_tab = Some(SettingsTab::Hotkeys);
+        update(
+            &mut state,
+            AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+        );
+        update(
+            &mut state,
+            AppMessage::HotkeyCandidate {
+                combo: crate::app::HotkeyCombo {
+                    command: false,
+                    alt: true,
+                    super_key: false,
+                    shift: false,
+                    key: "b".to_owned(),
+                },
+            },
+        );
+        assert!(state.hotkey_bindings.sidebar.alt);
+        let _ = settings(&state);
+
+        // Esc from the keyboard mapper cancels capture mode.
+        update(&mut state, AppMessage::CloseOverlay);
+        assert_eq!(state.rebinding_hotkey, None);
+
+        // Reset restores the bundled table.
+        update(&mut state, AppMessage::ResetHotkeyBindings);
+        assert_eq!(state.hotkey_bindings, crate::app::HotkeyBindings::default());
+        let _ = settings(&state);
+    }
+
+    #[test]
+    fn global_shortcuts_card_renders_across_all_backend_tiers() {
+        // Every detected backend renders — and the rebind-capture state
+        // renders over it — without ever panicking on missing detail/snippet
+        // data (Tier 3 cosmic has no bind format; Tier 3 niri adds Apply).
+        let statuses = [
+            crate::app::GlobalHotkeyStatus::default(),
+            crate::app::GlobalHotkeyStatus {
+                backend: crate::app::GlobalHotkeyBackend::Native,
+                detail: None,
+            },
+            crate::app::GlobalHotkeyStatus {
+                backend: crate::app::GlobalHotkeyBackend::WaylandPortal,
+                detail: None,
+            },
+            crate::app::GlobalHotkeyStatus {
+                backend: crate::app::GlobalHotkeyBackend::CompositorConfig,
+                detail: Some("niri".to_owned()),
+            },
+            crate::app::GlobalHotkeyStatus {
+                backend: crate::app::GlobalHotkeyBackend::CompositorConfig,
+                detail: Some("hyprland".to_owned()),
+            },
+            crate::app::GlobalHotkeyStatus {
+                backend: crate::app::GlobalHotkeyBackend::CompositorConfig,
+                detail: Some("cosmic".to_owned()),
+            },
+        ];
+        for status in statuses {
+            for rebinding in [None, Some(GlobalHotkeyAction::Capture)] {
+                let mut state = boot_with_theme(ThemeMode::Dark);
+                state.settings_tab = Some(SettingsTab::Hotkeys);
+                state.global_hotkey_status = status.clone();
+                state.rebinding_global_hotkey = rebinding;
+                state.global_hotkey_rebind_feedback = Some(
+                    "SUPER+ALT+R is already bound to Global Voice Recording - pick another combo."
+                        .to_owned(),
+                );
+                let _ = settings(&state);
+            }
+        }
+    }
+
+    #[test]
+    fn global_rebind_flow_conflicts_rejects_ctrl_saves_and_resets() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        state.settings_tab = Some(SettingsTab::Hotkeys);
+        update(
+            &mut state,
+            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        );
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Capture)
+        );
+        let _ = settings(&state);
+
+        // Conflict with the Search default: capture stays open, copy names both sides.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: crate::app::HotkeyCombo {
+                    command: false,
+                    super_key: true,
+                    alt: true,
+                    shift: false,
+                    key: "k".to_owned(),
+                },
+            },
+        );
+        let feedback = state
+            .global_hotkey_rebind_feedback
+            .clone()
+            .expect("conflict copy");
+        assert!(feedback.contains("SUPER+ALT+K"));
+        assert!(feedback.contains("Global Search"));
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Capture)
+        );
+
+        // Ctrl-bearing combos are rejected by the runtime contract.
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: crate::app::HotkeyCombo {
+                    command: true,
+                    super_key: true,
+                    alt: false,
+                    shift: false,
+                    key: "e".to_owned(),
+                },
+            },
+        );
+        assert_eq!(
+            state.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Capture)
+        );
+
+        // A free Super+Alt+T saves, clears capture, and persists the table.
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::CommitGlobalHotkeyRebind {
+                combo: crate::app::HotkeyCombo {
+                    command: false,
+                    super_key: true,
+                    alt: true,
+                    shift: false,
+                    key: "t".to_owned(),
+                },
+            },
+        );
+        assert_eq!(state.global_hotkey_bindings.capture.key, "t");
+        assert_eq!(state.rebinding_global_hotkey, None);
+        assert!(state.global_hotkey_rebind_feedback.is_none());
+        assert!(matches!(
+            effects.as_slice(),
+            [crate::app::AppEffect::StoreSaveGlobalHotkeys { .. }]
+        ));
+
+        // Reset restores the bundled table.
+        update(&mut state, AppMessage::ResetGlobalHotkeyBindings);
+        assert_eq!(
+            state.global_hotkey_bindings,
+            crate::app::GlobalHotkeyBindings::default()
+        );
+        let _ = settings(&state);
+    }
+
+    #[test]
+    fn portal_and_niri_messages_emit_hotkey_family_effects() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        assert_eq!(
+            update_with_effects(&mut state, AppMessage::OpenGlobalShortcutPortal),
+            vec![crate::app::AppEffect::OpenGlobalShortcutPortal]
+        );
+        let effects = update_with_effects(&mut state, AppMessage::ApplyNiriGlobalHotkeys);
+        assert_eq!(effects.len(), 1);
+        assert!(effects[0].is_hotkey());
+        match &effects[0] {
+            crate::app::AppEffect::ApplyNiriGlobalHotkeys { bindings } => {
+                assert_eq!(
+                    *bindings,
+                    crate::app::GlobalHotkeyBindings::default().encode()
+                );
+            }
+            other => panic!("expected the Niri apply effect, got {other:?}"),
         }
     }
 }
