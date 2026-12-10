@@ -1,4 +1,4 @@
-# Design principles — Open Essential
+# Design principles — Essencia
 
 Nothing-inspired monochrome depth, adapted to native Iced 0.14 desktop UI.
 Concepts only: zero code/assets from any Nothing product or web port; no

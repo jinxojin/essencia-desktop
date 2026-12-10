@@ -116,7 +116,7 @@ impl LaunchOptions {
                     Some(view) => options.view = view,
                     None => {
                         eprintln!(
-                            "open-essential: --view expects \
+                            "essencia: --view expects \
                              for-you|library|collections|search|settings"
                         )
                     }
@@ -124,33 +124,31 @@ impl LaunchOptions {
                 "--overlay" => match args.next().as_deref().and_then(Self::parse_overlay) {
                     Some(overlay) => options.overlay = overlay,
                     None => {
-                        eprintln!("open-essential: --overlay expects quick-capture|search")
+                        eprintln!("essencia: --overlay expects quick-capture|search")
                     }
                 },
                 "--query" => match args.next() {
                     Some(value) => options.query = value,
-                    None => eprintln!("open-essential: --query expects a search text value"),
+                    None => eprintln!("essencia: --query expects a search text value"),
                 },
                 "--select" => match args.next().filter(|value| !value.trim().is_empty()) {
                     Some(value) => options.selected_capture = Some(value),
-                    None => eprintln!("open-essential: --select expects a capture id"),
+                    None => eprintln!("essencia: --select expects a capture id"),
                 },
                 "--no-motion" => options.no_motion = true,
                 "--db" => match args.next().filter(|value| !value.trim().is_empty()) {
                     Some(value) => options.db_path = Some(value),
-                    None => eprintln!("open-essential: --db expects a database file path"),
+                    None => eprintln!("essencia: --db expects a database file path"),
                 },
                 "--memory" => options.memory = true,
                 "--trigger" | "-t" => {
                     match args.next().as_deref().and_then(TriggerCommand::parse_str) {
                         Some(cmd) => options.trigger = Some(cmd),
-                        None => eprintln!(
-                            "open-essential: --trigger expects capture|voice|search|focus"
-                        ),
+                        None => eprintln!("essencia: --trigger expects capture|voice|search|focus"),
                     }
                 }
                 "--new-instance" => options.new_instance = true,
-                other => eprintln!("open-essential: ignoring unknown argument '{other}'"),
+                other => eprintln!("essencia: ignoring unknown argument '{other}'"),
             }
         }
         options
@@ -391,7 +389,7 @@ pub struct ShellState {
     /// a text tap.
     essential_promoted_to_hold: bool,
     /// Path of the single-instance IPC socket this shell listens on
-    /// (`$XDG_RUNTIME_DIR/open-essential.sock`, OS data-dir fallback).
+    /// (`$XDG_RUNTIME_DIR/essencia.sock`, OS data-dir fallback).
     /// Zero-IO on construction: env resolution only.
     pub ipc_socket_path: std::path::PathBuf,
     /// `true` once the Layer-4 global hotkey runtime boot has been
@@ -775,9 +773,9 @@ pub fn should_request_frames(shell: &ShellState) -> bool {
 /// is unfocused. `Focus` raises the existing window and never opens one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
-    /// Quick Capture / Voice popup (`Open Essential Quick Capture`).
+    /// Quick Capture / Voice popup (`Essencia Quick Capture`).
     QuickCapture,
-    /// Spotlight Search popup (`Open Essential Search`).
+    /// Spotlight Search popup (`Essencia Search`).
     Search,
 }
 
@@ -846,13 +844,13 @@ pub fn overlay_should_close(app: &AppState) -> bool {
 /// Per-window daemon title: the main window keeps [`APP_TITLE`], the
 /// floating popup shows which standalone modal it renders. The two popup
 /// titles are exactly what the Niri floating window-rule matches
-/// (`^Open Essential (Quick Capture|Search)$`).
+/// (`^Essencia (Quick Capture|Search)$`).
 pub fn window_title(shell: &ShellState, window: WindowId) -> String {
     if shell.overlay_window == Some(window) {
         if shell.app.search_open {
-            "Open Essential Search".to_owned()
+            "Essencia Search".to_owned()
         } else {
-            "Open Essential Quick Capture".to_owned()
+            "Essencia Quick Capture".to_owned()
         }
     } else {
         APP_TITLE.to_owned()
@@ -935,7 +933,7 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
 /// first press while a modal `text_input` is focused), `Ctrl/Cmd+K` toggles
 /// Search, `Ctrl/Cmd+N` is the Essential Key (tap = text capture, hold =
 /// hold-recording voice capture), `Ctrl/Cmd+Shift+R` toggles long voice,
-/// `Ctrl/Cmd+V` pastes the clipboard into the open Essential bar,
+/// `Ctrl/Cmd+V` pastes the clipboard into the Essencia bar,
 /// `Ctrl/Cmd+B` flips the sidebar Dock/Undock state, `Ctrl/Cmd+1/2/3`
 /// navigate For you/Library/Collections, and `Ctrl/Cmd+,` opens Settings.
 /// While Search is open, `↑`/`↓`/`Enter` drive the result cursor
@@ -2908,7 +2906,7 @@ mod tests {
         );
         assert_eq!(
             window_title(&shell, shell.overlay_window.expect("overlay")),
-            "Open Essential Quick Capture",
+            "Essencia Quick Capture",
         );
         assert_eq!(window_title(&shell, main), APP_TITLE);
     }
@@ -2924,7 +2922,7 @@ mod tests {
         assert!(task.units() > 0, "resize + gain_focus + ToggleSearch tasks");
         assert_eq!(shell.overlay_window, Some(overlay), "popup reused");
         assert!(shell.app.search_open, "Spotlight card active");
-        assert_eq!(window_title(&shell, overlay), "Open Essential Search");
+        assert_eq!(window_title(&shell, overlay), "Essencia Search");
     }
 
     #[test]

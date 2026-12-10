@@ -19,7 +19,7 @@
   - **Tier 3 · Compositor IPC** (always the fallback): Niri, Hyprland, Sway, KDE
     and GNOME config snippets are generated live from the current bindings and
     copied via the Settings card, calling back through the single-instance IPC
-    socket (`open-essential --trigger capture|voice|search`). On Niri the card
+    socket (`essencia --trigger capture|voice|search`). On Niri the card
     additionally offers an **opt-in** `Apply to ~/.config/niri/config.kdl`
     button that replaces a clearly marked managed block and keeps a `.bak`
     backup — never applied automatically.

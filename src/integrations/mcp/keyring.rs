@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use super::types::{McpError, OAuthSession};
 
 /// Service name registered in the OS credential store.
-pub const KEYRING_SERVICE: &str = "open-essential";
+pub const KEYRING_SERVICE: &str = "essencia";
 /// Account name for the active Essential Space MCP OAuth session.
 pub const KEYRING_ACCOUNT: &str = "essential-mcp-oauth-v1";
 

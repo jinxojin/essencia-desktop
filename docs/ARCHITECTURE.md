@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — five strict layers
 
-Open Essential enforces a one-directional dependency graph so that the UI
+Essencia enforces a one-directional dependency graph so that the UI
 can never touch persistence or external integrations directly. The rules
 bind every phase, including the Milestone A–C modules listed below.
 
@@ -111,7 +111,7 @@ C additions:
   `Constrained` / `TightVram` / `HighSpec`) that yields the suggested
   preset, effective `-ngl`, sequential-execution flag, and reason string.
 - `src/platform/ipc.rs` — single-instance Unix-socket IPC
-  (`$XDG_RUNTIME_DIR/open-essential.sock`, data-dir fallback): ack-safe
+  (`$XDG_RUNTIME_DIR/essencia.sock`, data-dir fallback): ack-safe
   server accept loop, 1 s ACK-timeout client `send_trigger`, and the
   `TriggerCommand` wire tokens (`capture` / `voice` / `search` / `focus`).
 

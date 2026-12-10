@@ -1,4 +1,4 @@
-# TASKS.md — Open Essential roadmap
+# TASKS.md — Essencia roadmap
 
 Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test`.

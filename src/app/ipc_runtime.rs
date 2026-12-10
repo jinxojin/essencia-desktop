@@ -416,15 +416,9 @@ mod tests {
             detail: Some("niri".to_owned()),
         };
         let snippet = global_compositor_snippet(&niri, &bindings).expect("niri snippet");
-        assert!(
-            snippet.contains("Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }")
-        );
-        assert!(
-            snippet.contains("Super+Alt+R { spawn \"open-essential\" \"--trigger\" \"voice\"; }")
-        );
-        assert!(
-            snippet.contains("Super+Alt+K { spawn \"open-essential\" \"--trigger\" \"search\"; }")
-        );
+        assert!(snippet.contains("Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"));
+        assert!(snippet.contains("Super+Alt+R { spawn \"essencia\" \"--trigger\" \"voice\"; }"));
+        assert!(snippet.contains("Super+Alt+K { spawn \"essencia\" \"--trigger\" \"search\"; }"));
         // Rebind copy flows into the snippet immediately (live generation).
         let mut rebound = bindings.clone();
         rebound.set(
@@ -438,9 +432,7 @@ mod tests {
             },
         );
         let snippet = global_compositor_snippet(&niri, &rebound).expect("rebound snippet");
-        assert!(
-            snippet.contains("Super+Alt+T { spawn \"open-essential\" \"--trigger\" \"capture\"; }")
-        );
+        assert!(snippet.contains("Super+Alt+T { spawn \"essencia\" \"--trigger\" \"capture\"; }"));
         // Hyprland generates too; sessions without a bind format and every
         // non-Tier-3 backend yield None.
         let hyprland = GlobalHotkeyStatus {

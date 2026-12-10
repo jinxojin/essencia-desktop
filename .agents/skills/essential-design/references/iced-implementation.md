@@ -39,7 +39,7 @@ their own toggle via `action_button(..., Some(ShowcaseMessage::ToggleTheme))`.
   — no size positional arg (Phase 2 shorthand `text("…", 14)` is wrong).
 
 ## Colors & tiers (src/ui/theme/mod.rs)
-`theme_for(mode)` -> `Theme::custom("Open Essential Light|Dark", palette_for(mode))`.
+`theme_for(mode)` -> `Theme::custom("Essencia Light|Dark", palette_for(mode))`.
 `palette_for` maps background ← background, text ← text_primary, primary ←
 accent (signal only), success/warning/danger ← semantic tokens. Non-palette
 tokens via `tokens_for(mode)` + `parse_hex(tokens.surface_raised)` etc.

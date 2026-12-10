@@ -1,9 +1,9 @@
-//! Standalone interactive design-system showcase for Open Essential.
+//! Standalone interactive design-system showcase for Essencia.
 //!
 //! Exercises every bundled OFL font, the three-tier theme cycle
 //! (Light -> Dark -> Extra Dark), the UI scale
 //! presets, the five-state machine, and the full component kit from
-//! `open_essential::ui::{theme, components}`. All styling derives from tokens:
+//! `essencia::ui::{theme, components}`. All styling derives from tokens:
 //! this file contains no hex literals, no shadows, no gradients, and no
 //! glassmorphism.
 //!
@@ -17,14 +17,14 @@
 use iced::widget::{Column, Row, Space, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
-use open_essential::app::ThemeMode;
-use open_essential::ui::components::{
+use essencia::app::ThemeMode;
+use essencia::ui::components::{
     self, ButtonVariant, ComponentState, InputHint, action_button, chip, data_row, divider_strong,
     divider_subtle, empty_state, error_banner, icon_button, inline_status_badge, labeled_input,
     loading_state, metric_display, segment_states, segmented_bar, sidebar_nav_item, state_badge,
     status_indicator, toggle_switch,
 };
-use open_essential::ui::theme::{self, fonts, spacing, typography};
+use essencia::ui::theme::{self, fonts, spacing, typography};
 
 /// UI scale presets exposed by the interactive selector (`.scale_factor`).
 const SCALE_PRESETS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
@@ -527,7 +527,7 @@ fn view(model: &Showcase) -> Element<'_, ShowcaseMessage> {
     let tokens = theme::tokens_for(mode);
 
     let header = row![
-        text("Open Essential")
+        text("Essencia")
             .font(fonts::DISPLAY_FONT)
             .size(typography::DISPLAY)
             .color(theme::parse_hex(tokens.text_display)),
@@ -627,7 +627,7 @@ fn view(model: &Showcase) -> Element<'_, ShowcaseMessage> {
 fn main() -> iced::Result {
     let mut app = iced::application(boot, update, view)
         .theme(|model: &Showcase| theme::theme_for(model.theme))
-        .title("Open Essential — Design System Showcase")
+        .title("Essencia — Design System Showcase")
         .scale_factor(|model: &Showcase| model.scale);
 
     for font_bytes in fonts::ALL_FONTS {
@@ -640,7 +640,7 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use open_essential::ui::components::SegmentState;
+    use essencia::ui::components::SegmentState;
 
     #[test]
     fn theme_toggle_flips_both_ways() {

@@ -1353,6 +1353,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "essencia"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "ashpd",
+ "base64 0.22.1",
+ "chrono",
+ "cpal",
+ "global-hotkey",
+ "iced",
+ "keyring",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "etagere"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3697,30 +3721,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "open-essential"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "ashpd",
- "base64 0.22.1",
- "chrono",
- "cpal",
- "global-hotkey",
- "iced",
- "keyring",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
 
 [[package]]
 name = "openssl-probe"

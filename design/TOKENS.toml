@@ -1,4 +1,4 @@
-# Open Essential — design tokens (Phase 2, finalized).
+# Essencia — design tokens (Phase 2, finalized).
 # Source of truth for color, typography, spacing, radius, motion, and the
 # dot-matrix rules. Mirrored in src/ui/theme/mod.rs; keep both in sync.
 # Architectural decisions resolved in Task 2A/2B (Neon).

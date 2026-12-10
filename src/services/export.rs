@@ -20,7 +20,7 @@ use super::store::{SpaceStore, WorkspaceData, WorkspaceSnapshot};
 use super::{CaptureRecord, CollectionRecord, ExtractedLinkRecord, ServiceCaptureKind, TaskRecord};
 
 /// Filename of the backup folder inside the exports root, before the stamp.
-pub const BACKUP_FOLDER_PREFIX: &str = "open-essential-backup-";
+pub const BACKUP_FOLDER_PREFIX: &str = "essencia-backup-";
 
 /// `YYYYMMDD-HHMMSS` stamp appended to the backup folder name.
 pub const BACKUP_STAMP_FORMAT: &str = "%Y%m%d-%H%M%S";
@@ -295,7 +295,7 @@ fn unique_slug(used: &mut HashMap<String, u32>, base: String) -> String {
 }
 
 /// Run the full 1-click backup: load the workspace from `store`, then write
-/// `<exports_root>/open-essential-backup-YYYYMMDD-HHMMSS/` containing
+/// `<exports_root>/essencia-backup-YYYYMMDD-HHMMSS/` containing
 /// `backup.json`, `TASKS.md`, `COLLECTIONS.md`, and one Markdown file per
 /// capture under `captures/`. `exports_root` is a parameter so callers (and
 /// tests) decide where backups land; the app shell passes
@@ -601,10 +601,7 @@ mod tests {
             .await
             .expect("backup export");
 
-        assert_eq!(
-            summary.folder,
-            root.join("open-essential-backup-20261209-101500")
-        );
+        assert_eq!(summary.folder, root.join("essencia-backup-20261209-101500"));
         assert_eq!(summary.captures, 28);
         assert_eq!(summary.tasks, 12);
         assert_eq!(summary.collections, 3);

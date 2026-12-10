@@ -1,7 +1,7 @@
 //! Layer-4 Unix domain socket IPC: single-instance trigger channel.
 //!
 //! A running instance listens on a Unix socket; extra CLI invocations
-//! (`open-essential --trigger capture|voice|search|focus`) connect, send one
+//! (`essencia --trigger capture|voice|search|focus`) connect, send one
 //! wire command line, wait for an `OK` ack, and exit. This is what lets OS
 //! hotkeys (Niri/Hyprland/GNOME/KDE `binds`) drive the app globally without
 //! window focus or extra crates: the server uses `tokio::net::UnixListener`
@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::default_data_dir;
 
 /// Filename of the single-instance IPC socket.
-pub const IPC_SOCKET_FILENAME: &str = "open-essential.sock";
+pub const IPC_SOCKET_FILENAME: &str = "essencia.sock";
 
 /// Write/read timeout for a trigger round-trip: a healthy local socket
 /// answers in microseconds, so 1 s only ever fires on a wedged instance.
@@ -58,7 +58,7 @@ impl TriggerCommand {
     }
 }
 
-/// Pure, unit-testable socket-path resolver: `$XDG_RUNTIME_DIR/open-essential.sock`
+/// Pure, unit-testable socket-path resolver: `$XDG_RUNTIME_DIR/essencia.sock`
 /// when the runtime dir is present and non-empty, falling back to the OS
 /// data directory (which also covers Windows/macOS targets).
 pub fn resolve_ipc_socket_path(xdg_runtime_dir: Option<PathBuf>, data_dir: PathBuf) -> PathBuf {
@@ -139,7 +139,7 @@ mod imp {
                 // wherever permissions are set, not only in the first cfg block.
                 if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
                     return Err(format!(
-                        "another Open Essential instance is listening on '{}'",
+                        "another Essencia instance is listening on '{}'",
                         socket_path.display()
                     ));
                 }
@@ -277,20 +277,14 @@ mod tests {
             Some(PathBuf::from("/run/user/1000")),
             PathBuf::from("/data"),
         );
-        assert_eq!(
-            with_runtime,
-            PathBuf::from("/run/user/1000/open-essential.sock")
-        );
+        assert_eq!(with_runtime, PathBuf::from("/run/user/1000/essencia.sock"));
 
         let with_empty_runtime =
             resolve_ipc_socket_path(Some(PathBuf::new()), PathBuf::from("/data"));
-        assert_eq!(
-            with_empty_runtime,
-            PathBuf::from("/data/open-essential.sock")
-        );
+        assert_eq!(with_empty_runtime, PathBuf::from("/data/essencia.sock"));
 
         let fallback = resolve_ipc_socket_path(None, PathBuf::from("/data"));
-        assert_eq!(fallback, PathBuf::from("/data/open-essential.sock"));
+        assert_eq!(fallback, PathBuf::from("/data/essencia.sock"));
 
         let live = default_ipc_socket_path();
         assert!(live.ends_with(IPC_SOCKET_FILENAME));

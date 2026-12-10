@@ -1,6 +1,6 @@
-# Open Essential
+# Essencia
 
-Open Essential is a free, open-source desktop client exploring a minimal,
+Essencia is a free, open-source desktop client exploring a minimal,
 monochrome-plus-red "essential" interaction style. It is an **independent
 project inspired by the design language of Nothing OS**; it is **not
 affiliated with, endorsed by, or sponsored by Nothing Technology Ltd.**
@@ -34,28 +34,28 @@ Essential Space MCP v1.0 is supported but strictly optional.
 ```sh
 cargo run                 # default log level: info
 RUST_LOG=debug cargo run  # verbose tracing
-open-essential --db <path> | --memory
+essencia --db <path> | --memory
 ```
 
-Open Essential is single-instance: a second launch focuses the running
+Essencia is single-instance: a second launch focuses the running
 window instead of opening a new one (use `--new-instance` to override).
 
 ## Global Essential Key
 
 Bind a compositor hotkey to send triggers to the running instance over the
-Unix socket (`$XDG_RUNTIME_DIR/open-essential.sock`):
+Unix socket (`$XDG_RUNTIME_DIR/essencia.sock`):
 
 ```sh
-open-essential --trigger capture   # screen grab + compact note bar (Ctrl+N tap)
-open-essential --trigger voice     # toggle long voice recording (Ctrl+Shift+R)
-open-essential --trigger search    # Spotlight overlay (Ctrl+K)
-open-essential --trigger focus     # raise and focus the existing window
+essencia --trigger capture   # screen grab + compact note bar (Ctrl+N tap)
+essencia --trigger voice     # toggle long voice recording (Ctrl+Shift+R)
+essencia --trigger search    # Spotlight overlay (Ctrl+K)
+essencia --trigger focus     # raise and focus the existing window
 ```
 
 Niri example (shown, copyable, in `Settings → Hotkeys`):
 
 ```
-Super+E { spawn "open-essential" "--trigger" "capture"; }
+Super+E { spawn "essencia" "--trigger" "capture"; }
 ```
 
 ## Managed Local AI

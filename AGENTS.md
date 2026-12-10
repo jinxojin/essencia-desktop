@@ -1,4 +1,4 @@
-# AGENTS.md — Open Essential
+# AGENTS.md — Essencia
 
 Always-loaded rules for any agent (human or AI) working in this repo.
 Read `docs/ARCHITECTURE.md`, `docs/PRODUCT.md`, `TASKS.md`, and
@@ -6,7 +6,7 @@ Read `docs/ARCHITECTURE.md`, `docs/PRODUCT.md`, `TASKS.md`, and
 
 ## Project identity
 
-Open Essential is an **independent** open-source desktop client inspired by
+Essencia is an **independent** open-source desktop client inspired by
 the design language of Nothing OS. It is not affiliated with, endorsed by,
 or sponsored by Nothing Technology Ltd. Never claim affiliation, use
 Nothing trademarks as ours, or imply an official product.

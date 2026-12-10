@@ -1,4 +1,4 @@
-# PRODUCT.md — Open Essential
+# PRODUCT.md — Essencia
 
 ## What it is
 
@@ -15,7 +15,7 @@ friendly workflows.
 
 ## Identity & affiliation
 
-Open Essential is an **independent project inspired by the design language
+Essencia is an **independent project inspired by the design language
 of Nothing OS**. It has **no official affiliation, endorsement, or
 sponsorship from Nothing Technology Ltd.** We do not ship Nothing assets or
 trademarks, and we never claim or invent capabilities of Nothing's own
@@ -71,16 +71,16 @@ The app is single-instance (a second launch focuses the running window;
 Essential Key flow anywhere via a Unix socket:
 
 ```sh
-open-essential --trigger capture   # screen grab + compact note bar
-open-essential --trigger voice     # toggle long voice recording
-open-essential --trigger search    # Spotlight overlay
-open-essential --trigger focus     # raise + focus the window
+essencia --trigger capture   # screen grab + compact note bar
+essencia --trigger voice     # toggle long voice recording
+essencia --trigger search    # Spotlight overlay
+essencia --trigger focus     # raise + focus the window
 ```
 
 Niri example, copyable from `Settings → Hotkeys`:
 
 ```
-Super+E { spawn "open-essential" "--trigger" "capture"; }
+Super+E { spawn "essencia" "--trigger" "capture"; }
 ```
 
 In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),

@@ -11,7 +11,7 @@
 ## Context
 
 ADR-0006 made triggers arrive through the single-instance Unix-socket IPC
-(`open-essential --trigger capture|voice|search|focus`), but nothing invokes
+(`essencia --trigger capture|voice|search|focus`), but nothing invokes
 that binary globally yet: the user must bind OS hotkeys by hand. We want the
 mobile "press Essential Key anywhere" feel on every desktop:
 
@@ -23,7 +23,7 @@ mobile "press Essential Key anywhere" feel on every desktop:
   implemented by KDE Plasma, GNOME 48+, Hyprland, and COSMIC.
 - **Niri and bare Sway ship no portal GlobalShortcuts implementation.** For
   them the correct path is compositor-native key bindings (`hotkey` KDL /
-  `bindsym`) that spawn `open-essential --trigger <cmd>`, which our existing
+  `bindsym`) that spawn `essencia --trigger <cmd>`, which our existing
   IPC server already handles.
 
 Requirements from AGENTS.md: Layer 4 must never import `crate::app`,
@@ -49,12 +49,12 @@ the best backend at start and always degrades gracefully:
    no error surfaces to the user.
 3. **Tier 3 — compositor configuration + IPC.**
    A pure snippet generator produces compositor-native global bindings that
-   spawn `open-essential --trigger <cmd>`: Niri KDL `hotkey`, Hyprland
+   spawn `essencia --trigger <cmd>`: Niri KDL `hotkey`, Hyprland
    `bind`, Sway `bindsym`, KDE `kglobalshortcutsrc` entries, GNOME
    `gsettings` custom keybindings. For Niri the runtime can additionally
    apply the snippet to `config.kdl` with `apply_niri_config_block(path,
-   snippet)`: a managed `// BEGIN open-essential global shortcuts` …
-   `// END open-essential global shortcuts` marker block, idempotent on
+   snippet)`: a managed `// BEGIN essencia global shortcuts` …
+   `// END essencia global shortcuts` marker block, idempotent on
    re-apply (never duplicates bindings, never touches user bindings outside
    the block), with a `.bak` backup written before every modification.
    IPC triggers reach the same async channel through

@@ -6,11 +6,11 @@
 
 ## Context
 
-Open Essential's original Quick Capture modal required manually filling three fields (`Title`, `Details`, `Task Due`), which creates friction compared to mobile Essential Space's instant Essential Key workflow:
+Essencia's original Quick Capture modal required manually filling three fields (`Title`, `Details`, `Task Due`), which creates friction compared to mobile Essential Space's instant Essential Key workflow:
 - **Single press:** capture current screen + quick text note.
 - **Press and hold:** capture current screen + voice memo (release to end and process).
 - **Long voice (desktop extension):** toggle continuous hands-free recording for meetings and lectures.
-- **Screen relevance filtering:** if the captured screen is a lockscreen, homescreen, Open Essential itself, or unrelated to the user's text/voice input, discard the screenshot and process only the user's thought.
+- **Screen relevance filtering:** if the captured screen is a lockscreen, homescreen, Essencia itself, or unrelated to the user's text/voice input, discard the screenshot and process only the user's thought.
 
 Simultaneously, live discovery against Essential Space MCP v1.0 (`docs/MCP_SPEC.md`) established that `recordings` and `notes` are read-only while `todos` support read/write/delete (`create_todo`, `update_todo`, `complete_todo`, `delete_todo`). Therefore, desktop Quick Capture must remain modular so Local AI and Nothing MCP interoperate cleanly today and can adopt future MCP upload tools without rewriting UI or app state.
 
@@ -40,7 +40,7 @@ All capture intelligence sits behind a Layer 3/4 `CaptureProcessor` abstraction:
   - `CREATE INDEX IF NOT EXISTS idx_captures_created_at ON captures(source_id, created_at)`
 
 ### 3. Irrelevant-Screen Discard Lifecycle
-When Gemma 4 E2B returns `keep_image: false` (lockscreen, homescreen, Open Essential window, or unrelated screen):
+When Gemma 4 E2B returns `keep_image: false` (lockscreen, homescreen, Essencia window, or unrelated screen):
 1. Delete the unused PNG file from `<app_data>/media/`.
 2. Update the capture atomically via `update_capture_full_tx` clearing `image_asset` and setting `ai_discarded_image = true`.
 3. Render a subtle note in the Detail Inspector (`"Screen discarded — unrelated to note"`).

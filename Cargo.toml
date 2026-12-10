@@ -1,11 +1,11 @@
 [package]
-name = "open-essential"
+name = "essencia"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "GPL-3.0-or-later"
 publish = false
-description = "Open Essential — local-first desktop client for Essential Space (Iced 0.14 + SQLite)"
+description = "Essencia — local-first desktop client for Essential Space (Iced 0.14 + SQLite)"
 
 [dependencies]
 arboard = "3"
@@ -32,7 +32,7 @@ uuid = { version = "1", features = ["v4"] }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
 
 # Keep third-party GUI/rendering/image/text-shaping crates optimized in dev
-# builds for smooth 120fps animations while keeping open-essential's own
+# builds for smooth 120fps animations while keeping essencia's own
 # incremental rebuilds fast.
 [profile.dev.package."*"]
 opt-level = 2

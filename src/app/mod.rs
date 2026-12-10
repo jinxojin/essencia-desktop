@@ -1244,7 +1244,7 @@ pub struct AppState {
 pub const INITIAL_STATUS: &str = "Local space — MCP offline · synthetic sample data";
 
 /// Application window/shell title.
-pub const APP_TITLE: &str = "Open Essential";
+pub const APP_TITLE: &str = "Essencia";
 
 /// Title prefix given to freshly saved quick captures.
 pub const QUICK_CAPTURE_TITLE: &str = "Quick capture (sample)";
@@ -7471,21 +7471,17 @@ mod tests {
         update(
             &mut state,
             AppMessage::ExportBackupFinished(Ok(
-                "/data/exports/open-essential-backup-20261209-101500".to_owned(),
+                "/data/exports/essencia-backup-20261209-101500".to_owned()
             )),
         );
         assert!(!state.export_in_progress);
         assert_eq!(
             state.last_export_result,
             Some(Ok(
-                "/data/exports/open-essential-backup-20261209-101500".to_owned()
+                "/data/exports/essencia-backup-20261209-101500".to_owned()
             ))
         );
-        assert!(
-            state
-                .status
-                .contains("open-essential-backup-20261209-101500")
-        );
+        assert!(state.status.contains("essencia-backup-20261209-101500"));
         // Finished clears the guard so a new request is accepted again.
         let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
         assert_eq!(fx.len(), 1);

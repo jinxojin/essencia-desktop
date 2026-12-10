@@ -143,10 +143,8 @@ mod tests {
 
     #[test]
     fn real_disk_png_paths_get_stable_cached_handles() {
-        let path = std::env::temp_dir().join(format!(
-            "open-essential-disk-image-{}.png",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("essencia-disk-image-{}.png", std::process::id()));
         std::fs::write(&path, MINIMAL_TEST_PNG).expect("write temp png");
         let key = path.to_str().expect("utf-8 temp path");
 

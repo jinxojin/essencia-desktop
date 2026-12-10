@@ -24,7 +24,7 @@ use super::types::{
 };
 
 /// Default client name registered via RFC 7591.
-pub const OAUTH_CLIENT_NAME: &str = "Open Essential Desktop";
+pub const OAUTH_CLIENT_NAME: &str = "Essencia Desktop";
 /// Default manual fallback redirect URI when no loopback port is bound.
 pub const MANUAL_REDIRECT_URI: &str = "http://127.0.0.1:49152/callback";
 
@@ -505,8 +505,8 @@ pub async fn await_loopback_callback(
 
             if target.starts_with("/callback") {
                 let html = "<!doctype html><html><body style='background:#000;color:#fff;font-family:sans-serif;padding:2.5rem'>\
-                    <h2 style='letter-spacing:0.06em'>OPEN ESSENTIAL</h2>\
-                    <p style='color:#a3a3a3'>Authorization received. You can close this tab and return to Open Essential.</p>\
+                    <h2 style='letter-spacing:0.06em'>ESSENCIA</h2>\
+                    <p style='color:#a3a3a3'>Authorization received. You can close this tab and return to Essencia.</p>\
                     </body></html>";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

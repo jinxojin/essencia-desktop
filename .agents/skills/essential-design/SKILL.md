@@ -1,11 +1,11 @@
 ---
 name: essential-design
-description: Use when designing, implementing, or reviewing Open Essential UI (src/ui, docs/COMPONENTS.md). Native Rust + Iced 0.14 monochrome design system; tokens from design/TOKENS.toml are canonical.
+description: Use when designing, implementing, or reviewing Essencia UI (src/ui, docs/COMPONENTS.md). Native Rust + Iced 0.14 monochrome design system; tokens from design/TOKENS.toml are canonical.
 ---
 
-# Open Essential — Iced 0.14 agent design skill
+# Essencia — Iced 0.14 agent design skill
 
-Agent-oriented rules for building Open Essential's native desktop UI. This is
+Agent-oriented rules for building Essencia's native desktop UI. This is
 NOT a web port: no HTML/CSS/JS, no CSS-in-Rust. All styling is Iced 0.14
 widgets + design tokens.
 

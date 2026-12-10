@@ -777,10 +777,8 @@ mod tests {
 
     #[test]
     fn wav_framing_is_standard_16k_mono_pcm16() {
-        let path = std::env::temp_dir().join(format!(
-            "open-essential-wav-test-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("essencia-wav-test-{}.wav", std::process::id()));
         let samples: Vec<i16> = vec![0, i16::MIN, i16::MAX, 1_234];
         write_wav(&path, &samples).expect("write wav");
         let bytes = std::fs::read(&path).expect("read wav");
@@ -846,10 +844,8 @@ mod tests {
 
     #[test]
     fn read_wav_pcm16_round_trips_recorder_output() {
-        let path = std::env::temp_dir().join(format!(
-            "open-essential-read-test-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("essencia-read-test-{}.wav", std::process::id()));
         let samples: Vec<i16> = vec![0, i16::MIN, i16::MAX, -1_234];
         write_wav(&path, &samples).expect("write wav");
         let wav = read_wav_pcm16(&path).expect("parse recorder wav");

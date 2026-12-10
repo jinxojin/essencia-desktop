@@ -263,6 +263,6 @@ pub struct DatabaseConfig {
 impl DatabaseConfig {
     /// Phase 1 placeholder configuration.
     pub const PLACEHOLDER: Self = Self {
-        filename: "open-essential.db",
+        filename: "essencia.db",
     };
 }

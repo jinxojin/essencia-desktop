@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn cli_args_pass_the_model_file_only_when_it_is_a_path() {
         let args = whisper_cli_args(
-            Some("/home/tester/.local/share/open-essential/models/ggml-base-q5_1.bin"),
+            Some("/home/tester/.local/share/essencia/models/ggml-base-q5_1.bin"),
             Path::new("/tmp/capture.wav"),
         );
         assert_eq!(
@@ -249,7 +249,7 @@ mod tests {
                 "-f",
                 "/tmp/capture.wav",
                 "-m",
-                "/home/tester/.local/share/open-essential/models/ggml-base-q5_1.bin",
+                "/home/tester/.local/share/essencia/models/ggml-base-q5_1.bin",
                 "--no-timestamps",
             ]
         );

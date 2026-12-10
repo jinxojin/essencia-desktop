@@ -892,7 +892,7 @@ mod tests {
     }
 
     /// Isolated tempdir under the OS temp root — never the user's real
-    /// `~/.local/share/open-essential/exports` directory.
+    /// `~/.local/share/essencia/exports` directory.
     fn isolated_exports_root(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -926,7 +926,7 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("utf-8 folder name");
-        assert!(folder_name.starts_with("open-essential-backup-"));
+        assert!(folder_name.starts_with("essencia-backup-"));
         assert!(folder.join("backup.json").exists());
         assert!(folder.join("TASKS.md").exists());
         assert!(folder.join("COLLECTIONS.md").exists());

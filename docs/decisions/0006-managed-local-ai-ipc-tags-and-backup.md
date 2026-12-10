@@ -22,7 +22,7 @@ Milestone C closes both gaps:
 
 - All workspace data lives in SQLite under `source_id = "local"`; captures, tasks, collections, events, tags, and backups never require MCP, a keyring entry, or the network.
 - The Nothing Essential Space MCP v1.0 client (`src/integrations/mcp/`, ADR-0003) is an *optional* integration surfaced only in `Settings → Integrations` with the honest `LOCAL · MCP OFFLINE` status; connecting merges `"mcp:essential"` rows without touching local data (ADR-0005 §2 unchanged).
-- The Open Essential project remains independently GPL-3.0 with **no affiliation with Nothing Technology Ltd.**; the MCP path follows only the public documented spec.
+- The Essencia project remains independently GPL-3.0 with **no affiliation with Nothing Technology Ltd.**; the MCP path follows only the public documented spec.
 
 ### 2. Hardware-Aware Managed Local AI Supervisor
 
@@ -42,13 +42,13 @@ The supervisor (`src/services/ai_supervisor.rs`, Layer 5) owns engine lifecycle 
 
 ### 3. Global Essential Key: Single-Instance Unix-Socket IPC
 
-- **One instance, socket triggers (Layer 4 `src/platform/ipc.rs`, Layer 1 `src/app/ipc_runtime.rs`):** the app binds an ack-safe Unix socket at `$XDG_RUNTIME_DIR/open-essential.sock` (falling back to the OS data dir when `XDG_RUNTIME_DIR` is unset/empty). Launching `open-essential` again *without* `--new-instance` sends a `focus` trigger to the running instance and exits instead of booting a second window.
-- **CLI triggers:** `open-essential --trigger capture|voice|search|focus` sends a single line over the socket with a 1 s ACK timeout and exits 0 on ACK (non-zero when no instance is listening, in which case it boots with the trigger):
+- **One instance, socket triggers (Layer 4 `src/platform/ipc.rs`, Layer 1 `src/app/ipc_runtime.rs`):** the app binds an ack-safe Unix socket at `$XDG_RUNTIME_DIR/essencia.sock` (falling back to the OS data dir when `XDG_RUNTIME_DIR` is unset/empty). Launching `essencia` again *without* `--new-instance` sends a `focus` trigger to the running instance and exits instead of booting a second window.
+- **CLI triggers:** `essencia --trigger capture|voice|search|focus` sends a single line over the socket with a 1 s ACK timeout and exits 0 on ACK (non-zero when no instance is listening, in which case it boots with the trigger):
   - `capture` → Essential Key tap (screen grab + compact note bar, same as `Ctrl+N` tap),
   - `voice` → toggle long voice recording (same as `Ctrl+Shift+R`),
   - `search` → Spotlight overlay (`Ctrl+K`; ignored if already open),
   - `focus` → raise/focus the existing window without changing app state.
-- Compositors supply the global hotkey themselves — e.g. Niri `Super+E { spawn "open-essential" "--trigger" "capture"; }` — so Open Essential never grabs global shortcuts. The `Settings → Hotkeys` tab shows the trigger CLI lines and a copyable Niri bind snippet.
+- Compositors supply the global hotkey themselves — e.g. Niri `Super+E { spawn "essencia" "--trigger" "capture"; }` — so Essencia never grabs global shortcuts. The `Settings → Hotkeys` tab shows the trigger CLI lines and a copyable Niri bind snippet.
 
 ### 4. Tag Persistence, Smart Collections, Auto-Related Captures
 
@@ -59,7 +59,7 @@ The supervisor (`src/services/ai_supervisor.rs`, Layer 5) owns engine lifecycle 
 
 ### 5. Local-First Markdown + JSON Backup Exporter
 
-- **Layer 5 `src/services/export.rs`**, one click in `Settings → Storage`: `export_workspace_backup` writes a timestamped folder `<data dir>/exports/open-essential-backup-YYYYmmdd-HHMMSS/` containing:
+- **Layer 5 `src/services/export.rs`**, one click in `Settings → Storage`: `export_workspace_backup` writes a timestamped folder `<data dir>/exports/essencia-backup-YYYYmmdd-HHMMSS/` containing:
   - `backup.json` — lossless full workspace dump (captures, tasks, collections, events, tags),
   - `TASKS.md` / `COLLECTIONS.md` — human-readable rollups,
   - `captures/<slug>.md` — one Markdown file per capture (YAML frontmatter with id/kind/title/created_at/tags, then summary, body, transcript, extracted links, and linked tasks) under path-safe slugs (`sanitize_filename`: lowercase ASCII alphanumeric plus `-`/`_`, capped at 64 chars, deterministic fallback slug, collision-suffix uniqued).

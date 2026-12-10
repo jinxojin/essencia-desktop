@@ -1,6 +1,6 @@
-# DESIGN_SYSTEM.md — Open Essential visual language
+# DESIGN_SYSTEM.md — Essencia visual language
 
-Native visual system for Open Essential, built directly in Iced 0.14 widgets.
+Native visual system for Essencia, built directly in Iced 0.14 widgets.
 Not a web port: no HTML/CSS/JS anywhere. The inspiration is Nothing's
 design language (monochrome depth, restrained red signal, dot-matrix
 texture); it is referenced as concepts only — zero code or assets from

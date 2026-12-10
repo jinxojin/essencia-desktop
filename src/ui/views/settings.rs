@@ -519,9 +519,9 @@ fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppM
                     .into(),
             );
             for (label, command) in [
-                ("CAPTURE", "open-essential --trigger capture"),
-                ("VOICE", "open-essential --trigger voice"),
-                ("SEARCH", "open-essential --trigger search"),
+                ("CAPTURE", "essencia --trigger capture"),
+                ("VOICE", "essencia --trigger voice"),
+                ("SEARCH", "essencia --trigger search"),
             ] {
                 ipc_body.push(meta_pair(mode, label.to_owned(), command.to_owned()).into());
             }
@@ -1900,7 +1900,7 @@ pub fn settings_with_motion<'a>(
         mode,
         column![
             section_label(mode, "ABOUT"),
-            text("Open Essential is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.")
+            text("Essencia is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -1930,7 +1930,7 @@ pub fn settings_with_motion<'a>(
                         "Local SQLite database, reset sample data, and clear workspace"
                     }
                     SettingsTab::Integrations => "Optional Nothing Essential Space MCP connection",
-                    SettingsTab::About => "Open Essential version info",
+                    SettingsTab::About => "Essencia version info",
                 };
                 let row_body = Row::with_children(vec![
                     column![
@@ -2451,7 +2451,8 @@ mod tests {
             update(
                 &mut state,
                 AppMessage::ExportBackupFinished(Ok(
-                    "/home/user/.local/share/open-essential/exports/open-essential-backup-20261209-101500".to_owned(),
+                    "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
+                        .to_owned(),
                 )),
             );
             assert!(!state.export_in_progress);
@@ -2549,7 +2550,7 @@ mod tests {
             .map(|since| since.subsec_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "open-essential-custom-fields-{}-{unique}",
+            "essencia-custom-fields-{}-{unique}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");

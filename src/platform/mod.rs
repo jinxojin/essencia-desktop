@@ -9,13 +9,21 @@ pub mod hardware;
 pub mod ipc;
 pub mod screenshot;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Application directory name under the OS user data root.
-pub const APP_DATA_DIR_NAME: &str = "open-essential";
+pub const APP_DATA_DIR_NAME: &str = "essencia";
 
 /// Default SQLite database filename inside the application data directory.
-pub const DEFAULT_DB_FILENAME: &str = "open-essential.db";
+pub const DEFAULT_DB_FILENAME: &str = "essencia.db";
+
+/// Pre-rename application directory name (`open-essential`, used by builds
+/// before the Essencia rename). Kept only for [`migrate_legacy_data_dir`].
+pub const LEGACY_APP_DATA_DIR_NAME: &str = "open-essential";
+
+/// Pre-rename default database filename. Kept only for
+/// [`migrate_legacy_data_dir`].
+pub const LEGACY_DB_FILENAME: &str = "open-essential.db";
 
 /// Subdirectory of the application data directory holding captured media.
 pub const MEDIA_DIR_NAME: &str = "media";
@@ -40,15 +48,15 @@ impl PlatformTarget {
     }
 }
 
-/// Resolve the OS-native Open Essential data directory using `std::env`.
+/// Resolve the OS-native Essencia data directory using `std::env`.
 ///
-/// * Linux / BSD: `$XDG_DATA_HOME/open-essential`, falling back to
-///   `$HOME/.local/share/open-essential`.
-/// * macOS: `$HOME/Library/Application Support/open-essential`.
-/// * Windows: `%LOCALAPPDATA%\open-essential`, falling back to
-///   `%USERPROFILE%\AppData\Local\open-essential`.
+/// * Linux / BSD: `$XDG_DATA_HOME/essencia`, falling back to
+///   `$HOME/.local/share/essencia`.
+/// * macOS: `$HOME/Library/Application Support/essencia`.
+/// * Windows: `%LOCALAPPDATA%\essencia`, falling back to
+///   `%USERPROFILE%\AppData\Local\essencia`.
 ///
-/// Falls back to `./open-essential-data` only if the OS provides none of the
+/// Falls back to `./essencia-data` only if the OS provides none of the
 /// expected environment variables.
 pub fn default_data_dir() -> PathBuf {
     resolve_data_dir(
@@ -87,6 +95,44 @@ pub fn default_bin_dir() -> PathBuf {
 /// where the 1-click Markdown + JSON backup writes timestamped folders.
 pub fn default_exports_dir() -> PathBuf {
     default_data_dir().join(EXPORTS_DIR_NAME)
+}
+
+/// Rename the pre-rename `open-essential` data directory — and its legacy
+/// `open-essential.db` plus SQLite `-wal`/`-shm` sidecars — to the new
+/// `essencia` location so existing user data upgrades seamlessly.
+///
+/// Idempotent: a no-op when the `essencia` directory already exists (never
+/// clobbers live data) or when no legacy directory is present. Returns
+/// `Ok(true)` only when data was actually migrated.
+pub fn migrate_legacy_data_dir() -> std::io::Result<bool> {
+    migrate_legacy_data_dir_at(&default_data_dir())
+}
+
+/// Pure, unit-testable core of [`migrate_legacy_data_dir`]: the legacy
+/// directory is the sibling of `new_dir` named [`LEGACY_APP_DATA_DIR_NAME`].
+pub fn migrate_legacy_data_dir_at(new_dir: &Path) -> std::io::Result<bool> {
+    if new_dir.exists() {
+        return Ok(false);
+    }
+    let legacy_dir = new_dir.with_file_name(LEGACY_APP_DATA_DIR_NAME);
+    if !legacy_dir.is_dir() {
+        return Ok(false);
+    }
+    std::fs::rename(&legacy_dir, new_dir)?;
+    rename_legacy_db_files(new_dir)?;
+    Ok(true)
+}
+
+/// Rename legacy `open-essential.db` plus its SQLite `-wal`/`-shm` sidecars
+/// inside `dir` to the new `essencia.db` names. Missing files are skipped.
+pub fn rename_legacy_db_files(dir: &Path) -> std::io::Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let legacy = dir.join(format!("{LEGACY_DB_FILENAME}{suffix}"));
+        if legacy.exists() {
+            std::fs::rename(&legacy, dir.join(format!("{DEFAULT_DB_FILENAME}{suffix}")))?;
+        }
+    }
+    Ok(())
 }
 
 /// Pure, unit-testable path resolver parameterized by OS and environment values.
@@ -145,7 +191,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(with_xdg, PathBuf::from("/custom/xdg/open-essential"));
+        assert_eq!(with_xdg, PathBuf::from("/custom/xdg/essencia"));
 
         let empty_xdg = resolve_data_dir(
             "linux",
@@ -156,7 +202,7 @@ mod tests {
         );
         assert_eq!(
             empty_xdg,
-            PathBuf::from("/home/alice/.local/share/open-essential")
+            PathBuf::from("/home/alice/.local/share/essencia")
         );
     }
 
@@ -171,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             dir,
-            PathBuf::from("/Users/alice/Library/Application Support/open-essential")
+            PathBuf::from("/Users/alice/Library/Application Support/essencia")
         );
     }
 
@@ -186,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             with_local,
-            PathBuf::from("C:/Users/Alice/AppData/Local/open-essential")
+            PathBuf::from("C:/Users/Alice/AppData/Local/essencia")
         );
 
         let with_profile = resolve_data_dir(
@@ -198,7 +244,7 @@ mod tests {
         );
         assert_eq!(
             with_profile,
-            PathBuf::from("C:/Users/Alice/AppData/Local/open-essential")
+            PathBuf::from("C:/Users/Alice/AppData/Local/essencia")
         );
     }
 
@@ -206,7 +252,7 @@ mod tests {
     fn missing_env_falls_back_gracefully() {
         assert_eq!(
             resolve_data_dir("linux", None, None, None, None),
-            PathBuf::from("open-essential-data")
+            PathBuf::from("essencia-data")
         );
         assert!(default_db_path().ends_with(DEFAULT_DB_FILENAME));
     }
@@ -223,5 +269,74 @@ mod tests {
         let exports = default_exports_dir();
         assert!(exports.starts_with(default_data_dir()));
         assert!(exports.ends_with(EXPORTS_DIR_NAME));
+    }
+
+    fn unique_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("wall clock after 1970")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "essencia-migrate-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    #[test]
+    fn migrate_legacy_data_dir_renames_dir_and_db_files() {
+        let root = unique_temp_root("rename");
+        let new_dir = root.join(APP_DATA_DIR_NAME);
+        let legacy_dir = root.join(LEGACY_APP_DATA_DIR_NAME);
+        std::fs::create_dir_all(legacy_dir.join(MEDIA_DIR_NAME)).expect("legacy media dir");
+        std::fs::write(legacy_dir.join(LEGACY_DB_FILENAME), b"db").expect("legacy db");
+        std::fs::write(legacy_dir.join(format!("{LEGACY_DB_FILENAME}-wal")), b"wal").expect("wal");
+        std::fs::write(legacy_dir.join(format!("{LEGACY_DB_FILENAME}-shm")), b"shm").expect("shm");
+
+        assert!(migrate_legacy_data_dir_at(&new_dir).expect("migrate"));
+        assert!(!legacy_dir.exists(), "legacy directory renamed away");
+        assert!(new_dir.join(DEFAULT_DB_FILENAME).exists());
+        assert!(new_dir.join(format!("{DEFAULT_DB_FILENAME}-wal")).exists());
+        assert!(new_dir.join(format!("{DEFAULT_DB_FILENAME}-shm")).exists());
+        assert!(
+            new_dir.join(MEDIA_DIR_NAME).is_dir(),
+            "media/ survives migration"
+        );
+
+        assert!(
+            !migrate_legacy_data_dir_at(&new_dir).expect("second migrate"),
+            "migration is idempotent",
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn migrate_legacy_data_dir_is_noop_without_legacy_directory() {
+        let root = unique_temp_root("noop");
+        let new_dir = root.join(APP_DATA_DIR_NAME);
+        assert!(!migrate_legacy_data_dir_at(&new_dir).expect("noop"));
+        assert!(!new_dir.exists(), "no directory invented by the no-op");
+        std::fs::remove_dir_all(&root).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn migrate_legacy_data_dir_never_clobbers_existing_essencia_dir() {
+        let root = unique_temp_root("clobber");
+        let new_dir = root.join(APP_DATA_DIR_NAME);
+        let legacy_dir = root.join(LEGACY_APP_DATA_DIR_NAME);
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
+        std::fs::write(new_dir.join(DEFAULT_DB_FILENAME), b"new").expect("new db");
+        std::fs::write(legacy_dir.join(LEGACY_DB_FILENAME), b"old").expect("legacy db");
+
+        assert!(!migrate_legacy_data_dir_at(&new_dir).expect("skip"));
+        assert!(legacy_dir.exists(), "legacy directory left untouched");
+        assert_eq!(
+            std::fs::read(new_dir.join(DEFAULT_DB_FILENAME)).expect("read new db"),
+            "new".as_bytes(),
+            "live data untouched",
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup temp root");
     }
 }

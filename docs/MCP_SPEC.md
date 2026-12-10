@@ -2,7 +2,7 @@
 
 Verified read-only protocol discovery against `https://mcp.essential.com/mcp`
 using standard MCP OAuth 2.1 discovery (RFC 9728, RFC 8414, RFC 7591, PKCE
-`S256`). Open Essential is an independent open-source client; this document
+`S256`). Essencia is an independent open-source client; this document
 records only capabilities actually advertised by the server during `initialize`
 and `tools/list`.
 

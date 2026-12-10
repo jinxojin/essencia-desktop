@@ -1372,7 +1372,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "open-essential-store-test-{label}-{}-{}-{}",
+            "essencia-store-test-{label}-{}-{}-{}",
             std::process::id(),
             nanos,
             n
@@ -2454,7 +2454,7 @@ mod tests {
     #[tokio::test]
     async fn migration_0005_drops_seeded_demo_events_but_keeps_user_events() {
         let path = std::env::temp_dir().join(format!(
-            "open-essential-mig005-{}-{}",
+            "essencia-mig005-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn backend_command_lines_match_contract_flags() {
-        let dest = Path::new("/tmp/open-essential/shot.png");
+        let dest = Path::new("/tmp/essencia/shot.png");
         let (program, args) = backend_command(&ScreenshotBackend::Niri, dest);
         assert_eq!(program, "niri");
         assert_eq!(
@@ -226,7 +226,7 @@ mod tests {
                 "action",
                 "screenshot-screen",
                 "--path",
-                "/tmp/open-essential/shot.png",
+                "/tmp/essencia/shot.png",
                 "--show-pointer",
                 "false",
             ]
@@ -234,26 +234,26 @@ mod tests {
 
         let (program, args) = backend_command(&ScreenshotBackend::Grim, dest);
         assert_eq!(program, "grim");
-        assert_eq!(args, vec!["/tmp/open-essential/shot.png"]);
+        assert_eq!(args, vec!["/tmp/essencia/shot.png"]);
 
         let (program, args) = backend_command(&ScreenshotBackend::Spectacle, dest);
         assert_eq!(program, "spectacle");
-        assert_eq!(args, vec!["-b", "-n", "-o", "/tmp/open-essential/shot.png"]);
+        assert_eq!(args, vec!["-b", "-n", "-o", "/tmp/essencia/shot.png"]);
 
         let (program, args) = backend_command(&ScreenshotBackend::GnomeScreenshot, dest);
         assert_eq!(program, "gnome-screenshot");
-        assert_eq!(args, vec!["-f", "/tmp/open-essential/shot.png"]);
+        assert_eq!(args, vec!["-f", "/tmp/essencia/shot.png"]);
 
         let (program, args) = backend_command(&ScreenshotBackend::Screencapture, dest);
         assert_eq!(program, "screencapture");
-        assert_eq!(args, vec!["-x", "/tmp/open-essential/shot.png"]);
+        assert_eq!(args, vec!["-x", "/tmp/essencia/shot.png"]);
     }
 
     #[test]
     fn absolute_dest_passes_through_absolute_paths() {
         assert_eq!(
-            absolute_dest(Path::new("/tmp/open-essential/shot.png")).to_str(),
-            Some("/tmp/open-essential/shot.png")
+            absolute_dest(Path::new("/tmp/essencia/shot.png")).to_str(),
+            Some("/tmp/essencia/shot.png")
         );
         let resolved = absolute_dest(Path::new("shot.png"));
         assert!(

@@ -1820,7 +1820,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "open-essential-test-{label}-{}-{}-{}",
+            "essencia-test-{label}-{}-{}-{}",
             std::process::id(),
             nanos,
             n
@@ -2082,7 +2082,7 @@ mod tests {
         let mut capture =
             NewCapture::new("cap-live", LOCAL_SOURCE_ID, "note", "kaleidoscope alpha");
         capture.links = vec![NewLink {
-            url: "https://github.com/open-essential".to_owned(),
+            url: "https://github.com/essencia".to_owned(),
             title: "repo".to_owned(),
             domain: "github.com".to_owned(),
         }];
@@ -2105,7 +2105,7 @@ mod tests {
             1
         );
         assert_eq!(
-            db.search_capture_ids(LOCAL_SOURCE_ID, "essential", 10)
+            db.search_capture_ids(LOCAL_SOURCE_ID, "essencia", 10)
                 .await
                 .expect("link title search")
                 .len(),
@@ -2140,7 +2140,7 @@ mod tests {
         // Direct link delete rebuilds links_text.
         sqlx::query("DELETE FROM capture_links WHERE capture_id = ? AND url = ?")
             .bind("cap-live")
-            .bind("https://github.com/open-essential")
+            .bind("https://github.com/essencia")
             .execute(db.pool())
             .await
             .expect("delete link");
@@ -3239,7 +3239,7 @@ mod tests {
     async fn placeholder_config_stays_inert() {
         assert_eq!(
             crate::database::DatabaseConfig::PLACEHOLDER.filename,
-            "open-essential.db"
+            "essencia.db"
         );
     }
 

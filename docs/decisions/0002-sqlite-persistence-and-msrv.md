@@ -6,7 +6,7 @@
 
 ## Decision
 
-1. **Local-first with optional MCP priority:** Open Essential runs natively as a
+1. **Local-first with optional MCP priority:** Essencia runs natively as a
    standalone local desktop workspace backed by SQLite (`source_id = "local"`).
    When a user later connects an Essential Space MCP server (Phase 6), the active
    workspace prioritizes the MCP source (`source_id = "mcp:<profile_id>"`) while

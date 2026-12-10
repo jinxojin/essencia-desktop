@@ -1,6 +1,6 @@
 # THIRD_PARTY_NOTICES.md
 
-Open Essential is GPL-3.0-or-later. This file tracks third-party licenses.
+Essencia is GPL-3.0-or-later. This file tracks third-party licenses.
 "Active" = declared in `Cargo.toml`; "Planned" = verified on crates.io in
 Task 1A (see ADR-0001) but **not yet a dependency**.
 

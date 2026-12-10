@@ -9,7 +9,7 @@
 //! back silently to Tier 3.
 //! Tier 3 — compositor configuration fallback: a per-compositor global-binding
 //! snippet generator (Niri KDL, Hyprland, Sway, KDE, GNOME) that instructs the
-//! compositor to run `open-essential --trigger <cmd>`, feeding the existing
+//! compositor to run `essencia --trigger <cmd>`, feeding the existing
 //! Layer-4 IPC channel. On Niri the generated block can also be applied
 //! idempotently to `config.kdl` via [`apply_niri_config_block`] with a `.bak`
 //! backup. IPC triggers reach the same async channel through
@@ -31,17 +31,25 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use super::ipc::TriggerCommand;
 
 /// Binary name used inside generated compositor binding snippets.
-pub const APP_TRIGGER_BIN: &str = "open-essential";
+pub const APP_TRIGGER_BIN: &str = "essencia";
 
 /// Marker comment opening the managed block in a Niri KDL config.
-pub const NIRI_BLOCK_BEGIN: &str = "// BEGIN open-essential global shortcuts";
+pub const NIRI_BLOCK_BEGIN: &str = "// BEGIN essencia global shortcuts";
 /// Marker comment closing the managed block in a Niri KDL config.
-pub const NIRI_BLOCK_END: &str = "// END open-essential global shortcuts";
+pub const NIRI_BLOCK_END: &str = "// END essencia global shortcuts";
 /// Marker comment opening the managed TOP-LEVEL floating `window-rule` block
 /// in a Niri KDL config (window rules must never nest inside `binds { ... }`).
-pub const NIRI_WINDOW_RULES_BLOCK_BEGIN: &str = "// BEGIN open-essential window rules";
+pub const NIRI_WINDOW_RULES_BLOCK_BEGIN: &str = "// BEGIN essencia window rules";
 /// Marker comment closing the managed TOP-LEVEL floating `window-rule` block.
-pub const NIRI_WINDOW_RULES_BLOCK_END: &str = "// END open-essential window rules";
+pub const NIRI_WINDOW_RULES_BLOCK_END: &str = "// END essencia window rules";
+
+/// Pre-rename `open-essential` marker comments (written by builds before the
+/// Essencia rename). Kept only so [`apply_niri_config_block`] can strip stale
+/// legacy marker blocks from user configs during the seamless upgrade.
+pub const LEGACY_NIRI_BLOCK_BEGIN: &str = "// BEGIN open-essential global shortcuts";
+pub const LEGACY_NIRI_BLOCK_END: &str = "// END open-essential global shortcuts";
+pub const LEGACY_NIRI_WINDOW_RULES_BLOCK_BEGIN: &str = "// BEGIN open-essential window rules";
+pub const LEGACY_NIRI_WINDOW_RULES_BLOCK_END: &str = "// END open-essential window rules";
 
 /// The detected desktop session/compositor behind the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,9 +307,9 @@ pub fn native_hotkey(spec: &GlobalShortcutSpec) -> Option<HotKey> {
 }
 
 /// Resolve the executable path to embed inside compositor snippets:
-/// returns `"open-essential"` when the binary is already discoverable on
+/// returns `"essencia"` when the binary is already discoverable on
 /// `PATH`, otherwise falls back to `current_exe` when its filename matches
-/// `open-essential` (so unpackaged `target/release/open-essential` builds
+/// `essencia` (so unpackaged `target/release/essencia` builds
 /// work out of the box without installing into `$PATH` first, while unit
 /// test harnesses still stay portable).
 pub fn resolve_trigger_binary(
@@ -332,8 +340,8 @@ pub fn resolve_trigger_binary(
     APP_TRIGGER_BIN.to_owned()
 }
 
-/// Live executable token for generated compositor snippets (`open-essential`
-/// when on `$PATH`, else the full path of the running `open-essential` binary).
+/// Live executable token for generated compositor snippets (`essencia`
+/// when on `$PATH`, else the full path of the running `essencia` binary).
 pub fn active_trigger_binary() -> String {
     resolve_trigger_binary(
         std::env::var_os("PATH").as_deref(),
@@ -364,11 +372,11 @@ pub fn niri_snippet(specs: &[GlobalShortcutSpec]) -> String {
 
 /// Niri KDL snippet floating the compact overlay popup windows: a TOP-LEVEL
 /// `window-rule` node matching exactly the popup titles the multi-window
-/// daemon sets (`Open Essential Quick Capture` / `Open Essential Search`),
+/// daemon sets (`Essencia Quick Capture` / `Essencia Search`),
 /// so Niri floats the popup over the user's current workspace instead of
 /// tiling it. Validated with `niri validate`.
 pub fn niri_window_rule_snippet() -> String {
-    let body = "window-rule {\n    match title=r#\"^Open Essential (Quick Capture|Search)$\"#\n    open-floating true\n}";
+    let body = "window-rule {\n    match title=r#\"^Essencia (Quick Capture|Search)$\"#\n    open-floating true\n}";
     format!("{NIRI_WINDOW_RULES_BLOCK_BEGIN}\n{body}\n{NIRI_WINDOW_RULES_BLOCK_END}")
 }
 
@@ -457,13 +465,13 @@ pub fn sway_snippet(specs: &[GlobalShortcutSpec]) -> String {
         .join("\n")
 }
 
-/// KDE snippet: `kglobalshortcutsrc` entries under an "Open Essential"
+/// KDE snippet: `kglobalshortcutsrc` entries under an "Essencia"
 /// category. Informational format — paste into
 /// `~/.config/kglobalshortcutsrc` or re-create via System Settings →
 /// Shortcuts (shortcuts on KDE run through the portal when available).
 pub fn kde_snippet(specs: &[GlobalShortcutSpec]) -> String {
     let bin = active_trigger_binary();
-    let mut lines = vec!["[Open Essential]".to_owned()];
+    let mut lines = vec!["[Essencia]".to_owned()];
     for spec in specs {
         lines.push(format!(
             "{}={bin} --trigger {}\t\t\t,none,{}",
@@ -482,7 +490,7 @@ pub fn gnome_snippet(specs: &[GlobalShortcutSpec]) -> String {
         .iter()
         .map(|spec| {
             format!(
-                "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/open-essential-{}/",
+                "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/essencia-{}/",
                 spec.command.as_wire()
             )
         })
@@ -498,7 +506,7 @@ pub fn gnome_snippet(specs: &[GlobalShortcutSpec]) -> String {
     for (spec, path) in specs.iter().zip(paths.iter()) {
         let base = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
         lines.push(format!(
-            "gsettings set {base}:{path} name 'Open Essential {}'",
+            "gsettings set {base}:{path} name 'Essencia {}'",
             title_case(spec.command.as_wire())
         ));
         lines.push(format!(
@@ -698,9 +706,46 @@ fn format_indented_niri_block(trimmed: &str) -> String {
     lines.join("\n")
 }
 
+/// Strip stale pre-rename `open-essential` marker blocks (global shortcuts
+/// and window rules) out of Niri config content: every whole line from a
+/// legacy BEGIN marker's line through its END marker's line is removed.
+/// Unbalanced legacy markers leave the content untouched so cleanup can
+/// never corrupt a user config.
+pub fn strip_legacy_niri_blocks(content: &str) -> String {
+    let mut out = content.to_owned();
+    for (begin, end) in [
+        (LEGACY_NIRI_BLOCK_BEGIN, LEGACY_NIRI_BLOCK_END),
+        (
+            LEGACY_NIRI_WINDOW_RULES_BLOCK_BEGIN,
+            LEGACY_NIRI_WINDOW_RULES_BLOCK_END,
+        ),
+    ] {
+        out = strip_marker_block_lines(out, begin, end);
+    }
+    out
+}
+
+/// Remove every complete `begin … end` marker block from `content`, each as
+/// whole lines; stops when a BEGIN has no matching END (unbalanced → leave
+/// the remainder alone).
+fn strip_marker_block_lines(mut content: String, begin: &str, end: &str) -> String {
+    while let Some(begin_pos) = content.find(begin) {
+        let Some(end_rel) = content[begin_pos..].find(end) else {
+            return content;
+        };
+        let end_pos = begin_pos + end_rel + end.len();
+        let line_start = content[..begin_pos].rfind('\n').map_or(0, |pos| pos + 1);
+        let line_end = content[end_pos..]
+            .find('\n')
+            .map_or(content.len(), |pos| end_pos + pos + 1);
+        content = format!("{}{}", &content[..line_start], &content[line_end..]);
+    }
+    content
+}
+
 /// Idempotently apply a binding snippet to a Niri KDL config inside the
-/// managed `// BEGIN open-essential global shortcuts` …
-/// `// END open-essential global shortcuts` marker block.
+/// managed `// BEGIN essencia global shortcuts` …
+/// `// END essencia global shortcuts` marker block.
 ///
 /// Niri requires a single `binds { ... }` node per file: when `config.kdl`
 /// already contains a `binds { ... }` block, the managed marker block is
@@ -728,12 +773,16 @@ pub fn apply_niri_config_block(path: &Path, snippet: &str) -> Result<ApplyOutcom
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
     };
+    // Seamless upgrade: drop stale pre-rename `open-essential` marker blocks
+    // before the managed `essencia` blocks are upserted, so migrated users
+    // never keep duplicate legacy bindings.
+    let existing = strip_legacy_niri_blocks(&existing);
 
     let has_begin = existing.contains(NIRI_BLOCK_BEGIN);
     let has_end = existing.contains(NIRI_BLOCK_END);
     if has_begin != has_end {
         return Err(format!(
-            "unbalanced open-essential marker comments in {}",
+            "unbalanced essencia marker comments in {}",
             path.display()
         ));
     }
@@ -741,7 +790,7 @@ pub fn apply_niri_config_block(path: &Path, snippet: &str) -> Result<ApplyOutcom
         != existing.contains(NIRI_WINDOW_RULES_BLOCK_END)
     {
         return Err(format!(
-            "unbalanced open-essential window-rule markers in {}",
+            "unbalanced essencia window-rule markers in {}",
             path.display()
         ));
     }
@@ -759,7 +808,7 @@ pub fn apply_niri_config_block(path: &Path, snippet: &str) -> Result<ApplyOutcom
             + NIRI_BLOCK_END.len();
         if end_marker < begin_marker {
             return Err(format!(
-                "inverted open-essential marker comments in {}",
+                "inverted essencia marker comments in {}",
                 path.display()
             ));
         }
@@ -1246,7 +1295,7 @@ async fn start_portal(
             let binding = spec.binding_text();
             NewShortcut::new(
                 spec.command.as_wire(),
-                format!("Open Essential {}", title_case(spec.command.as_wire())),
+                format!("Essencia {}", title_case(spec.command.as_wire())),
             )
             .preferred_trigger(Some(binding.as_str()))
         })
@@ -1462,25 +1511,21 @@ mod tests {
     fn compositor_snippets_target_the_trigger_ipc() {
         let specs = default_global_shortcuts();
         let niri = niri_snippet(&specs);
-        assert!(
-            niri.contains("Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }")
-        );
-        assert!(
-            niri.contains("Super+Alt+K { spawn \"open-essential\" \"--trigger\" \"search\"; }")
-        );
+        assert!(niri.contains("Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"));
+        assert!(niri.contains("Super+Alt+K { spawn \"essencia\" \"--trigger\" \"search\"; }"));
 
         let hyprland = hyprland_snippet(&specs);
-        assert!(hyprland.contains("bind = SUPER ALT, E, exec, open-essential --trigger capture"));
+        assert!(hyprland.contains("bind = SUPER ALT, E, exec, essencia --trigger capture"));
 
         let sway = sway_snippet(&specs);
-        assert!(sway.contains("bindsym $mod+Alt+E exec open-essential --trigger capture"));
+        assert!(sway.contains("bindsym $mod+Alt+E exec essencia --trigger capture"));
 
         let kde = kde_snippet(&specs);
-        assert!(kde.contains("[Open Essential]"));
-        assert!(kde.contains("capture=open-essential --trigger capture\t\t\t,none,Alt+Super+E"));
+        assert!(kde.contains("[Essencia]"));
+        assert!(kde.contains("capture=essencia --trigger capture\t\t\t,none,Alt+Super+E"));
 
         let gnome = gnome_snippet(&specs);
-        assert!(gnome.contains("custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/open-essential-capture/'"));
+        assert!(gnome.contains("custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/essencia-capture/'"));
         assert!(gnome.contains("binding '<Super><Alt>e'"));
 
         assert_eq!(compositor_snippet(DesktopSession::Cosmic, &specs), None);
@@ -1539,9 +1584,7 @@ mod tests {
         assert_eq!(content.matches("binds {").count(), 1);
         assert_eq!(content.matches(NIRI_BLOCK_BEGIN).count(), 1);
         assert_eq!(content.matches(NIRI_BLOCK_END).count(), 1);
-        assert!(
-            content.contains("Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }")
-        );
+        assert!(content.contains("Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"));
 
         let backup = dir.join("config.kdl.bak");
         assert_eq!(
@@ -1587,7 +1630,7 @@ mod tests {
             content.contains("Mod+T { spawn \"alacritty\"; }"),
             "user bindings survive"
         );
-        assert!(content.contains("Super+Alt+Shift+E { spawn \"open-essential\""));
+        assert!(content.contains("Super+Alt+Shift+E { spawn \"essencia\""));
         assert!(!content.contains("Super+Alt+E {"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1603,7 +1646,7 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.matches(NIRI_WINDOW_RULES_BLOCK_BEGIN).count(), 1);
         assert_eq!(content.matches(NIRI_WINDOW_RULES_BLOCK_END).count(), 1);
-        assert!(content.contains(r##"match title=r#"^Open Essential (Quick Capture|Search)$"#"##));
+        assert!(content.contains(r##"match title=r#"^Essencia (Quick Capture|Search)$"#"##));
         assert!(content.contains("open-floating true"));
         let (_open, close) = find_niri_binds_span(&content).expect("binds span");
         let begin = content.find(NIRI_WINDOW_RULES_BLOCK_BEGIN).unwrap();
@@ -1627,12 +1670,12 @@ mod tests {
         let path = dir.join("config.kdl");
         std::fs::write(
             &path,
-            "// BEGIN open-essential window rules\nwindow-rule {\n    match title=r#\"^stale$\"#\n    open-floating false\n}\n// END open-essential window rules\nbinds {\n    Mod+T { spawn \"alacritty\"; }\n}\n",
+            "// BEGIN essencia window rules\nwindow-rule {\n    match title=r#\"^stale$\"#\n    open-floating false\n}\n// END essencia window rules\nbinds {\n    Mod+T { spawn \"alacritty\"; }\n}\n",
         )
         .unwrap();
         apply_niri_config_block(
             &path,
-            "Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }",
+            "Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }",
         )
         .unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
@@ -1646,6 +1689,54 @@ mod tests {
     }
 
     #[test]
+    fn strip_legacy_niri_blocks_removes_legacy_marker_blocks() {
+        let seeded = "// BEGIN open-essential global shortcuts\n    hotkey Super+Alt+E spawn \"open-essential --trigger capture\"\n// END open-essential global shortcuts\nbinds {\n    Mod+T { spawn \"alacritty\"; }\n}\n// BEGIN open-essential window rules\nwindow-rule {\n    match title=r#\"^stale$\"#\n    open-floating false\n}\n// END open-essential window rules\n";
+        let stripped = strip_legacy_niri_blocks(seeded);
+        assert!(
+            !stripped.contains("open-essential"),
+            "legacy blocks stripped"
+        );
+        assert!(
+            stripped.contains("Mod+T { spawn \"alacritty\"; }"),
+            "user binds kept"
+        );
+        assert_eq!(stripped.matches("binds {").count(), 1);
+
+        // Unbalanced legacy markers must not corrupt the file.
+        let broken = "// BEGIN open-essential global shortcuts\nhotkey x\n";
+        assert_eq!(strip_legacy_niri_blocks(broken), broken);
+    }
+
+    #[test]
+    fn apply_niri_config_block_strips_legacy_open_essential_blocks() {
+        let dir = temp_config_dir("legacy-strip");
+        let path = dir.join("config.kdl");
+        std::fs::write(
+            &path,
+            "// BEGIN open-essential global shortcuts\n    hotkey Super+Alt+E spawn \"open-essential --trigger capture\"\n// END open-essential global shortcuts\nbinds {\n    Mod+T { spawn \"alacritty\"; }\n}\n// BEGIN open-essential window rules\nwindow-rule {\n    match title=r#\"^stale$\"#\n    open-floating false\n}\n// END open-essential window rules\n",
+        )
+        .unwrap();
+        apply_niri_config_block(
+            &path,
+            "Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }",
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains("open-essential"),
+            "legacy marker blocks stripped cleanly",
+        );
+        assert!(
+            content.contains("Mod+T { spawn \"alacritty\"; }"),
+            "user binds kept"
+        );
+        assert_eq!(content.matches(NIRI_BLOCK_BEGIN).count(), 1);
+        assert_eq!(content.matches(NIRI_WINDOW_RULES_BLOCK_BEGIN).count(), 1);
+        assert!(content.contains("Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn apply_refuses_unbalanced_window_rule_markers() {
         let dir = temp_config_dir("window-rules-unbalanced");
         let path = dir.join("config.kdl");
@@ -1654,7 +1745,7 @@ mod tests {
             format!("{NIRI_WINDOW_RULES_BLOCK_BEGIN}\nwindow-rule {{ open-floating true }}\n"),
         )
         .unwrap();
-        let err = apply_niri_config_block(&path, "x { spawn \"open-essential\"; }").unwrap_err();
+        let err = apply_niri_config_block(&path, "x { spawn \"essencia\"; }").unwrap_err();
         assert!(err.contains("window-rule markers"), "got: {err}");
         assert!(
             std::fs::read_to_string(&path)
@@ -1672,7 +1763,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "binds {{\n    Mod+T {{ spawn \"alacritty\"; }}\n}}\n{NIRI_BLOCK_BEGIN}\nhotkey Super+Alt+E spawn \"open-essential --trigger capture\"\n{NIRI_BLOCK_END}\n"
+                "binds {{\n    Mod+T {{ spawn \"alacritty\"; }}\n}}\n{NIRI_BLOCK_BEGIN}\nhotkey Super+Alt+E spawn \"essencia --trigger capture\"\n{NIRI_BLOCK_END}\n"
             ),
         )
         .unwrap();
@@ -1698,7 +1789,7 @@ mod tests {
         assert_eq!(
             apply_niri_config_block(
                 &path,
-                "Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }"
+                "Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"
             )
             .unwrap(),
             ApplyOutcome::Created
@@ -1712,7 +1803,7 @@ mod tests {
         assert!(
             apply_niri_config_block(
                 &path,
-                "Super+Alt+E { spawn \"open-essential\" \"--trigger\" \"capture\"; }"
+                "Super+Alt+E { spawn \"essencia\" \"--trigger\" \"capture\"; }"
             )
             .is_err(),
             "unbalanced markers must error, not corrupt the config"
@@ -1725,9 +1816,9 @@ mod tests {
     fn resolve_trigger_binary_prefers_path_then_current_exe() {
         let dir = temp_config_dir("bin-path");
         let bin_name = if cfg!(windows) {
-            "open-essential.exe"
+            "essencia.exe"
         } else {
-            "open-essential"
+            "essencia"
         };
         let path_bin = dir.join(bin_name);
         std::fs::write(&path_bin, b"").unwrap();
@@ -1737,15 +1828,15 @@ mod tests {
         assert_eq!(
             resolve_trigger_binary(Some(path_env.as_os_str()), Some(&unpackaged)),
             APP_TRIGGER_BIN,
-            "when open-essential is on PATH, keep the portable bare name"
+            "when essencia is on PATH, keep the portable bare name"
         );
         assert_eq!(
             resolve_trigger_binary(None, Some(&unpackaged)),
             unpackaged.display().to_string(),
-            "when not on PATH, fall back to the running open-essential executable"
+            "when not on PATH, fall back to the running essencia executable"
         );
         assert_eq!(
-            resolve_trigger_binary(None, Some(Path::new("/tmp/open_essential-12345"))),
+            resolve_trigger_binary(None, Some(Path::new("/tmp/essencia-12345"))),
             APP_TRIGGER_BIN,
             "test harness binaries fall back to the bare name"
         );

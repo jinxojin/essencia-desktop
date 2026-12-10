@@ -85,7 +85,7 @@ impl VoiceRecorderHandle {
     /// (non-destructive cancel: nothing is kept).
     pub fn cancel(self) {
         let scratch =
-            std::env::temp_dir().join(format!("open-essential-cancel-{}.wav", std::process::id()));
+            std::env::temp_dir().join(format!("essencia-cancel-{}.wav", std::process::id()));
         match self.recorder.stop(scratch.clone()) {
             Ok(record) => {
                 let _ = std::fs::remove_file(&record.path);

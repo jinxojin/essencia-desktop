@@ -48,7 +48,7 @@ impl EssentialMcpClient {
         store: Arc<dyn TokenStore>,
     ) -> Result<Self, McpError> {
         let http = reqwest::Client::builder()
-            .user_agent("open-essential/0.1.0")
+            .user_agent("essencia/0.1.0")
             .timeout(std::time::Duration::from_secs(25))
             .build()
             .map_err(|err| McpError::Network(err.to_string()))?;
@@ -242,7 +242,7 @@ impl EssentialMcpClient {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": {
-                        "name": "open-essential",
+                        "name": "essencia",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 }),

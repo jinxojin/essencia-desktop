@@ -1272,7 +1272,7 @@ pub fn whisper_build_args(src: &Path) -> Vec<String> {
 pub const LLAMA_RELEASE_API_URL: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
 /// `User-Agent` sent with GitHub API requests (required by the GitHub API).
-pub const GITHUB_USER_AGENT: &str = "open-essential";
+pub const GITHUB_USER_AGENT: &str = "essencia";
 /// Binaries the llama.cpp installer copies into [`default_bin_dir`] after
 /// extracting a release archive.
 pub const LLAMA_INSTALL_BINARIES: [&str; 1] = ["llama-server"];
@@ -1697,7 +1697,7 @@ mod tests {
     #[test]
     fn resolve_whisper_cli_model_resolves_the_preset_bin_path() {
         // Managed mode hands whisper-cli the full .bin file, not a bare name.
-        let models_dir = Path::new("/home/tester/.local/share/open-essential/models");
+        let models_dir = Path::new("/home/tester/.local/share/essencia/models");
         for preset in [
             ModelPreset::Lite,
             ModelPreset::Balanced,
@@ -1847,7 +1847,7 @@ mod tests {
             LLAMA_RELEASE_API_URL,
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
         );
-        assert_eq!(GITHUB_USER_AGENT, "open-essential");
+        assert_eq!(GITHUB_USER_AGENT, "essencia");
         assert_eq!(LLAMA_INSTALL_BINARIES, ["llama-server"]);
         let missing = missing_build_tool_error("git");
         assert!(missing.contains("git is not installed"));
@@ -1924,10 +1924,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.subsec_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "open-essential-{tag}-{}-{unique}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("essencia-{tag}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
     }

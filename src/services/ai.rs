@@ -798,7 +798,7 @@ mod tests {
     async fn keep_image_false_deletes_the_png_on_disk() {
         let dir = std::env::temp_dir();
         let tag = std::process::id();
-        let png = dir.join(format!("open-essential-ai-keep-{tag}.png"));
+        let png = dir.join(format!("essencia-ai-keep-{tag}.png"));
         let _ = tokio::fs::remove_file(&png).await;
         tokio::fs::write(&png, b"\x89PNG fake")
             .await
@@ -808,7 +808,7 @@ mod tests {
         assert!(discarded);
         assert!(!png.exists(), "irrelevant screenshot must be deleted");
 
-        let kept = dir.join(format!("open-essential-ai-kept-{tag}.png"));
+        let kept = dir.join(format!("essencia-ai-kept-{tag}.png"));
         tokio::fs::write(&kept, b"\x89PNG fake")
             .await
             .expect("fixture png");
@@ -831,7 +831,7 @@ mod tests {
     async fn unreachable_local_ai_falls_back_and_keeps_the_screenshot() {
         let dir = std::env::temp_dir();
         let tag = std::process::id();
-        let png = dir.join(format!("open-essential-ai-offline-{tag}.png"));
+        let png = dir.join(format!("essencia-ai-offline-{tag}.png"));
         let _ = tokio::fs::remove_file(&png).await;
         tokio::fs::write(&png, b"\x89PNG fake")
             .await
@@ -975,7 +975,7 @@ mod tests {
         let extraction = LlmExtraction {
             keep_image: true,
             discard_reason: None,
-            title: "Open Essential settings screen".to_owned(),
+            title: "Essencia settings screen".to_owned(),
             summary: "A screenshot of the settings window.".to_owned(),
             tags: Vec::new(),
             extracted_tasks: Vec::new(),

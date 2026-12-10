@@ -1,4 +1,4 @@
-# COMPONENTS.md — Open Essential component library
+# COMPONENTS.md — Essencia component library
 
 Specs for the implemented library in `src/ui/components` (Iced 0.14, native
 widgets) and the shared view helpers in `src/ui/views/mod.rs`. All tokens

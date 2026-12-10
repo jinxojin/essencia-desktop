@@ -255,9 +255,9 @@ pub fn tokens_for(mode: ThemeMode) -> ColorTokens {
 /// The Iced [`Theme`] for a presentation mode, built from design tokens.
 pub fn theme_for(mode: ThemeMode) -> Theme {
     let name = match mode {
-        ThemeMode::Light => "Open Essential Light",
-        ThemeMode::Dark => "Open Essential Dark",
-        ThemeMode::ExtraDark => "Open Essential Extra Dark",
+        ThemeMode::Light => "Essencia Light",
+        ThemeMode::Dark => "Essencia Dark",
+        ThemeMode::ExtraDark => "Essencia Extra Dark",
     };
     Theme::custom(name, palette_for(mode))
 }

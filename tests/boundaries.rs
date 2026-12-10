@@ -3,20 +3,18 @@
 //! enforced by source inspection, MCP sync stays honestly offline, and the
 //! Essential Space mock flows work end-to-end.
 
-use open_essential::app::{
+use essencia::app::{
     self, AppMessage, AppState, CaptureKind, ThemeMode, ViewLoadState, WorkspaceView, boot,
     boot_with_theme, captures_in_collection, library_filtered_captures, open_task_count,
     search_captures, search_tasks, selected_capture, update,
 };
-use open_essential::database::DatabaseConfig;
-use open_essential::integrations::{IntegrationRegistry, sample_captures, sync_info};
-use open_essential::platform::PlatformTarget;
-use open_essential::services::{
+use essencia::database::DatabaseConfig;
+use essencia::integrations::{IntegrationRegistry, sample_captures, sync_info};
+use essencia::platform::PlatformTarget;
+use essencia::services::{
     OfflineMcpAdapter, ServiceRegistry, ServiceTaskStatus, SpaceService, SyncAdapter,
 };
-use open_essential::ui::theme::{
-    DARK_TOKENS, EXTRA_DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for,
-};
+use essencia::ui::theme::{DARK_TOKENS, EXTRA_DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for};
 
 #[test]
 fn app_state_transitions_drive_theme_selection() {
@@ -43,15 +41,15 @@ fn app_state_transitions_drive_theme_selection() {
 
     assert_eq!(
         theme_for(ThemeMode::Light).palette().primary,
-        open_essential::ui::theme::parse_hex(LIGHT_TOKENS.accent)
+        essencia::ui::theme::parse_hex(LIGHT_TOKENS.accent)
     );
     assert_eq!(
         theme_for(ThemeMode::Dark).palette().primary,
-        open_essential::ui::theme::parse_hex(DARK_TOKENS.accent)
+        essencia::ui::theme::parse_hex(DARK_TOKENS.accent)
     );
     assert_eq!(
         theme_for(ThemeMode::ExtraDark).palette().primary,
-        open_essential::ui::theme::parse_hex(EXTRA_DARK_TOKENS.accent)
+        essencia::ui::theme::parse_hex(EXTRA_DARK_TOKENS.accent)
     );
 }
 
@@ -71,7 +69,7 @@ fn extra_dark_preference_selects_the_dark_tier_from_light() {
 
 #[test]
 fn boundary_stubs_are_inert() {
-    assert_eq!(DatabaseConfig::PLACEHOLDER.filename, "open-essential.db");
+    assert_eq!(DatabaseConfig::PLACEHOLDER.filename, "essencia.db");
     assert_eq!(IntegrationRegistry::new(), IntegrationRegistry::default());
     assert!(IntegrationRegistry::new().enabled.is_empty());
     assert_eq!(ServiceRegistry::new(), ServiceRegistry);
@@ -375,9 +373,9 @@ fn mock_sample_data_is_synthetic_and_covers_all_kinds() {
             .all(|c| c.title.contains("Sample") || c.title.contains("sample"))
     );
 
-    assert_eq!(open_essential::integrations::sample_tasks().len(), 12);
-    assert_eq!(open_essential::integrations::sample_events().len(), 6);
-    let collections = open_essential::integrations::sample_collections();
+    assert_eq!(essencia::integrations::sample_tasks().len(), 12);
+    assert_eq!(essencia::integrations::sample_events().len(), 6);
+    let collections = essencia::integrations::sample_collections();
     assert_eq!(collections.len(), 5);
     assert_eq!(collections.iter().filter(|c| c.kind == "manual").count(), 3);
     assert_eq!(collections.iter().filter(|c| c.kind == "smart").count(), 2);

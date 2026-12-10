@@ -1,4 +1,4 @@
-//! Open Essential — Phase 1 scaffold.
+//! Essencia — Phase 1 scaffold.
 //!
 //! Five strict layers:
 //! - [`app`] — pure Rust application core (state, messages, transitions). No Iced,
