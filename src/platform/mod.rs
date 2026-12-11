@@ -28,6 +28,10 @@ pub const LEGACY_DB_FILENAME: &str = "open-essential.db";
 /// Subdirectory of the application data directory holding captured media.
 pub const MEDIA_DIR_NAME: &str = "media";
 
+/// Subdirectory of the application data directory holding the BLAKE3
+/// content-addressed media blob store (Phase B3 / D9).
+pub const BLOBS_DIR_NAME: &str = "blobs";
+
 /// Subdirectory of the application data directory holding timestamped
 /// workspace backup exports (Markdown tree + lossless `backup.json`).
 pub const EXPORTS_DIR_NAME: &str = "exports";
@@ -77,6 +81,13 @@ pub fn default_db_path() -> PathBuf {
 /// screenshots, recordings, and clipboard images are written.
 pub fn default_media_dir() -> PathBuf {
     default_data_dir().join(MEDIA_DIR_NAME)
+}
+
+/// Resolve the BLAKE3 blob-store directory (`<data dir>/blobs`) where
+/// content-addressed media blobs live (Phase B3 / D9). Sync payloads carry
+/// only the hash; each device resolves it against its own blobs directory.
+pub fn default_blobs_dir() -> PathBuf {
+    default_data_dir().join(BLOBS_DIR_NAME)
 }
 
 /// Resolve the local AI models directory (`<data dir>/models`) where the
@@ -262,6 +273,13 @@ mod tests {
         let media = default_media_dir();
         assert!(media.starts_with(default_data_dir()));
         assert!(media.ends_with(MEDIA_DIR_NAME));
+    }
+
+    #[test]
+    fn default_blobs_dir_is_the_blobs_subdirectory_of_the_data_dir() {
+        let blobs = default_blobs_dir();
+        assert!(blobs.starts_with(default_data_dir()));
+        assert!(blobs.ends_with(BLOBS_DIR_NAME));
     }
 
     #[test]

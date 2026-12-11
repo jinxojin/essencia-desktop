@@ -207,6 +207,7 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/services/ai.rs",
         "src/services/ai_supervisor.rs",
         "src/services/media.rs",
+        "src/services/blobs.rs",
         "src/services/mcp.rs",
         "src/services/store.rs",
         "src/services/peer_sync.rs",

@@ -320,6 +320,12 @@ impl PeerSyncService {
             self.commit_stamp_and_log(&mut tx, event, Some(incoming_ai.hlc))
                 .await?;
             tx.commit().await.map_err(|err| err.to_string())?;
+            if user_wins || ai_wins {
+                // D9: resolve synced hashes against THIS device's blob store
+                // (present -> local audio_path; absent -> graceful no-op,
+                // re-resolved on every later read).
+                let _ = self.store.resolve_local_blob_paths(&event.entity_id).await;
+            }
             Ok(if user_wins || ai_wins {
                 ApplyStep::Applied
             } else {
@@ -620,6 +626,55 @@ mod tests {
         store: Arc<SpaceStore>,
         service: PeerSyncService,
         device: String,
+    }
+
+    fn temp_blob_root(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "essencia-peer-d9-{tag}-{}-{nanos}-{n}",
+            std::process::id()
+        ))
+    }
+
+    async fn open_store_with_blobs(
+        identity: SyncIdentity,
+        blob_root: std::path::PathBuf,
+    ) -> Arc<SpaceStore> {
+        Arc::new(
+            SpaceStore::open_with_blobs(
+                StoreOpenMode::InMemory,
+                Arc::new(MemorySyncSecretStore::with_identity(identity)),
+                Arc::new(crate::services::blobs::BlobStore::new(blob_root)),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    async fn pair_of_with_blob_roots(
+        vault: &crate::services::core::crypto::VaultKey,
+        a_root: std::path::PathBuf,
+        b_root: std::path::PathBuf,
+    ) -> (Peer, Peer) {
+        let a = open_store_with_blobs(test_identity("a1a2a3a4a5a6a7a8", vault), a_root).await;
+        let b = open_store_with_blobs(test_identity("b1b2b3b4b5b6b7b8", vault), b_root).await;
+        let pair_a = Peer {
+            device: a.sync_identity().device_id().as_str().to_owned(),
+            service: PeerSyncService::new(Arc::clone(&a)),
+            store: a,
+        };
+        let pair_b = Peer {
+            device: b.sync_identity().device_id().as_str().to_owned(),
+            service: PeerSyncService::new(Arc::clone(&b)),
+            store: b,
+        };
+        (pair_a, pair_b)
     }
 
     async fn pair_of(vault: &crate::services::core::crypto::VaultKey) -> (Peer, Peer) {
@@ -940,6 +995,127 @@ mod tests {
             Some("/home/user/local/voice.wav"),
             "audio_path is device-local and never travels"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_receive_resolves_hashes_to_local_blob_paths_when_present() {
+        use crate::services::core::crypto::content_hash;
+
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let capture_id = EntityId::new();
+        let a_root = temp_blob_root("present-a");
+        let b_root = temp_blob_root("present-b");
+        let (_a, b) = pair_of_with_blob_roots(&vault, a_root, b_root.clone()).await;
+
+        // B already holds both blobs locally (fetched out of band earlier).
+        let audio_hash = b.store.blob_store().put_bytes(b"peer audio bytes").unwrap();
+        let image_hash = b.store.blob_store().put_bytes(b"peer image bytes").unwrap();
+        assert_eq!(audio_hash, content_hash(b"peer audio bytes"));
+        assert_eq!(image_hash, content_hash(b"peer image bytes"));
+
+        // A capture arrives carrying ONLY hashes (no device-local paths).
+        let mut capture = sample_capture(&capture_id, "Title", "body");
+        capture.audio_path = Some("/remote/phone/voice.wav".to_owned());
+        capture.audio_asset = Some(audio_hash.clone());
+        capture.image_asset = Some(image_hash.clone());
+        let seed = SyncEvent::capture_upsert(&vault, &capture).unwrap();
+        let outcome = b
+            .service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+
+        // The DB row holds the hashes plus this device's resolved audio path
+        // (the remote locator never lands).
+        let row = b
+            .store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, capture_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.audio_asset.as_deref(), Some(audio_hash.as_str()));
+        assert_eq!(row.image_asset.as_deref(), Some(image_hash.as_str()));
+        let audio_blob = b.store.blob_store().get_path(&audio_hash).unwrap();
+        let image_blob = b.store.blob_store().get_path(&image_hash).unwrap();
+        assert_eq!(
+            row.audio_path.as_deref(),
+            audio_blob.to_str(),
+            "peer's audio_path stripped; local blob path resolved instead"
+        );
+
+        // Reads resolve both hashes to local blob paths.
+        let data = b.store.load_workspace().await.unwrap();
+        let loaded = data
+            .captures
+            .iter()
+            .find(|c| c.id == capture_id.as_str())
+            .expect("peer capture loads");
+        assert_eq!(loaded.audio_path.as_deref(), audio_blob.to_str());
+        assert_eq!(loaded.image_asset.as_deref(), image_blob.to_str());
+
+        let _ = std::fs::remove_dir_all(&b_root);
+    }
+
+    #[tokio::test]
+    async fn peer_receive_without_local_blobs_degrades_gracefully() {
+        use crate::services::core::crypto::content_hash;
+
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let capture_id = EntityId::new();
+        let a_root = temp_blob_root("missing-a");
+        let b_root = temp_blob_root("missing-b");
+        let (_a, b) = pair_of_with_blob_roots(&vault, a_root, b_root.clone()).await;
+
+        let audio_hash = content_hash(b"unfetched audio");
+        let image_hash = content_hash(b"unfetched image");
+        let mut capture = sample_capture(&capture_id, "Title", "body");
+        capture.audio_asset = Some(audio_hash.clone());
+        capture.image_asset = Some(image_hash.clone());
+        let seed = SyncEvent::capture_upsert(&vault, &capture).unwrap();
+        let outcome = b
+            .service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1, "missing blobs never reject the sync");
+
+        let row = b
+            .store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, capture_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.audio_asset.as_deref(), Some(audio_hash.as_str()));
+        assert_eq!(row.audio_path, None, "no fabricated local path");
+
+        let data = b.store.load_workspace().await.unwrap();
+        let loaded = data
+            .captures
+            .iter()
+            .find(|c| c.id == capture_id.as_str())
+            .expect("peer capture loads without blobs");
+        assert_eq!(loaded.audio_path, None);
+        assert_eq!(
+            loaded.image_asset.as_deref(),
+            Some(image_hash.as_str()),
+            "unfetched image stays the hash instead of erroring"
+        );
+
+        // Once the blob is fetched locally, the very next read resolves it.
+        b.store.blob_store().put_bytes(b"unfetched audio").unwrap();
+        let data = b.store.load_workspace().await.unwrap();
+        let loaded = data
+            .captures
+            .iter()
+            .find(|c| c.id == capture_id.as_str())
+            .expect("peer capture still loads");
+        let audio_blob = b.store.blob_store().get_path(&audio_hash).unwrap();
+        assert_eq!(loaded.audio_path.as_deref(), audio_blob.to_str());
+
+        let _ = std::fs::remove_dir_all(&b_root);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai;
 pub mod ai_supervisor;
+pub mod blobs;
 pub mod core;
 pub mod datetime;
 pub mod export;
@@ -48,6 +49,7 @@ pub use ai_supervisor::{
     AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,
     PresetStatusSummary, llama_server_args, port_from_base_url, resolve_ngl, whisper_server_args,
 };
+pub use blobs::{BlobError, BlobStore, is_blob_hash};
 pub use datetime::{
     format_created_label, format_local_iso, format_relative_label, is_overdue, normalize_timestamp,
     now_local, parse_due_input, parse_local_iso,

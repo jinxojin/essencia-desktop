@@ -17,7 +17,7 @@
 //! `serde`, and `sqlx` — never `iced`, `ui`, or `app`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use crate::platform::default_db_path;
 
 use super::ai::AiConfig;
 use super::ai_supervisor::ManagedAiConfig;
+use super::blobs::{BlobStore, is_blob_hash};
 use super::core::{
     domain::{
         AiStamp, Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SpaceEvent,
@@ -320,6 +321,7 @@ impl std::fmt::Debug for SyncContext {
 pub struct SpaceStore {
     db: Database,
     sync: Arc<SyncContext>,
+    blobs: Arc<BlobStore>,
 }
 
 /// Map an identity-store failure onto the store error surface without
@@ -333,6 +335,36 @@ fn identity_db_error(err: PeerSyncError) -> DbError {
 /// MCP-sourced rows stay out of the event log.
 fn dual_sync_target(source_id: &str, entity_id: &str) -> bool {
     source_id == LOCAL_SOURCE_ID && EntityId::parse(entity_id).is_ok()
+}
+
+/// Local path string of a BLAKE3 hash when the blob is present in `blobs`.
+fn resolved_blob_path(blobs: &BlobStore, hash: Option<&str>) -> Option<String> {
+    hash.and_then(|hash| blobs.resolve_local_path(hash))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Per-device read resolution for audio (D9): an existing local `audio_path`
+/// file wins; otherwise the synced `audio_asset` hash resolves against this
+/// device's blob store. A not-yet-fetched blob degrades to the original
+/// local path (or `None` for peer-authored rows) — never an error.
+fn resolved_audio_path(blobs: &BlobStore, row: &DbCapture) -> Option<String> {
+    if let Some(path) = row.audio_path.as_deref()
+        && Path::new(path).is_file()
+    {
+        return Some(path.to_owned());
+    }
+    resolved_blob_path(blobs, row.audio_asset.as_deref()).or_else(|| row.audio_path.clone())
+}
+
+/// Per-device read resolution for images (D9): a BLAKE3 `image_asset` hash
+/// resolves to the local blob path when present and stays the hash when the
+/// blob has not been fetched yet; sample keys and plain paths pass through.
+fn resolved_image_asset(blobs: &BlobStore, row: &DbCapture) -> Option<String> {
+    let value = row.image_asset.as_ref()?;
+    if is_blob_hash(value) {
+        return Some(resolved_blob_path(blobs, Some(value)).unwrap_or_else(|| value.clone()));
+    }
+    Some(value.clone())
 }
 
 /// Borrowed field projection used to build a core `Task` payload from either
@@ -374,6 +406,17 @@ impl SpaceStore {
         mode: StoreOpenMode,
         secrets: Arc<dyn SyncSecretStore>,
     ) -> Result<Self, DbError> {
+        Self::open_with_blobs(mode, secrets, Arc::new(BlobStore::at_default_dir())).await
+    }
+
+    /// Open with an injected identity store and blob store (tests point the
+    /// blob store at a temp directory; production uses
+    /// [`BlobStore::at_default_dir`]).
+    pub async fn open_with_blobs(
+        mode: StoreOpenMode,
+        secrets: Arc<dyn SyncSecretStore>,
+        blobs: Arc<BlobStore>,
+    ) -> Result<Self, DbError> {
         let db = match mode {
             StoreOpenMode::DefaultFile => Database::connect_file(default_db_path()).await?,
             StoreOpenMode::File(path) => Database::connect_file(path).await?,
@@ -396,6 +439,7 @@ impl SpaceStore {
                 identity,
                 clock: Arc::new(Mutex::new(HlcClock::new())),
             }),
+            blobs,
         };
         store.ensure_seeded().await?;
         let last = store
@@ -425,6 +469,30 @@ impl SpaceStore {
     /// for the Layer-5 peer-sync service; never surfaced to app/ui.
     pub(crate) fn sync_identity(&self) -> &SyncIdentity {
         &self.sync.identity
+    }
+
+    /// This store's content-addressed media blob store (D9). Sync payloads
+    /// carry only BLAKE3 hashes; this resolves them to per-device paths.
+    pub fn blob_store(&self) -> &BlobStore {
+        &self.blobs
+    }
+
+    /// Resolve a synced capture's `audio_asset` hash to this device's local
+    /// blob path when the blob is present, persisting it as the row's local
+    /// `audio_path`. Missing blobs are a graceful no-op (the blob may be
+    /// fetched later; [`Self::load_workspace`] re-resolves on every read).
+    pub(crate) async fn resolve_local_blob_paths(&self, capture_id: &str) -> Result<(), DbError> {
+        let Some(row) = self.db.get_capture(LOCAL_SOURCE_ID, capture_id).await? else {
+            return Ok(());
+        };
+        if let Some(path) = resolved_blob_path(&self.blobs, row.audio_asset.as_deref())
+            && row.audio_path.as_deref() != Some(path.as_str())
+        {
+            self.db
+                .set_capture_audio_path(LOCAL_SOURCE_ID, capture_id, Some(&path))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Observes remote stamps (user group + optional AI group) in the
@@ -472,6 +540,61 @@ impl SpaceStore {
         guard.tick().encode()
     }
 
+    /// D9 ingest pipeline for one capture's media, returning the wire pair
+    /// `(audio_asset hash, image_asset wire value)`. Existing local files are
+    /// hashed into the blob store; already-hashed values pass through;
+    /// sample keys (`"desk_blueprint"`…) are preserved verbatim. A path-like
+    /// value whose file is missing never travels — it degrades to `None` for
+    /// images (and to any previously persisted hash for audio) rather than
+    /// leaking a device-local path into a sealed payload.
+    fn blob_asset_pair(
+        &self,
+        audio_path: Option<&str>,
+        existing_audio_asset: Option<&str>,
+        image_asset: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        (
+            self.ingest_audio_asset(audio_path, existing_audio_asset),
+            self.wire_image_asset(image_asset),
+        )
+    }
+
+    fn ingest_audio_asset(
+        &self,
+        audio_path: Option<&str>,
+        existing_audio_asset: Option<&str>,
+    ) -> Option<String> {
+        if let Some(path) = audio_path.filter(|path| !path.is_empty()) {
+            if is_blob_hash(path) {
+                return Some(path.to_owned());
+            }
+            let path = Path::new(path);
+            if path.is_file()
+                && let Ok(hash) = self.blobs.put_file(path)
+            {
+                return Some(hash);
+            }
+        }
+        existing_audio_asset
+            .filter(|hash| is_blob_hash(hash))
+            .map(str::to_owned)
+    }
+
+    fn wire_image_asset(&self, image_asset: Option<&str>) -> Option<String> {
+        let value = image_asset?;
+        if value.is_empty() || is_blob_hash(value) {
+            return Some(value.to_owned());
+        }
+        let path = Path::new(value);
+        if path.is_file() {
+            return self.blobs.put_file(path).ok();
+        }
+        if value.contains('/') || value.contains('\\') {
+            return None;
+        }
+        Some(value.to_owned())
+    }
+
     /// Build the sync stamp carried by a payload written by this device.
     fn sync_stamp(&self, hlc_enc: &str) -> SyncStamp {
         SyncStamp {
@@ -488,6 +611,8 @@ impl SpaceStore {
         &self,
         record: &CaptureRecord,
         hlc_enc: &str,
+        audio_asset: Option<String>,
+        wire_image_asset: Option<String>,
     ) -> Result<Capture, DbError> {
         Ok(Capture {
             id: EntityId::parse(&record.id).map_err(|err| {
@@ -503,7 +628,7 @@ impl SpaceStore {
             audio_duration: record.audio_duration.clone(),
             transcript: record.transcript.clone(),
             image_caption: record.image_caption.clone(),
-            image_asset: record.image_asset.clone(),
+            image_asset: wire_image_asset,
             ai_status: record.ai_status.clone(),
             ai_discarded_image: record.ai_discarded_image,
             tags: record.tags.clone(),
@@ -517,7 +642,7 @@ impl SpaceStore {
                     domain: link.domain.clone(),
                 })
                 .collect(),
-            audio_asset: None,
+            audio_asset,
             collection_ids: record
                 .collection_ids
                 .iter()
@@ -540,6 +665,14 @@ impl SpaceStore {
         title: &str,
         body: &str,
     ) -> Result<Capture, DbError> {
+        // D9: re-derive the wire hashes from the stored row — an existing
+        // local audio file re-hashes to the same content address, a stored
+        // hash passes through, and sample image keys are preserved.
+        let (audio_asset, image_asset) = self.blob_asset_pair(
+            row.audio_path.as_deref(),
+            row.audio_asset.as_deref(),
+            row.image_asset.as_deref(),
+        );
         Ok(Capture {
             id: EntityId::parse(&row.capture_id).map_err(|err| {
                 DbError::from(sqlx::Error::Protocol(format!("capture id invalid: {err}")))
@@ -554,7 +687,7 @@ impl SpaceStore {
             audio_duration: row.audio_duration.clone(),
             transcript: row.transcript.clone(),
             image_caption: row.image_caption.clone(),
-            image_asset: row.image_asset.clone(),
+            image_asset,
             ai_status: row.ai_status.clone(),
             ai_discarded_image: row.ai_discarded_image,
             tags: row.tags.clone(),
@@ -568,7 +701,7 @@ impl SpaceStore {
                     domain: link.domain.clone(),
                 })
                 .collect(),
-            audio_asset: None,
+            audio_asset,
             collection_ids: collection_ids
                 .iter()
                 .filter_map(|id| EntityId::parse(id).ok())
@@ -621,7 +754,11 @@ impl SpaceStore {
     /// Seal a domain payload into a `SyncEvent` (fresh UUIDv7 event id,
     /// AAD over `(device, event_id)`, `audio_path` stripped per D9).
     fn seal_capture_event(&self, capture: &Capture) -> Result<SyncEvent, DbError> {
-        SyncEvent::capture_upsert(self.sync.identity.vault(), capture)
+        // D9 belt-and-braces: `capture_upsert` already strips `audio_path`,
+        // but the local locator must never reach the sealer at all.
+        let mut wire = capture.clone();
+        wire.audio_path = None;
+        SyncEvent::capture_upsert(self.sync.identity.vault(), &wire)
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
     }
 
@@ -773,42 +910,49 @@ impl SpaceStore {
             }
         }
 
-        let to_record = |db_capture: DbCapture| CaptureRecord {
-            id: db_capture.capture_id.clone(),
-            kind: capture_kind_from_label(&db_capture.kind),
-            title: db_capture.title,
-            summary: db_capture.summary,
-            body: db_capture.body,
-            audio_duration: db_capture.audio_duration,
-            image_caption: db_capture.image_caption,
-            image_asset: db_capture.image_asset,
-            audio_path: db_capture.audio_path,
-            transcript: db_capture.transcript,
-            ai_status: db_capture.ai_status,
-            ai_discarded_image: db_capture.ai_discarded_image,
-            tags: db_capture.tags,
-            links: db_capture
-                .links
-                .into_iter()
-                .map(|l| ExtractedLinkRecord {
-                    url: l.url,
-                    title: l.title,
-                    domain: l.domain,
-                })
-                .collect(),
-            collection_ids: membership
-                .get(&db_capture.capture_id)
-                .cloned()
-                .unwrap_or_default(),
-            related_ids: db_capture.related_ids,
-            created_label: db_capture
-                .created_at
-                .as_deref()
-                .and_then(datetime::parse_local_iso)
-                .map(|created| datetime::format_created_label(created, now))
-                .unwrap_or(db_capture.created_label),
-            created_at: db_capture.created_at,
-            deleted_at: db_capture.deleted_at,
+        // D9 read resolution: synced hashes resolve to this device's blob
+        // paths when present; unfetched blobs degrade gracefully (below).
+        let blobs = Arc::clone(&self.blobs);
+        let to_record = |db_capture: DbCapture| {
+            let image_asset = resolved_image_asset(&blobs, &db_capture);
+            let audio_path = resolved_audio_path(&blobs, &db_capture);
+            CaptureRecord {
+                id: db_capture.capture_id.clone(),
+                kind: capture_kind_from_label(&db_capture.kind),
+                title: db_capture.title,
+                summary: db_capture.summary,
+                body: db_capture.body,
+                audio_duration: db_capture.audio_duration,
+                image_caption: db_capture.image_caption,
+                image_asset,
+                audio_path,
+                transcript: db_capture.transcript,
+                ai_status: db_capture.ai_status,
+                ai_discarded_image: db_capture.ai_discarded_image,
+                tags: db_capture.tags,
+                links: db_capture
+                    .links
+                    .into_iter()
+                    .map(|l| ExtractedLinkRecord {
+                        url: l.url,
+                        title: l.title,
+                        domain: l.domain,
+                    })
+                    .collect(),
+                collection_ids: membership
+                    .get(&db_capture.capture_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                related_ids: db_capture.related_ids,
+                created_label: db_capture
+                    .created_at
+                    .as_deref()
+                    .and_then(datetime::parse_local_iso)
+                    .map(|created| datetime::format_created_label(created, now))
+                    .unwrap_or(db_capture.created_label),
+                created_at: db_capture.created_at,
+                deleted_at: db_capture.deleted_at,
+            }
         };
         let captures: Vec<CaptureRecord> = self
             .db
@@ -913,6 +1057,18 @@ impl SpaceStore {
         // Local UUID-ID saves dual-write: tick the persisted HLC before the
         // tx so row stamp, meta write, and sealed event share one commit.
         let dual = dual_sync_target(source_id, &record.id);
+        // D9: ingest existing local media files into the blob store BEFORE
+        // the tx (filesystem reads must not run inside the single-connection
+        // transaction). Only the resulting hashes ride the sealed payload.
+        let blob_pair = if dual {
+            self.blob_asset_pair(
+                record.audio_path.as_deref(),
+                existing.as_ref().and_then(|row| row.audio_asset.as_deref()),
+                record.image_asset.as_deref(),
+            )
+        } else {
+            (None, None)
+        };
         let hlc_enc = if dual {
             self.tick_sync_hlc()
         } else {
@@ -997,7 +1153,21 @@ impl SpaceStore {
                     self.sync.identity.device_id().as_str(),
                 )
                 .await?;
-            let payload = self.capture_payload_from_record(record, &hlc_enc)?;
+            self.db
+                .set_capture_blob_assets_tx(
+                    &mut tx,
+                    source_id,
+                    &record.id,
+                    blob_pair.0.as_deref(),
+                    blob_pair.1.as_deref(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_record(
+                record,
+                &hlc_enc,
+                blob_pair.0.clone(),
+                blob_pair.1.clone(),
+            )?;
             let event = self.seal_capture_event(&payload)?;
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
         }
@@ -1385,6 +1555,12 @@ impl SpaceStore {
             None => return Ok(false),
         };
         let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+        // D9: enrichment payloads carry the same wire hashes as user saves.
+        let blob_pair = self.blob_asset_pair(
+            row.audio_path.as_deref(),
+            row.audio_asset.as_deref(),
+            row.image_asset.as_deref(),
+        );
         // The AI stamp ticks the persisted clock; `vault_meta` `hlc.last` is
         // advanced with the event inside the same transaction below.
         let ai_hlc_enc = self.tick_sync_hlc();
@@ -1427,6 +1603,15 @@ impl SpaceStore {
             tx.rollback().await?;
             return Ok(false);
         }
+        self.db
+            .set_capture_blob_assets_tx(
+                &mut tx,
+                source_id,
+                capture_id,
+                blob_pair.0.as_deref(),
+                blob_pair.1.as_deref(),
+            )
+            .await?;
         let payload = Capture {
             id: EntityId::parse(capture_id).map_err(|err| {
                 DbError::from(sqlx::Error::Protocol(format!("capture id invalid: {err}")))
@@ -1441,7 +1626,7 @@ impl SpaceStore {
             audio_duration: row.audio_duration.clone(),
             transcript: transcript.map(str::to_owned),
             image_caption: image_caption.map(str::to_owned),
-            image_asset: row.image_asset.clone(),
+            image_asset: blob_pair.1.clone(),
             ai_status: ai_status.to_owned(),
             ai_discarded_image,
             tags: row.tags.clone(),
@@ -1455,7 +1640,7 @@ impl SpaceStore {
                     domain: link.domain.clone(),
                 })
                 .collect(),
-            audio_asset: None,
+            audio_asset: blob_pair.0.clone(),
             collection_ids: collection_ids
                 .iter()
                 .filter_map(|id| EntityId::parse(id).ok())
@@ -3904,6 +4089,133 @@ mod tests {
                 .as_deref(),
             Some(store.sync.identity.device_id().as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn d9_dual_write_seals_only_hashes_and_preserves_sample_image_keys() {
+        use crate::services::core::crypto::content_hash;
+
+        let blob_root = unique_temp_db_path("d9-blobs");
+        let store = SpaceStore::open_with_blobs(
+            StoreOpenMode::InMemory,
+            Arc::new(MemorySyncSecretStore::new()),
+            Arc::new(BlobStore::new(blob_root.clone())),
+        )
+        .await
+        .unwrap();
+
+        // Real local media files on this device.
+        let media_dir = unique_temp_db_path("d9-media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let audio_file = media_dir.join("voice-memo.wav");
+        let image_file = media_dir.join("screenshot.png");
+        std::fs::write(&audio_file, b"d9 audio bytes").unwrap();
+        std::fs::write(&image_file, b"d9 image bytes").unwrap();
+        let audio_hash = content_hash(b"d9 audio bytes");
+        let image_hash = content_hash(b"d9 image bytes");
+
+        let uuid = EntityId::new();
+        let mut record = sample_capture(uuid.as_str(), ServiceCaptureKind::Voice, "D9 voice");
+        record.audio_path = Some(audio_file.display().to_string());
+        record.image_asset = Some(image_file.display().to_string());
+        store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+
+        // SQLite persists the audio hash (and the wire image hash).
+        let row = store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, uuid.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.audio_asset.as_deref(), Some(audio_hash.as_str()));
+        assert_eq!(row.image_asset.as_deref(), Some(image_hash.as_str()));
+        assert_eq!(
+            row.audio_path.as_deref(),
+            Some(audio_file.to_string_lossy().as_ref()),
+            "the local audio_path stays device-private in SQLite"
+        );
+
+        // Both blobs landed in the content-addressed store.
+        assert_eq!(
+            store.blob_store().verify_and_read(&audio_hash).unwrap(),
+            b"d9 audio bytes"
+        );
+        assert_eq!(
+            store.blob_store().verify_and_read(&image_hash).unwrap(),
+            b"d9 image bytes"
+        );
+
+        // The sealed payload carries ONLY hashes: zero local paths anywhere.
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 16)
+            .await
+            .unwrap();
+        let opened = sync_event_from_row(&rows[0])
+            .open::<Capture>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(opened.audio_asset.as_deref(), Some(audio_hash.as_str()));
+        assert_eq!(opened.image_asset.as_deref(), Some(image_hash.as_str()));
+        assert!(opened.audio_path.is_none(), "audio_path stripped per D9");
+        let wire_json = serde_json::to_string(&opened).unwrap();
+        assert!(!wire_json.contains(&audio_file.display().to_string()));
+        assert!(!wire_json.contains(&image_file.display().to_string()));
+        assert!(!wire_json.contains(&media_dir.display().to_string()));
+
+        // Read resolution: the image hash resolves to the local blob path,
+        // the existing local audio file keeps serving as audio_path.
+        let data = store.load_workspace().await.unwrap();
+        let loaded = data
+            .captures
+            .iter()
+            .find(|c| c.id == uuid.as_str())
+            .expect("d9 capture loads");
+        assert_eq!(
+            loaded.audio_path.as_deref(),
+            Some(audio_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            loaded.image_asset.as_deref(),
+            store.blob_store().get_path(&image_hash).unwrap().to_str()
+        );
+
+        // Sample image keys are not files and not hashes: preserved verbatim.
+        let sample_uuid = EntityId::new();
+        let mut sample = sample_capture(
+            sample_uuid.as_str(),
+            ServiceCaptureKind::Screenshot,
+            "D9 sample shot",
+        );
+        sample.image_asset = Some("desk_blueprint".to_owned());
+        store.save_capture(LOCAL_SOURCE_ID, &sample).await.unwrap();
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 16)
+            .await
+            .unwrap();
+        let opened_sample = rows
+            .iter()
+            .map(sync_event_from_row)
+            .find(|event| event.entity_id == sample_uuid.as_str())
+            .unwrap()
+            .open::<Capture>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(
+            opened_sample.image_asset.as_deref(),
+            Some("desk_blueprint"),
+            "sample keys ride the wire unchanged"
+        );
+        assert_eq!(opened_sample.audio_asset, None);
+        let data = store.load_workspace().await.unwrap();
+        let loaded_sample = data
+            .captures
+            .iter()
+            .find(|c| c.id == sample_uuid.as_str())
+            .expect("sample capture loads");
+        assert_eq!(loaded_sample.image_asset.as_deref(), Some("desk_blueprint"));
+
+        let _ = std::fs::remove_dir_all(&media_dir);
+        let _ = std::fs::remove_dir_all(&blob_root);
     }
 
     #[tokio::test]

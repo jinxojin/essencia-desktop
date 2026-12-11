@@ -213,6 +213,10 @@ pub struct DbCapture {
     pub image_asset: Option<String>,
     /// Disk path of recorded audio media (`None` until a recording exists).
     pub audio_path: Option<String>,
+    /// BLAKE3 content hash of the audio blob (D9, migration 0008). This is
+    /// the only audio locator that travels in sealed sync payloads; the
+    /// local `audio_path` stays device-private.
+    pub audio_asset: Option<String>,
     /// ASR/vision transcript text (`None` until a pipeline produces one).
     pub transcript: Option<String>,
     /// AI pipeline status label (defaults to `idle`, see `AI_STATUS_IDLE`).
@@ -470,16 +474,16 @@ pub struct DbPendingChange {
 const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND capture_id = ?";
+     ai_discarded_image, deleted_at, audio_asset FROM captures WHERE source_id = ? AND capture_id = ?";
 const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NULL AND deleted = 0 \
+     ai_discarded_image, deleted_at, audio_asset FROM captures WHERE source_id = ? AND deleted_at IS NULL AND deleted = 0 \
      ORDER BY rowid";
 const CAPTURE_SELECT_TRASHED: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL AND deleted = 0 \
+     ai_discarded_image, deleted_at, audio_asset FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL AND deleted = 0 \
      ORDER BY deleted_at DESC, rowid";
 const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
      remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks WHERE source_id = ? \
@@ -620,6 +624,7 @@ async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCaptur
         image_caption: get_opt_str(row, "image_caption")?,
         image_asset: get_opt_str(row, "image_asset")?,
         audio_path: get_opt_str(row, "audio_path")?,
+        audio_asset: get_opt_str(row, "audio_asset")?,
         transcript: get_opt_str(row, "transcript")?,
         ai_status: get_str(row, "ai_status")?,
         ai_discarded_image: get_bool(row, "ai_discarded_image")?,
@@ -1255,6 +1260,68 @@ impl Database {
         .bind(source_id)
         .bind(capture_id)
         .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Persist the D9 blob hashes of one capture: `audio_asset` (BLAKE3 hex
+    /// of the audio blob) and the wire `image_asset` value (BLAKE3 hex for a
+    /// real local image file, or the preserved sample key). Primitive strings
+    /// only — hashing itself lives in the services layer. Runs inside an open
+    /// transaction so the hashes commit with the row stamp + sealed event.
+    pub async fn set_capture_blob_assets_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        audio_asset: Option<&str>,
+        image_asset: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET audio_asset = ?, image_asset = ? \
+             WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(audio_asset)
+        .bind(image_asset)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Same as [`Self::set_capture_blob_assets_tx`] in its own transaction.
+    pub async fn set_capture_blob_assets(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        audio_asset: Option<&str>,
+        image_asset: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .set_capture_blob_assets_tx(&mut tx, source_id, capture_id, audio_asset, image_asset)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Replace only the device-local `audio_path` locator of one capture
+    /// (D9 per-device resolution: a synced `audio_asset` hash resolves to this
+    /// device's blob path here, never on the wire).
+    pub async fn set_capture_audio_path(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        audio_path: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET audio_path = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(audio_path)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
     }
