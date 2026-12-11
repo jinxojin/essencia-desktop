@@ -32,10 +32,10 @@ pub use domain::{
     ContextMenuState, ContextMenuTarget, ExtractedLink, GlobalHotkeyAction, GlobalHotkeyBackend,
     GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
     ImageLightboxState, LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData,
-    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PendingChange,
-    QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget,
-    SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PairedDeviceSummary,
+    PeerSyncInfoData, PeerSyncState, PendingChange, QuickCaptureDraft, RecordedVoiceClip,
+    SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion,
+    TranscriptChunkData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -596,6 +596,27 @@ pub enum AppMessage {
     /// Backup export finished: `Ok(<export folder path>)` on success or
     /// `Err(reason)` when the export could not be written.
     ExportBackupFinished(Result<String, String>),
+    /// Load (or refresh) the peer-sync identity panel: device id,
+    /// fingerprint, pairing code, paired devices, and sealed-event count.
+    /// Separate from Essential MCP sync — never touches `sync_status`.
+    PeerSyncInfoRequested,
+    /// Peer-sync info reply from the [`StoreRuntime`].
+    PeerSyncInfoLoaded(Result<Box<PeerSyncInfoData>, String>),
+    /// Copy this device's `ESSA1:...` pairing code (the UI shell performs
+    /// the actual clipboard write, mirroring [`AppMessage::CopyToClipboard`]).
+    PeerSyncCopyCodeRequested,
+    /// Edit the paste-to-pair draft.
+    PeerSyncPasteDraftChanged(String),
+    /// Pair with the device whose `ESSA1:...` code is in the paste draft.
+    PeerSyncPairRequested,
+    /// Paste-to-pair reply: the newly paired device, or the failure reason.
+    PeerSyncPairFinished(Result<Box<PairedDeviceSummary>, String>),
+    /// Unpair the device with this id.
+    PeerSyncUnpairRequested(String),
+    /// Unpair reply: `Ok(device_id)` or the failure reason.
+    PeerSyncUnpairFinished(Result<String, String>),
+    /// Dismiss the peer-sync error banner.
+    PeerSyncDismissError,
     /// Copy the given text to the system clipboard. Inert in this pure core
     /// transition — the UI shell executes it via `iced::clipboard::write`
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
@@ -795,6 +816,20 @@ pub enum AppEffect {
         /// Managed configuration to persist.
         config: Box<ManagedAiConfigData>,
     },
+    /// Load the peer-sync identity panel snapshot (device id, fingerprint,
+    /// pairing code, paired devices, sealed-event count) — Phase B4a/D11.
+    StoreLoadPeerSyncInfo,
+    /// Decode a pasted `ESSA1:...` pairing code and register its device as
+    /// paired (executed by [`StoreRuntime`] via `PeerSyncService`).
+    StorePairFromCode {
+        /// Raw pasted pairing code.
+        code: String,
+    },
+    /// Remove a paired device and prune acked tombstones (ADR-0005 §5).
+    StoreUnpairDevice {
+        /// Peer device id to remove.
+        device_id: String,
+    },
     /// Capture the current screen into `<media dir>/{stem}.png`; the reply
     /// echoes `seq` for staleness gating.
     MediaCaptureScreen {
@@ -979,7 +1014,10 @@ impl AppEffect {
             | Self::StoreReloadWorkspace
             | Self::StoreExportBackup { .. }
             | Self::StoreSaveAiConfig { .. }
-            | Self::StoreSaveManagedAiConfig { .. } => EffectFamily::Store,
+            | Self::StoreSaveManagedAiConfig { .. }
+            | Self::StoreLoadPeerSyncInfo
+            | Self::StorePairFromCode { .. }
+            | Self::StoreUnpairDevice { .. } => EffectFamily::Store,
             Self::MediaCaptureScreen { .. }
             | Self::MediaPasteClipboard { .. }
             | Self::ProbeClipboard { .. }
@@ -1145,6 +1183,9 @@ pub struct AppState {
     pub collection_draft: String,
     /// Honest MCP sync status (never claims a connection).
     pub sync_status: SyncStatus,
+    /// Device-to-device peer-sync panel state (Phase B4a/D11) — fully
+    /// separate from MCP `sync_status` and `pending_changes`.
+    pub peer_sync: PeerSyncState,
     /// Locally recorded changes waiting to sync once MCP exists.
     pub pending_changes: Vec<PendingChange>,
     /// Services facade producing sample data and the sync boundary.
@@ -1321,6 +1362,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         selected_collection: None,
         collection_draft: String::new(),
         sync_status: SyncStatus::from(service.sync_status()),
+        peer_sync: PeerSyncState::default(),
         pending_changes: Vec::new(),
         service,
         mcp_auth: McpAuthState::Disconnected,
@@ -1409,6 +1451,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 effects.push(AppEffect::AiRefreshManagedStatus {
                     config: Box::new(state.managed_ai.clone()),
                 });
+            }
+            if tab == Some(SettingsTab::PeerSync)
+                && !state.peer_sync.loaded
+                && !state.peer_sync.loading
+            {
+                state.peer_sync.loading = true;
+                effects.push(AppEffect::StoreLoadPeerSyncInfo);
             }
             debug!(tab = ?tab, "settings tab selected");
         }
@@ -3517,6 +3566,132 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 }
             }
         }
+        // -- Phase B4a / D11: peer sync (separate from MCP sync_status) -----
+        AppMessage::PeerSyncInfoRequested => {
+            if !state.peer_sync.loading {
+                state.peer_sync.loading = true;
+                effects.push(AppEffect::StoreLoadPeerSyncInfo);
+            }
+        }
+        AppMessage::PeerSyncInfoLoaded(result) => {
+            state.peer_sync.loading = false;
+            match result {
+                Ok(info) => {
+                    state.peer_sync.loaded = true;
+                    state.peer_sync.device_id = info.device_id;
+                    state.peer_sync.fingerprint = info.fingerprint;
+                    state.peer_sync.pairing_code = info.pairing_code;
+                    state.peer_sync.pairing_code_copied = false;
+                    state.peer_sync.paired_devices = info.paired_devices;
+                    state.peer_sync.sealed_event_count = info.sealed_event_count;
+                    state.peer_sync.status = domain::peer_sync_status_line(
+                        state.peer_sync.paired_devices.len(),
+                        state.peer_sync.sealed_event_count,
+                    );
+                    state.peer_sync.error = None;
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncCopyCodeRequested => {
+            if state.peer_sync.pairing_code.is_empty() {
+                state.peer_sync.error = Some("Pairing code is not loaded yet.".to_owned());
+            } else {
+                // The clipboard write itself runs in the UI shell
+                // (`crate::ui::update_app` intercepts this message).
+                state.peer_sync.pairing_code_copied = true;
+                state.peer_sync.error = None;
+                state.peer_sync.status =
+                    "Pairing code copied — share it only with a device you trust.".to_owned();
+            }
+        }
+        AppMessage::PeerSyncPasteDraftChanged(draft) => {
+            state.peer_sync.paste_draft = draft;
+        }
+        AppMessage::PeerSyncPairRequested => {
+            let code = state.peer_sync.paste_draft.trim().to_owned();
+            if code.is_empty() {
+                state.peer_sync.error =
+                    Some("Paste a pairing code starting with ESSA1: first.".to_owned());
+                return effects;
+            }
+            if state.peer_sync.pairing_in_progress {
+                return effects;
+            }
+            state.peer_sync.pairing_in_progress = true;
+            state.peer_sync.error = None;
+            effects.push(AppEffect::StorePairFromCode { code });
+        }
+        AppMessage::PeerSyncPairFinished(result) => {
+            state.peer_sync.pairing_in_progress = false;
+            match result {
+                Ok(summary) => {
+                    let status = domain::peer_sync_status_line(
+                        state
+                            .peer_sync
+                            .paired_devices
+                            .iter()
+                            .filter(|d| d.device_id != summary.device_id)
+                            .count()
+                            + 1,
+                        state.peer_sync.sealed_event_count,
+                    );
+                    if let Some(existing) = state
+                        .peer_sync
+                        .paired_devices
+                        .iter_mut()
+                        .find(|d| d.device_id == summary.device_id)
+                    {
+                        *existing = *summary;
+                    } else {
+                        state.peer_sync.paired_devices.push(*summary);
+                    }
+                    state.peer_sync.paste_draft = String::new();
+                    state.peer_sync.error = None;
+                    state.peer_sync.loaded = true;
+                    state.peer_sync.status = status;
+                    // Refresh counts/identity from the store.
+                    state.peer_sync.loading = true;
+                    effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncUnpairRequested(device_id) => {
+            if state.peer_sync.unpairing_device_id.is_some() {
+                return effects;
+            }
+            state.peer_sync.unpairing_device_id = Some(device_id.clone());
+            state.peer_sync.error = None;
+            effects.push(AppEffect::StoreUnpairDevice { device_id });
+        }
+        AppMessage::PeerSyncUnpairFinished(result) => match result {
+            Ok(device_id) => {
+                state
+                    .peer_sync
+                    .paired_devices
+                    .retain(|d| d.device_id != device_id);
+                state.peer_sync.unpairing_device_id = None;
+                state.peer_sync.error = None;
+                state.peer_sync.status = domain::peer_sync_status_line(
+                    state.peer_sync.paired_devices.len(),
+                    state.peer_sync.sealed_event_count,
+                );
+                state.peer_sync.loading = true;
+                effects.push(AppEffect::StoreLoadPeerSyncInfo);
+            }
+            Err(err) => {
+                state.peer_sync.unpairing_device_id = None;
+                state.peer_sync.error = Some(err);
+            }
+        },
+        AppMessage::PeerSyncDismissError => {
+            state.peer_sync.error = None;
+        }
         // Deliberately inert here: the clipboard write is a UI-shell side
         // effect executed via `iced::clipboard::write` in
         // `crate::ui::update_app`.
@@ -4165,6 +4340,161 @@ mod tests {
         assert!(state.pending_changes.is_empty());
         assert!(!state.sync_status.connected);
         assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
+    }
+
+    fn sample_peer_info() -> PeerSyncInfoData {
+        PeerSyncInfoData {
+            device_id: "a1a2a3a4a5a6a7a8".to_owned(),
+            fingerprint: "abcd-ef01".to_owned(),
+            pairing_code: "ESSA1:secret-payload".to_owned(),
+            paired_devices: Vec::new(),
+            sealed_event_count: 3,
+        }
+    }
+
+    #[test]
+    fn peer_sync_tab_sits_between_storage_and_integrations() {
+        assert_eq!(SettingsTab::ALL.len(), 7);
+        assert_eq!(SettingsTab::ALL[3], SettingsTab::Storage);
+        assert_eq!(SettingsTab::ALL[4], SettingsTab::PeerSync);
+        assert_eq!(SettingsTab::ALL[5], SettingsTab::Integrations);
+        assert_eq!(SettingsTab::PeerSync.label(), "Peer Sync");
+    }
+
+    #[test]
+    fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+
+        // Selecting the tab loads info exactly once.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+        assert!(state.peer_sync.loading);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        assert!(fx.is_empty(), "in-flight load is not duplicated");
+
+        // Copy before load: honest peer error, MCP untouched.
+        update(&mut state, AppMessage::PeerSyncCopyCodeRequested);
+        assert_eq!(
+            state.peer_sync.error.as_deref(),
+            Some("Pairing code is not loaded yet.")
+        );
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.mcp_error.is_none());
+        assert!(state.pending_changes.is_empty());
+
+        // Info load populates the panel; status is peer-only copy.
+        update(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        );
+        assert!(state.peer_sync.loaded);
+        assert!(!state.peer_sync.loading);
+        assert_eq!(state.peer_sync.device_id, "a1a2a3a4a5a6a7a8");
+        assert_eq!(state.peer_sync.fingerprint, "abcd-ef01");
+        assert!(state.peer_sync.status.contains("No paired devices"));
+        assert!(state.peer_sync.status.contains("3 sealed events"));
+        assert_eq!(state.peer_sync.error, None);
+        assert_eq!(state.sync_status, mcp_before);
+
+        // Debug must never leak the vault-bearing pairing code or draft.
+        update(
+            &mut state,
+            AppMessage::PeerSyncPasteDraftChanged("ESSA1:draft-secret".to_owned()),
+        );
+        let debug = format!("{:?}", state.peer_sync);
+        assert!(!debug.contains("secret-payload"));
+        assert!(!debug.contains("draft-secret"));
+        assert!(debug.contains("[redacted]"));
+
+        // Copy now succeeds and flips only peer feedback.
+        update(&mut state, AppMessage::PeerSyncCopyCodeRequested);
+        assert!(state.peer_sync.pairing_code_copied);
+        assert!(state.peer_sync.status.contains("copied"));
+        assert_eq!(state.sync_status, mcp_before);
+
+        // Empty paste is a peer error with no effect; a real paste emits a
+        // trimmed pair effect and marks the request in flight.
+        let mut blank = boot();
+        update(
+            &mut blank,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        let fx = update_with_effects(&mut blank, AppMessage::PeerSyncPairRequested);
+        assert!(fx.is_empty());
+        assert!(blank.peer_sync.error.as_deref().unwrap().contains("ESSA1:"));
+
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncPairRequested);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StorePairFromCode {
+                code: "ESSA1:draft-secret".to_owned()
+            }]
+        );
+        assert!(state.peer_sync.pairing_in_progress);
+
+        // Pair reply inserts the device, clears the draft, refreshes info.
+        let summary = PairedDeviceSummary {
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            label: "Pixel".to_owned(),
+            node_id: Some("node-1".to_owned()),
+            server_url: None,
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairFinished(Ok(Box::new(summary))),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+        assert!(!state.peer_sync.pairing_in_progress);
+        assert!(state.peer_sync.paste_draft.is_empty());
+        assert_eq!(state.peer_sync.paired_devices.len(), 1);
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.pending_changes.is_empty());
+
+        // Unpair round-trip removes the device and refreshes.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncUnpairRequested("b1b2b3b4b5b6b7b8".to_owned()),
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreUnpairDevice {
+                device_id: "b1b2b3b4b5b6b7b8".to_owned()
+            }]
+        );
+        assert_eq!(
+            state.peer_sync.unpairing_device_id.as_deref(),
+            Some("b1b2b3b4b5b6b7b8")
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncUnpairFinished(Ok("b1b2b3b4b5b6b7b8".to_owned())),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+        assert!(state.peer_sync.paired_devices.is_empty());
+        assert_eq!(state.peer_sync.unpairing_device_id, None);
+        assert_eq!(state.sync_status, mcp_before);
+
+        // Failures land in the peer channel only.
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairFinished(Err("invalid pairing code: bad".to_owned())),
+        );
+        assert_eq!(
+            state.peer_sync.error.as_deref(),
+            Some("invalid pairing code: bad")
+        );
+        assert!(state.mcp_error.is_none());
+        assert!(state.persistence_error.is_none());
+        update(&mut state, AppMessage::PeerSyncDismissError);
+        assert_eq!(state.peer_sync.error, None);
+        assert_eq!(state.sync_status, mcp_before);
     }
 
     #[test]

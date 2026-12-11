@@ -1119,6 +1119,15 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     // by the pure core and written here — capture BEFORE the core transition
     // mutates state (the copy messages close the menu but leave lists intact).
     let share_copy = share_clipboard_text(state, &message);
+    // Peer-sync pairing-code copy (Phase B4a): the pure core records the
+    // copied feedback; the shell performs the clipboard write here.
+    let peer_copy = if matches!(message, AppMessage::PeerSyncCopyCodeRequested)
+        && !state.peer_sync.pairing_code.is_empty()
+    {
+        Some(state.peer_sync.pairing_code.clone())
+    } else {
+        None
+    };
     if !state.search_open
         && matches!(
             message,
@@ -1140,6 +1149,9 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
 
     let mut tasks: Vec<Task<AppMessage>> = Vec::new();
     if let Some(text) = share_copy {
+        tasks.push(iced::clipboard::write(text));
+    }
+    if let Some(text) = peer_copy {
         tasks.push(iced::clipboard::write(text));
     }
     if let Some(target) = focus_target(open_before, capture_before, &query_before, state) {

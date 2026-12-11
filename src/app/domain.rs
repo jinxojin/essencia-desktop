@@ -56,6 +56,9 @@ pub enum SettingsTab {
     Hotkeys,
     /// Local SQLite + FTS5 storage location and workspace reset/clear controls.
     Storage,
+    /// Device-to-device peer sync: ESSA1 pairing code, fingerprint, and the
+    /// paired-devices list. Completely separate from Essential MCP.
+    PeerSync,
     /// Optional Nothing Essential Space MCP connection and sync log.
     Integrations,
     /// Independent GPL-3.0 local-first info and dev load-state previews.
@@ -64,11 +67,12 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     /// Ordered list of all Settings sub-menu tabs.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::LocalAi,
         Self::Hotkeys,
         Self::Storage,
+        Self::PeerSync,
         Self::Integrations,
         Self::About,
     ];
@@ -80,6 +84,7 @@ impl SettingsTab {
             Self::LocalAi => "Local AI",
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
+            Self::PeerSync => "Peer Sync",
             Self::Integrations => "Integrations",
             Self::About => "About",
         }
@@ -673,6 +678,137 @@ impl From<SyncInfo> for SyncStatus {
             note: info.note,
             capabilities: info.capabilities,
         }
+    }
+}
+
+/// One paired peer as the app layer sees it (public material only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceSummary {
+    /// Peer device id (16-hex).
+    pub device_id: String,
+    /// Human label carried by the peer's pairing payload.
+    pub label: String,
+    /// Iroh-style node id, when the peer announced one.
+    pub node_id: Option<String>,
+    /// Self-hosted mailbox URL, when configured.
+    pub server_url: Option<String>,
+}
+
+/// Peer-sync identity snapshot loaded from the store (Phase B4a / D11).
+/// `pairing_code` embeds vault material (`ESSA1:...`), so `Debug` is
+/// redacted — it must never reach logs or panic messages.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerSyncInfoData {
+    /// This device's 16-hex id.
+    pub device_id: String,
+    /// Human-comparable fingerprint (`abcd-ef01`, 8 hex chars + dash).
+    pub fingerprint: String,
+    /// Copyable `ESSA1:...` pairing code for this device.
+    pub pairing_code: String,
+    /// Currently paired devices.
+    pub paired_devices: Vec<PairedDeviceSummary>,
+    /// Sealed sync events recorded locally.
+    pub sealed_event_count: i64,
+}
+
+impl std::fmt::Debug for PeerSyncInfoData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerSyncInfoData")
+            .field("device_id", &self.device_id)
+            .field("fingerprint", &self.fingerprint)
+            .field("pairing_code", &"[redacted]")
+            .field("paired_devices", &self.paired_devices)
+            .field("sealed_event_count", &self.sealed_event_count)
+            .finish()
+    }
+}
+
+/// Pure Layer-1 peer-sync state (Settings -> Peer Sync). Deliberately
+/// separate from [`SyncStatus`] (Essential MCP) and `pending_changes`:
+/// neither ever drives this panel, and this panel never claims an MCP
+/// connection. `Debug` redacts the pairing code and paste draft, both of
+/// which can carry vault material.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerSyncState {
+    /// `true` once an info payload has loaded successfully.
+    pub loaded: bool,
+    /// `true` while an info load is in flight.
+    pub loading: bool,
+    /// This device's 16-hex id (empty until loaded).
+    pub device_id: String,
+    /// Human-comparable fingerprint (empty until loaded).
+    pub fingerprint: String,
+    /// Copyable `ESSA1:...` pairing code (empty until loaded).
+    pub pairing_code: String,
+    /// `true` after the user pressed Copy for the pairing code.
+    pub pairing_code_copied: bool,
+    /// Paired devices.
+    pub paired_devices: Vec<PairedDeviceSummary>,
+    /// Sealed sync events recorded locally.
+    pub sealed_event_count: i64,
+    /// Paste-to-pair input draft (`ESSA1:...` text).
+    pub paste_draft: String,
+    /// `true` while a paste-to-pair request is in flight.
+    pub pairing_in_progress: bool,
+    /// Device id whose unpair request is in flight, if any.
+    pub unpairing_device_id: Option<String>,
+    /// Honest peer-sync status line (never mentions MCP state).
+    pub status: String,
+    /// Recoverable peer-sync error banner, if any.
+    pub error: Option<String>,
+}
+
+impl Default for PeerSyncState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            loading: false,
+            device_id: String::new(),
+            fingerprint: String::new(),
+            pairing_code: String::new(),
+            pairing_code_copied: false,
+            paired_devices: Vec::new(),
+            sealed_event_count: 0,
+            paste_draft: String::new(),
+            pairing_in_progress: false,
+            unpairing_device_id: None,
+            status: "Peer sync not loaded yet".to_owned(),
+            error: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for PeerSyncState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerSyncState")
+            .field("loaded", &self.loaded)
+            .field("loading", &self.loading)
+            .field("device_id", &self.device_id)
+            .field("fingerprint", &self.fingerprint)
+            .field("pairing_code", &"[redacted]")
+            .field("pairing_code_copied", &self.pairing_code_copied)
+            .field("paired_devices", &self.paired_devices)
+            .field("sealed_event_count", &self.sealed_event_count)
+            .field("paste_draft", &"[redacted]")
+            .field("pairing_in_progress", &self.pairing_in_progress)
+            .field("unpairing_device_id", &self.unpairing_device_id)
+            .field("status", &self.status)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// Honest peer-sync status line derived from loaded counts. Live transport
+/// (Phase B4b) is named explicitly so B4a never over-claims connectivity.
+pub fn peer_sync_status_line(paired_count: usize, sealed_event_count: i64) -> String {
+    if paired_count == 0 {
+        format!(
+            "No paired devices · {sealed_event_count} sealed events queued locally · live transport arrives in a later update"
+        )
+    } else {
+        format!(
+            "{paired_count} paired device(s) · {sealed_event_count} sealed events · live transport arrives in a later update"
+        )
     }
 }
 

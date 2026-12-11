@@ -20,18 +20,51 @@ use crate::database::DbError;
 use crate::database::queries::{EntityStamp, META_LAST_HLC, PairedDeviceRow, SyncEventLogRow};
 use crate::database::queries::{PeerCaptureRow, PeerCollectionRow, PeerEventRow, PeerTaskRow};
 use crate::integrations::peer_sync::{PeerSyncError, SyncIdentity};
-use crate::services::core::crypto::SealedEnvelope;
+use crate::services::core::crypto::{DeviceIdentity, SealedEnvelope};
 use crate::services::core::domain::{
     AiStamp, Capture, CaptureLink, Collection, SpaceEvent, SyncStamp, Task,
 };
 use crate::services::core::hlc::Hlc;
 use crate::services::core::ids::{DeviceId, EntityId};
+use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
 use crate::services::store::{LOCAL_SOURCE_ID, SpaceStore};
 
 /// Default page size for outbound batches (matches the mobile transport's
 /// `events_since` default).
 pub const DEFAULT_BATCH_LIMIT: i64 = 256;
+
+/// Human label carried by this desktop's pairing payloads (Phase B4a).
+pub const DEFAULT_DEVICE_LABEL: &str = "Essencia desktop";
+
+/// Everything the Settings -> Peer Sync panel needs in one snapshot
+/// (Phase B4a / D11). `pairing_code` embeds vault material — never log it
+/// (`Debug` redacts it; the app-layer mirror does the same).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerSyncInfo {
+    /// This device's 16-hex id.
+    pub device_id: String,
+    /// Human-comparable fingerprint (`abcd-ef01`).
+    pub fingerprint: String,
+    /// Copyable `ESSA1:...` pairing code for this device.
+    pub pairing_code: String,
+    /// Currently paired devices (public halves only).
+    pub paired_devices: Vec<PairedDeviceRow>,
+    /// Sealed sync events in the local log.
+    pub sealed_event_count: i64,
+}
+
+impl fmt::Debug for PeerSyncInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerSyncInfo")
+            .field("device_id", &self.device_id)
+            .field("fingerprint", &self.fingerprint)
+            .field("pairing_code", &"[redacted]")
+            .field("paired_devices", &self.paired_devices)
+            .field("sealed_event_count", &self.sealed_event_count)
+            .finish()
+    }
+}
 
 /// One inbound event that could not be applied because its payload failed
 /// to open or its identity was inconsistent (never retried — the log entry
@@ -180,6 +213,104 @@ impl PeerSyncService {
     /// This device's sync identity.
     pub fn identity(&self) -> &SyncIdentity {
         self.store.sync_identity()
+    }
+
+    /// This device's pairing payload (Phase B4a). The X25519 device identity
+    /// is derived deterministically from the vault key bytes so the pairing
+    /// code (and its fingerprint) is stable across loads; persisting a real
+    /// keypair in the keyring is Phase B4b transport work. One scan of the
+    /// resulting code is enough for the peer to join this vault (D11).
+    pub fn local_pairing_payload(&self) -> Result<PairingPayload, PeerSyncError> {
+        let identity = self.identity();
+        let device_identity = DeviceIdentity::from_secret(*identity.vault().as_bytes());
+        Ok(PairingPayload::new(
+            DEFAULT_DEVICE_LABEL,
+            identity.device_id().clone(),
+            &device_identity,
+            identity.vault(),
+            None,
+            None,
+        ))
+    }
+
+    /// `(pairing_code, fingerprint)` for this device — the copyable
+    /// `ESSA1:...` string and its human-comparable `abcd-ef01` fingerprint.
+    pub fn local_pairing_code(&self) -> Result<(String, String), PeerSyncError> {
+        let payload = self.local_pairing_payload()?;
+        let code = payload
+            .encode()
+            .map_err(|err| PeerSyncError(format!("pairing code encode failed: {err}")))?;
+        Ok((code, payload.fingerprint()))
+    }
+
+    /// Decode + validate a pasted/scanned pairing code. Errors are the
+    /// core's honest `PairingError` texts (bad prefix, bad base64, bad
+    /// vault/public key, unsupported version) — never a panic.
+    pub fn decode_pairing_code(raw: &str) -> Result<PairingPayload, PeerSyncError> {
+        PairingPayload::decode(raw.trim())
+            .map_err(|err| PeerSyncError(format!("invalid pairing code: {err}")))
+    }
+
+    /// Fingerprint (`abcd-ef01`) of a pasted pairing code.
+    pub fn fingerprint_for_code(raw: &str) -> Result<String, PeerSyncError> {
+        Ok(Self::decode_pairing_code(raw)?.fingerprint())
+    }
+
+    /// Decode a pasted `ESSA1:...` code and register its emitter as a
+    /// paired device (public key/node/server persisted; the local identity
+    /// is never replaced — joining the peer's vault over the wire is
+    /// transport work). Pairing with this device's own code is rejected.
+    pub async fn pair_from_pairing_code(
+        &self,
+        raw: &str,
+    ) -> Result<PairedDeviceRow, PeerSyncError> {
+        let payload = Self::decode_pairing_code(raw)?;
+        if payload.device_id == *self.identity().device_id() {
+            return Err(PeerSyncError(
+                "this pairing code belongs to this device".to_owned(),
+            ));
+        }
+        let public = payload
+            .peer_public()
+            .map_err(|err| PeerSyncError(format!("invalid pairing code: {err}")))?;
+        self.store
+            .database()
+            .upsert_paired_device(
+                payload.device_id.as_str(),
+                &payload.label,
+                &public,
+                payload.node_id.as_deref(),
+                payload.server_url.as_deref(),
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(PairedDeviceRow {
+            device_id: payload.device_id.as_str().to_owned(),
+            label: payload.label.clone(),
+            node_id: payload.node_id.clone(),
+            server_url: payload.server_url.clone(),
+        })
+    }
+
+    /// Sealed sync events currently in the local log.
+    pub async fn sealed_event_count(&self) -> Result<i64, PeerSyncError> {
+        self.store
+            .database()
+            .count_sync_events()
+            .await
+            .map_err(db_err)
+    }
+
+    /// Full panel snapshot for Settings -> Peer Sync (D11).
+    pub async fn load_info(&self) -> Result<PeerSyncInfo, PeerSyncError> {
+        let (pairing_code, fingerprint) = self.local_pairing_code()?;
+        Ok(PeerSyncInfo {
+            device_id: self.identity().device_id().as_str().to_owned(),
+            fingerprint,
+            pairing_code,
+            paired_devices: self.list_paired().await?,
+            sealed_event_count: self.sealed_event_count().await?,
+        })
     }
 
     /// One outbound page: log events with `seq > after_seq`, skipping events
@@ -1116,6 +1247,87 @@ mod tests {
         assert_eq!(loaded.audio_path.as_deref(), audio_blob.to_str());
 
         let _ = std::fs::remove_dir_all(&b_root);
+    }
+
+    #[tokio::test]
+    async fn pairing_code_is_stable_round_trips_and_pairs_the_peer() {
+        use crate::services::core::crypto::DeviceIdentity;
+        use crate::services::core::pairing::PairingPayload;
+
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, b) = pair_of(&vault).await;
+
+        // Local code: stable across loads, ESSA1-prefixed, 8-hex fingerprint.
+        let (code, fingerprint) = a.service.local_pairing_code().unwrap();
+        let (code2, fingerprint2) = a.service.local_pairing_code().unwrap();
+        assert_eq!(code, code2, "pairing code is stable for one identity");
+        assert_eq!(fingerprint, fingerprint2);
+        assert!(code.starts_with("ESSA1:"));
+        assert_eq!(fingerprint.len(), 9);
+        assert_eq!(
+            PeerSyncService::fingerprint_for_code(&code).unwrap(),
+            fingerprint
+        );
+
+        // The payload decodes back to A's device and vault.
+        let payload = PeerSyncService::decode_pairing_code(&code).unwrap();
+        assert_eq!(payload.device_id.as_str(), a.device);
+        assert_eq!(payload.label, DEFAULT_DEVICE_LABEL);
+        assert_eq!(
+            payload.vault().unwrap().as_bytes(),
+            vault.as_bytes(),
+            "one scan carries the shared vault"
+        );
+
+        // B pairs from A's pasted code; the registration lists A.
+        let row = b.service.pair_from_pairing_code(&code).await.unwrap();
+        assert_eq!(row.device_id, a.device);
+        let paired = b.service.list_paired().await.unwrap();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].device_id, a.device);
+
+        // Self-pairing is rejected; garbage codes decode-error honestly.
+        let own = b.service.local_pairing_code().unwrap().0;
+        let err = b.service.pair_from_pairing_code(&own).await.unwrap_err();
+        assert!(err.to_string().contains("belongs to this device"));
+        for bad in ["https://example.com", "ESSA1:!!!!", ""] {
+            let err = PeerSyncService::decode_pairing_code(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid pairing code"),
+                "{bad:?} -> {err}"
+            );
+        }
+
+        // A hand-built payload with node/server coordinates persists them.
+        let crafted = PairingPayload::new(
+            "Pixel 8",
+            DeviceId::parse("c1c2c3c4c5c6c7c8").unwrap(),
+            &DeviceIdentity::generate(),
+            &vault,
+            Some("node-xyz".to_owned()),
+            Some("https://sync.example.com".to_owned()),
+        )
+        .encode()
+        .unwrap();
+        let row = b.service.pair_from_pairing_code(&crafted).await.unwrap();
+        assert_eq!(row.label, "Pixel 8");
+        assert_eq!(row.node_id.as_deref(), Some("node-xyz"));
+        assert_eq!(row.server_url.as_deref(), Some("https://sync.example.com"));
+        let paired = b.service.list_paired().await.unwrap();
+        assert!(paired.iter().any(|p| p.device_id == row.device_id));
+
+        // load_info aggregates identity, code, paired list, and event count.
+        let info = b.service.load_info().await.unwrap();
+        assert_eq!(info.device_id, b.device);
+        assert!(info.pairing_code.starts_with("ESSA1:"));
+        assert_eq!(info.paired_devices.len(), 2);
+        assert!(info.sealed_event_count >= 0);
+        let debug = format!("{info:?}");
+        assert!(
+            !debug.contains(&info.pairing_code),
+            "Debug redacts pairing code"
+        );
+        assert!(debug.contains("[redacted]"));
     }
 
     #[tokio::test]

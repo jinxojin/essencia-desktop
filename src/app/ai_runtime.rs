@@ -265,6 +265,9 @@ impl AiRuntime {
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
             | AppEffect::StoreExportBackup { .. }
+            | AppEffect::StoreLoadPeerSyncInfo
+            | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::AiProcessCapture { .. }
             | AppEffect::AiCheckHealth { .. }
             | AppEffect::AiRefreshManagedStatus { .. }
@@ -443,6 +446,9 @@ impl AiRuntime {
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
             | AppEffect::StoreExportBackup { .. }
+            | AppEffect::StoreLoadPeerSyncInfo
+            | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::McpStartOAuth { .. }
             | AppEffect::McpCompleteManualCallback(_)

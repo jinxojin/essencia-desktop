@@ -14,11 +14,14 @@ use tokio::sync::{Mutex, OnceCell};
 use tracing::debug;
 
 use crate::services::{
-    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ManagedAiConfig, ServiceTaskStatus,
-    SpaceStore, StoreOpenMode, TaskRecord, default_exports_dir, export_workspace_backup, now_local,
+    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ManagedAiConfig, PeerSyncService,
+    ServiceTaskStatus, SpaceStore, StoreOpenMode, SyncSecretStore, TaskRecord, default_exports_dir,
+    export_workspace_backup, now_local,
 };
 
-use super::domain::{LocalSearchHits, LocalWorkspaceData, StoreOpenTarget};
+use super::domain::{
+    LocalSearchHits, LocalWorkspaceData, PairedDeviceSummary, PeerSyncInfoData, StoreOpenTarget,
+};
 use super::{AppEffect, AppMessage, EffectFamily};
 
 /// FTS5 hit cap applied to local BM25 searches.
@@ -27,11 +30,20 @@ const SEARCH_LIMIT: i64 = 50;
 /// Opaque async handle bridging local [`AppEffect`]s to [`SpaceStore`]
 /// (SQLite + FTS5 persistence). MCP effects belong to [`super::McpRuntime`]
 /// and are ignored here.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoreRuntime {
     mode: StoreOpenMode,
-    store: Arc<OnceCell<SpaceStore>>,
+    store: Arc<OnceCell<Arc<SpaceStore>>>,
     write_gate: Arc<Mutex<()>>,
+    secrets: Option<Arc<dyn SyncSecretStore>>,
+}
+
+impl std::fmt::Debug for StoreRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreRuntime")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StoreRuntime {
@@ -42,15 +54,107 @@ impl StoreRuntime {
             mode: target.into(),
             store: Arc::new(OnceCell::new()),
             write_gate: Arc::new(Mutex::new(())),
+            secrets: None,
         }
+    }
+
+    /// Create a handle with an injected sync-identity store. Tests pass a
+    /// `MemorySyncSecretStore` so the live OS keyring is never touched.
+    pub fn with_secret_store(target: StoreOpenTarget, secrets: Arc<dyn SyncSecretStore>) -> Self {
+        Self {
+            mode: target.into(),
+            store: Arc::new(OnceCell::new()),
+            write_gate: Arc::new(Mutex::new(())),
+            secrets: Some(secrets),
+        }
+    }
+
+    async fn store_cell(&self) -> Result<&Arc<SpaceStore>, String> {
+        self.store
+            .get_or_try_init(|| async {
+                let opened = match &self.secrets {
+                    Some(secrets) => {
+                        SpaceStore::open_with(self.mode.clone(), Arc::clone(secrets)).await
+                    }
+                    None => SpaceStore::open_with_os_keyring(self.mode.clone()).await,
+                };
+                opened.map(Arc::new)
+            })
+            .await
+            .map_err(|err| format!("local store unavailable: {err}"))
     }
 
     /// The lazily opened shared store; error mapped to an opaque message.
     async fn store(&self) -> Result<&SpaceStore, String> {
-        self.store
-            .get_or_try_init(|| SpaceStore::open_with_os_keyring(self.mode.clone()))
-            .await
-            .map_err(|err| format!("local store unavailable: {err}"))
+        Ok(self.store_cell().await?.as_ref())
+    }
+
+    /// Shared `Arc` handle for services that take ownership (peer sync).
+    async fn store_arc(&self) -> Result<Arc<SpaceStore>, String> {
+        Ok(Arc::clone(self.store_cell().await?))
+    }
+
+    /// Execute a peer-sync effect (Phase B4a / D11) through
+    /// [`PeerSyncService`] and reply on the peer-sync channel. Pairing
+    /// decodes `ESSA1:...` codes in the services layer; unpairing removes
+    /// the paired device and prunes acked tombstones (ADR-0005 §5).
+    async fn execute_peer_sync(self, effect: AppEffect) -> Option<AppMessage> {
+        let is_load = matches!(effect, AppEffect::StoreLoadPeerSyncInfo);
+        let _write_guard = if is_load {
+            None
+        } else {
+            Some(self.write_gate.lock().await)
+        };
+        let service = match self.store_arc().await {
+            Ok(store) => PeerSyncService::new(store),
+            Err(msg) => {
+                return Some(match effect {
+                    AppEffect::StoreLoadPeerSyncInfo => AppMessage::PeerSyncInfoLoaded(Err(msg)),
+                    AppEffect::StorePairFromCode { .. } => {
+                        AppMessage::PeerSyncPairFinished(Err(msg))
+                    }
+                    AppEffect::StoreUnpairDevice { .. } => {
+                        AppMessage::PeerSyncUnpairFinished(Err(msg))
+                    }
+                    _ => unreachable!("checked by execute_peer_sync dispatch"),
+                });
+            }
+        };
+        Some(match effect {
+            AppEffect::StoreLoadPeerSyncInfo => AppMessage::PeerSyncInfoLoaded(
+                service
+                    .load_info()
+                    .await
+                    .map(|info| Box::new(peer_info_data(info)))
+                    .map_err(|err| err.to_string()),
+            ),
+            AppEffect::StorePairFromCode { code } => AppMessage::PeerSyncPairFinished(
+                service
+                    .pair_from_pairing_code(&code)
+                    .await
+                    .map(|row| {
+                        Box::new(PairedDeviceSummary {
+                            device_id: row.device_id,
+                            label: row.label,
+                            node_id: row.node_id,
+                            server_url: row.server_url,
+                        })
+                    })
+                    .map_err(|err| err.to_string()),
+            ),
+            AppEffect::StoreUnpairDevice { device_id } => {
+                let result = match service.unpair_device(&device_id).await {
+                    Ok(_) => service
+                        .prune_acked_tombstones()
+                        .await
+                        .map(|_| device_id.clone())
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                };
+                AppMessage::PeerSyncUnpairFinished(result)
+            }
+            _ => unreachable!("checked by execute_peer_sync dispatch"),
+        })
     }
 
     /// Open the store once and load the full local workspace + preferences.
@@ -87,6 +191,16 @@ impl StoreRuntime {
     pub async fn execute(self, effect: AppEffect) -> Option<AppMessage> {
         if effect.family() != EffectFamily::Store {
             return None;
+        }
+        // Peer-sync effects reply on their own channel (never the MCP or
+        // generic persistence banners) and need an owned store handle.
+        if matches!(
+            effect,
+            AppEffect::StoreLoadPeerSyncInfo
+                | AppEffect::StorePairFromCode { .. }
+                | AppEffect::StoreUnpairDevice { .. }
+        ) {
+            return self.execute_peer_sync(effect).await;
         }
         let is_read_only = matches!(
             effect,
@@ -354,6 +468,13 @@ impl StoreRuntime {
                     .map(|summary| summary.folder.display().to_string());
                 Some(AppMessage::ExportBackupFinished(result))
             }
+            // Peer-sync effects were dispatched to `execute_peer_sync`
+            // above; they can never reach this match.
+            AppEffect::StoreLoadPeerSyncInfo
+            | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreUnpairDevice { .. } => {
+                unreachable!("dispatched to execute_peer_sync above")
+            }
             // MCP effects were filtered by the `EffectFamily::Store` gate
             // above; an exhaustive match with NO `_ =>` catch-all keeps a
             // future Media/AI variant a compile error until it is routed.
@@ -393,6 +514,28 @@ impl StoreRuntime {
                 unreachable!("checked by EffectFamily::Store")
             }
         }
+    }
+}
+
+/// Map the services peer-sync snapshot into the app-domain payload. The
+/// paired-row fields are read by inference from the services return type —
+/// this layer never names database types.
+fn peer_info_data(info: crate::services::PeerSyncInfo) -> PeerSyncInfoData {
+    PeerSyncInfoData {
+        device_id: info.device_id,
+        fingerprint: info.fingerprint,
+        pairing_code: info.pairing_code,
+        paired_devices: info
+            .paired_devices
+            .into_iter()
+            .map(|row| PairedDeviceSummary {
+                device_id: row.device_id,
+                label: row.label,
+                node_id: row.node_id,
+                server_url: row.server_url,
+            })
+            .collect(),
+        sealed_event_count: info.sealed_event_count,
     }
 }
 
@@ -463,7 +606,11 @@ mod tests {
     }
 
     fn runtime() -> StoreRuntime {
-        StoreRuntime::new(StoreOpenTarget::InMemory)
+        // Memory identity store: tests never touch the live OS keyring.
+        StoreRuntime::with_secret_store(
+            StoreOpenTarget::InMemory,
+            Arc::new(crate::services::MemorySyncSecretStore::new()),
+        )
     }
 
     #[tokio::test]
@@ -1066,6 +1213,129 @@ mod tests {
                 })
                 .await,
             None
+        );
+    }
+
+    fn peer_info(message: Option<AppMessage>) -> PeerSyncInfoData {
+        match message {
+            Some(AppMessage::PeerSyncInfoLoaded(Ok(info))) => *info,
+            Some(AppMessage::PeerSyncInfoLoaded(Err(err))) => panic!("peer info failed: {err}"),
+            other => panic!("expected PeerSyncInfoLoaded, got {other:?}"),
+        }
+    }
+
+    /// A second device's pairing code, minted through the real services
+    /// pairing helpers on an isolated in-memory store (memory identity —
+    /// the OS keyring is never touched).
+    async fn other_device_code() -> String {
+        let store = Arc::new(
+            SpaceStore::open_with(
+                StoreOpenMode::InMemory,
+                Arc::new(crate::services::MemorySyncSecretStore::new()),
+            )
+            .await
+            .unwrap(),
+        );
+        PeerSyncService::new(store).local_pairing_code().unwrap().0
+    }
+
+    #[tokio::test]
+    async fn peer_sync_load_pair_and_unpair_round_trip() {
+        let runtime = runtime();
+
+        // Load: identity + fingerprint + ESSA1 code + empty paired list.
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert_eq!(info.device_id.len(), 16);
+        assert_eq!(info.fingerprint.len(), 9, "abcd-ef01 shape");
+        assert!(info.fingerprint.contains('-'));
+        assert!(info.pairing_code.starts_with("ESSA1:"));
+        assert!(info.paired_devices.is_empty());
+        assert_eq!(info.sealed_event_count, 0);
+
+        // Pairing with this device's own code is rejected honestly.
+        let own_code = info.pairing_code.clone();
+        match runtime
+            .clone()
+            .execute(AppEffect::StorePairFromCode { code: own_code })
+            .await
+        {
+            Some(AppMessage::PeerSyncPairFinished(Err(err))) => {
+                assert!(err.contains("belongs to this device"), "got: {err}");
+            }
+            other => panic!("expected self-pair rejection, got {other:?}"),
+        }
+
+        // Invalid codes error on the peer channel and pair nothing.
+        for bad in ["https://example.com", "ESSA1:!!!!", "ESSA1:not-json"] {
+            match runtime
+                .clone()
+                .execute(AppEffect::StorePairFromCode {
+                    code: bad.to_owned(),
+                })
+                .await
+            {
+                Some(AppMessage::PeerSyncPairFinished(Err(err))) => {
+                    assert!(err.contains("invalid pairing code"), "got: {err}");
+                }
+                other => panic!("expected invalid-code rejection, got {other:?}"),
+            }
+        }
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert!(info.paired_devices.is_empty(), "bad codes paired nothing");
+
+        // A real ESSA1 code pairs its emitter; the pairing persists.
+        let code = other_device_code().await;
+        let peer_device_id = match runtime
+            .clone()
+            .execute(AppEffect::StorePairFromCode { code })
+            .await
+        {
+            Some(AppMessage::PeerSyncPairFinished(Ok(summary))) => {
+                assert_eq!(summary.label, "Essencia desktop");
+                assert_ne!(summary.device_id, info.device_id);
+                summary.device_id
+            }
+            other => panic!("expected pair success, got {other:?}"),
+        };
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert_eq!(info.paired_devices.len(), 1);
+        assert_eq!(info.paired_devices[0].device_id, peer_device_id);
+
+        // Unpair removes the device persistently (and prunes tombstones).
+        match runtime
+            .clone()
+            .execute(AppEffect::StoreUnpairDevice {
+                device_id: peer_device_id.clone(),
+            })
+            .await
+        {
+            Some(AppMessage::PeerSyncUnpairFinished(Ok(id))) => assert_eq!(id, peer_device_id),
+            other => panic!("expected unpair success, got {other:?}"),
+        }
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert!(
+            info.paired_devices.is_empty(),
+            "unpair persists across loads"
         );
     }
 

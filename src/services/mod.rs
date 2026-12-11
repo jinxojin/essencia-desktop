@@ -39,6 +39,7 @@ pub use crate::platform::global_hotkeys::{
 };
 
 pub use crate::integrations::ai::catalog::{ComputeTarget, ModelPreset};
+pub use crate::integrations::peer_sync::{MemorySyncSecretStore, SyncIdentity, SyncSecretStore};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
@@ -68,7 +69,10 @@ pub use media::{
     VoiceRecorderHandle, capture_screen_file, open_voice_player, probe_clipboard_text,
     read_clipboard_media,
 };
-pub use peer_sync::{DEFAULT_BATCH_LIMIT, PeerBatchFailure, PeerBatchOutcome, PeerSyncService};
+pub use peer_sync::{
+    DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, PeerBatchFailure, PeerBatchOutcome, PeerSyncInfo,
+    PeerSyncService,
+};
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
     WorkspacePreferences, WorkspaceSnapshot,

@@ -1460,6 +1460,252 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 }
 
 /// MCP connection & sync section embedded inside Settings.
+/// Settings -> Peer Sync drill-down (Phase B4a / D11): this device's id,
+/// fingerprint, and copyable `ESSA1:...` pairing code, paste-to-pair input,
+/// and the paired-devices list. Status and errors render from
+/// `state.peer_sync` only — visually and functionally separate from the
+/// Essential MCP connection panel below it in the index.
+fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let peer = &state.peer_sync;
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        section_label(mode, "PEER SYNC"),
+        text("Device-to-device sync for this workspace, separate from Essential MCP. Pairing codes carry this workspace's vault key — share them only with devices you trust.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    ];
+
+    if let Some(err) = &peer.error {
+        body.push(copyable_error_banner(
+            mode,
+            err,
+            AppMessage::CopyToClipboard(err.clone()),
+        ));
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Dismiss error",
+                Some(AppMessage::PeerSyncDismissError),
+            )
+            .into(),
+        );
+    }
+
+    if peer.loading {
+        body.push(ai_processing_badge(mode, "LOADING"));
+    }
+
+    body.push(
+        meta_pair(
+            mode,
+            "DEVICE ID".to_owned(),
+            if peer.device_id.is_empty() {
+                "not loaded yet".to_owned()
+            } else {
+                peer.device_id.clone()
+            },
+        )
+        .into(),
+    );
+    body.push(
+        meta_pair(
+            mode,
+            "FINGERPRINT".to_owned(),
+            if peer.fingerprint.is_empty() {
+                "not loaded yet".to_owned()
+            } else {
+                peer.fingerprint.clone()
+            },
+        )
+        .into(),
+    );
+    body.push(
+        meta_pair(
+            mode,
+            "SEALED EVENTS".to_owned(),
+            peer.sealed_event_count.to_string(),
+        )
+        .into(),
+    );
+
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "PAIRING CODE"));
+    if peer.pairing_code.is_empty() {
+        body.push(
+            text("Pairing code loads with this device's sync identity.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    } else {
+        body.push(
+            text(peer.pairing_code.clone())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Secondary,
+            "Copy pairing code",
+            if peer.pairing_code.is_empty() {
+                None
+            } else {
+                Some(AppMessage::PeerSyncCopyCodeRequested)
+            },
+        )
+        .into(),
+    );
+    if peer.pairing_code_copied {
+        body.push(
+            text("Pairing code copied — compare fingerprints on both devices before trusting the pair.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "PAIR A DEVICE"));
+    body.push(
+        container(labeled_input_advanced(
+            mode,
+            "PAIRING CODE",
+            "ESSA1:...",
+            &peer.paste_draft,
+            AppMessage::PeerSyncPasteDraftChanged,
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: Some(AppMessage::PeerSyncPairRequested),
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+    );
+    // The single Execute fill on this screen: pairing is the forward action.
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Execute,
+            if peer.pairing_in_progress {
+                "Pairing…"
+            } else {
+                "Pair device"
+            },
+            if peer.pairing_in_progress || peer.paste_draft.trim().is_empty() {
+                None
+            } else {
+                Some(AppMessage::PeerSyncPairRequested)
+            },
+        )
+        .into(),
+    );
+
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "PAIRED DEVICES"));
+    if peer.paired_devices.is_empty() {
+        body.push(
+            text("No paired devices yet.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    } else {
+        for device in &peer.paired_devices {
+            let mut detail: Vec<Element<'a, AppMessage>> = vec![
+                text(device.label.clone())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::BODY)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill)
+                    .into(),
+                text(device.device_id.clone())
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if let Some(node_id) = &device.node_id {
+                detail.push(
+                    text(node_id.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            if let Some(server_url) = &device.server_url {
+                detail.push(
+                    text(server_url.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            let unpairing = peer.unpairing_device_id.as_deref() == Some(device.device_id.as_str());
+            body.push(
+                Row::with_children(vec![
+                    Column::with_children(detail)
+                        .spacing(spacing::XS)
+                        .width(Length::Fill)
+                        .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Destructive,
+                        if unpairing { "Unpairing…" } else { "Unpair" },
+                        if unpairing {
+                            None
+                        } else {
+                            Some(AppMessage::PeerSyncUnpairRequested(
+                                device.device_id.clone(),
+                            ))
+                        },
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::MD)
+                .into(),
+            );
+        }
+    }
+
+    body.push(
+        text(peer.status.clone())
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+
+    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
+        .width(Length::Fill)
+        .into()
+}
+
 fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
@@ -1927,6 +2173,9 @@ pub fn settings_with_motion<'a>(
                     SettingsTab::Storage => {
                         "Local SQLite database, reset sample data, and clear workspace"
                     }
+                    SettingsTab::PeerSync => {
+                        "Pair this device with ESSA1 pairing codes and manage paired devices"
+                    }
                     SettingsTab::Integrations => "Optional Nothing Essential Space MCP connection",
                     SettingsTab::About => "Essencia version info",
                 };
@@ -1993,6 +2242,9 @@ pub fn settings_with_motion<'a>(
                     .spacing(spacing::MD)
                     .into(),
                 SettingsTab::Storage => column![back_header, local_storage_section(state)]
+                    .spacing(spacing::MD)
+                    .into(),
+                SettingsTab::PeerSync => column![back_header, peer_sync_section(state)]
                     .spacing(spacing::MD)
                     .into(),
                 SettingsTab::Integrations => column![back_header, mcp_connection_section(state)]
@@ -2074,6 +2326,61 @@ mod tests {
         update(&mut state, AppMessage::ResetMockData);
         assert!(!state.captures.is_empty());
         let _ = settings(&state);
+    }
+
+    #[test]
+    fn peer_sync_section_constructs_in_every_theme_and_state() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(theme);
+            // Unloaded placeholder state.
+            state.settings_tab = Some(SettingsTab::PeerSync);
+            let _ = settings(&state);
+
+            // Loaded with a paired device, an error banner, and a draft:
+            // every branch constructs without panicking in any theme.
+            state.peer_sync.loaded = true;
+            state.peer_sync.device_id = "a1a2a3a4a5a6a7a8".to_owned();
+            state.peer_sync.fingerprint = "abcd-ef01".to_owned();
+            state.peer_sync.pairing_code = "ESSA1:placeholder".to_owned();
+            state.peer_sync.paired_devices = vec![crate::app::PairedDeviceSummary {
+                device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+                label: "Pixel".to_owned(),
+                node_id: Some("node-1".to_owned()),
+                server_url: None,
+            }];
+            state.peer_sync.sealed_event_count = 7;
+            state.peer_sync.paste_draft = "ESSA1:draft".to_owned();
+            state.peer_sync.status = crate::app::domain::peer_sync_status_line(1, 7);
+            let _ = settings(&state);
+
+            state.peer_sync.error = Some("invalid pairing code: bad".to_owned());
+            state.peer_sync.loading = true;
+            state.peer_sync.unpairing_device_id = Some("b1b2b3b4b5b6b7b8".to_owned());
+            let _ = settings(&state);
+            update(&mut state, AppMessage::PeerSyncDismissError);
+            assert_eq!(state.peer_sync.error, None);
+            let _ = settings(&state);
+
+            // The index (which lists the Peer Sync row) also constructs.
+            state.settings_tab = None;
+            let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn peer_sync_tab_emits_load_effect_on_select() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        assert_eq!(fx, vec![crate::app::AppEffect::StoreLoadPeerSyncInfo]);
+        assert_eq!(state.settings_tab, Some(SettingsTab::PeerSync));
+        assert!(state.peer_sync.loading);
+        // Peer-sync load state never bleeds into MCP status.
+        assert!(!state.sync_status.connected);
+        assert!(state.mcp_error.is_none());
+        assert!(state.pending_changes.is_empty());
     }
 
     #[test]
