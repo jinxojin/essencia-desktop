@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::database::queries::{
-    DbCapture, DbTask, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection, NewLink,
-    NewSyncEvent, NewTask, SyncMeta,
+    AiEnrichment, DbCapture, DbTask, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection,
+    NewLink, NewSyncEvent, NewTask, SyncMeta,
 };
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
@@ -38,10 +38,11 @@ use super::ai::AiConfig;
 use super::ai_supervisor::ManagedAiConfig;
 use super::core::{
     domain::{
-        Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SyncStamp, Task, TaskStatus,
+        AiStamp, Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SpaceEvent,
+        SyncStamp, Task, TaskStatus,
     },
     hlc::{Hlc, HlcClock},
-    ids::EntityId,
+    ids::{DeviceId, EntityId},
     sync::SyncEvent,
 };
 use super::datetime;
@@ -420,6 +421,29 @@ impl SpaceStore {
         &self.db
     }
 
+    /// This store's sealed sync identity (device id + vault key). Reserved
+    /// for the Layer-5 peer-sync service; never surfaced to app/ui.
+    pub(crate) fn sync_identity(&self) -> &SyncIdentity {
+        &self.sync.identity
+    }
+
+    /// Observes remote stamps (user group + optional AI group) in the
+    /// persisted clock and returns the encoded post-observation position to
+    /// store as `vault_meta` `hlc.last` (same rule as mobile's engine: the
+    /// observation commits with the row + log event in one transaction).
+    pub(crate) fn observe_sync_clock(&self, user: Hlc, ai: Option<Hlc>) -> String {
+        let mut guard = self
+            .sync
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.observe(user);
+        if let Some(ai) = ai {
+            guard.observe(ai);
+        }
+        guard.last().encode()
+    }
+
     /// Human-readable location label (`<path>` or `"in-memory"`).
     pub fn location_label(&self) -> String {
         self.db
@@ -612,7 +636,7 @@ impl SpaceStore {
     }
 
     /// Serialize a sealed event into the primitive log-row shape.
-    fn sync_event_row(event: &SyncEvent) -> Result<NewSyncEvent, DbError> {
+    pub(crate) fn sync_event_row(event: &SyncEvent) -> Result<NewSyncEvent, DbError> {
         let payload_json = serde_json::to_string(&event.payload).map_err(|err| {
             DbError::from(sqlx::Error::Protocol(format!(
                 "sealed payload encode failed: {err}"
@@ -634,7 +658,7 @@ impl SpaceStore {
 
     /// Persist the clock position + append the sealed event, both inside the
     /// caller's open transaction.
-    async fn log_sync_event_tx(
+    pub(crate) async fn log_sync_event_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
         hlc_enc: &str,
@@ -650,7 +674,10 @@ impl SpaceStore {
 
     /// Manual collection memberships of one capture (pool read, before the
     /// write transaction opens — the in-memory pool is single-connection).
-    async fn collection_ids_for_capture(&self, capture_id: &str) -> Result<Vec<String>, DbError> {
+    pub(crate) async fn collection_ids_for_capture(
+        &self,
+        capture_id: &str,
+    ) -> Result<Vec<String>, DbError> {
         Ok(
             sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
                 .bind(capture_id)
@@ -980,8 +1007,22 @@ impl SpaceStore {
     }
 
     /// Delete a capture within `source_id`; queues an outbox entry only for
-    /// non-local sources.
+    /// non-local sources. D8: local UUID-ID rows become tombstone stubs with
+    /// an `op = delete` event instead of hard deletion (sample-id rows keep
+    /// the historical hard-delete path).
     pub async fn delete_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, capture_id) {
+            let tombstoned = self.tombstone_capture(source_id, capture_id).await?;
+            if tombstoned {
+                self.record_outbox(
+                    source_id,
+                    "capture-delete",
+                    &format!("capture {capture_id}"),
+                )
+                .await?;
+            }
+            return Ok(tombstoned);
+        }
         let deleted = self.db.delete_capture(source_id, capture_id).await?;
         if deleted {
             self.record_outbox(
@@ -992,6 +1033,77 @@ impl SpaceStore {
             .await?;
         }
         Ok(deleted)
+    }
+
+    /// D8 shared purge path: stamp a tombstone on the capture and on its
+    /// linked UUID-ID tasks, sealing one `op = delete` event per row inside
+    /// the same SQLx transaction (row + stamps + event commit together).
+    /// Payload columns stay on the stub — mobile tombstones keep the payload
+    /// too — and the stub survives until `PeerSyncService::prune_acked_
+    /// tombstones` has seen the delete event acked by every paired peer.
+    /// `false` when the capture is missing or already tombstoned.
+    async fn tombstone_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
+        let existing = self.db.get_capture(source_id, capture_id).await?;
+        let linked_tasks = self.db.tasks_for_capture(source_id, capture_id).await?;
+        let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+        let hlc_enc = self.tick_sync_hlc();
+        let device = self.sync.identity.device_id().as_str();
+        let mut tx = self.db.pool().begin().await?;
+        let marked = self
+            .db
+            .mark_tombstone_tx(&mut tx, "capture", source_id, capture_id, &hlc_enc, device)
+            .await?;
+        if !marked {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let row = existing.expect("tombstoned capture vanished pre-read");
+        for task in linked_tasks
+            .iter()
+            .filter(|task| dual_sync_target(source_id, task.task_id.as_str()))
+        {
+            let task_marked = self
+                .db
+                .mark_tombstone_tx(
+                    &mut tx,
+                    "task",
+                    source_id,
+                    task.task_id.as_str(),
+                    &hlc_enc,
+                    device,
+                )
+                .await?;
+            if !task_marked {
+                continue;
+            }
+            let mut payload = self.task_payload(
+                TaskPayload {
+                    task_id: task.task_id.as_str(),
+                    title: task.title.as_str(),
+                    due_at: task.due_at.as_deref(),
+                    due_label: task.due_label.as_str(),
+                    status: task.status.as_str(),
+                    capture_id: task.capture_id.as_deref(),
+                },
+                &hlc_enc,
+            )?;
+            payload.stamp.deleted = true;
+            let event = self.seal_task_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
+        let mut payload = self.capture_payload_from_row(
+            &row,
+            &collection_ids,
+            &hlc_enc,
+            row.deleted_at.clone(),
+            &row.title,
+            &row.body,
+        )?;
+        payload.stamp.deleted = true;
+        let event = self.seal_capture_event(&payload)?;
+        self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Move one capture to Trash: stamps `deleted_at` with the current local
@@ -1107,19 +1219,23 @@ impl SpaceStore {
         Ok(restored)
     }
 
-    /// Permanently delete one capture (trashed or active): removes linked
-    /// tasks and the capture row in the database, then drops the capture's
-    /// on-disk WAV media file when it exists.
+    /// Permanently delete one capture (trashed or active): drops the
+    /// capture's on-disk WAV media file, then removes sample-id rows
+    /// outright while local UUID-ID rows become D8 tombstone stubs with an
+    /// `op = delete` event (linked UUID-ID tasks tombstone with them).
     pub async fn permanently_delete_capture(
         &self,
         source_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
         let existing = self.db.get_capture(source_id, capture_id).await?;
-        let deleted = self
-            .db
-            .permanently_delete_capture(source_id, capture_id)
-            .await?;
+        let deleted = if dual_sync_target(source_id, capture_id) {
+            self.tombstone_capture(source_id, capture_id).await?
+        } else {
+            self.db
+                .permanently_delete_capture(source_id, capture_id)
+                .await?
+        };
         if deleted {
             if let Some(record) = existing
                 && let Some(path) = record.audio_path.as_deref()
@@ -1230,6 +1346,132 @@ impl SpaceStore {
                 .await?;
         }
         Ok(updated)
+    }
+
+    /// D7 (ADR-0005): AI enrichment writes ONLY the AI-owned field group —
+    /// `summary`, `transcript`, `image_caption`, `ai_status`,
+    /// `ai_discarded_image` — under a freshly ticked AI stamp
+    /// (`ai_hlc`/`ai_origin_device`). The USER stamp columns and every USER
+    /// field stay untouched, and the sealed event rides BOTH stamps
+    /// (`capture_ai_upsert`: header `hlc` = the capture's existing user
+    /// stamp, header `ai_hlc` = the fresh enrichment stamp), so peers merge
+    /// each group independently and a concurrent user edit never loses the
+    /// enrichment (or vice versa). Sample ids, missing rows, and tombstone
+    /// stubs return `false` — enrichment never resurrects deletes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrich_capture_ai(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        summary: &str,
+        transcript: Option<&str>,
+        image_caption: Option<&str>,
+        ai_status: &str,
+        ai_discarded_image: bool,
+    ) -> Result<bool, DbError> {
+        if !dual_sync_target(source_id, capture_id) {
+            return Ok(false);
+        }
+        let state = match self
+            .db
+            .get_entity_stamp("capture", source_id, capture_id)
+            .await?
+        {
+            Some(state) if !state.deleted => state,
+            _ => return Ok(false),
+        };
+        let row = match self.db.get_capture(source_id, capture_id).await? {
+            Some(row) => row,
+            None => return Ok(false),
+        };
+        let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+        // The AI stamp ticks the persisted clock; `vault_meta` `hlc.last` is
+        // advanced with the event inside the same transaction below.
+        let ai_hlc_enc = self.tick_sync_hlc();
+        let ai_stamp = AiStamp {
+            hlc: Hlc::decode(&ai_hlc_enc).unwrap_or(Hlc::ZERO),
+            device: self.sync.identity.device_id().clone(),
+        };
+        let user_stamp = SyncStamp {
+            hlc: state
+                .hlc
+                .as_deref()
+                .and_then(|raw| Hlc::decode(raw).ok())
+                .unwrap_or(Hlc::ZERO),
+            device: state
+                .origin_device
+                .as_deref()
+                .and_then(|raw| DeviceId::parse(raw).ok())
+                .unwrap_or_else(|| self.sync.identity.device_id().clone()),
+            deleted: false,
+        };
+        let mut tx = self.db.pool().begin().await?;
+        let updated = self
+            .db
+            .update_capture_ai_fields_tx(
+                &mut tx,
+                source_id,
+                capture_id,
+                &AiEnrichment {
+                    summary,
+                    transcript,
+                    image_caption,
+                    ai_status,
+                    ai_discarded_image,
+                    ai_hlc: &ai_hlc_enc,
+                    ai_origin_device: self.sync.identity.device_id().as_str(),
+                },
+            )
+            .await?;
+        if !updated {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let payload = Capture {
+            id: EntityId::parse(capture_id).map_err(|err| {
+                DbError::from(sqlx::Error::Protocol(format!("capture id invalid: {err}")))
+            })?,
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            kind: CaptureKind::parse(&row.kind).unwrap_or(CaptureKind::Note),
+            title: row.title.clone(),
+            summary: summary.to_owned(),
+            body: row.body.clone(),
+            created_at: row.created_at.clone(),
+            audio_path: row.audio_path.clone(),
+            audio_duration: row.audio_duration.clone(),
+            transcript: transcript.map(str::to_owned),
+            image_caption: image_caption.map(str::to_owned),
+            image_asset: row.image_asset.clone(),
+            ai_status: ai_status.to_owned(),
+            ai_discarded_image,
+            tags: row.tags.clone(),
+            ai_stamp,
+            links: row
+                .links
+                .iter()
+                .map(|link| CaptureLink {
+                    url: link.url.clone(),
+                    title: link.title.clone(),
+                    domain: link.domain.clone(),
+                })
+                .collect(),
+            audio_asset: None,
+            collection_ids: collection_ids
+                .iter()
+                .filter_map(|id| EntityId::parse(id).ok())
+                .collect(),
+            trashed_at: row.deleted_at.clone(),
+            stamp: user_stamp,
+        };
+        let event = SyncEvent::capture_ai_upsert(self.sync.identity.vault(), &payload)
+            .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
+        debug_assert!(
+            event.ai_hlc.is_some(),
+            "capture_ai_upsert must carry the AI header"
+        );
+        self.log_sync_event_tx(&mut tx, &ai_hlc_enc, &event).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Insert-or-update a task in `source_id`, honoring the quiet outbox rule.
@@ -1401,8 +1643,49 @@ impl SpaceStore {
     }
 
     /// Delete a task within `source_id`; queues an outbox entry only for
-    /// non-local sources (the quiet local-only rule).
+    /// non-local sources (the quiet local-only rule). D8: local UUID-ID rows
+    /// tombstone with an `op = delete` event; sample ids hard-delete as
+    /// before.
     pub async fn delete_task(&self, source_id: &str, task_id: &str) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, task_id) {
+            let existing = self.db.get_task(source_id, task_id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let marked = self
+                .db
+                .mark_tombstone_tx(
+                    &mut tx,
+                    "task",
+                    source_id,
+                    task_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            if !marked {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let row = existing.expect("tombstoned task vanished pre-read");
+            let mut payload = self.task_payload(
+                TaskPayload {
+                    task_id: row.task_id.as_str(),
+                    title: row.title.as_str(),
+                    due_at: row.due_at.as_deref(),
+                    due_label: row.due_label.as_str(),
+                    status: row.status.as_str(),
+                    capture_id: row.capture_id.as_deref(),
+                },
+                &hlc_enc,
+            )?;
+            payload.stamp.deleted = true;
+            let event = self.seal_task_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
+                .await?;
+            return Ok(true);
+        }
         let deleted = self.db.delete_task(source_id, task_id).await?;
         if deleted {
             self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
@@ -1412,8 +1695,57 @@ impl SpaceStore {
     }
 
     /// Delete an event within `source_id`; queues an outbox entry only for
-    /// non-local sources (the quiet local-only rule).
+    /// non-local sources (the quiet local-only rule). D8: local UUID-ID rows
+    /// tombstone with an `op = delete` event; sample ids hard-delete as
+    /// before.
     pub async fn delete_event(&self, source_id: &str, event_id: &str) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, event_id) {
+            let row = self
+                .db
+                .list_events(source_id)
+                .await?
+                .into_iter()
+                .find(|row| row.event_id == event_id);
+            let Some(row) = row else { return Ok(false) };
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let marked = self
+                .db
+                .mark_tombstone_tx(
+                    &mut tx,
+                    "event",
+                    source_id,
+                    event_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            if !marked {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let payload = SpaceEvent {
+                id: EntityId::parse(&row.event_id).map_err(|err| {
+                    DbError::from(sqlx::Error::Protocol(format!("event id invalid: {err}")))
+                })?,
+                source_id: LOCAL_SOURCE_ID.to_owned(),
+                title: row.title.clone(),
+                time_label: row.time_label.clone(),
+                location: row.location.clone(),
+                stamp: SyncStamp {
+                    hlc: Hlc::decode(&hlc_enc).unwrap_or(Hlc::ZERO),
+                    device: self.sync.identity.device_id().clone(),
+                    deleted: true,
+                },
+            };
+            let event = SyncEvent::space_event_upsert(self.sync.identity.vault(), &payload)
+                .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
+                .await?;
+            return Ok(true);
+        }
         let deleted = self.db.delete_event(source_id, event_id).await?;
         if deleted {
             self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
@@ -1429,6 +1761,58 @@ impl SpaceStore {
         source_id: &str,
         collection_id: &str,
     ) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, collection_id) {
+            let row = self
+                .db
+                .list_collections(source_id)
+                .await?
+                .into_iter()
+                .find(|row| row.collection_id == collection_id);
+            let Some(row) = row else { return Ok(false) };
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let marked = self
+                .db
+                .mark_tombstone_tx(
+                    &mut tx,
+                    "collection",
+                    source_id,
+                    collection_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            if !marked {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let payload = Collection {
+                id: EntityId::parse(&row.collection_id).map_err(|err| {
+                    DbError::from(sqlx::Error::Protocol(format!(
+                        "collection id invalid: {err}"
+                    )))
+                })?,
+                source_id: LOCAL_SOURCE_ID.to_owned(),
+                name: row.name.clone(),
+                kind: CollectionKind::parse(&row.kind).unwrap_or(CollectionKind::Manual),
+                rule: row.rule.clone(),
+                stamp: SyncStamp {
+                    hlc: Hlc::decode(&hlc_enc).unwrap_or(Hlc::ZERO),
+                    device: self.sync.identity.device_id().clone(),
+                    deleted: true,
+                },
+            };
+            let event = self.seal_collection_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(
+                source_id,
+                "collection-delete",
+                &format!("collection {collection_id}"),
+            )
+            .await?;
+            return Ok(true);
+        }
         let deleted = self.db.delete_collection(source_id, collection_id).await?;
         if deleted {
             self.record_outbox(

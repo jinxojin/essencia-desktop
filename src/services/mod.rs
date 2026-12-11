@@ -15,6 +15,7 @@ pub mod datetime;
 pub mod export;
 pub mod mcp;
 pub mod media;
+pub mod peer_sync;
 pub mod store;
 
 // Layer-5 re-export of the Layer-4 exports-dir resolution: consumers above
@@ -65,6 +66,7 @@ pub use media::{
     VoiceRecorderHandle, capture_screen_file, open_voice_player, probe_clipboard_text,
     read_clipboard_media,
 };
+pub use peer_sync::{DEFAULT_BATCH_LIMIT, PeerBatchFailure, PeerBatchOutcome, PeerSyncService};
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
     WorkspacePreferences, WorkspaceSnapshot,

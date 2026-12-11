@@ -474,31 +474,34 @@ const CAPTURE_SELECT_ONE: &str = "SELECT capture_id, source_id, kind, title, sum
 const CAPTURE_SELECT_BY_SOURCE: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NULL \
+     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NULL AND deleted = 0 \
      ORDER BY rowid";
 const CAPTURE_SELECT_TRASHED: &str = "SELECT capture_id, source_id, kind, title, summary, body, \
      audio_duration, image_caption, image_asset, created_label, remote_id, sync_state, \
      remote_updated_at, raw_payload_json, created_at, audio_path, transcript, ai_status, \
-     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL \
+     ai_discarded_image, deleted_at FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL AND deleted = 0 \
      ORDER BY deleted_at DESC, rowid";
 const TASK_SELECT_ONE: &str = "SELECT task_id, source_id, title, due_label, status, capture_id, \
      remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks WHERE source_id = ? \
      AND task_id = ?";
 const TASK_SELECT_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label, status, \
      capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
-     WHERE source_id = ? AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = tasks.source_id \
-     AND c.capture_id = tasks.capture_id AND c.deleted_at IS NOT NULL) ORDER BY rowid";
+     WHERE source_id = ? AND tasks.deleted = 0 \
+     AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = tasks.source_id \
+     AND c.capture_id = tasks.capture_id \
+     AND (c.deleted_at IS NOT NULL OR c.deleted = 1)) ORDER BY rowid";
 const TASK_SELECT_BY_SOURCE_STATUS: &str = "SELECT task_id, source_id, title, due_label, status, \
      capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
-     WHERE source_id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM captures c \
+     WHERE source_id = ? AND status = ? AND tasks.deleted = 0 \
+     AND NOT EXISTS (SELECT 1 FROM captures c \
      WHERE c.source_id = tasks.source_id AND c.capture_id = tasks.capture_id \
-     AND c.deleted_at IS NOT NULL) ORDER BY rowid";
+     AND (c.deleted_at IS NOT NULL OR c.deleted = 1)) ORDER BY rowid";
 const EVENT_SELECT_BY_SOURCE: &str = "SELECT event_id, source_id, title, time_label, location, \
-     remote_id, sync_state, remote_updated_at, raw_payload_json FROM events WHERE source_id = ? \
+     remote_id, sync_state, remote_updated_at, raw_payload_json FROM events WHERE source_id = ? AND deleted = 0 \
      ORDER BY rowid";
 const COLLECTION_SELECT_BY_SOURCE: &str = "SELECT collection_id, source_id, name, kind, rule, \
      remote_id, sync_state, remote_updated_at, raw_payload_json FROM collections \
-     WHERE source_id = ? ORDER BY rowid";
+     WHERE source_id = ? AND deleted = 0 ORDER BY rowid";
 
 fn get_str(row: &SqliteRow, col: &str) -> Result<String, DbError> {
     Ok(row.try_get::<String, _>(col)?)
@@ -699,6 +702,189 @@ pub struct SyncEventLogRow {
     pub payload_json: String,
     /// Display timestamp (`None` when absent).
     pub created_at: Option<String>,
+}
+
+/// Sync stamp + tombstone status of one synced row, read raw (tombstones
+/// included). List queries hide tombstones; apply/GC paths must still see
+/// them so deletes stick. `None` stamp halves mean "never stamped";
+/// `deleted` is the D8 tombstone flag from migration 0008.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityStamp {
+    /// User-group HLC encoding (`None` when never stamped).
+    pub hlc: Option<String>,
+    /// Author device of the user stamp (`None` when never stamped).
+    pub origin_device: Option<String>,
+    /// AI-group HLC encoding (captures only; `None` = never enriched).
+    pub ai_hlc: Option<String>,
+    /// Device that produced the AI enrichment (captures only).
+    pub ai_origin_device: Option<String>,
+    /// `true` when the row is a tombstone stub (`deleted = 1`).
+    pub deleted: bool,
+}
+
+/// Primitive write projection of a peer-authored capture (Phase B2/D6).
+/// `audio_path` is deliberately absent: it is a device-local locator and a
+/// peer write must never clobber it (mobile merge keeps the local value).
+#[derive(Debug, Clone)]
+pub struct PeerCaptureRow<'a> {
+    /// Capture row id (UUID text).
+    pub capture_id: &'a str,
+    /// Kind SQL value.
+    pub kind: &'a str,
+    /// Display title (USER group).
+    pub title: &'a str,
+    /// AI summary (AI group).
+    pub summary: &'a str,
+    /// Body text (USER group).
+    pub body: &'a str,
+    /// Structured creation timestamp.
+    pub created_at: Option<&'a str>,
+    /// Voice duration label.
+    pub audio_duration: Option<&'a str>,
+    /// Vision caption (AI group).
+    pub image_caption: Option<&'a str>,
+    /// Synthetic image asset key.
+    pub image_asset: Option<&'a str>,
+    /// Audio blob content hash (D9).
+    pub audio_asset: Option<&'a str>,
+    /// ASR transcript (AI group).
+    pub transcript: Option<&'a str>,
+    /// AI pipeline status label (AI group).
+    pub ai_status: &'a str,
+    /// Whether the AI pass discarded its image input (AI group).
+    pub ai_discarded_image: bool,
+    /// Trash stamp (`deleted_at`).
+    pub trashed_at: Option<&'a str>,
+    /// Winning user-stamp HLC encoding.
+    pub hlc: &'a str,
+    /// Winning user-stamp device.
+    pub origin_device: &'a str,
+    /// Winning AI-stamp HLC encoding.
+    pub ai_hlc: Option<&'a str>,
+    /// Winning AI-stamp device.
+    pub ai_origin_device: Option<&'a str>,
+    /// Tombstone flag to persist.
+    pub deleted: bool,
+    /// Tag labels (replace-set semantics).
+    pub tags: &'a [String],
+    /// `(url, title, domain)` link rows (replace-set semantics).
+    pub links: &'a [(String, String, String)],
+    /// Collection ids to (re-)attach (UUID ids only).
+    pub collection_ids: &'a [String],
+}
+
+/// AI-only field projection for D7 enrichment writes (ADR-0005 AI group).
+#[derive(Debug, Clone)]
+pub struct AiEnrichment<'a> {
+    /// Summary line (AI group).
+    pub summary: &'a str,
+    /// Transcript (AI group).
+    pub transcript: Option<&'a str>,
+    /// Vision caption (AI group).
+    pub image_caption: Option<&'a str>,
+    /// Pipeline status label (AI group).
+    pub ai_status: &'a str,
+    /// Image-discarded flag (AI group).
+    pub ai_discarded_image: bool,
+    /// Fresh AI-stamp HLC encoding.
+    pub ai_hlc: &'a str,
+    /// Enriching device id.
+    pub ai_origin_device: &'a str,
+}
+
+/// Peer projection of a `tasks` row write (Phase B2/D6).
+#[derive(Debug, Clone)]
+pub struct PeerTaskRow<'a> {
+    /// Task row id (UUID text).
+    pub task_id: &'a str,
+    /// Title.
+    pub title: &'a str,
+    /// Due label.
+    pub due_label: &'a str,
+    /// Status SQL value.
+    pub status: &'a str,
+    /// Structured due timestamp.
+    pub due_at: Option<&'a str>,
+    /// Linked capture id (`None` drops the link).
+    pub capture_id: Option<&'a str>,
+    /// Header user-stamp HLC encoding.
+    pub hlc: &'a str,
+    /// Header user-stamp device.
+    pub origin_device: &'a str,
+    /// Tombstone flag to persist.
+    pub deleted: bool,
+}
+
+/// Peer projection of an `events` row write (Phase B2/D6).
+#[derive(Debug, Clone)]
+pub struct PeerEventRow<'a> {
+    /// Event row id (UUID text).
+    pub event_id: &'a str,
+    /// Title.
+    pub title: &'a str,
+    /// Human time label.
+    pub time_label: &'a str,
+    /// Location label.
+    pub location: &'a str,
+    /// Header user-stamp HLC encoding.
+    pub hlc: &'a str,
+    /// Header user-stamp device.
+    pub origin_device: &'a str,
+    /// Tombstone flag to persist.
+    pub deleted: bool,
+}
+
+/// Peer projection of a `collections` row write (Phase B2/D6).
+#[derive(Debug, Clone)]
+pub struct PeerCollectionRow<'a> {
+    /// Collection row id (UUID text).
+    pub collection_id: &'a str,
+    /// Name.
+    pub name: &'a str,
+    /// Kind SQL value (`manual`/`smart`).
+    pub kind: &'a str,
+    /// Smart-collection rule label.
+    pub rule: Option<&'a str>,
+    /// Header user-stamp HLC encoding.
+    pub hlc: &'a str,
+    /// Header user-stamp device.
+    pub origin_device: &'a str,
+    /// Tombstone flag to persist.
+    pub deleted: bool,
+}
+
+/// Public half of one paired peer (`paired_devices` row, Phase B2/D6).
+/// Carries only public material — never vault or transport secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceRow {
+    /// Peer device id (16-hex).
+    pub device_id: String,
+    /// Human label.
+    pub label: String,
+    /// Iroh-style node id, if announced.
+    pub node_id: Option<String>,
+    /// Self-hosted mailbox URL, if configured.
+    pub server_url: Option<String>,
+}
+
+/// `vault_meta` key prefix for per-peer sync cursors; mirrors mobile's
+/// `essencia-transport::cursor::CURSOR_PREFIX` so cursors stay compatible.
+pub const CURSOR_PREFIX: &str = "sync.cursor.";
+
+/// Table + id column for one sync entity kind (`sync_events.entity_kind`).
+pub const ENTITY_TABLES: &[(&str, (&str, &str))] = &[
+    ("capture", ("captures", "capture_id")),
+    ("task", ("tasks", "task_id")),
+    ("event", ("events", "event_id")),
+    ("collection", ("collections", "collection_id")),
+];
+
+/// Resolve one entity kind to its `(table, id column)` pair.
+pub fn entity_table(kind: &str) -> Option<(&'static str, &'static str)> {
+    ENTITY_TABLES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, v)| *v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,12 +1342,12 @@ impl Database {
         sqlx::query("DELETE FROM tasks WHERE source_id = ? AND capture_id = ?")
             .bind(source_id)
             .bind(capture_id)
-            .execute(&mut *tx)
+            .execute(tx.as_mut())
             .await?;
         let result = sqlx::query("DELETE FROM captures WHERE source_id = ? AND capture_id = ?")
             .bind(source_id)
             .bind(capture_id)
-            .execute(&mut *tx)
+            .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
@@ -1244,7 +1430,7 @@ impl Database {
     ) -> Result<Vec<String>, DbError> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT capture_id FROM captures WHERE source_id = ? AND deleted_at IS NOT NULL \
-             AND deleted_at < ? ORDER BY deleted_at, capture_id",
+             AND deleted_at < ? AND deleted = 0 ORDER BY deleted_at, capture_id",
         )
         .bind(source_id)
         .bind(cutoff)
@@ -1738,7 +1924,7 @@ impl Database {
             .bind(source_id)
             .bind(kind)
             .bind(summary)
-            .execute(&mut *tx)
+            .execute(tx.as_mut())
             .await?;
         let seq = sqlx::query_scalar::<_, i64>("SELECT last_insert_rowid()")
             .fetch_one(&mut *tx)
@@ -1858,7 +2044,10 @@ impl Database {
             "DELETE FROM collections WHERE source_id = ?",
             "DELETE FROM pending_changes WHERE source_id = ?",
         ] {
-            sqlx::query(sql).bind(source_id).execute(&mut *tx).await?;
+            sqlx::query(sql)
+                .bind(source_id)
+                .execute(tx.as_mut())
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -2188,6 +2377,493 @@ impl Database {
             .execute(tx.as_mut())
             .await?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase B2 primitives: entity stamp reads, tombstone marking, peer row
+// upserts, paired devices, cursors, and tombstone GC. Primitive types only
+// (ADR-0008 boundary) — the merge logic lives in `services/peer_sync.rs`.
+// ---------------------------------------------------------------------------
+
+impl Database {
+    /// Read the stamp triple (+ AI stamp for captures) of one row, raw —
+    /// tombstones included. `None` when the row does not exist.
+    pub async fn get_entity_stamp(
+        &self,
+        kind: &str,
+        source_id: &str,
+        entity_id: &str,
+    ) -> Result<Option<EntityStamp>, DbError> {
+        let (table, id_col) = entity_table(kind).ok_or_else(|| {
+            DbError::from(sqlx::Error::Protocol(format!(
+                "unknown entity kind: {kind}"
+            )))
+        })?;
+        let ai_cols = if kind == "capture" {
+            ", ai_hlc, ai_origin_device"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT hlc, origin_device, deleted{ai_cols} FROM {table}              WHERE source_id = ? AND {id_col} = ?"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(source_id)
+            .bind(entity_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(EntityStamp {
+            hlc: get_opt_str(&row, "hlc")?,
+            origin_device: get_opt_str(&row, "origin_device")?,
+            ai_hlc: if kind == "capture" {
+                get_opt_str(&row, "ai_hlc")?
+            } else {
+                None
+            },
+            ai_origin_device: if kind == "capture" {
+                get_opt_str(&row, "ai_origin_device")?
+            } else {
+                None
+            },
+            deleted: get_bool(&row, "deleted")?,
+        }))
+    }
+
+    /// Mark a row as a D8 tombstone stub (payload columns stay, matching
+    /// mobile tombstones). `false` when the row is missing or already a
+    /// tombstone, so purge paths are idempotent.
+    pub async fn mark_tombstone_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        kind: &str,
+        source_id: &str,
+        entity_id: &str,
+        hlc: &str,
+        origin_device: &str,
+    ) -> Result<bool, DbError> {
+        let (table, id_col) = entity_table(kind).ok_or_else(|| {
+            DbError::from(sqlx::Error::Protocol(format!(
+                "unknown entity kind: {kind}"
+            )))
+        })?;
+        let sql = format!(
+            "UPDATE {table} SET deleted = 1, hlc = ?, origin_device = ?              WHERE source_id = ? AND {id_col} = ? AND deleted = 0"
+        );
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(hlc)
+            .bind(origin_device)
+            .bind(source_id)
+            .bind(entity_id)
+            .execute(tx.as_mut())
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// D7 (ADR-0005): write ONLY the AI-owned field group plus the fresh AI
+    /// stamp. The USER stamp columns (`hlc`, `origin_device`) and all USER
+    /// fields stay untouched. `false` for missing or tombstoned rows.
+    pub async fn update_capture_ai_fields_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        spec: &AiEnrichment<'_>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET summary = ?, transcript = ?, image_caption = ?,              ai_status = ?, ai_discarded_image = ?, ai_hlc = ?, ai_origin_device = ?              WHERE source_id = ? AND capture_id = ? AND deleted = 0",
+        )
+        .bind(spec.summary)
+        .bind(spec.transcript)
+        .bind(spec.image_caption)
+        .bind(spec.ai_status)
+        .bind(spec.ai_discarded_image)
+        .bind(spec.ai_hlc)
+        .bind(spec.ai_origin_device)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Apply a peer-merged capture row (Phase B2/D6, ADR-0005 groups).
+    /// `audio_path` is never touched — the local media locator survives every
+    /// peer write. `user_wins` gates the USER-group columns (kind, title,
+    /// body, trash, audio duration, image asset, audio asset, created_at,
+    /// tags, links, collection memberships, and the user stamp columns);
+    /// `ai_wins` gates the AI-group columns (summary, transcript,
+    /// image_caption, ai_status, ai_discarded_image, and the AI stamp
+    /// columns) so a stale AI enrichment can never clobber a newer one (and
+    /// vice versa). When a group loses, the local columns survive untouched.
+    pub async fn upsert_peer_capture_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        spec: &PeerCaptureRow<'_>,
+        user_wins: bool,
+        ai_wins: bool,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body,              audio_duration, image_caption, image_asset, created_label, remote_id,              sync_state, remote_updated_at, raw_payload_json, created_at, audio_path,              transcript, ai_status, ai_discarded_image, deleted_at, hlc, origin_device,              deleted, ai_hlc, ai_origin_device, audio_asset)              VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, '', NULL, 'local_only', NULL, NULL,              ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)              ON CONFLICT(capture_id) DO UPDATE SET              kind = CASE WHEN ? THEN excluded.kind ELSE captures.kind END,              title = CASE WHEN ? THEN excluded.title ELSE captures.title END,              body = CASE WHEN ? THEN excluded.body ELSE captures.body END,              audio_duration = CASE WHEN ? THEN excluded.audio_duration ELSE captures.audio_duration END,              image_asset = CASE WHEN ? THEN excluded.image_asset ELSE captures.image_asset END,              audio_asset = CASE WHEN ? THEN excluded.audio_asset ELSE captures.audio_asset END,              created_at = CASE WHEN ? THEN excluded.created_at ELSE captures.created_at END,              deleted_at = CASE WHEN ? THEN excluded.deleted_at ELSE captures.deleted_at END,              hlc = CASE WHEN ? THEN excluded.hlc ELSE captures.hlc END,              origin_device = CASE WHEN ? THEN excluded.origin_device ELSE captures.origin_device END,              deleted = CASE WHEN ? THEN excluded.deleted ELSE captures.deleted END,              summary = CASE WHEN ? THEN excluded.summary ELSE captures.summary END,              transcript = CASE WHEN ? THEN excluded.transcript ELSE captures.transcript END,              image_caption = CASE WHEN ? THEN excluded.image_caption ELSE captures.image_caption END,              ai_status = CASE WHEN ? THEN excluded.ai_status ELSE captures.ai_status END,              ai_discarded_image = CASE WHEN ? THEN excluded.ai_discarded_image ELSE captures.ai_discarded_image END,              ai_hlc = CASE WHEN ? THEN excluded.ai_hlc ELSE captures.ai_hlc END,              ai_origin_device = CASE WHEN ? THEN excluded.ai_origin_device ELSE captures.ai_origin_device END",
+        )
+        .bind(spec.capture_id)
+        .bind(spec.kind)
+        .bind(spec.title)
+        .bind(spec.summary)
+        .bind(spec.body)
+        .bind(spec.audio_duration)
+        .bind(spec.image_caption)
+        .bind(spec.image_asset)
+        .bind(spec.created_at)
+        .bind(spec.transcript)
+        .bind(spec.ai_status)
+        .bind(spec.ai_discarded_image)
+        .bind(spec.trashed_at)
+        .bind(spec.hlc)
+        .bind(spec.origin_device)
+        .bind(spec.deleted)
+        .bind(spec.ai_hlc)
+        .bind(spec.ai_origin_device)
+        .bind(spec.audio_asset)
+        // USER-group flags (VALUES order mirrored above).
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        .bind(user_wins)
+        // AI-group flags.
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .bind(ai_wins)
+        .execute(tx.as_mut())
+        .await?;
+        if user_wins {
+            replace_tags_conn(tx.as_mut(), spec.capture_id, spec.tags).await?;
+            sqlx::query("DELETE FROM capture_links WHERE capture_id = ?")
+                .bind(spec.capture_id)
+                .execute(tx.as_mut())
+                .await?;
+            for (position, (url, title, domain)) in spec.links.iter().enumerate() {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO capture_links (capture_id, url, title, domain,                      position) VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(spec.capture_id)
+                .bind(url)
+                .bind(title)
+                .bind(domain)
+                .bind(position as i64)
+                .execute(tx.as_mut())
+                .await?;
+            }
+            sqlx::query("DELETE FROM collection_captures WHERE capture_id = ?")
+                .bind(spec.capture_id)
+                .execute(tx.as_mut())
+                .await?;
+            for collection_id in spec.collection_ids {
+                sqlx::query(
+                    "INSERT INTO collection_captures (collection_id, capture_id)                      SELECT ?, ? WHERE EXISTS (SELECT 1 FROM collections WHERE collection_id = ?)",
+                )
+                .bind(collection_id)
+                .bind(spec.capture_id)
+                .bind(collection_id)
+                .execute(tx.as_mut())
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a peer-authored task row. A payload `capture_id` whose capture
+    /// row has not arrived yet is written as `NULL` instead of violating FK.
+    pub async fn upsert_peer_task_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        source_id: &str,
+        spec: &PeerTaskRow<'_>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO tasks (task_id, source_id, title, due_label, status, capture_id,              remote_id, sync_state, remote_updated_at, raw_payload_json, due_at, hlc,              origin_device, deleted)              SELECT ?, ?, ?, ?, ?, CASE WHEN EXISTS              (SELECT 1 FROM captures WHERE capture_id = ?) THEN ? ELSE NULL END,              NULL, 'local_only', NULL, NULL, ?, ?, ?, ?              ON CONFLICT(task_id) DO UPDATE SET              title = excluded.title, due_label = excluded.due_label, status = excluded.status,              capture_id = excluded.capture_id, due_at = excluded.due_at, hlc = excluded.hlc,              origin_device = excluded.origin_device, deleted = excluded.deleted",
+        )
+        .bind(spec.task_id)
+        .bind(source_id)
+        .bind(spec.title)
+        .bind(spec.due_label)
+        .bind(spec.status)
+        .bind(spec.capture_id)
+        .bind(spec.capture_id)
+        .bind(spec.due_at)
+        .bind(spec.hlc)
+        .bind(spec.origin_device)
+        .bind(spec.deleted)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Apply a peer-authored event row.
+    pub async fn upsert_peer_event_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        source_id: &str,
+        spec: &PeerEventRow<'_>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO events (event_id, source_id, title, time_label, location,              remote_id, sync_state, remote_updated_at, raw_payload_json, hlc,              origin_device, deleted)              VALUES (?, ?, ?, ?, ?, NULL, 'local_only', NULL, NULL, ?, ?, ?)              ON CONFLICT(event_id) DO UPDATE SET              title = excluded.title, time_label = excluded.time_label,              location = excluded.location, hlc = excluded.hlc,              origin_device = excluded.origin_device, deleted = excluded.deleted",
+        )
+        .bind(spec.event_id)
+        .bind(source_id)
+        .bind(spec.title)
+        .bind(spec.time_label)
+        .bind(spec.location)
+        .bind(spec.hlc)
+        .bind(spec.origin_device)
+        .bind(spec.deleted)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Apply a peer-authored collection row (memberships ride the capture
+    /// payloads, so this writes only the row itself).
+    pub async fn upsert_peer_collection_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        source_id: &str,
+        spec: &PeerCollectionRow<'_>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO collections (collection_id, source_id, name, kind, rule,              remote_id, sync_state, remote_updated_at, raw_payload_json, hlc,              origin_device, deleted)              VALUES (?, ?, ?, ?, ?, NULL, 'local_only', NULL, NULL, ?, ?, ?)              ON CONFLICT(collection_id) DO UPDATE SET              name = excluded.name, kind = excluded.kind, rule = excluded.rule,              hlc = excluded.hlc, origin_device = excluded.origin_device,              deleted = excluded.deleted",
+        )
+        .bind(spec.collection_id)
+        .bind(source_id)
+        .bind(spec.name)
+        .bind(spec.kind)
+        .bind(spec.rule)
+        .bind(spec.hlc)
+        .bind(spec.origin_device)
+        .bind(spec.deleted)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Whether one event id is already in the `sync_events` log (the
+    /// per-event idempotency key mobile's `event_exists` mirrors).
+    pub async fn sync_event_exists(&self, event_id: &str) -> Result<bool, DbError> {
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_events WHERE event_id = ?")
+                .bind(event_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count > 0)
+    }
+
+    /// Log `seq` of one event id (`None` when the event is not in the log).
+    /// Cursors are `seq` values and only the log's author knows them, so the
+    /// receiver turns an ACKed event id back into a cursor with this.
+    pub async fn sync_event_seq(&self, event_id: &str) -> Result<Option<i64>, DbError> {
+        let seq = sqlx::query_scalar::<_, i64>("SELECT seq FROM sync_events WHERE event_id = ?")
+            .bind(event_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(seq)
+    }
+
+    /// Every tombstone-stub id of one kind in `source_id` (GC candidates).
+    pub async fn tombstoned_ids(
+        &self,
+        kind: &str,
+        source_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let (table, id_col) = entity_table(kind).ok_or_else(|| {
+            DbError::from(sqlx::Error::Protocol(format!(
+                "unknown entity kind: {kind}"
+            )))
+        })?;
+        let sql = format!(
+            "SELECT {id_col} FROM {table} WHERE source_id = ? AND deleted = 1 ORDER BY rowid"
+        );
+        let rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// The newest `op = delete` log entry for one entity, as
+    /// `(seq, author_device)` — the GC quorum target peers must have acked.
+    pub async fn latest_delete_op(
+        &self,
+        kind: &str,
+        entity_id: &str,
+    ) -> Result<Option<(i64, String)>, DbError> {
+        let row = sqlx::query(
+            "SELECT seq, device_id FROM sync_events WHERE entity_kind = ? AND entity_id = ?              AND op = 'delete' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(kind)
+        .bind(entity_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some((get_i64(&row, "seq")?, get_str(&row, "device_id")?)))
+    }
+
+    /// Hard-remove one tombstone-stub row after its GC quorum is complete
+    /// (Phase B2/D8). Membership/link/relation children cascade via FK.
+    pub async fn delete_purged_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        kind: &str,
+        source_id: &str,
+        entity_id: &str,
+    ) -> Result<bool, DbError> {
+        let (table, id_col) = entity_table(kind).ok_or_else(|| {
+            DbError::from(sqlx::Error::Protocol(format!(
+                "unknown entity kind: {kind}"
+            )))
+        })?;
+        let sql =
+            format!("DELETE FROM {table} WHERE source_id = ? AND {id_col} = ? AND deleted = 1");
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(source_id)
+            .bind(entity_id)
+            .execute(tx.as_mut())
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Register or refresh one paired peer (public material only).
+    pub async fn upsert_paired_device(
+        &self,
+        device_id: &str,
+        label: &str,
+        x25519_public: &[u8],
+        node_id: Option<&str>,
+        server_url: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO paired_devices (device_id, label, x25519_public, node_id, server_url)              VALUES (?, ?, ?, ?, ?)              ON CONFLICT(device_id) DO UPDATE SET label = excluded.label,              x25519_public = excluded.x25519_public, node_id = excluded.node_id,              server_url = excluded.server_url",
+        )
+        .bind(device_id)
+        .bind(label)
+        .bind(x25519_public)
+        .bind(node_id)
+        .bind(server_url)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// All paired peers, pairing order.
+    pub async fn list_paired_devices(&self) -> Result<Vec<PairedDeviceRow>, DbError> {
+        let rows = sqlx::query(
+            "SELECT device_id, label, node_id, server_url FROM paired_devices              ORDER BY paired_at, device_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(PairedDeviceRow {
+                    device_id: get_str(row, "device_id")?,
+                    label: get_str(row, "label")?,
+                    node_id: get_opt_str(row, "node_id")?,
+                    server_url: get_opt_str(row, "server_url")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Paired peer device ids — the GC quorum set for tombstone pruning.
+    pub async fn paired_device_ids(&self) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT device_id FROM paired_devices ORDER BY device_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Remove one peer from the pairing (and thus from the GC quorum, so a
+    /// lost phone can never deadlock tombstone pruning — ADR-0005 §5).
+    pub async fn remove_paired_device(&self, device_id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM paired_devices WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// The per-peer sync cursor from `vault_meta` (`0` when absent). A
+    /// non-integer stored value is reported, never silently zeroed — same
+    /// rule as mobile's `essencia-transport::cursor::get_cursor`.
+    pub async fn get_cursor(&self, peer_id: &str) -> Result<i64, DbError> {
+        let raw = self
+            .get_vault_meta(&format!("{CURSOR_PREFIX}{peer_id}"))
+            .await?;
+        match raw {
+            None => Ok(0),
+            Some(raw) => raw.parse::<i64>().map_err(|_| {
+                DbError::from(sqlx::Error::Protocol(format!(
+                    "corrupt sync cursor for peer '{peer_id}'"
+                )))
+            }),
+        }
+    }
+
+    /// Move one peer's cursor forward, monotonically. ACKs of older events
+    /// are ignored (`false`), so a replayed ack can never rewind a peer.
+    pub async fn advance_cursor(&self, peer_id: &str, seq: i64) -> Result<bool, DbError> {
+        let current = self.get_cursor(peer_id).await?;
+        if seq <= current {
+            return Ok(false);
+        }
+        self.set_vault_meta(&format!("{CURSOR_PREFIX}{peer_id}"), &seq.to_string())
+            .await?;
+        Ok(true)
+    }
+
+    /// Raw task rows linked to one capture, tombstones included (D8 purge
+    /// pre-read: linked UUID-ID tasks are tombstoned alongside the capture).
+    pub async fn tasks_for_capture(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<Vec<DbTask>, DbError> {
+        let rows = sqlx::query(
+            "SELECT task_id, source_id, title, due_label, status, capture_id, remote_id,              sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks              WHERE source_id = ? AND capture_id = ? ORDER BY rowid",
+        )
+        .bind(source_id)
+        .bind(capture_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DbTask {
+                    task_id: get_str(row, "task_id")?,
+                    source_id: get_str(row, "source_id")?,
+                    title: get_str(row, "title")?,
+                    due_label: get_str(row, "due_label")?,
+                    status: get_str(row, "status")?,
+                    capture_id: get_opt_str(row, "capture_id")?,
+                    remote_id: get_opt_str(row, "remote_id")?,
+                    sync_state: get_str(row, "sync_state")?,
+                    remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+                    raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+                    due_at: get_opt_str(row, "due_at")?,
+                })
+            })
+            .collect()
     }
 }
 

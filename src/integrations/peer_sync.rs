@@ -50,6 +50,13 @@ impl SyncIdentity {
         }
     }
 
+    /// Build an identity from explicit material — used by pairing bootstrap
+    /// (a second device joining an existing vault) and by cross-device
+    /// convergence tests that must share one vault key.
+    pub fn with_material(device_id: DeviceId, vault: VaultKey) -> Self {
+        Self { device_id, vault }
+    }
+
     /// This device's 16-hex id.
     pub fn device_id(&self) -> &DeviceId {
         &self.device_id
