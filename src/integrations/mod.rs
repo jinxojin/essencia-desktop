@@ -5,6 +5,12 @@
 pub mod ai;
 pub mod mcp;
 pub mod mock;
+pub mod peer_sync;
+
+pub use peer_sync::{
+    MemorySyncSecretStore, OsSyncKeyringStore, PEER_SYNC_KEYRING_ACCOUNT,
+    PEER_SYNC_KEYRING_SERVICE, PeerSyncError, SyncIdentity, SyncSecretStore,
+};
 
 pub use mock::{
     KIND_NOTE, KIND_SCREENSHOT, KIND_VOICE, KIND_WEB, MOCK_CLIPBOARD_TEXT, MOCK_SYNC_MODE_LABEL,

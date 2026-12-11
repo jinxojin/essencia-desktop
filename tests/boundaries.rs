@@ -239,6 +239,7 @@ fn services_and_integrations_layers_stay_one_way() {
     for rel in [
         "src/integrations/mod.rs",
         "src/integrations/mock.rs",
+        "src/integrations/peer_sync.rs",
         "src/integrations/ai/mod.rs",
         "src/integrations/ai/whisper.rs",
         "src/integrations/ai/llm.rs",
@@ -604,10 +605,12 @@ fn list_rs_files(rel_dir: &str) -> Vec<String> {
 }
 
 /// ADR-0008 layer gate: the shared `essencia-core` crate is reachable only
-/// from the services (L5) and integrations (L4) layers. `ui`, `app`,
+/// from the services (L5) and integrations (L4) layers — plus, since the
+/// Phase A3 amendment (ADR-0008 §Amendment), the single pure-derivation
+/// entry point `essencia_core::derive` from the app (L1) layer. `ui`,
 /// `database`, `platform`, and the crate roots must never import it.
 #[test]
-fn essencia_core_is_reachable_only_from_services_and_integrations() {
+fn essencia_core_is_reachable_only_from_services_integrations_and_app_derive() {
     let files = list_rs_files("src");
     let sweep_total = files.len();
     assert!(
@@ -615,19 +618,40 @@ fn essencia_core_is_reachable_only_from_services_and_integrations() {
         "source sweep found only {sweep_total} files"
     );
     let mut scanned = 0;
+    let mut app_derive_users = 0;
     for rel in files {
         if rel.starts_with("src/services/") || rel.starts_with("src/integrations/") {
             continue;
         }
         let source = strip_comment_lines(&read_source(&rel));
-        assert!(
-            !source.contains("essencia_core"),
-            "{rel} must not import the shared essencia-core crate — only \
-             src/services and src/integrations may (ADR-0008 layer gate)"
-        );
+        if rel.starts_with("src/app/") {
+            // Narrow Phase A3 exception: app may reach ONLY the pure
+            // derivation module, in the spelled-out `essencia_core::derive`
+            // form. Any other core module leaks domain/sync types into L1.
+            let rest = source.replace("essencia_core::derive", "");
+            assert!(
+                !rest.contains("essencia_core"),
+                "{rel} may import ONLY `essencia_core::derive` — every other \
+                 essencia_core module stays forbidden (ADR-0008 Phase A3 amendment)"
+            );
+            if source.contains("essencia_core::derive") {
+                app_derive_users += 1;
+            }
+        } else {
+            assert!(
+                !source.contains("essencia_core"),
+                "{rel} must not import the shared essencia-core crate — only \
+                 src/services and src/integrations may (ADR-0008 layer gate), \
+                 and src/app only `essencia_core::derive` (Phase A3)"
+            );
+        }
         scanned += 1;
     }
     assert!(scanned >= 30, "isolation sweep covered {scanned} files");
+    assert!(
+        app_derive_users >= 1,
+        "src/app/ must actually consume essencia_core::derive (Phase A3 wiring)"
+    );
 }
 
 fn hex_color_literals(source: &str) -> Vec<String> {

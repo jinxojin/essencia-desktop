@@ -18,17 +18,32 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::database::queries::{DbCapture, NewCapture, NewCollection, NewLink, NewTask, SyncMeta};
+use crate::database::queries::{
+    DbCapture, DbTask, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection, NewLink,
+    NewSyncEvent, NewTask, SyncMeta,
+};
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 use crate::integrations::mock;
+use crate::integrations::peer_sync::{
+    MemorySyncSecretStore, OsSyncKeyringStore, PeerSyncError, SyncIdentity, SyncSecretStore,
+};
 use crate::platform::default_db_path;
 
 use super::ai::AiConfig;
 use super::ai_supervisor::ManagedAiConfig;
+use super::core::{
+    domain::{
+        Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SyncStamp, Task, TaskStatus,
+    },
+    hlc::{Hlc, HlcClock},
+    ids::EntityId,
+    sync::SyncEvent,
+};
 use super::datetime;
 use super::{
     CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
@@ -280,22 +295,123 @@ impl WorkspaceSnapshot {
     }
 }
 
+/// Per-store sync state: this device's sealed identity plus the persisted
+/// HLC clock (resumed from `vault_meta` on open, ticked per mutation, and
+/// persisted inside the same transaction as the row stamp + log event).
+#[derive(Clone)]
+struct SyncContext {
+    identity: SyncIdentity,
+    clock: Arc<Mutex<HlcClock>>,
+}
+
+impl std::fmt::Debug for SyncContext {
+    /// The identity's own redacted `Debug` keeps the vault key out of any
+    /// store-level debug output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncContext")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Async persistence facade over [`Database`] for the local workspace.
 #[derive(Debug, Clone)]
 pub struct SpaceStore {
     db: Database,
+    sync: Arc<SyncContext>,
+}
+
+/// Map an identity-store failure onto the store error surface without
+/// letting vault material leak into the message (only the error text).
+fn identity_db_error(err: PeerSyncError) -> DbError {
+    DbError::from(sqlx::Error::Protocol(format!("peer-sync identity: {err}")))
+}
+
+/// A mutation qualifies for the sync dual write when it targets the local
+/// workspace with a UUID entity id — sample/mock rows (`cap-note-1`…) and
+/// MCP-sourced rows stay out of the event log.
+fn dual_sync_target(source_id: &str, entity_id: &str) -> bool {
+    source_id == LOCAL_SOURCE_ID && EntityId::parse(entity_id).is_ok()
+}
+
+/// Borrowed field projection used to build a core `Task` payload from either
+/// a `TaskRecord` or a stored `DbTask` row.
+struct TaskPayload<'a> {
+    task_id: &'a str,
+    title: &'a str,
+    due_at: Option<&'a str>,
+    due_label: &'a str,
+    status: &'a str,
+    capture_id: Option<&'a str>,
 }
 
 impl SpaceStore {
     /// Open a store in the given mode and seed brand-new databases once.
+    /// Uses an ephemeral in-memory identity (fresh device id + vault per
+    /// process); production boots should call [`Self::open_with_os_keyring`]
+    /// so the identity survives restarts.
     pub async fn open(mode: StoreOpenMode) -> Result<Self, DbError> {
+        Self::open_with(mode, Arc::new(MemorySyncSecretStore::new())).await
+    }
+
+    /// Open with the OS keyring as identity store. Falls back to an
+    /// ephemeral in-memory identity when the platform credential store is
+    /// unavailable, so a headless or keyring-less host still boots.
+    pub async fn open_with_os_keyring(mode: StoreOpenMode) -> Result<Self, DbError> {
+        let keyring = OsSyncKeyringStore::default();
+        match keyring.load() {
+            Ok(_) => Self::open_with(mode, Arc::new(keyring)).await,
+            Err(_) => Self::open_with(mode, Arc::new(MemorySyncSecretStore::new())).await,
+        }
+    }
+
+    /// Open with an injected identity store (unit tests use
+    /// [`MemorySyncSecretStore`]; the host keyring is never touched there).
+    /// Loads the stored identity or generates+mints one, then resumes the
+    /// HLC clock from the persisted `hlc.last` meta row.
+    pub async fn open_with(
+        mode: StoreOpenMode,
+        secrets: Arc<dyn SyncSecretStore>,
+    ) -> Result<Self, DbError> {
         let db = match mode {
             StoreOpenMode::DefaultFile => Database::connect_file(default_db_path()).await?,
             StoreOpenMode::File(path) => Database::connect_file(path).await?,
             StoreOpenMode::InMemory => Database::connect_in_memory().await?,
         };
-        let store = Self { db };
+        let identity = match secrets.load().map_err(identity_db_error)? {
+            Some(identity) => identity,
+            None => {
+                let identity = SyncIdentity::generate();
+                // A save failure (read-only keyring, locked secret service)
+                // must not brick the app: this session runs on the fresh
+                // identity and retries persistence on the next boot.
+                let _ = secrets.save(&identity);
+                identity
+            }
+        };
+        let store = Self {
+            db,
+            sync: Arc::new(SyncContext {
+                identity,
+                clock: Arc::new(Mutex::new(HlcClock::new())),
+            }),
+        };
         store.ensure_seeded().await?;
+        let last = store
+            .db
+            .get_vault_meta(META_LAST_HLC)
+            .await?
+            .and_then(|raw| Hlc::decode(&raw).ok())
+            .unwrap_or(Hlc::ZERO);
+        *store
+            .sync
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = HlcClock::resume_from(last);
+        store
+            .db
+            .set_vault_meta(META_DEVICE_ID, store.sync.identity.device_id().as_str())
+            .await?;
         Ok(store)
     }
 
@@ -315,6 +431,232 @@ impl SpaceStore {
     /// Close the pool, flushing WAL sidecars.
     pub async fn close(&self) {
         self.db.close().await;
+    }
+
+    // -- sync dual-write helpers (Phase B1 / D5) -----------------------------
+
+    /// Tick the persisted HLC clock and return the 24-char stamp encoding.
+    /// The value is persisted via `vault_meta` inside the same transaction
+    /// as the row stamp and the log event, so a failed transaction never
+    /// leaves a stamped row without its event (or vice versa).
+    fn tick_sync_hlc(&self) -> String {
+        let mut guard = self
+            .sync
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.tick().encode()
+    }
+
+    /// Build the sync stamp carried by a payload written by this device.
+    fn sync_stamp(&self, hlc_enc: &str) -> SyncStamp {
+        SyncStamp {
+            hlc: Hlc::decode(hlc_enc).unwrap_or(Hlc::ZERO),
+            device: self.sync.identity.device_id().clone(),
+            deleted: false,
+        }
+    }
+
+    /// Project a service-level capture record into the shared core domain
+    /// record. Non-UUID collection memberships (sample rows) are dropped:
+    /// peers only ever resolve UUID memberships anyway.
+    fn capture_payload_from_record(
+        &self,
+        record: &CaptureRecord,
+        hlc_enc: &str,
+    ) -> Result<Capture, DbError> {
+        Ok(Capture {
+            id: EntityId::parse(&record.id).map_err(|err| {
+                DbError::from(sqlx::Error::Protocol(format!("capture id invalid: {err}")))
+            })?,
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            kind: CaptureKind::parse(kind_label(record.kind)).unwrap_or(CaptureKind::Note),
+            title: record.title.clone(),
+            summary: record.summary.clone(),
+            body: record.body.clone(),
+            created_at: record.created_at.clone(),
+            audio_path: record.audio_path.clone(),
+            audio_duration: record.audio_duration.clone(),
+            transcript: record.transcript.clone(),
+            image_caption: record.image_caption.clone(),
+            image_asset: record.image_asset.clone(),
+            ai_status: record.ai_status.clone(),
+            ai_discarded_image: record.ai_discarded_image,
+            tags: record.tags.clone(),
+            ai_stamp: Default::default(),
+            links: record
+                .links
+                .iter()
+                .map(|link| CaptureLink {
+                    url: link.url.clone(),
+                    title: link.title.clone(),
+                    domain: link.domain.clone(),
+                })
+                .collect(),
+            audio_asset: None,
+            collection_ids: record
+                .collection_ids
+                .iter()
+                .filter_map(|id| EntityId::parse(id).ok())
+                .collect(),
+            trashed_at: record.deleted_at.clone(),
+            stamp: self.sync_stamp(hlc_enc),
+        })
+    }
+
+    /// Project a database capture row into the core domain record, with
+    /// `title`/`body`/`trashed_at` overrides for the trash/restore/edit
+    /// paths (the pre-read row carries the pre-mutation values).
+    fn capture_payload_from_row(
+        &self,
+        row: &DbCapture,
+        collection_ids: &[String],
+        hlc_enc: &str,
+        trashed_at: Option<String>,
+        title: &str,
+        body: &str,
+    ) -> Result<Capture, DbError> {
+        Ok(Capture {
+            id: EntityId::parse(&row.capture_id).map_err(|err| {
+                DbError::from(sqlx::Error::Protocol(format!("capture id invalid: {err}")))
+            })?,
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            kind: CaptureKind::parse(&row.kind).unwrap_or(CaptureKind::Note),
+            title: title.to_owned(),
+            summary: row.summary.clone(),
+            body: body.to_owned(),
+            created_at: row.created_at.clone(),
+            audio_path: row.audio_path.clone(),
+            audio_duration: row.audio_duration.clone(),
+            transcript: row.transcript.clone(),
+            image_caption: row.image_caption.clone(),
+            image_asset: row.image_asset.clone(),
+            ai_status: row.ai_status.clone(),
+            ai_discarded_image: row.ai_discarded_image,
+            tags: row.tags.clone(),
+            ai_stamp: Default::default(),
+            links: row
+                .links
+                .iter()
+                .map(|link| CaptureLink {
+                    url: link.url.clone(),
+                    title: link.title.clone(),
+                    domain: link.domain.clone(),
+                })
+                .collect(),
+            audio_asset: None,
+            collection_ids: collection_ids
+                .iter()
+                .filter_map(|id| EntityId::parse(id).ok())
+                .collect(),
+            trashed_at,
+            stamp: self.sync_stamp(hlc_enc),
+        })
+    }
+
+    /// Project a task row (or record) into the core domain record. A tied
+    /// capture whose id is not a UUID (sample row) travels as `None`.
+    /// Field projection for a task payload (keeps `task_payload` under
+    /// clippy's argument budget).
+    fn task_payload(&self, spec: TaskPayload<'_>, hlc_enc: &str) -> Result<Task, DbError> {
+        Ok(Task {
+            id: EntityId::parse(spec.task_id).map_err(|err| {
+                DbError::from(sqlx::Error::Protocol(format!("task id invalid: {err}")))
+            })?,
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            title: spec.title.to_owned(),
+            due_at: spec.due_at.map(str::to_owned),
+            due_label: spec.due_label.to_owned(),
+            status: TaskStatus::parse(spec.status).unwrap_or(TaskStatus::Upcoming),
+            capture_id: spec.capture_id.and_then(|id| EntityId::parse(id).ok()),
+            stamp: self.sync_stamp(hlc_enc),
+        })
+    }
+
+    /// Project a collection record into the core domain record.
+    fn collection_payload(
+        &self,
+        record: &CollectionRecord,
+        hlc_enc: &str,
+    ) -> Result<Collection, DbError> {
+        Ok(Collection {
+            id: EntityId::parse(&record.id).map_err(|err| {
+                DbError::from(sqlx::Error::Protocol(format!(
+                    "collection id invalid: {err}"
+                )))
+            })?,
+            source_id: LOCAL_SOURCE_ID.to_owned(),
+            name: record.name.clone(),
+            kind: CollectionKind::parse(collection_kind_label(record.smart))
+                .unwrap_or(CollectionKind::Manual),
+            rule: record.rule.clone(),
+            stamp: self.sync_stamp(hlc_enc),
+        })
+    }
+
+    /// Seal a domain payload into a `SyncEvent` (fresh UUIDv7 event id,
+    /// AAD over `(device, event_id)`, `audio_path` stripped per D9).
+    fn seal_capture_event(&self, capture: &Capture) -> Result<SyncEvent, DbError> {
+        SyncEvent::capture_upsert(self.sync.identity.vault(), capture)
+            .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
+    }
+
+    fn seal_task_event(&self, task: &Task) -> Result<SyncEvent, DbError> {
+        SyncEvent::task_upsert(self.sync.identity.vault(), task)
+            .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
+    }
+
+    fn seal_collection_event(&self, collection: &Collection) -> Result<SyncEvent, DbError> {
+        SyncEvent::collection_upsert(self.sync.identity.vault(), collection)
+            .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
+    }
+
+    /// Serialize a sealed event into the primitive log-row shape.
+    fn sync_event_row(event: &SyncEvent) -> Result<NewSyncEvent, DbError> {
+        let payload_json = serde_json::to_string(&event.payload).map_err(|err| {
+            DbError::from(sqlx::Error::Protocol(format!(
+                "sealed payload encode failed: {err}"
+            )))
+        })?;
+        Ok(NewSyncEvent {
+            event_id: event.event_id.as_str().to_owned(),
+            entity_kind: event.entity_kind.as_str().to_owned(),
+            entity_id: event.entity_id.clone(),
+            op: event.op.as_str().to_owned(),
+            hlc: event.hlc.encode(),
+            ai_hlc: event.ai_hlc.map(|hlc| hlc.encode()),
+            ai_device: event.ai_device.as_ref().map(|d| d.as_str().to_owned()),
+            device_id: event.device_id.as_str().to_owned(),
+            created_at: event.created_at.clone(),
+            payload_json,
+        })
+    }
+
+    /// Persist the clock position + append the sealed event, both inside the
+    /// caller's open transaction.
+    async fn log_sync_event_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        hlc_enc: &str,
+        event: &SyncEvent,
+    ) -> Result<(), DbError> {
+        self.db
+            .set_vault_meta_tx(tx, META_LAST_HLC, hlc_enc)
+            .await?;
+        self.db
+            .append_sync_event_tx(tx, &Self::sync_event_row(event)?)
+            .await
+    }
+
+    /// Manual collection memberships of one capture (pool read, before the
+    /// write transaction opens — the in-memory pool is single-connection).
+    async fn collection_ids_for_capture(&self, capture_id: &str) -> Result<Vec<String>, DbError> {
+        Ok(
+            sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
+                .bind(capture_id)
+                .fetch_all(self.db.pool())
+                .await?,
+        )
     }
 
     /// Seed the synthetic workspace once; never again once the
@@ -541,6 +883,14 @@ impl SpaceStore {
         // Pre-read outside the transaction: the in-memory pool has a single
         // connection, so a pool read inside an open tx would deadlock.
         let existing = self.db.get_capture(source_id, &record.id).await?;
+        // Local UUID-ID saves dual-write: tick the persisted HLC before the
+        // tx so row stamp, meta write, and sealed event share one commit.
+        let dual = dual_sync_target(source_id, &record.id);
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
         let mut tx = self.db.pool().begin().await?;
         if let Some(existing) = existing {
             self.db.update_capture_full_tx(&mut tx, &capture).await?;
@@ -610,6 +960,20 @@ impl SpaceStore {
                     .await?;
             }
         }
+        if dual {
+            self.db
+                .set_capture_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    &record.id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_record(record, &hlc_enc)?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
         tx.commit().await?;
         self.record_outbox(source_id, "capture-save", &format!("capture {}", record.id))
             .await
@@ -635,6 +999,45 @@ impl SpaceStore {
     /// and search until [`Self::restore_capture`] or a permanent purge.
     pub async fn trash_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         let stamp = datetime::format_local_iso(datetime::now_local());
+        if dual_sync_target(source_id, capture_id) {
+            // Pre-read outside the tx (single-connection in-memory pool).
+            let existing = self.db.get_capture(source_id, capture_id).await?;
+            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let trashed = self
+                .db
+                .trash_capture_tx(&mut tx, source_id, capture_id, &stamp)
+                .await?;
+            if !trashed {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let row = existing.unwrap_or_else(|| panic!("trashed capture vanished pre-read"));
+            self.db
+                .set_capture_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    capture_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_row(
+                &row,
+                &collection_ids,
+                &hlc_enc,
+                Some(stamp.clone()),
+                &row.title,
+                &row.body,
+            )?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
+                .await?;
+            return Ok(true);
+        }
         let trashed = self.db.trash_capture(source_id, capture_id, &stamp).await?;
         if trashed {
             self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
@@ -650,6 +1053,48 @@ impl SpaceStore {
         source_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, capture_id) {
+            let existing = self.db.get_capture(source_id, capture_id).await?;
+            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let restored = self
+                .db
+                .restore_capture_tx(&mut tx, source_id, capture_id)
+                .await?;
+            if !restored {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let row = existing.expect("restored capture vanished pre-read");
+            self.db
+                .set_capture_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    capture_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_row(
+                &row,
+                &collection_ids,
+                &hlc_enc,
+                None,
+                &row.title,
+                &row.body,
+            )?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(
+                source_id,
+                "capture-restore",
+                &format!("capture {capture_id}"),
+            )
+            .await?;
+            return Ok(true);
+        }
         let restored = self.db.restore_capture(source_id, capture_id).await?;
         if restored {
             self.record_outbox(
@@ -738,6 +1183,44 @@ impl SpaceStore {
         title: &str,
         body: &str,
     ) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, capture_id) {
+            let existing = self.db.get_capture(source_id, capture_id).await?;
+            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let updated = self
+                .db
+                .update_capture_content_tx(&mut tx, source_id, capture_id, title, body)
+                .await?;
+            if !updated {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let row = existing.expect("edited capture vanished pre-read");
+            self.db
+                .set_capture_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    capture_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_row(
+                &row,
+                &collection_ids,
+                &hlc_enc,
+                row.deleted_at.clone(),
+                title,
+                body,
+            )?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
+                .await?;
+            return Ok(true);
+        }
         let updated = self
             .db
             .update_capture_content(source_id, capture_id, title, body)
@@ -752,6 +1235,70 @@ impl SpaceStore {
     /// Insert-or-update a task in `source_id`, honoring the quiet outbox rule.
     pub async fn save_task(&self, source_id: &str, record: &TaskRecord) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
+        if dual_sync_target(source_id, &record.id) {
+            let existing = self.db.get_task(source_id, &record.id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let mut tx = self.db.pool().begin().await?;
+            let status = task_status_label(record.status);
+            if existing.is_some() {
+                self.db
+                    .update_task_tx(
+                        &mut tx,
+                        source_id,
+                        &record.id,
+                        &record.title,
+                        &record.due_label,
+                        status,
+                    )
+                    .await?;
+                if record.due_at.is_some() {
+                    self.db
+                        .set_task_due_at_tx(
+                            &mut tx,
+                            source_id,
+                            &record.id,
+                            record.due_at.as_deref(),
+                        )
+                        .await?;
+                }
+            } else {
+                self.db
+                    .insert_task_tx(&mut tx, &new_task(source_id, record, sync_state))
+                    .await?;
+            }
+            sqlx::query(TASK_SYNC_STATE_SQL)
+                .bind(sync_state)
+                .bind(source_id)
+                .bind(&record.id)
+                .execute(&mut *tx)
+                .await?;
+            self.db
+                .set_task_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    &record.id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.task_payload(
+                TaskPayload {
+                    task_id: &record.id,
+                    title: &record.title,
+                    due_at: record.due_at.as_deref(),
+                    due_label: &record.due_label,
+                    status,
+                    capture_id: record.capture_id.as_deref(),
+                },
+                &hlc_enc,
+            )?;
+            let event = self.seal_task_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            return self
+                .record_outbox(source_id, "task-save", &format!("task {}", record.id))
+                .await;
+        }
         if self.db.get_task(source_id, &record.id).await?.is_some() {
             self.db
                 .update_task(
@@ -789,6 +1336,53 @@ impl SpaceStore {
         task_id: &str,
         status: ServiceTaskStatus,
     ) -> Result<bool, DbError> {
+        if dual_sync_target(source_id, task_id) {
+            let existing = self.db.get_task(source_id, task_id).await?;
+            let hlc_enc = self.tick_sync_hlc();
+            let status_label = task_status_label(status);
+            let mut tx = self.db.pool().begin().await?;
+            let updated = self
+                .db
+                .set_task_status_tx(&mut tx, source_id, task_id, status_label)
+                .await?;
+            if !updated {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(TASK_SYNC_STATE_SQL)
+                .bind(outbox_sync_state(source_id))
+                .bind(source_id)
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            self.db
+                .set_task_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    task_id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let row: DbTask = existing.expect("status-changed task vanished pre-read");
+            let payload = self.task_payload(
+                TaskPayload {
+                    task_id,
+                    title: &row.title,
+                    due_at: row.due_at.as_deref(),
+                    due_label: &row.due_label,
+                    status: status_label,
+                    capture_id: row.capture_id.as_deref(),
+                },
+                &hlc_enc,
+            )?;
+            let event = self.seal_task_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            tx.commit().await?;
+            self.record_outbox(source_id, "task-status", &format!("task {task_id}"))
+                .await?;
+            return Ok(true);
+        }
         let updated = self
             .db
             .set_task_status(source_id, task_id, task_status_label(status))
@@ -856,6 +1450,12 @@ impl SpaceStore {
         record: &CollectionRecord,
     ) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
+        let dual = dual_sync_target(source_id, &record.id);
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
         // Snapshot the current membership outside the write transaction.
         let existing = self
             .db
@@ -900,6 +1500,20 @@ impl SpaceStore {
             .bind(&record.id)
             .execute(&mut *tx)
             .await?;
+        if dual {
+            self.db
+                .set_collection_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    &record.id,
+                    &hlc_enc,
+                    self.sync.identity.device_id().as_str(),
+                )
+                .await?;
+            let payload = self.collection_payload(record, &hlc_enc)?;
+            let event = self.seal_collection_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
         tx.commit().await?;
         self.record_outbox(
             source_id,
@@ -2771,5 +3385,501 @@ mod tests {
             "capture=super+shift+e|voice=super+alt+r|search=super+alt+k"
         );
         assert_eq!(prefs.hotkeys, "");
+    }
+
+    // -- Phase B1 / D5: peer-sync dual write ---------------------------------
+
+    use crate::database::queries::SyncEventLogRow;
+    use crate::services::core::crypto::VaultKey;
+    use crate::services::core::ids::DeviceId;
+    use crate::services::core::sync::{EntityKind, Op};
+    /// Rebuild a core `SyncEvent` from a `sync_events` log row so tests can
+    /// open sealed payloads exactly like a peer would.
+    fn sync_event_from_row(row: &SyncEventLogRow) -> SyncEvent {
+        SyncEvent {
+            event_id: EntityId::parse(&row.event_id).expect("event id is a UUID"),
+            entity_kind: match row.entity_kind.as_str() {
+                "capture" => EntityKind::Capture,
+                "task" => EntityKind::Task,
+                "event" => EntityKind::SpaceEvent,
+                "collection" => EntityKind::Collection,
+                other => panic!("unknown entity kind: {other}"),
+            },
+            entity_id: row.entity_id.clone(),
+            op: Op::parse(&row.op).expect("op is upsert/delete"),
+            hlc: Hlc::decode(&row.hlc).expect("hlc decodes"),
+            ai_hlc: row.ai_hlc.as_deref().map(Hlc::decode).transpose().unwrap(),
+            ai_device: row
+                .ai_device
+                .as_deref()
+                .map(DeviceId::parse)
+                .transpose()
+                .unwrap(),
+            device_id: DeviceId::parse(&row.device_id).expect("device id parses"),
+            payload: serde_json::from_str(&row.payload_json).expect("sealed envelope JSON"),
+            created_at: row.created_at.clone(),
+        }
+    }
+
+    async fn dual_store() -> SpaceStore {
+        SpaceStore::open_with(
+            StoreOpenMode::InMemory,
+            Arc::new(MemorySyncSecretStore::new()),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_uuid_capture_seals_event_openable_by_vault_key() {
+        let store = dual_store().await;
+        let uuid = EntityId::new();
+        let member = EntityId::new();
+        let mut record = sample_capture(uuid.as_str(), ServiceCaptureKind::Voice, "Voice idea");
+        record.audio_path = Some("/tmp/must-not-travel.wav".to_owned());
+        record.audio_duration = Some("0:12".to_owned());
+        record.transcript = Some("hello transcript".to_owned());
+        record.tags = vec!["ideas".to_owned()];
+        record.collection_ids = vec!["col-manual-1".to_owned(), member.as_str().to_owned()];
+        record.links = vec![ExtractedLinkRecord {
+            url: "https://example.com/x".to_owned(),
+            title: "Example".to_owned(),
+            domain: "example.com".to_owned(),
+        }];
+        store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "exactly one dual-write event");
+        let row = &rows[0];
+        assert_eq!(row.entity_kind, "capture");
+        assert_eq!(row.entity_id, uuid.as_str());
+        assert_eq!(row.op, "upsert");
+
+        let event = sync_event_from_row(row);
+        assert_eq!(event.entity_kind, EntityKind::Capture);
+        assert_eq!(event.op, Op::Upsert);
+        assert_eq!(event.device_id, store.sync.identity.device_id().clone());
+        assert!(
+            event.ai_hlc.is_some() && event.ai_device.is_some(),
+            "ADR-0005 header stamps"
+        );
+
+        let opened = event
+            .open::<Capture>(store.sync.identity.vault())
+            .expect("payload opens with the store vault key");
+        assert!(opened.audio_path.is_none(), "audio_path stripped per D9");
+        assert_eq!(opened.audio_duration.as_deref(), Some("0:12"));
+        assert_eq!(opened.transcript.as_deref(), Some("hello transcript"));
+        assert_eq!(opened.links[0].domain, "example.com");
+        assert_eq!(opened.collection_ids, vec![member]);
+        assert_eq!(opened.stamp.hlc, Hlc::decode(&row.hlc).unwrap());
+        assert_eq!(
+            opened.stamp.device.as_str(),
+            store.sync.identity.device_id().as_str()
+        );
+        assert!(!opened.stamp.deleted);
+
+        // A foreign vault must not open the envelope.
+        assert!(event.open::<Capture>(&VaultKey::generate()).is_err());
+
+        // The row itself carries the stamp triple, and vault_meta persisted
+        // the clock position + device registration.
+        let pool = store.database().pool();
+        let row_hlc: String = sqlx::query_scalar("SELECT hlc FROM captures WHERE capture_id = ?")
+            .bind(uuid.as_str())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(row_hlc, row.hlc);
+        let row_device: String =
+            sqlx::query_scalar("SELECT origin_device FROM captures WHERE capture_id = ?")
+                .bind(uuid.as_str())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(row_device, store.sync.identity.device_id().as_str());
+        assert_eq!(
+            store
+                .database()
+                .get_vault_meta(META_LAST_HLC)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(row.hlc.as_str())
+        );
+        assert_eq!(
+            store
+                .database()
+                .get_vault_meta(META_DEVICE_ID)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(store.sync.identity.device_id().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn task_save_status_change_and_collection_round_trip() {
+        let store = dual_store().await;
+        let task_uuid = EntityId::new();
+        let mut task = sample_task(
+            task_uuid.as_str(),
+            "Ship demo",
+            ServiceTaskStatus::Upcoming,
+            Some("2026-01-02T08:00:00".to_owned()),
+        );
+        task.capture_id = Some("cap-note-1".to_owned()); // sample ref: travels as None
+        store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
+
+        assert!(
+            store
+                .set_task_status(
+                    LOCAL_SOURCE_ID,
+                    task_uuid.as_str(),
+                    ServiceTaskStatus::Completed
+                )
+                .await
+                .unwrap()
+        );
+
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.entity_kind == "task" && r.op == "upsert")
+        );
+
+        let first = sync_event_from_row(&rows[0])
+            .open::<Task>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(first.id, task_uuid);
+        assert_eq!(first.status, TaskStatus::Upcoming);
+        assert_eq!(first.due_at.as_deref(), Some("2026-01-02T08:00:00"));
+        assert_eq!(first.due_label, "tomorrow");
+        assert_eq!(
+            first.capture_id, None,
+            "non-UUID capture ref stripped from payload"
+        );
+        assert!(
+            rows[0].ai_hlc.is_none() && rows[0].ai_device.is_none(),
+            "task events carry no AI header"
+        );
+
+        let second = sync_event_from_row(&rows[1])
+            .open::<Task>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(second.status, TaskStatus::Completed);
+        assert_eq!(second.title, "Ship demo");
+
+        let col_uuid = EntityId::new();
+        store
+            .save_collection(
+                LOCAL_SOURCE_ID,
+                &CollectionRecord {
+                    id: col_uuid.as_str().to_owned(),
+                    name: "Reading list".to_owned(),
+                    smart: false,
+                    rule: None,
+                    capture_ids: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .database()
+            .list_sync_events(rows[1].seq, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entity_kind, "collection");
+        let collection = sync_event_from_row(&rows[0])
+            .open::<Collection>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(collection.id, col_uuid);
+        assert_eq!(collection.name, "Reading list");
+        assert_eq!(collection.kind, CollectionKind::Manual);
+        assert_eq!(collection.rule, None);
+    }
+
+    #[tokio::test]
+    async fn trash_restore_and_edit_emit_upsert_events() {
+        let store = dual_store().await;
+        let uuid = EntityId::new();
+        store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &sample_capture(uuid.as_str(), ServiceCaptureKind::Note, "Original"),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .trash_capture(LOCAL_SOURCE_ID, uuid.as_str())
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .database()
+            .list_sync_events(1, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].op, "upsert",
+            "Trash is a soft hide, never a delete op"
+        );
+        let trashed = sync_event_from_row(&rows[0])
+            .open::<Capture>(store.sync.identity.vault())
+            .unwrap();
+        assert!(trashed.trashed_at.is_some(), "trashed_at rides the payload");
+        assert!(!trashed.stamp.deleted);
+
+        assert!(
+            store
+                .restore_capture(LOCAL_SOURCE_ID, uuid.as_str())
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .database()
+            .list_sync_events(2, None, 32)
+            .await
+            .unwrap();
+        let restored = sync_event_from_row(&rows[0])
+            .open::<Capture>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(restored.trashed_at, None);
+
+        assert!(
+            store
+                .update_capture_content(
+                    LOCAL_SOURCE_ID,
+                    uuid.as_str(),
+                    "Edited title",
+                    "Edited body"
+                )
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .database()
+            .list_sync_events(3, None, 32)
+            .await
+            .unwrap();
+        let edited = sync_event_from_row(&rows[0])
+            .open::<Capture>(store.sync.identity.vault())
+            .unwrap();
+        assert_eq!(edited.title, "Edited title");
+        assert_eq!(edited.body, "Edited body");
+
+        // Every event got a fresh event id (seal mints a new UUIDv7).
+        let all = store
+            .database()
+            .list_sync_events(0, None, 64)
+            .await
+            .unwrap();
+        let ids: std::collections::HashSet<&str> =
+            all.iter().map(|r| r.event_id.as_str()).collect();
+        assert_eq!(ids.len(), 4, "four mutations, four unique event ids");
+
+        // Trashing a missing UUID capture is a no-op: no stamp, no event.
+        assert!(
+            !store
+                .trash_capture(LOCAL_SOURCE_ID, EntityId::new().as_str())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn hlc_is_monotonic_and_resumes_across_reopen() {
+        let path = unique_temp_db_path("sync-hlc");
+        let secrets = Arc::new(MemorySyncSecretStore::new());
+        let store = SpaceStore::open_with(StoreOpenMode::File(path.clone()), secrets.clone())
+            .await
+            .unwrap();
+        let capture_uuid = EntityId::new();
+        let task_uuid = EntityId::new();
+        store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &sample_capture(capture_uuid.as_str(), ServiceCaptureKind::Note, "First"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_task(
+                LOCAL_SOURCE_ID,
+                &sample_task(
+                    task_uuid.as_str(),
+                    "First task",
+                    ServiceTaskStatus::Upcoming,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        let first_rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(first_rows.len(), 2);
+        assert!(
+            first_rows[0].hlc < first_rows[1].hlc,
+            "HLC encoding is strictly sortable"
+        );
+        let device = store.sync.identity.device_id().clone();
+        store.close().await;
+
+        let reopened = SpaceStore::open_with(StoreOpenMode::File(path.clone()), secrets.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.sync.identity.device_id(),
+            &device,
+            "identity survives reopen"
+        );
+        let collection_uuid = EntityId::new();
+        reopened
+            .save_collection(
+                LOCAL_SOURCE_ID,
+                &CollectionRecord {
+                    id: collection_uuid.as_str().to_owned(),
+                    name: "Resumed".to_owned(),
+                    smart: false,
+                    rule: None,
+                    capture_ids: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let rows = reopened
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3, "the log persists across reopen");
+        assert!(
+            rows[2].hlc > first_rows[1].hlc,
+            "clock resumes strictly past the persisted HLC"
+        );
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn sample_ids_and_mcp_rows_never_queue_sync_events() {
+        let store = dual_store().await;
+
+        // Sample/mock ids are not UUIDs: none of the dual-write paths fires.
+        store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &sample_capture("cap-legacy-1", ServiceCaptureKind::Note, "Sample"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_task(
+                LOCAL_SOURCE_ID,
+                &sample_task(
+                    "task-legacy-1",
+                    "Sample task",
+                    ServiceTaskStatus::Upcoming,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .save_collection(
+                LOCAL_SOURCE_ID,
+                &CollectionRecord {
+                    id: "col-legacy-1".to_owned(),
+                    name: "Sample collection".to_owned(),
+                    smart: false,
+                    rule: None,
+                    capture_ids: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .trash_capture(LOCAL_SOURCE_ID, "cap-legacy-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .restore_capture(LOCAL_SOURCE_ID, "cap-legacy-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .update_capture_content(LOCAL_SOURCE_ID, "cap-legacy-1", "Sample edit", "body")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.database().count_sync_events().await.unwrap(),
+            0,
+            "sample-id mutations stay out of the sync log"
+        );
+
+        // A UUID row on an MCP source must not touch the sync log either, and
+        // the MCP pending_changes machinery keeps working exactly as before.
+        let mcp = open_mcp_source(&store, "b1-profile").await;
+        store
+            .save_capture(
+                &mcp,
+                &sample_capture(
+                    EntityId::new().as_str(),
+                    ServiceCaptureKind::Note,
+                    "Remote row",
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.database().count_sync_events().await.unwrap(),
+            0,
+            "non-local sources never dual-write"
+        );
+        let pending = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_changes WHERE source_id = ?",
+        )
+        .bind(&mcp)
+        .fetch_one(store.database().pool())
+        .await
+        .unwrap();
+        assert_eq!(pending, 1, "MCP outbox entry still queued");
+        let sync_state: String =
+            sqlx::query_scalar("SELECT sync_state FROM captures WHERE source_id = ?")
+                .bind(&mcp)
+                .fetch_one(store.database().pool())
+                .await
+                .unwrap();
+        assert_eq!(sync_state, SYNC_STATE_PENDING_PUSH);
+        // The local sample rows stayed quiet (sync_state local_only, hlc NULL).
+        let hlc: Option<String> =
+            sqlx::query_scalar("SELECT hlc FROM captures WHERE capture_id = ?")
+                .bind("cap-legacy-1")
+                .fetch_one(store.database().pool())
+                .await
+                .unwrap();
+        assert_eq!(hlc, None, "skipped rows carry no stamp");
     }
 }

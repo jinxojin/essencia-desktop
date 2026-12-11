@@ -634,6 +634,74 @@ async fn capture_from_row(pool: &SqlitePool, row: &SqliteRow) -> Result<DbCaptur
 }
 
 // ---------------------------------------------------------------------------
+// Sync primitives (Phase B1 / D5) — primitive Rust types only, no
+// `essencia_core` imports in this layer (ADR-0008 boundary).
+// ---------------------------------------------------------------------------
+
+/// `vault_meta` key holding the last HLC this device emitted or observed.
+/// Value is the 24-char sortable HLC encoding; mirrors the mobile engine's
+/// `META_LAST_HLC` so a shared DB upgrade path stays compatible.
+pub const META_LAST_HLC: &str = "hlc.last";
+/// `vault_meta` key holding this device's 16-hex id.
+pub const META_DEVICE_ID: &str = "device_id";
+
+/// Fields for appending one sealed event to the `sync_events` log.
+/// `payload_json` is the serialized `SealedEnvelope` — the same JSON shape
+/// mobile's `append_event` writes, so the log is byte-compatible with the
+/// wire format. `entity_kind`/`op` carry the wire values (`capture`… and
+/// `upsert`/`delete`); `hlc`/`ai_hlc` carry the 24-char encodings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSyncEvent {
+    /// Unique event id (UUIDv7 text); the idempotency key on peers.
+    pub event_id: String,
+    /// Target table (`capture`/`task`/`event`/`collection`).
+    pub entity_kind: String,
+    /// Target row id (UUID text).
+    pub entity_id: String,
+    /// `upsert` or `delete`.
+    pub op: String,
+    /// User-group HLC encoding.
+    pub hlc: String,
+    /// AI-group HLC encoding (capture events only).
+    pub ai_hlc: Option<String>,
+    /// Device that produced the AI enrichment (capture events only).
+    pub ai_device: Option<String>,
+    /// Author device (16-hex).
+    pub device_id: String,
+    /// Serialized sealed envelope JSON.
+    pub payload_json: String,
+    /// Optional ISO display timestamp.
+    pub created_at: Option<String>,
+}
+
+/// One `sync_events` log row read back with its monotonic `seq` cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncEventLogRow {
+    /// Log sequence number (paging cursor).
+    pub seq: i64,
+    /// Unique event id (UUIDv7 text).
+    pub event_id: String,
+    /// Target table wire value.
+    pub entity_kind: String,
+    /// Target row id.
+    pub entity_id: String,
+    /// `upsert` or `delete`.
+    pub op: String,
+    /// User-group HLC encoding.
+    pub hlc: String,
+    /// AI-group HLC encoding (`None` when absent).
+    pub ai_hlc: Option<String>,
+    /// AI author device (`None` when absent).
+    pub ai_device: Option<String>,
+    /// Author device (16-hex).
+    pub device_id: String,
+    /// Serialized sealed envelope JSON.
+    pub payload_json: String,
+    /// Display timestamp (`None` when absent).
+    pub created_at: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // CRUD
 // ---------------------------------------------------------------------------
 
@@ -1793,6 +1861,332 @@ impl Database {
             sqlx::query(sql).bind(source_id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    // -- sync dual-write primitives (Phase B1 / D5) --------------------------
+
+    /// Read a small local setting from `vault_meta` (`None` when absent).
+    pub async fn get_vault_meta(&self, key: &str) -> Result<Option<String>, DbError> {
+        let value = sqlx::query_scalar::<_, String>("SELECT value FROM vault_meta WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(value)
+    }
+
+    /// Upsert a small local setting in `vault_meta` (device label, last HLC,
+    /// sync cursor…) inside an open transaction.
+    pub async fn set_vault_meta_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO vault_meta (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Upsert a `vault_meta` setting outside any transaction (boot-time
+    /// device-id registration).
+    pub async fn set_vault_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO vault_meta (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Stamp the sync triple (`hlc`, `origin_device`) on one capture row
+    /// inside an open transaction. The tombstone column `deleted` stays 0:
+    /// Desktop Trash (`deleted_at`) is a soft hide, not a sync tombstone.
+    pub async fn set_capture_sync_stamp_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        hlc: &str,
+        origin_device: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE captures SET hlc = ?, origin_device = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(hlc)
+        .bind(origin_device)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Stamp the sync triple on one task row inside an open transaction.
+    pub async fn set_task_sync_stamp_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        task_id: &str,
+        hlc: &str,
+        origin_device: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE tasks SET hlc = ?, origin_device = ? WHERE source_id = ? AND task_id = ?",
+        )
+        .bind(hlc)
+        .bind(origin_device)
+        .bind(source_id)
+        .bind(task_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Stamp the sync triple on one collection row inside an open transaction.
+    pub async fn set_collection_sync_stamp_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        collection_id: &str,
+        hlc: &str,
+        origin_device: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE collections SET hlc = ?, origin_device = ? WHERE source_id = ? AND collection_id = ?",
+        )
+        .bind(hlc)
+        .bind(origin_device)
+        .bind(source_id)
+        .bind(collection_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Append one sealed event to the append-only `sync_events` log inside an
+    /// open transaction. Duplicate `event_id`s are ignored, matching mobile's
+    /// `append_event` idempotency rule.
+    pub async fn append_sync_event_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        event: &NewSyncEvent,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO sync_events \
+             (event_id, entity_kind, entity_id, op, hlc, ai_hlc, ai_device, device_id, payload_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))",
+        )
+        .bind(&event.event_id)
+        .bind(&event.entity_kind)
+        .bind(&event.entity_id)
+        .bind(&event.op)
+        .bind(&event.hlc)
+        .bind(event.ai_hlc.as_deref())
+        .bind(event.ai_device.as_deref())
+        .bind(&event.device_id)
+        .bind(&event.payload_json)
+        .bind(event.created_at.as_deref())
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Read log rows with `seq > after_seq` in ascending cursor order,
+    /// optionally excluding one author device (so a peer is never paged its
+    /// own events). Same paging contract as mobile's `events_since`.
+    pub async fn list_sync_events(
+        &self,
+        after_seq: i64,
+        exclude_device: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SyncEventLogRow>, DbError> {
+        let sql = match exclude_device {
+            Some(_) => {
+                "SELECT seq, event_id, entity_kind, entity_id, op, hlc, \
+                       COALESCE(ai_hlc, '') AS ai_hlc, COALESCE(ai_device, '') AS ai_device, \
+                       COALESCE(created_at, '') AS created_at, device_id, payload_json \
+                       FROM sync_events WHERE seq > ? AND device_id != ? ORDER BY seq ASC LIMIT ?"
+            }
+            None => {
+                "SELECT seq, event_id, entity_kind, entity_id, op, hlc, \
+                    COALESCE(ai_hlc, '') AS ai_hlc, COALESCE(ai_device, '') AS ai_device, \
+                    COALESCE(created_at, '') AS created_at, device_id, payload_json \
+                    FROM sync_events WHERE seq > ? ORDER BY seq ASC LIMIT ?"
+            }
+        };
+        let rows = match exclude_device {
+            Some(device) => {
+                sqlx::query(sql)
+                    .bind(after_seq)
+                    .bind(device)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query(sql)
+                    .bind(after_seq)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        rows.iter()
+            .map(|row| {
+                let ai_hlc = get_str(row, "ai_hlc")?;
+                let ai_device = get_str(row, "ai_device")?;
+                let created_at = get_str(row, "created_at")?;
+                Ok(SyncEventLogRow {
+                    seq: row.try_get::<i64, _>("seq")?,
+                    event_id: get_str(row, "event_id")?,
+                    entity_kind: get_str(row, "entity_kind")?,
+                    entity_id: get_str(row, "entity_id")?,
+                    op: get_str(row, "op")?,
+                    hlc: get_str(row, "hlc")?,
+                    ai_hlc: (!ai_hlc.is_empty()).then_some(ai_hlc),
+                    ai_device: (!ai_device.is_empty()).then_some(ai_device),
+                    device_id: get_str(row, "device_id")?,
+                    payload_json: get_str(row, "payload_json")?,
+                    created_at: (!created_at.is_empty()).then_some(created_at),
+                })
+            })
+            .collect()
+    }
+
+    /// Total rows in the local event log (unit-test/assertion helper).
+    pub async fn count_sync_events(&self) -> Result<i64, DbError> {
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_events")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Transaction-scoped variant of [`Self::trash_capture`], so the Trash
+    /// stamp, the sync stamp, the HLC meta write, and the log event can
+    /// commit atomically.
+    pub async fn trash_capture_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        deleted_at: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET deleted_at = ? WHERE source_id = ? AND capture_id = ? \
+             AND deleted_at IS NULL",
+        )
+        .bind(deleted_at)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-scoped variant of [`Self::restore_capture`].
+    pub async fn restore_capture_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET deleted_at = NULL WHERE source_id = ? AND capture_id = ? \
+             AND deleted_at IS NOT NULL",
+        )
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-scoped variant of [`Self::update_capture_content`].
+    pub async fn update_capture_content_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        capture_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE captures SET title = ?, body = ? WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(title)
+        .bind(body)
+        .bind(source_id)
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-scoped variant of [`Self::update_task`].
+    pub async fn update_task_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        task_id: &str,
+        title: &str,
+        due_label: &str,
+        status: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE tasks SET title = ?, due_label = ?, status = ? \
+             WHERE source_id = ? AND task_id = ?",
+        )
+        .bind(title)
+        .bind(due_label)
+        .bind(status)
+        .bind(source_id)
+        .bind(task_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-scoped variant of [`Self::set_task_status`].
+    pub async fn set_task_status_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        task_id: &str,
+        status: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query("UPDATE tasks SET status = ? WHERE source_id = ? AND task_id = ?")
+            .bind(status)
+            .bind(source_id)
+            .bind(task_id)
+            .execute(tx.as_mut())
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-scoped variant of [`Self::set_task_due_at`].
+    pub async fn set_task_due_at_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        task_id: &str,
+        due_at: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET due_at = ? WHERE source_id = ? AND task_id = ?")
+            .bind(due_at)
+            .bind(source_id)
+            .bind(task_id)
+            .execute(tx.as_mut())
+            .await?;
         Ok(())
     }
 }

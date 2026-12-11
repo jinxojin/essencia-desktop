@@ -21,6 +21,7 @@ pub use ipc_runtime::{
 use std::collections::BTreeMap;
 
 use chrono::{NaiveDateTime, Timelike};
+use essencia_core::derive;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -3990,68 +3991,41 @@ pub fn captures_in_collection<'a>(state: &'a AppState, collection_id: &str) -> V
         .collect()
 }
 
-/// Upper bound on auto-linked related captures per AI pass.
-const MAX_AUTO_RELATED_CAPTURES: usize = 3;
-
-/// Deterministic auto-link ranking: captures other than `self_id` that share
-/// at least one tag with `tags`, sorted by shared-tag count descending and
-/// tie-broken by ascending capture id, capped at [`MAX_AUTO_RELATED_CAPTURES`].
+/// Deterministic auto-link ranking (ADR-0008 Phase A3): delegates to the
+/// shared `essencia_core::derive` ranker so desktop and mobile can never
+/// drift. This adapter only maps the Layer-1 [`Capture`] onto the core's
+/// borrowed [`derive::RelatedCandidate`] view.
 fn auto_related_captures(captures: &[Capture], self_id: &str, tags: &[String]) -> Vec<String> {
-    if tags.is_empty() {
-        return Vec::new();
-    }
-    let mut scored: Vec<(usize, &str)> = captures
+    let candidates: Vec<derive::RelatedCandidate<'_>> = captures
         .iter()
-        .filter(|c| c.id != self_id)
-        .map(|c| {
-            let shared = tags
-                .iter()
-                .filter(|tag| c.tags.iter().any(|other| other == *tag))
-                .count();
-            (shared, c.id.as_str())
+        .map(|c| derive::RelatedCandidate {
+            id: c.id.as_str(),
+            tags: &c.tags,
         })
-        .filter(|(shared, _)| *shared > 0)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    scored
-        .into_iter()
-        .take(MAX_AUTO_RELATED_CAPTURES)
-        .map(|(_, id)| id.to_owned())
-        .collect()
+    derive::auto_related_captures(self_id, tags, &candidates)
 }
 
-/// Deterministic interpreter for the smart-collection rules:
-/// * a `tag:<name>` or `#<name>` rule matches captures carrying that tag
-///   label (case-insensitive),
-/// * a `voice` / `audio` rule matches voice captures plus any capture with a
-///   recorded audio path,
-/// * an `image` rule matches captures embedding a sample image asset,
-/// * a `web` rule matches web captures plus curated captures related to one.
+/// Deterministic interpreter for the smart-collection rules (ADR-0008
+/// Phase A3): delegates to `essencia_core::derive`. This adapter only maps
+/// the Layer-1 [`Capture`] flags (voice kind, audio path, image asset, web
+/// kind) onto the core's borrowed [`derive::SmartRuleSubject`] view and
+/// provides the ids of every web capture for the related-web clause.
 fn smart_rule_matches(rule: &str, capture: &Capture, all: &[Capture]) -> bool {
-    let rule = rule.trim();
-    let tag_name = rule
-        .strip_prefix("tag:")
-        .or_else(|| rule.strip_prefix('#'))
-        .map(str::trim);
-    if let Some(name) = tag_name {
-        return capture.tags.iter().any(|tag| tag.to_lowercase() == name);
-    }
-    if rule.contains("voice") || rule.contains("audio") {
-        return capture.kind == CaptureKind::Voice || capture.audio_path.is_some();
-    }
-    if rule.contains("image") {
-        return capture.image_asset.is_some();
-    }
-    if rule.contains("web") {
-        if capture.kind == CaptureKind::Web {
-            return true;
-        }
-        return capture.related_ids.iter().any(|rid| {
-            all.iter()
-                .any(|c| &c.id == rid && c.kind == CaptureKind::Web)
-        });
-    }
-    false
+    let web_ids: Vec<&str> = all
+        .iter()
+        .filter(|c| c.kind == CaptureKind::Web)
+        .map(|c| c.id.as_str())
+        .collect();
+    let subject = derive::SmartRuleSubject {
+        tags: &capture.tags,
+        is_voice: capture.kind == CaptureKind::Voice,
+        has_audio: capture.audio_path.is_some(),
+        has_image: capture.image_asset.is_some(),
+        is_web: capture.kind == CaptureKind::Web,
+        related_ids: &capture.related_ids,
+    };
+    derive::smart_rule_matches(rule, &subject, &web_ids)
 }
 
 /// Closes the Search overlay and wipes it back to the clean idle Spotlight

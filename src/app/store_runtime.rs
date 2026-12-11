@@ -48,7 +48,7 @@ impl StoreRuntime {
     /// The lazily opened shared store; error mapped to an opaque message.
     async fn store(&self) -> Result<&SpaceStore, String> {
         self.store
-            .get_or_try_init(|| SpaceStore::open(self.mode.clone()))
+            .get_or_try_init(|| SpaceStore::open_with_os_keyring(self.mode.clone()))
             .await
             .map_err(|err| format!("local store unavailable: {err}"))
     }
