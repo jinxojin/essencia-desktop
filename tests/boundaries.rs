@@ -242,6 +242,7 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/integrations/mod.rs",
         "src/integrations/mock.rs",
         "src/integrations/peer_sync.rs",
+        "src/integrations/peer_transport.rs",
         "src/integrations/ai/mod.rs",
         "src/integrations/ai/whisper.rs",
         "src/integrations/ai/llm.rs",
@@ -653,6 +654,82 @@ fn essencia_core_is_reachable_only_from_services_integrations_and_app_derive() {
     assert!(
         app_derive_users >= 1,
         "src/app/ must actually consume essencia_core::derive (Phase A3 wiring)"
+    );
+}
+
+/// ADR-0009 layer gate: `essencia-transport` (framing/blobs codecs) is
+/// reachable only from services (L5) and integrations (L4); the `iroh` /
+/// `mdns-sd` networking crates only from integrations (L4) — covering
+/// `src/integrations/peer_transport.rs`; `qrcode` only from services
+/// (L5, QR rendering in `PeerSyncService`). `app`, `ui`, `database`, and
+/// `platform` must never name any of them.
+#[test]
+fn essencia_transport_iroh_and_qrcode_stay_layer_isolated() {
+    let files = list_rs_files("src");
+    let mut transport_users = 0;
+    let mut network_users = 0;
+    let mut qr_users = 0;
+    for rel in &files {
+        let source = strip_comment_lines(&read_source(rel));
+        let uses_transport =
+            source.contains("essencia_transport::") || source.contains("use essencia_transport");
+        let uses_network = source.contains("iroh::")
+            || source.contains("use iroh")
+            || source.contains("mdns_sd::")
+            || source.contains("use mdns_sd");
+        let uses_qr = source.contains("qrcode::");
+        if uses_transport {
+            transport_users += 1;
+            assert!(
+                rel.starts_with("src/services/") || rel.starts_with("src/integrations/"),
+                "{rel} must not import essencia_transport — only services/integrations may (ADR-0009)"
+            );
+        }
+        if uses_network {
+            network_users += 1;
+            assert!(
+                rel.starts_with("src/integrations/"),
+                "{rel} must not import iroh/mdns_sd — only integrations may (ADR-0009)"
+            );
+        }
+        if uses_qr {
+            qr_users += 1;
+            assert!(
+                rel.starts_with("src/services/"),
+                "{rel} must not import qrcode — only services may (ADR-0009)"
+            );
+        }
+    }
+    assert!(
+        files.len() >= 40,
+        "source sweep found only {} files",
+        files.len()
+    );
+    assert!(
+        transport_users >= 2,
+        "essencia_transport must be consumed by services + integrations transport (found {transport_users})"
+    );
+    assert!(
+        network_users >= 1,
+        "iroh/mdns_sd must be consumed by the integrations transport (found {network_users})"
+    );
+    assert!(
+        qr_users >= 1,
+        "qrcode must be consumed by the services QR renderer (found {qr_users})"
+    );
+    // The wire constants live in the Layer-4 transport, verbatim.
+    let transport = strip_comment_lines(&read_source("src/integrations/peer_transport.rs"));
+    assert!(
+        transport.contains("essencia-sync/v1"),
+        "peer_transport.rs must speak ALPN essencia-sync/v1"
+    );
+    assert!(
+        transport.contains("_essencia-sync._tcp.local."),
+        "peer_transport.rs must advertise _essencia-sync._tcp.local."
+    );
+    assert!(
+        transport.contains("essencia-pair/v1"),
+        "peer_transport.rs must register the essencia-pair/v1 ALPN"
     );
 }
 

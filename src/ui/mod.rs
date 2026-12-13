@@ -589,6 +589,7 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
         ui_task.map(UiMessage::App),
         effects,
         false,
+        false,
     )
 }
 
@@ -1128,6 +1129,18 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     } else {
         None
     };
+    // LAN firewall Copy command fallback: capture the exact previewed
+    // command before the core transition records the copied feedback.
+    let firewall_copy = if matches!(message, AppMessage::PeerSyncCopyLanFirewallCommandRequested) {
+        state
+            .peer_sync
+            .lan_firewall
+            .command_preview
+            .clone()
+            .filter(|preview| !preview.trim().is_empty())
+    } else {
+        None
+    };
     if !state.search_open
         && matches!(
             message,
@@ -1152,6 +1165,9 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
         tasks.push(iced::clipboard::write(text));
     }
     if let Some(text) = peer_copy {
+        tasks.push(iced::clipboard::write(text));
+    }
+    if let Some(text) = firewall_copy {
         tasks.push(iced::clipboard::write(text));
     }
     if let Some(target) = focus_target(open_before, capture_before, &query_before, state) {
@@ -1179,6 +1195,7 @@ fn batch_effects(
     ui_task: Task<UiMessage>,
     effects: Vec<AppEffect>,
     start_loopback: bool,
+    start_lan_listen: bool,
 ) -> Task<UiMessage> {
     let mut tasks = vec![ui_task];
     if let Some(runtime) = mcp {
@@ -1194,6 +1211,15 @@ fn batch_effects(
         }
     }
     if let Some(runtime) = store {
+        if start_lan_listen {
+            // Foreground LAN listener (re)armed: await its next lane
+            // event (mirrors the MCP loopback await above) and deliver
+            // it back into the pure app core.
+            let rt = runtime.clone();
+            tasks.push(Task::perform(rt.await_lan_listen(), |opt| {
+                opt.map_or(UiMessage::Noop, UiMessage::App)
+            }));
+        }
         // Chain local SQLite effects sequentially so dependent writes from one
         // transition (e.g. `StoreSaveCapture` followed by `StoreSaveTask` with a
         // `capture_id` FK) always commit in emission order instead of racing.
@@ -1426,6 +1452,20 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                     ..
                 }
             );
+            // Edge-triggered like the loopback await: a LAN listener that
+            // just started gets its await task, and every lane event the
+            // await delivers (pair prompt, accepted-peer notice, expiry
+            // clear, session finish) re-arms it so the next event (e.g.
+            // the follow-up sync after Accept) is never missed. After a
+            // finished session the re-armed await resolves to `None`.
+            let start_lan_listen = matches!(
+                message,
+                AppMessage::PeerSyncListenFinished(Ok(true))
+                    | AppMessage::PeerSyncPairRequestReceived(_)
+                    | AppMessage::PeerSyncPairRequestAccepted(_)
+                    | AppMessage::PeerSyncPairRequestCleared(_)
+                    | AppMessage::PeerSyncListenSessionFinished(_)
+            );
             let workspace_loaded_ok = matches!(message, AppMessage::WorkspaceLoaded(Ok(_)));
             // Captured BEFORE the message moves into the core update: opening
             // Settings with an unknown managed status probes hardware & preset
@@ -1512,6 +1552,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 ui_task.map(UiMessage::App),
                 effects,
                 start_loopback,
+                start_lan_listen,
             ));
             if probe_managed_status {
                 tasks.push(dispatch_app(shell, AppMessage::AiRefreshManagedStatus));

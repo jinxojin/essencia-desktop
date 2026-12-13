@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -300,10 +300,30 @@ impl WorkspaceSnapshot {
 /// Per-store sync state: this device's sealed identity plus the persisted
 /// HLC clock (resumed from `vault_meta` on open, ticked per mutation, and
 /// persisted inside the same transaction as the row stamp + log event).
-#[derive(Clone)]
 struct SyncContext {
-    identity: SyncIdentity,
+    /// Behind an `RwLock` so ADR-0007 §4 vault adoption can swap the vault
+    /// key in place (same device/transport keys) without reopening the
+    /// store; readers snapshot a clone via `identity_snapshot`.
+    identity: RwLock<SyncIdentity>,
     clock: Arc<Mutex<HlcClock>>,
+}
+
+impl Clone for SyncContext {
+    fn clone(&self) -> Self {
+        Self {
+            identity: RwLock::new(self.identity_snapshot()),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+}
+
+impl SyncContext {
+    fn identity_snapshot(&self) -> SyncIdentity {
+        self.identity
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl std::fmt::Debug for SyncContext {
@@ -311,7 +331,7 @@ impl std::fmt::Debug for SyncContext {
     /// store-level debug output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncContext")
-            .field("identity", &self.identity)
+            .field("identity", &self.identity_snapshot())
             .finish_non_exhaustive()
     }
 }
@@ -322,6 +342,9 @@ pub struct SpaceStore {
     db: Database,
     sync: Arc<SyncContext>,
     blobs: Arc<BlobStore>,
+    /// Retained so identity upgrades (minted transport keys) and vault
+    /// adoption can be persisted back to the same secret store.
+    secrets: Arc<dyn SyncSecretStore>,
 }
 
 /// Map an identity-store failure onto the store error surface without
@@ -423,7 +446,16 @@ impl SpaceStore {
             StoreOpenMode::InMemory => Database::connect_in_memory().await?,
         };
         let identity = match secrets.load().map_err(identity_db_error)? {
-            Some(identity) => identity,
+            Some(identity) => {
+                // ADR-0009 §3 backward-compatible upgrade: a pre-B4b entry
+                // had its transport keys minted on load — persist them
+                // once (best effort, like first-run minting below) so the
+                // endpoint id / X25519 identity is stable from now on.
+                if identity.needs_key_persist_upgrade() {
+                    let _ = secrets.save(&identity);
+                }
+                identity
+            }
             None => {
                 let identity = SyncIdentity::generate();
                 // A save failure (read-only keyring, locked secret service)
@@ -436,10 +468,11 @@ impl SpaceStore {
         let store = Self {
             db,
             sync: Arc::new(SyncContext {
-                identity,
+                identity: RwLock::new(identity),
                 clock: Arc::new(Mutex::new(HlcClock::new())),
             }),
             blobs,
+            secrets,
         };
         store.ensure_seeded().await?;
         let last = store
@@ -455,7 +488,10 @@ impl SpaceStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = HlcClock::resume_from(last);
         store
             .db
-            .set_vault_meta(META_DEVICE_ID, store.sync.identity.device_id().as_str())
+            .set_vault_meta(
+                META_DEVICE_ID,
+                store.sync.identity_snapshot().device_id().as_str(),
+            )
             .await?;
         Ok(store)
     }
@@ -467,8 +503,28 @@ impl SpaceStore {
 
     /// This store's sealed sync identity (device id + vault key). Reserved
     /// for the Layer-5 peer-sync service; never surfaced to app/ui.
-    pub(crate) fn sync_identity(&self) -> &SyncIdentity {
-        &self.sync.identity
+    /// Returns an owned snapshot (the live identity sits behind an
+    /// `RwLock` so vault adoption can swap it in place).
+    pub(crate) fn sync_identity(&self) -> SyncIdentity {
+        self.sync.identity_snapshot()
+    }
+
+    /// ADR-0007 §4 vault adoption: replaces the vault key (device id and
+    /// transport keys preserved), persisting the adopted identity first.
+    /// Callers gate this on the no-local-user-data rule — sealed events
+    /// under the old vault would otherwise be stranded.
+    pub(crate) fn adopt_vault_key(
+        &self,
+        vault: crate::services::core::crypto::VaultKey,
+    ) -> Result<(), PeerSyncError> {
+        let adopted = self.sync.identity_snapshot().with_vault_key(vault);
+        self.secrets.save(&adopted)?;
+        *self
+            .sync
+            .identity
+            .write()
+            .map_err(|_| PeerSyncError("sync identity lock poisoned".to_owned()))? = adopted;
+        Ok(())
     }
 
     /// This store's content-addressed media blob store (D9). Sync payloads
@@ -599,7 +655,7 @@ impl SpaceStore {
     fn sync_stamp(&self, hlc_enc: &str) -> SyncStamp {
         SyncStamp {
             hlc: Hlc::decode(hlc_enc).unwrap_or(Hlc::ZERO),
-            device: self.sync.identity.device_id().clone(),
+            device: self.sync.identity_snapshot().device_id().clone(),
             deleted: false,
         }
     }
@@ -758,17 +814,17 @@ impl SpaceStore {
         // but the local locator must never reach the sealer at all.
         let mut wire = capture.clone();
         wire.audio_path = None;
-        SyncEvent::capture_upsert(self.sync.identity.vault(), &wire)
+        SyncEvent::capture_upsert(self.sync.identity_snapshot().vault(), &wire)
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
     }
 
     fn seal_task_event(&self, task: &Task) -> Result<SyncEvent, DbError> {
-        SyncEvent::task_upsert(self.sync.identity.vault(), task)
+        SyncEvent::task_upsert(self.sync.identity_snapshot().vault(), task)
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
     }
 
     fn seal_collection_event(&self, collection: &Collection) -> Result<SyncEvent, DbError> {
-        SyncEvent::collection_upsert(self.sync.identity.vault(), collection)
+        SyncEvent::collection_upsert(self.sync.identity_snapshot().vault(), collection)
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
     }
 
@@ -1150,7 +1206,7 @@ impl SpaceStore {
                     source_id,
                     &record.id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             self.db
@@ -1217,7 +1273,8 @@ impl SpaceStore {
         let linked_tasks = self.db.tasks_for_capture(source_id, capture_id).await?;
         let collection_ids = self.collection_ids_for_capture(capture_id).await?;
         let hlc_enc = self.tick_sync_hlc();
-        let device = self.sync.identity.device_id().as_str();
+        let identity = self.sync.identity_snapshot();
+        let device = identity.device_id().as_str();
         let mut tx = self.db.pool().begin().await?;
         let marked = self
             .db
@@ -1302,7 +1359,7 @@ impl SpaceStore {
                     source_id,
                     capture_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let payload = self.capture_payload_from_row(
@@ -1355,7 +1412,7 @@ impl SpaceStore {
                     source_id,
                     capture_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let payload = self.capture_payload_from_row(
@@ -1489,7 +1546,7 @@ impl SpaceStore {
                     source_id,
                     capture_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let payload = self.capture_payload_from_row(
@@ -1566,7 +1623,7 @@ impl SpaceStore {
         let ai_hlc_enc = self.tick_sync_hlc();
         let ai_stamp = AiStamp {
             hlc: Hlc::decode(&ai_hlc_enc).unwrap_or(Hlc::ZERO),
-            device: self.sync.identity.device_id().clone(),
+            device: self.sync.identity_snapshot().device_id().clone(),
         };
         let user_stamp = SyncStamp {
             hlc: state
@@ -1578,7 +1635,7 @@ impl SpaceStore {
                 .origin_device
                 .as_deref()
                 .and_then(|raw| DeviceId::parse(raw).ok())
-                .unwrap_or_else(|| self.sync.identity.device_id().clone()),
+                .unwrap_or_else(|| self.sync.identity_snapshot().device_id().clone()),
             deleted: false,
         };
         let mut tx = self.db.pool().begin().await?;
@@ -1595,7 +1652,7 @@ impl SpaceStore {
                     ai_status,
                     ai_discarded_image,
                     ai_hlc: &ai_hlc_enc,
-                    ai_origin_device: self.sync.identity.device_id().as_str(),
+                    ai_origin_device: self.sync.identity_snapshot().device_id().as_str(),
                 },
             )
             .await?;
@@ -1648,7 +1705,7 @@ impl SpaceStore {
             trashed_at: row.deleted_at.clone(),
             stamp: user_stamp,
         };
-        let event = SyncEvent::capture_ai_upsert(self.sync.identity.vault(), &payload)
+        let event = SyncEvent::capture_ai_upsert(self.sync.identity_snapshot().vault(), &payload)
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
         debug_assert!(
             event.ai_hlc.is_some(),
@@ -1705,7 +1762,7 @@ impl SpaceStore {
                     source_id,
                     &record.id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let payload = self.task_payload(
@@ -1788,7 +1845,7 @@ impl SpaceStore {
                     source_id,
                     task_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let row: DbTask = existing.expect("status-changed task vanished pre-read");
@@ -1844,7 +1901,7 @@ impl SpaceStore {
                     source_id,
                     task_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             if !marked {
@@ -1902,7 +1959,7 @@ impl SpaceStore {
                     source_id,
                     event_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             if !marked {
@@ -1919,12 +1976,13 @@ impl SpaceStore {
                 location: row.location.clone(),
                 stamp: SyncStamp {
                     hlc: Hlc::decode(&hlc_enc).unwrap_or(Hlc::ZERO),
-                    device: self.sync.identity.device_id().clone(),
+                    device: self.sync.identity_snapshot().device_id().clone(),
                     deleted: true,
                 },
             };
-            let event = SyncEvent::space_event_upsert(self.sync.identity.vault(), &payload)
-                .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
+            let event =
+                SyncEvent::space_event_upsert(self.sync.identity_snapshot().vault(), &payload)
+                    .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
             tx.commit().await?;
             self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
@@ -1964,7 +2022,7 @@ impl SpaceStore {
                     source_id,
                     collection_id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             if !marked {
@@ -1983,7 +2041,7 @@ impl SpaceStore {
                 rule: row.rule.clone(),
                 stamp: SyncStamp {
                     hlc: Hlc::decode(&hlc_enc).unwrap_or(Hlc::ZERO),
-                    device: self.sync.identity.device_id().clone(),
+                    device: self.sync.identity_snapshot().device_id().clone(),
                     deleted: true,
                 },
             };
@@ -2076,7 +2134,7 @@ impl SpaceStore {
                     source_id,
                     &record.id,
                     &hlc_enc,
-                    self.sync.identity.device_id().as_str(),
+                    self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
             let payload = self.collection_payload(record, &hlc_enc)?;
@@ -4031,14 +4089,17 @@ mod tests {
         let event = sync_event_from_row(row);
         assert_eq!(event.entity_kind, EntityKind::Capture);
         assert_eq!(event.op, Op::Upsert);
-        assert_eq!(event.device_id, store.sync.identity.device_id().clone());
+        assert_eq!(
+            event.device_id,
+            store.sync.identity_snapshot().device_id().clone()
+        );
         assert!(
             event.ai_hlc.is_some() && event.ai_device.is_some(),
             "ADR-0005 header stamps"
         );
 
         let opened = event
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .expect("payload opens with the store vault key");
         assert!(opened.audio_path.is_none(), "audio_path stripped per D9");
         assert_eq!(opened.audio_duration.as_deref(), Some("0:12"));
@@ -4048,7 +4109,7 @@ mod tests {
         assert_eq!(opened.stamp.hlc, Hlc::decode(&row.hlc).unwrap());
         assert_eq!(
             opened.stamp.device.as_str(),
-            store.sync.identity.device_id().as_str()
+            store.sync.identity_snapshot().device_id().as_str()
         );
         assert!(!opened.stamp.deleted);
 
@@ -4070,7 +4131,10 @@ mod tests {
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(row_device, store.sync.identity.device_id().as_str());
+        assert_eq!(
+            row_device,
+            store.sync.identity_snapshot().device_id().as_str()
+        );
         assert_eq!(
             store
                 .database()
@@ -4087,7 +4151,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some(store.sync.identity.device_id().as_str())
+            Some(store.sync.identity_snapshot().device_id().as_str())
         );
     }
 
@@ -4152,7 +4216,7 @@ mod tests {
             .await
             .unwrap();
         let opened = sync_event_from_row(&rows[0])
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(opened.audio_asset.as_deref(), Some(audio_hash.as_str()));
         assert_eq!(opened.image_asset.as_deref(), Some(image_hash.as_str()));
@@ -4198,7 +4262,7 @@ mod tests {
             .map(sync_event_from_row)
             .find(|event| event.entity_id == sample_uuid.as_str())
             .unwrap()
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(
             opened_sample.image_asset.as_deref(),
@@ -4254,7 +4318,7 @@ mod tests {
         );
 
         let first = sync_event_from_row(&rows[0])
-            .open::<Task>(store.sync.identity.vault())
+            .open::<Task>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(first.id, task_uuid);
         assert_eq!(first.status, TaskStatus::Upcoming);
@@ -4270,7 +4334,7 @@ mod tests {
         );
 
         let second = sync_event_from_row(&rows[1])
-            .open::<Task>(store.sync.identity.vault())
+            .open::<Task>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(second.status, TaskStatus::Completed);
         assert_eq!(second.title, "Ship demo");
@@ -4297,7 +4361,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].entity_kind, "collection");
         let collection = sync_event_from_row(&rows[0])
-            .open::<Collection>(store.sync.identity.vault())
+            .open::<Collection>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(collection.id, col_uuid);
         assert_eq!(collection.name, "Reading list");
@@ -4334,7 +4398,7 @@ mod tests {
             "Trash is a soft hide, never a delete op"
         );
         let trashed = sync_event_from_row(&rows[0])
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert!(trashed.trashed_at.is_some(), "trashed_at rides the payload");
         assert!(!trashed.stamp.deleted);
@@ -4351,7 +4415,7 @@ mod tests {
             .await
             .unwrap();
         let restored = sync_event_from_row(&rows[0])
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(restored.trashed_at, None);
 
@@ -4372,7 +4436,7 @@ mod tests {
             .await
             .unwrap();
         let edited = sync_event_from_row(&rows[0])
-            .open::<Capture>(store.sync.identity.vault())
+            .open::<Capture>(store.sync.identity_snapshot().vault())
             .unwrap();
         assert_eq!(edited.title, "Edited title");
         assert_eq!(edited.body, "Edited body");
@@ -4435,14 +4499,14 @@ mod tests {
             first_rows[0].hlc < first_rows[1].hlc,
             "HLC encoding is strictly sortable"
         );
-        let device = store.sync.identity.device_id().clone();
+        let device = store.sync.identity_snapshot().device_id().clone();
         store.close().await;
 
         let reopened = SpaceStore::open_with(StoreOpenMode::File(path.clone()), secrets.clone())
             .await
             .unwrap();
         assert_eq!(
-            reopened.sync.identity.device_id(),
+            reopened.sync.identity_snapshot().device_id(),
             &device,
             "identity survives reopen"
         );

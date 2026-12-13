@@ -8,19 +8,23 @@
 //! `Arc<tokio::sync::OnceCell>`), and every return value is an app-domain
 //! type — no store, sqlx, or database types leak out of this module.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, Notify, OnceCell};
 use tracing::debug;
 
 use crate::services::{
-    AiConfig, CaptureRecord, CollectionRecord, LOCAL_SOURCE_ID, ManagedAiConfig, PeerSyncService,
-    ServiceTaskStatus, SpaceStore, StoreOpenMode, SyncSecretStore, TaskRecord, default_exports_dir,
-    export_workspace_backup, now_local,
+    AcceptedOutcome, AiConfig, CaptureRecord, CollectionRecord, IncomingPairRequest,
+    LOCAL_SOURCE_ID, ManagedAiConfig, PairDecisionSender, PairRequestHandler, PeerSyncService,
+    PeerTransportError, ServiceTaskStatus, SpaceStore, StoreOpenMode, SyncSecretStore, TaskRecord,
+    default_exports_dir, export_workspace_backup, format_local_iso, now_local,
 };
 
 use super::domain::{
-    LocalSearchHits, LocalWorkspaceData, PairedDeviceSummary, PeerSyncInfoData, StoreOpenTarget,
+    LocalSearchHits, LocalWorkspaceData, PairedDeviceSummary, PeerSyncInfoData,
+    PeerSyncPairOutcome, PeerSyncSyncOutcome, PendingPairRequest, StoreOpenTarget,
 };
 use super::{AppEffect, AppMessage, EffectFamily};
 
@@ -30,12 +34,129 @@ const SEARCH_LIMIT: i64 = 50;
 /// Opaque async handle bridging local [`AppEffect`]s to [`SpaceStore`]
 /// (SQLite + FTS5 persistence). MCP effects belong to [`super::McpRuntime`]
 /// and are ignored here.
+/// Cooperative cancellation for the foreground LAN listener (Phase
+/// B4b-2): the listen task selects on [`LanCancelToken::wait`] while
+/// blocked accepting a peer, so toggling the listener off lands
+/// promptly. Dropping the in-flight accept/session future is safe —
+/// resume cursors only advance on Ack, so an aborted session retries.
+#[derive(Debug, Default)]
+struct LanCancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl LanCancelToken {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                return;
+            }
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The pair decision slot: the requesting device id plus the
+/// transport's decision sender while a prompt is outstanding. The
+/// user's Accept/Decline (`StoreRespondPairRequest`) takes and sends
+/// on it; a slot still present after the transport returns means the
+/// 60s decision window expired unanswered.
+struct PendingPairDecision {
+    device_id: String,
+    decision: Option<PairDecisionSender>,
+}
+
+/// Bridges transport pair requests to the pure app state and back:
+/// prompts become `PeerSyncPairRequestReceived` lane events, and an
+/// accepted decision persists the peer (Layer-5 service) before the
+/// transport writes its `accepted: true` reply.
+struct LanPairHandler {
+    runtime: StoreRuntime,
+    service: PeerSyncService,
+}
+
+impl PairRequestHandler for LanPairHandler {
+    async fn on_pair_request(&self, request: IncomingPairRequest, decision: PairDecisionSender) {
+        let pending = PendingPairRequest {
+            device_id: request.device_id.as_str().to_owned(),
+            label: request.label.clone(),
+            node_id: request.node_id.clone(),
+        };
+        *self.runtime.pending_pair.lock().await = Some(PendingPairDecision {
+            device_id: pending.device_id.clone(),
+            decision: Some(decision),
+        });
+        self.runtime
+            .push_lan_event(AppMessage::PeerSyncPairRequestReceived(pending))
+            .await;
+    }
+
+    async fn on_pair_accepted(
+        &self,
+        request: &IncomingPairRequest,
+    ) -> Result<(), PeerTransportError> {
+        let row = self
+            .service
+            .accept_incoming_pair_request(request)
+            .await
+            .map_err(|err| PeerTransportError(err.0))?;
+        self.runtime
+            .push_lan_event(AppMessage::PeerSyncPairRequestAccepted(
+                PairedDeviceSummary {
+                    device_id: row.device_id,
+                    label: row.label,
+                    node_id: row.node_id,
+                    server_url: row.server_url,
+                },
+            ))
+            .await;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct StoreRuntime {
     mode: StoreOpenMode,
     store: Arc<OnceCell<Arc<SpaceStore>>>,
     write_gate: Arc<Mutex<()>>,
     secrets: Option<Arc<dyn SyncSecretStore>>,
+    /// Foreground LAN listener (B4b-2): current cancel token, spawned
+    /// task handle, queued lane events (pair prompts, accepted-peer
+    /// notices, session finishes), and completion wake. All shared
+    /// across clones, exactly like the store cell.
+    lan_token: Arc<Mutex<Arc<LanCancelToken>>>,
+    lan_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    lan_events: Arc<Mutex<VecDeque<AppMessage>>>,
+    lan_done: Arc<Notify>,
+    /// Outstanding pair prompt's decision sender (see
+    /// [`PendingPairDecision`]).
+    pending_pair: Arc<Mutex<Option<PendingPairDecision>>>,
+    /// Best-effort OS (`notify-send`) prompt enabled. `true` for the
+    /// live shell (`new`); `false` for injected-secret handles
+    /// (tests) — and the transport helper additionally refuses under
+    /// `cfg(test)`, so tests never pop real notifications.
+    pair_notifications_enabled: bool,
 }
 
 impl std::fmt::Debug for StoreRuntime {
@@ -55,6 +176,12 @@ impl StoreRuntime {
             store: Arc::new(OnceCell::new()),
             write_gate: Arc::new(Mutex::new(())),
             secrets: None,
+            lan_token: Arc::new(Mutex::new(Arc::new(LanCancelToken::new()))),
+            lan_handle: Arc::new(Mutex::new(None)),
+            lan_events: Arc::new(Mutex::new(VecDeque::new())),
+            lan_done: Arc::new(Notify::new()),
+            pending_pair: Arc::new(Mutex::new(None)),
+            pair_notifications_enabled: true,
         }
     }
 
@@ -66,6 +193,14 @@ impl StoreRuntime {
             store: Arc::new(OnceCell::new()),
             write_gate: Arc::new(Mutex::new(())),
             secrets: Some(secrets),
+            lan_token: Arc::new(Mutex::new(Arc::new(LanCancelToken::new()))),
+            lan_handle: Arc::new(Mutex::new(None)),
+            lan_events: Arc::new(Mutex::new(VecDeque::new())),
+            lan_done: Arc::new(Notify::new()),
+            pending_pair: Arc::new(Mutex::new(None)),
+            // Injected-secret handles are test handles: never spawn
+            // real OS notifications from them.
+            pair_notifications_enabled: false,
         }
     }
 
@@ -94,16 +229,53 @@ impl StoreRuntime {
         Ok(Arc::clone(self.store_cell().await?))
     }
 
-    /// Execute a peer-sync effect (Phase B4a / D11) through
-    /// [`PeerSyncService`] and reply on the peer-sync channel. Pairing
-    /// decodes `ESSA1:...` codes in the services layer; unpairing removes
-    /// the paired device and prunes acked tombstones (ADR-0005 §5).
+    /// Execute a peer-sync effect (Phase B4a / D11 + B4b-2 transport)
+    /// through [`PeerSyncService`] and reply on the peer-sync channel.
+    /// Pairing decodes `ESSA1:...` codes in the services layer (vault
+    /// adoption on a pristine device is reported in the outcome);
+    /// unpairing removes the paired device and prunes acked tombstones
+    /// (ADR-0005 §5); Sync now dials paired `node_id`s over iroh/LAN;
+    /// the LAN listener is a spawned foreground task (see
+    /// [`Self::await_lan_listen`]).
+    ///
+    /// The write gate serializes quick local mutations only: loads,
+    /// Sync now, and listen toggles run ungated so a minutes-long
+    /// network session can never freeze workspace writes (the session
+    /// applies through its own service transactions).
+    /// Queues one LAN-listener lane event for `await_lan_listen` and
+    /// wakes its waiter.
+    async fn push_lan_event(&self, message: AppMessage) {
+        self.lan_events.lock().await.push_back(message);
+        self.lan_done.notify_waiters();
+    }
+
+    /// Sends the user's pair decision to the transport task blocked
+    /// awaiting it. A missing slot (already answered or expired) is a
+    /// quiet no-op.
+    async fn respond_pending_pair(&self, accepted: bool) {
+        if let Some(pending) = self.pending_pair.lock().await.take()
+            && let Some(decision) = pending.decision
+        {
+            let _ = decision.send(accepted);
+        }
+    }
+
     async fn execute_peer_sync(self, effect: AppEffect) -> Option<AppMessage> {
-        let is_load = matches!(effect, AppEffect::StoreLoadPeerSyncInfo);
-        let _write_guard = if is_load {
-            None
-        } else {
+        // Pair decisions need no store access: hand the answer straight
+        // to the waiting transport task (persistence on accept happens
+        // in `LanPairHandler::on_pair_accepted` before the reply).
+        if let AppEffect::StoreRespondPairRequest { accepted } = effect {
+            self.respond_pending_pair(accepted).await;
+            return None;
+        }
+        let gated = matches!(
+            effect,
+            AppEffect::StorePairFromCode { .. } | AppEffect::StoreUnpairDevice { .. }
+        );
+        let _write_guard = if gated {
             Some(self.write_gate.lock().await)
+        } else {
+            None
         };
         let service = match self.store_arc().await {
             Ok(store) => PeerSyncService::new(store),
@@ -115,6 +287,13 @@ impl StoreRuntime {
                     }
                     AppEffect::StoreUnpairDevice { .. } => {
                         AppMessage::PeerSyncUnpairFinished(Err(msg))
+                    }
+                    AppEffect::StoreSyncPeersNow => AppMessage::PeerSyncSyncFinished(Err(msg)),
+                    AppEffect::StoreSetLanListening { .. } => {
+                        AppMessage::PeerSyncListenFinished(Err(msg))
+                    }
+                    AppEffect::StoreApplyLanFirewall { .. } => {
+                        AppMessage::PeerSyncApplyLanFirewallFinished(Err(msg))
                     }
                     _ => unreachable!("checked by execute_peer_sync dispatch"),
                 });
@@ -128,20 +307,26 @@ impl StoreRuntime {
                     .map(|info| Box::new(peer_info_data(info)))
                     .map_err(|err| err.to_string()),
             ),
-            AppEffect::StorePairFromCode { code } => AppMessage::PeerSyncPairFinished(
-                service
+            AppEffect::StorePairFromCode { code } => {
+                let vault_before = service.identity().vault().as_bytes().to_owned();
+                let result = service
                     .pair_from_pairing_code(&code)
                     .await
                     .map(|row| {
-                        Box::new(PairedDeviceSummary {
-                            device_id: row.device_id,
-                            label: row.label,
-                            node_id: row.node_id,
-                            server_url: row.server_url,
+                        Box::new(PeerSyncPairOutcome {
+                            vault_adopted: service.identity().vault().as_bytes()
+                                != vault_before.as_slice(),
+                            device: PairedDeviceSummary {
+                                device_id: row.device_id,
+                                label: row.label,
+                                node_id: row.node_id,
+                                server_url: row.server_url,
+                            },
                         })
                     })
-                    .map_err(|err| err.to_string()),
-            ),
+                    .map_err(|err| err.to_string());
+                AppMessage::PeerSyncPairFinished(result)
+            }
             AppEffect::StoreUnpairDevice { device_id } => {
                 let result = match service.unpair_device(&device_id).await {
                     Ok(_) => service
@@ -153,8 +338,197 @@ impl StoreRuntime {
                 };
                 AppMessage::PeerSyncUnpairFinished(result)
             }
+            AppEffect::StoreSyncPeersNow => {
+                AppMessage::PeerSyncSyncFinished(sync_peers_now(&service).await.map(Box::new))
+            }
+            AppEffect::StoreSetLanListening { on } => {
+                AppMessage::PeerSyncListenFinished(self.set_lan_listening(&service, on).await)
+            }
+            AppEffect::StoreApplyLanFirewall { kind, lan_cidr } => {
+                // `pkexec` blocks on the Polkit prompt: keep it off the
+                // async runtime. Layer 4 re-validates the CIDR and runs
+                // direct argv only — never a shell.
+                let service_kind: crate::services::LanFirewallKind = kind.into();
+                let cidr_for_apply = lan_cidr.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    crate::services::apply_lan_firewall(service_kind, &cidr_for_apply)
+                })
+                .await;
+                let result = match joined {
+                    Ok(result) => result,
+                    Err(err) => Err(format!("firewall apply task failed: {err}")),
+                };
+                AppMessage::PeerSyncApplyLanFirewallFinished(result)
+            }
             _ => unreachable!("checked by execute_peer_sync dispatch"),
         })
+    }
+
+    /// Start the foreground LAN listener (`on: true`): bind a LAN/mDNS
+    /// dual-ALPN endpoint from this device's persisted secret (bind
+    /// errors surface synchronously), then spawn the accept loop. The
+    /// loop routes each connection by ALPN: pair requests prompt via
+    /// [`LanPairHandler`] lane events and the loop STAYS UP so the
+    /// phone's immediate follow-up sync session is accepted next; a
+    /// completed sync session (or a transport error) ends the loop
+    /// with a `PeerSyncListenSessionFinished` lane event for
+    /// [`Self::await_lan_listen`]. Idempotent while running.
+    /// `on: false` cancels via the token and drops the task handle —
+    /// no ambient daemon survives the toggle.
+    async fn set_lan_listening(&self, service: &PeerSyncService, on: bool) -> Result<bool, String> {
+        if !on {
+            let token = Arc::clone(&*self.lan_token.lock().await);
+            token.cancel();
+            let _ = self.lan_handle.lock().await.take();
+            self.lan_events.lock().await.clear();
+            *self.pending_pair.lock().await = None;
+            self.lan_done.notify_waiters();
+            return Ok(false);
+        }
+        {
+            let handle = self.lan_handle.lock().await;
+            if handle.as_ref().is_some_and(|task| !task.is_finished()) {
+                return Ok(true);
+            }
+        }
+        let (endpoint, discovery) = service
+            .bind_lan_endpoint()
+            .await
+            .map_err(|err| format!("LAN listen bind failed: {err}"))?;
+        let token = Arc::new(LanCancelToken::new());
+        *self.lan_token.lock().await = Arc::clone(&token);
+        self.lan_events.lock().await.clear();
+        *self.pending_pair.lock().await = None;
+        let task_store = self.store_arc().await?;
+        let runtime = self.clone();
+        let notify_os = self.pair_notifications_enabled;
+        let handle = tokio::spawn(async move {
+            let session_service = PeerSyncService::new(Arc::clone(&task_store));
+            let handler = LanPairHandler {
+                runtime: runtime.clone(),
+                service: PeerSyncService::new(task_store),
+            };
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = token.wait() => None,
+                    result = session_service.serve_next_connection(
+                        &endpoint, &handler, notify_os,
+                    ) => Some(result),
+                };
+                let Some(result) = next else {
+                    break;
+                };
+                match result {
+                    Ok(AcceptedOutcome::Sync(stats)) => {
+                        let outcome = single_session_outcome(&stats, "LAN listener session");
+                        if outcome.workspace_changed {
+                            let _ = runtime.reload_unlocked().await;
+                        }
+                        runtime
+                            .push_lan_event(AppMessage::PeerSyncListenSessionFinished(Ok(
+                                Box::new(outcome),
+                            )))
+                            .await;
+                        break;
+                    }
+                    Ok(AcceptedOutcome::Pair { request, .. }) => {
+                        // A decision slot still holding a sender means
+                        // the 60s window expired unanswered: clear it
+                        // and tell the shell to drop the banner. A
+                        // answered prompt already took the slot.
+                        let expired = match (&request, &*runtime.pending_pair.lock().await) {
+                            (Some(request), Some(pending)) => Some((
+                                request.device_id.as_str().to_owned(),
+                                pending.device_id.clone(),
+                            )),
+                            _ => None,
+                        };
+                        if let Some((device_id, pending_id)) = expired
+                            && device_id == pending_id
+                        {
+                            *runtime.pending_pair.lock().await = None;
+                            runtime
+                                .push_lan_event(AppMessage::PeerSyncPairRequestCleared(device_id))
+                                .await;
+                        }
+                        // Keep listening: an accepted phone dials its
+                        // sync session immediately (Slice 1).
+                        continue;
+                    }
+                    Err(error) => {
+                        runtime
+                            .push_lan_event(AppMessage::PeerSyncListenSessionFinished(Err(
+                                error.to_string()
+                            )))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            // Graceful endpoint close (avoid iroh's
+            // dropped-without-close abort log), then stop discovery.
+            endpoint.close().await;
+            // Keep the discovery (mDNS daemon) alive until the loop ends.
+            drop(discovery);
+            let mut slot = runtime.lan_handle.lock().await;
+            *slot = None;
+            drop(slot);
+            runtime.lan_done.notify_waiters();
+        });
+        *self.lan_handle.lock().await = Some(handle);
+        Ok(true)
+    }
+
+    /// Waits for the next LAN-listener lane event and delivers it
+    /// (pair prompt, accepted-peer notice, expiry clear, or session
+    /// finish; mirrors `McpRuntime::await_loopback`). `None` when the
+    /// listener was toggled off (or never started) with no events queued.
+    pub async fn await_lan_listen(self) -> Option<AppMessage> {
+        loop {
+            if let Some(message) = self.lan_events.lock().await.pop_front() {
+                return Some(message);
+            }
+            let active = self
+                .lan_handle
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|task| !task.is_finished());
+            if !active {
+                return None;
+            }
+            let notified = self.lan_done.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                continue;
+            }
+            if let Some(message) = self.lan_events.lock().await.pop_front() {
+                return Some(message);
+            }
+            let active = self
+                .lan_handle
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|task| !task.is_finished());
+            if !active {
+                // Final drain: the task may have queued an event after
+                // the earlier check but before clearing its handle.
+                return self.lan_events.lock().await.pop_front();
+            }
+            notified.await;
+        }
+    }
+
+    /// Synchronous poll for tests/UI: `true` while a LAN listener task
+    /// is spawned and not finished.
+    pub async fn lan_listening_active(&self) -> bool {
+        self.lan_handle
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Open the store once and load the full local workspace + preferences.
@@ -199,6 +573,10 @@ impl StoreRuntime {
             AppEffect::StoreLoadPeerSyncInfo
                 | AppEffect::StorePairFromCode { .. }
                 | AppEffect::StoreUnpairDevice { .. }
+                | AppEffect::StoreSyncPeersNow
+                | AppEffect::StoreApplyLanFirewall { .. }
+                | AppEffect::StoreRespondPairRequest { .. }
+                | AppEffect::StoreSetLanListening { .. }
         ) {
             return self.execute_peer_sync(effect).await;
         }
@@ -472,7 +850,11 @@ impl StoreRuntime {
             // above; they can never reach this match.
             AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
-            | AppEffect::StoreUnpairDevice { .. } => {
+            | AppEffect::StoreUnpairDevice { .. }
+            | AppEffect::StoreSyncPeersNow
+            | AppEffect::StoreApplyLanFirewall { .. }
+            | AppEffect::StoreRespondPairRequest { .. }
+            | AppEffect::StoreSetLanListening { .. } => {
                 unreachable!("dispatched to execute_peer_sync above")
             }
             // MCP effects were filtered by the `EffectFamily::Store` gate
@@ -517,6 +899,113 @@ impl StoreRuntime {
     }
 }
 
+/// One Sync now pass: bind one LAN/mDNS endpoint, then dial every
+/// paired device that announced a `node_id` in sequence, aggregating
+/// transport stats. Per-peer failures are collected (honest summary);
+/// the run errors only when no peer carries a node address or every
+/// dial failed. Partial success is a successful aggregated outcome.
+async fn sync_peers_now(service: &PeerSyncService) -> Result<PeerSyncSyncOutcome, String> {
+    let paired = service.list_paired().await.map_err(|err| err.to_string())?;
+    let targets: Vec<String> = paired
+        .iter()
+        .filter_map(|row| row.node_id.as_ref().filter(|node| !node.trim().is_empty()))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return Err(
+            "No paired devices with a node address to sync with — pair a device first (its pairing code carries its node id)."
+                .to_owned(),
+        );
+    }
+    let (endpoint, _discovery) = service
+        .bind_lan_endpoint()
+        .await
+        .map_err(|err| format!("LAN bind failed: {err}"))?;
+    let mut aggregate = PeerSyncSyncOutcome {
+        applied: 0,
+        stale: 0,
+        failed: 0,
+        events_sent: 0,
+        batches_sent: 0,
+        blobs_sent: 0,
+        blobs_received: 0,
+        blob_failed: 0,
+        peers_contacted: 0,
+        peers_failed: 0,
+        summary: String::new(),
+        at: format_local_iso(now_local()),
+        workspace_changed: false,
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for node_id in &targets {
+        match service.sync_with_peer_endpoint(&endpoint, node_id).await {
+            Ok(stats) => {
+                aggregate.peers_contacted += 1;
+                aggregate.applied += stats.applied;
+                aggregate.stale += stats.stale;
+                aggregate.failed += stats.failed;
+                aggregate.events_sent += stats.events_sent;
+                aggregate.batches_sent += stats.batches_sent;
+                aggregate.blobs_sent += stats.blobs_sent;
+                aggregate.blobs_received += stats.blobs_received;
+                aggregate.blob_failed += stats.blob_failed;
+            }
+            Err(err) => {
+                aggregate.peers_failed += 1;
+                failures.push(format!("{node_id}: {err}"));
+            }
+        }
+    }
+    if aggregate.peers_contacted == 0 {
+        endpoint.close().await;
+        return Err(format!(
+            "Sync now reached no peers: {}",
+            failures.join("; ")
+        ));
+    }
+    aggregate.workspace_changed = aggregate.applied > 0 || aggregate.blobs_received > 0;
+    aggregate.summary = format!(
+        "Synced with {} peer(s): {} sent · {} applied · {} blob(s) sent · {} received{}",
+        aggregate.peers_contacted,
+        aggregate.events_sent,
+        aggregate.applied,
+        aggregate.blobs_sent,
+        aggregate.blobs_received,
+        if aggregate.peers_failed > 0 {
+            format!(" · {} peer(s) unreachable", aggregate.peers_failed)
+        } else {
+            String::new()
+        }
+    );
+    endpoint.close().await;
+    Ok(aggregate)
+}
+
+/// Map one transport session's stats into the app-domain outcome.
+fn single_session_outcome(
+    stats: &crate::services::SessionStats,
+    label: &str,
+) -> PeerSyncSyncOutcome {
+    PeerSyncSyncOutcome {
+        applied: stats.applied,
+        stale: stats.stale,
+        failed: stats.failed,
+        events_sent: stats.events_sent,
+        batches_sent: stats.batches_sent,
+        blobs_sent: stats.blobs_sent,
+        blobs_received: stats.blobs_received,
+        blob_failed: stats.blob_failed,
+        peers_contacted: 1,
+        peers_failed: 0,
+        summary: format!(
+            "{label}: {} sent · {} applied · {} blob(s) sent · {} received",
+            stats.events_sent, stats.applied, stats.blobs_sent, stats.blobs_received
+        ),
+        at: format_local_iso(now_local()),
+        workspace_changed: stats.applied > 0 || stats.blobs_received > 0,
+    }
+}
+
 /// Map the services peer-sync snapshot into the app-domain payload. The
 /// paired-row fields are read by inference from the services return type —
 /// this layer never names database types.
@@ -536,6 +1025,9 @@ fn peer_info_data(info: crate::services::PeerSyncInfo) -> PeerSyncInfoData {
             })
             .collect(),
         sealed_event_count: info.sealed_event_count,
+        node_id: info.node_id,
+        pairing_qr_svg: info.pairing_qr_svg,
+        lan_firewall: info.lan_firewall.into(),
     }
 }
 
@@ -1243,7 +1735,7 @@ mod tests {
     async fn peer_sync_load_pair_and_unpair_round_trip() {
         let runtime = runtime();
 
-        // Load: identity + fingerprint + ESSA1 code + empty paired list.
+        // Load: identity + fingerprint + ESSA2 code + empty paired list.
         let info = peer_info(
             runtime
                 .clone()
@@ -1253,7 +1745,7 @@ mod tests {
         assert_eq!(info.device_id.len(), 16);
         assert_eq!(info.fingerprint.len(), 9, "abcd-ef01 shape");
         assert!(info.fingerprint.contains('-'));
-        assert!(info.pairing_code.starts_with("ESSA1:"));
+        assert!(info.pairing_code.starts_with("ESSA2:"));
         assert!(info.paired_devices.is_empty());
         assert_eq!(info.sealed_event_count, 0);
 
@@ -1301,9 +1793,9 @@ mod tests {
             .await
         {
             Some(AppMessage::PeerSyncPairFinished(Ok(summary))) => {
-                assert_eq!(summary.label, "Essencia desktop");
-                assert_ne!(summary.device_id, info.device_id);
-                summary.device_id
+                assert_eq!(summary.device.label, "Essencia desktop");
+                assert_ne!(summary.device.device_id, info.device_id);
+                summary.device.device_id
             }
             other => panic!("expected pair success, got {other:?}"),
         };
@@ -1337,6 +1829,348 @@ mod tests {
             info.paired_devices.is_empty(),
             "unpair persists across loads"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_info_load_carries_node_id_and_qr_svg() {
+        let runtime = runtime();
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        let node_id = info
+            .node_id
+            .clone()
+            .expect("persisted endpoint identity mints a node id");
+        assert!(!node_id.is_empty());
+        let svg = String::from_utf8(info.pairing_qr_svg.clone()).expect("qr svg is utf8");
+        assert!(svg.starts_with("<?xml"), "svg prolog present");
+        assert!(svg.contains("<svg"), "svg root present");
+        assert!(svg.len() > 100, "qr svg is a real rendering, not a stub");
+        // Debug redacts the pairing code (and never dumps the qr bytes).
+        let debug = format!("{info:?}");
+        assert!(!debug.contains(&info.pairing_code));
+    }
+
+    #[tokio::test]
+    async fn sync_now_without_paired_node_peers_errors_honestly() {
+        let runtime = runtime();
+        match runtime.clone().execute(AppEffect::StoreSyncPeersNow).await {
+            Some(AppMessage::PeerSyncSyncFinished(Err(err))) => {
+                assert!(err.contains("No paired devices"), "got: {err}");
+            }
+            other => panic!("expected honest no-peer sync error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_listen_toggle_on_then_off() {
+        let runtime = runtime();
+        assert!(!runtime.lan_listening_active().await);
+        match runtime
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: true })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            other => panic!("expected listen-on success, got {other:?}"),
+        }
+        assert!(runtime.lan_listening_active().await, "listener task live");
+        // Idempotent second start while already listening.
+        match runtime
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: true })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            other => panic!("expected idempotent listen-on, got {other:?}"),
+        }
+        match runtime
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: false })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            other => panic!("expected listen-off success, got {other:?}"),
+        }
+        // Cancellation lands promptly: await resolves to None (no session).
+        let awaited = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.clone().await_lan_listen(),
+        )
+        .await
+        .expect("await resolves after toggle-off");
+        assert_eq!(awaited, None, "toggled-off listener delivers no session");
+    }
+
+    /// Live two-runtime sync over LAN/mDNS on localhost: B listens,
+    /// A pairs B and Syncs now; B's UUID capture (dual-written sealed
+    /// event) must cross to A. Memory identity stores only — the OS
+    /// keyring is never touched.
+    #[tokio::test]
+    async fn live_sync_now_between_two_runtimes_over_lan() {
+        let runtime_a = runtime();
+        let runtime_b = runtime();
+
+        let info_b = peer_info(
+            runtime_b
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert!(info_b.node_id.is_some());
+
+        // A pairs from B's code (pristine A adopts B's vault).
+        match runtime_a
+            .clone()
+            .execute(AppEffect::StorePairFromCode {
+                code: info_b.pairing_code.clone(),
+            })
+            .await
+        {
+            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+                assert_eq!(outcome.device.device_id, info_b.device_id);
+                assert!(outcome.vault_adopted, "pristine A adopts B vault");
+            }
+            other => panic!("expected pair success, got {other:?}"),
+        }
+
+        // B saves a UUID capture: dual-write seals a sync event for A.
+        let capture_id = uuid::Uuid::now_v7().to_string();
+        assert_eq!(
+            runtime_b
+                .clone()
+                .execute(AppEffect::StoreSaveCapture {
+                    capture: Box::new(sample_capture(&capture_id, "From B over LAN")),
+                })
+                .await,
+            None
+        );
+
+        // B listens (foreground), A syncs now against the paired node.
+        match runtime_b
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: true })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            other => panic!("expected listen-on, got {other:?}"),
+        }
+        let sync = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            runtime_a.clone().execute(AppEffect::StoreSyncPeersNow),
+        )
+        .await
+        .expect("sync now completes within discovery retries");
+        match sync {
+            Some(AppMessage::PeerSyncSyncFinished(Ok(outcome))) => {
+                assert_eq!(outcome.peers_contacted, 1, "summary: {}", outcome.summary);
+                assert!(outcome.applied >= 1, "B event applied on A: {outcome:?}");
+                assert!(outcome.workspace_changed);
+            }
+            other => panic!("expected sync success, got {other:?}"),
+        }
+
+        // B's listener session completes with the same exchange.
+        let listened = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime_b.clone().await_lan_listen(),
+        )
+        .await
+        .expect("listen session resolves");
+        match listened {
+            Some(AppMessage::PeerSyncListenSessionFinished(Ok(outcome))) => {
+                assert!(outcome.events_sent >= 1, "B sent its event: {outcome:?}");
+            }
+            other => panic!("expected listen session success, got {other:?}"),
+        }
+
+        // A can now load B's capture from its workspace.
+        let data = loaded(runtime_a.clone().boot_load().await);
+        assert!(
+            data.captures.iter().any(|c| c.id == capture_id),
+            "B capture crossed to A"
+        );
+        // Listener ended after its one session; toggle-off stays clean.
+        assert!(!runtime_b.lan_listening_active().await);
+        match runtime_b
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: false })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            other => panic!("expected listen-off, got {other:?}"),
+        }
+    }
+
+    /// Live dual-ALPN pair + immediate sync over LAN/mDNS: the phone
+    /// dials `essencia-pair/v1`, Desktop surfaces the prompt lane
+    /// event, Accept persists the peer and replies, and the phone's
+    /// follow-up `essencia-sync/v1` session crosses on the still-live
+    /// listener. Memory identity stores only (no OS keyring, no OS
+    /// notifications under test).
+    #[tokio::test]
+    async fn lan_pair_request_accept_then_immediate_sync() {
+        use crate::services::core::ids::DeviceId;
+
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let desktop_runtime = StoreRuntime::with_secret_store(
+            StoreOpenTarget::InMemory,
+            Arc::new(crate::services::MemorySyncSecretStore::with_identity(
+                crate::services::SyncIdentity::with_material(
+                    DeviceId::parse("a1a2a3a4a5a6a7a8").unwrap(),
+                    vault.clone(),
+                ),
+            )),
+        );
+        let desktop_info = peer_info(
+            desktop_runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        let desktop_node = desktop_info.node_id.clone().expect("desktop node id");
+
+        // Phone peer: same vault, own device/endpoint identity, one
+        // UUID capture queued as a sealed sync event.
+        let phone_store = Arc::new(
+            SpaceStore::open_with(
+                StoreOpenMode::InMemory,
+                Arc::new(crate::services::MemorySyncSecretStore::with_identity(
+                    crate::services::SyncIdentity::with_material(
+                        DeviceId::parse("b1b2b3b4b5b6b7b8").unwrap(),
+                        vault.clone(),
+                    ),
+                )),
+            )
+            .await
+            .unwrap(),
+        );
+        let capture_id = uuid::Uuid::now_v7().to_string();
+        phone_store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &CaptureRecord::from(&sample_capture(&capture_id, "From phone pair")),
+            )
+            .await
+            .unwrap();
+        let phone_service = Arc::new(PeerSyncService::new(phone_store));
+        // Bind (and start browsing) before Desktop announces.
+        let (phone_endpoint, _phone_discovery) = phone_service.bind_lan_endpoint().await.unwrap();
+        let phone_node = phone_endpoint.id().to_string();
+
+        match desktop_runtime
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: true })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            other => panic!("expected listen-on, got {other:?}"),
+        }
+
+        let pair_service = phone_service.clone();
+        let pair_endpoint = phone_endpoint.clone();
+        let pair_node = desktop_node.clone();
+        let pair_task = tokio::spawn(async move {
+            pair_service
+                .request_pairing(&pair_endpoint, &pair_node, "Essencia Mobile")
+                .await
+        });
+
+        // The prompt arrives as a lane event while the listener stays up.
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            desktop_runtime.clone().await_lan_listen(),
+        )
+        .await
+        .expect("pair prompt lane event lands");
+        match first {
+            Some(AppMessage::PeerSyncPairRequestReceived(pending)) => {
+                assert_eq!(pending.label, "Essencia Mobile");
+                assert_eq!(pending.device_id, "b1b2b3b4b5b6b7b8");
+                assert_eq!(pending.node_id, phone_node);
+            }
+            other => panic!("expected pair request prompt, got {other:?}"),
+        }
+
+        assert_eq!(
+            desktop_runtime
+                .clone()
+                .execute(AppEffect::StoreRespondPairRequest { accepted: true })
+                .await,
+            None
+        );
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(30), pair_task)
+            .await
+            .expect("phone receives its decision")
+            .expect("phone task ok")
+            .expect("phone pair request answered");
+        assert!(accepted, "phone told accepted: true");
+
+        // Desktop persisted the peer before replying.
+        let info = peer_info(
+            desktop_runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert!(
+            info.paired_devices
+                .iter()
+                .any(|row| row.device_id == "b1b2b3b4b5b6b7b8" && row.label == "Essencia Mobile"),
+            "accepted phone persisted in paired_devices: {:?}",
+            info.paired_devices
+        );
+
+        // Immediately sync, as mobile Slice 1 does after acceptance.
+        let stats = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            phone_service.sync_with_peer_endpoint(&phone_endpoint, &desktop_node),
+        )
+        .await
+        .expect("follow-up sync completes")
+        .expect("follow-up sync ok");
+        assert_eq!(stats.events_sent, 1, "phone event sent on follow-up sync");
+
+        // Lane events: accepted-peer notice, then the session finish.
+        let mut saw_accepted = false;
+        loop {
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                desktop_runtime.clone().await_lan_listen(),
+            )
+            .await
+            .expect("lane event lands");
+            match event {
+                Some(AppMessage::PeerSyncPairRequestAccepted(summary)) => {
+                    saw_accepted = true;
+                    assert_eq!(summary.device_id, "b1b2b3b4b5b6b7b8");
+                }
+                Some(AppMessage::PeerSyncListenSessionFinished(Ok(outcome))) => {
+                    assert!(outcome.applied >= 1, "phone event applied: {outcome:?}");
+                    break;
+                }
+                other => panic!("unexpected lane event {other:?}"),
+            }
+        }
+        assert!(saw_accepted, "accepted-peer lane event delivered");
+
+        let data = loaded(desktop_runtime.clone().boot_load().await);
+        assert!(
+            data.captures.iter().any(|c| c.id == capture_id),
+            "phone capture crossed to Desktop on the follow-up sync"
+        );
+        assert!(!desktop_runtime.lan_listening_active().await);
+        match desktop_runtime
+            .clone()
+            .execute(AppEffect::StoreSetLanListening { on: false })
+            .await
+        {
+            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            other => panic!("expected listen-off, got {other:?}"),
+        }
     }
 
     #[tokio::test]

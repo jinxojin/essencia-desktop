@@ -2102,6 +2102,10 @@ impl Database {
 
     /// Delete every entity row and queued change belonging to `source_id`
     /// (FTS rows go via triggers; settings and workspace sources stay).
+    /// When clearing the local workspace, also wipe the peer-sync event log
+    /// and per-peer resume cursors (`sync.cursor.*`) so a subsequent sync
+    /// re-applies peer history instead of skipping everything as duplicates
+    /// (`device_id` and `hlc.last` stay intact).
     pub async fn clear_source_data(&self, source_id: &str) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
         for sql in [
@@ -2113,6 +2117,15 @@ impl Database {
         ] {
             sqlx::query(sql)
                 .bind(source_id)
+                .execute(tx.as_mut())
+                .await?;
+        }
+        if source_id == super::LOCAL_SOURCE_ID {
+            sqlx::query("DELETE FROM sync_events")
+                .execute(tx.as_mut())
+                .await?;
+            sqlx::query("DELETE FROM vault_meta WHERE key LIKE ?")
+                .bind(format!("{CURSOR_PREFIX}%"))
                 .execute(tx.as_mut())
                 .await?;
         }
@@ -2862,12 +2875,20 @@ impl Database {
     }
 
     /// Remove one peer from the pairing (and thus from the GC quorum, so a
-    /// lost phone can never deadlock tombstone pruning — ADR-0005 §5).
+    /// lost phone can never deadlock tombstone pruning — ADR-0005 §5). Also
+    /// clears that peer's resume cursor so re-pairing after a wipe replays
+    /// full history from seq 0.
     pub async fn remove_paired_device(&self, device_id: &str) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM paired_devices WHERE device_id = ?")
             .bind(device_id)
-            .execute(&self.pool)
+            .execute(tx.as_mut())
             .await?;
+        sqlx::query("DELETE FROM vault_meta WHERE key = ?")
+            .bind(format!("{CURSOR_PREFIX}{device_id}"))
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 

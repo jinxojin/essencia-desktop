@@ -27,7 +27,9 @@ use crate::ui::components::surfaces::{
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use iced::widget::{Column, Row, Space, column, container, pick_list, row, text};
+use iced::widget::{
+    Column, Row, Space, column, container, pick_list, row, svg, svg::Handle as SvgHandle, text,
+};
 use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
 
@@ -1533,6 +1535,27 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         )
         .into(),
     );
+    body.push(
+        meta_pair(
+            mode,
+            "NODE ID".to_owned(),
+            peer.node_id
+                .clone()
+                .unwrap_or_else(|| "not loaded yet".to_owned()),
+        )
+        .into(),
+    );
+
+    if let Some(notice) = &peer.vault_notice {
+        body.push(
+            text(notice.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
 
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "PAIRING CODE"));
@@ -1546,14 +1569,45 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .into(),
         );
     } else {
-        body.push(
-            text(peer.pairing_code.clone())
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill)
+        let code_text: Element<'a, AppMessage> = text(peer.pairing_code.clone())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into();
+        if peer.pairing_qr_svg.is_empty() {
+            body.push(code_text);
+        } else {
+            // Scannable QR beside the copyable code: the SVG carries its
+            // own dark-on-light modules (services-rendered), so no tint
+            // style is applied — a color filter would break scanning.
+            // 200px keeps the compact v2 code (~75 modules across)
+            // at >=2.5px/module for phone cameras (ADR-0091).
+            const QR_SIZE: f32 = 200.0;
+            body.push(
+                Row::with_children(vec![
+                    svg(SvgHandle::from_memory(peer.pairing_qr_svg.clone()))
+                        .width(Length::Fixed(QR_SIZE))
+                        .height(Length::Fixed(QR_SIZE))
+                        .into(),
+                    Column::with_children(vec![
+                        code_text,
+                        text("Scan with the other device's camera to pair instantly.")
+                            .font(UI_FONT)
+                            .size(typography::SMALL)
+                            .color(parse_hex(tokens.text_secondary))
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .spacing(spacing::XS)
+                    .width(Length::Fill)
+                    .into(),
+                ])
+                .align_y(Alignment::Start)
+                .spacing(spacing::MD)
                 .into(),
-        );
+            );
+        }
     }
     body.push(
         action_button(
@@ -1585,7 +1639,7 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         container(labeled_input_advanced(
             mode,
             "PAIRING CODE",
-            "ESSA1:...",
+            "ESSA2:...",
             &peer.paste_draft,
             AppMessage::PeerSyncPasteDraftChanged,
             InputExtras {
@@ -1616,6 +1670,209 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         )
         .into(),
     );
+
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "SYNC NOW"));
+    body.push(
+        text("Direct device-to-device sync over your local network or iroh — separate from Essential MCP. Nothing syncs in the background: use Sync now, or listen on LAN while this panel is open.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+    // Secondary, never Execute: "Pair device" above keeps this screen's
+    // single Execute fill.
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Secondary,
+            if peer.syncing {
+                "Syncing…"
+            } else {
+                "Sync now"
+            },
+            if peer.syncing || peer.paired_devices.is_empty() {
+                None
+            } else {
+                Some(AppMessage::PeerSyncSyncNowRequested)
+            },
+        )
+        .into(),
+    );
+    body.push(
+        toggle_switch(mode, "Listen on LAN", peer.lan_listening, |_on| {
+            AppMessage::PeerSyncListenToggleRequested
+        })
+        .into(),
+    );
+    if peer.lan_listen_pending {
+        body.push(
+            text("Updating the LAN listener…")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    } else if peer.lan_listening {
+        body.push(
+            text("Listening for a peer on this network — turn off when done.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    if let Some(last) = &peer.last_sync {
+        body.push(
+            Row::with_children(vec![
+                Column::with_children(vec![
+                    text(last.summary.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                    text(format!("Last sync: {}", last.at))
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .into(),
+                compact_copy_button(
+                    mode,
+                    AppMessage::CopyToClipboard(format!("{} ({})", last.summary, last.at)),
+                ),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        );
+    }
+
+    // LAN FIREWALL (Linux-only, opt-in): a strict incoming firewall can
+    // block mDNS (5353/udp) and direct UDP peer sync. The exact `pkexec`
+    // command is previewed verbatim; nothing runs until the user presses
+    // "Allow LAN sync in firewall", and Copy command is the fallback for
+    // sessions without a Polkit agent. Secondary, never Execute: "Pair
+    // device" above keeps this screen's single Execute fill.
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "LAN FIREWALL (LINUX)"));
+    body.push(
+        text("If your firewall blocks incoming peer sync, allow UDP from your own LAN subnet only. This changes your system firewall through a system authorization prompt — nothing changes until you press Allow.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+    body.push(
+        meta_pair(
+            mode,
+            "FIREWALL".to_owned(),
+            peer.lan_firewall.kind.label().to_owned(),
+        )
+        .into(),
+    );
+    body.push(
+        meta_pair(
+            mode,
+            "LAN SUBNET".to_owned(),
+            peer.lan_firewall
+                .lan_cidr
+                .clone()
+                .unwrap_or_else(|| "not detected".to_owned()),
+        )
+        .into(),
+    );
+    if !peer.lan_firewall.detail.is_empty() {
+        body.push(
+            text(peer.lan_firewall.detail.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    if let Some(preview) = &peer.lan_firewall.command_preview {
+        body.push(
+            text(preview.clone())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    if peer.lan_firewall_applying {
+        body.push(ai_processing_badge(mode, "ALLOWING LAN SYNC"));
+    }
+    body.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                if peer.lan_firewall_applying {
+                    "Allowing…"
+                } else {
+                    "Allow LAN sync in firewall"
+                },
+                if peer.lan_firewall_applying || !peer.lan_firewall.can_apply() {
+                    None
+                } else {
+                    Some(AppMessage::PeerSyncApplyLanFirewallRequested)
+                },
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Copy command",
+                if peer
+                    .lan_firewall
+                    .command_preview
+                    .as_deref()
+                    .is_some_and(|preview| !preview.trim().is_empty())
+                {
+                    Some(AppMessage::PeerSyncCopyLanFirewallCommandRequested)
+                } else {
+                    None
+                },
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .wrap()
+        .into(),
+    );
+    if peer.lan_firewall_copied {
+        body.push(
+            text("Firewall command copied — paste it into a terminal on sessions without a system authorization prompt.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    if let Some(feedback) = &peer.lan_firewall_feedback {
+        body.push(
+            text(feedback.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
 
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "PAIRED DEVICES"));
@@ -2174,7 +2431,7 @@ pub fn settings_with_motion<'a>(
                         "Local SQLite database, reset sample data, and clear workspace"
                     }
                     SettingsTab::PeerSync => {
-                        "Pair this device with ESSA1 pairing codes and manage paired devices"
+                        "Pair this device with ESSA pairing codes and manage paired devices"
                     }
                     SettingsTab::Integrations => "Optional Nothing Essential Space MCP connection",
                     SettingsTab::About => "Essencia version info",
@@ -2349,6 +2606,33 @@ mod tests {
                 server_url: None,
             }];
             state.peer_sync.sealed_event_count = 7;
+            state.peer_sync.node_id = Some("node-a".to_owned());
+            state.peer_sync.pairing_qr_svg = b"<svg><rect/></svg>".to_vec();
+            state.peer_sync.lan_listening = true;
+            state.peer_sync.syncing = true;
+            state.peer_sync.last_sync = Some(crate::app::PeerSyncLastSync {
+                summary: "Synced: 2 applied".to_owned(),
+                applied: 2,
+                sent: 3,
+                blobs_sent: 0,
+                blobs_received: 0,
+                at: "2026-12-13 10:00:00".to_owned(),
+            });
+            state.peer_sync.lan_firewall = crate::app::LanFirewallInfoData {
+                kind: crate::app::LanFirewallKindData::Ufw,
+                lan_cidr: Some("192.168.1.0/24".to_owned()),
+                command_preview: Some(
+                    "pkexec ufw allow proto udp from 192.168.1.0/24 comment \"Essencia LAN sync\""
+                        .to_owned(),
+                ),
+                pkexec_available: true,
+                detail: "UFW detected · LAN subnet 192.168.1.0/24.".to_owned(),
+            };
+            state.peer_sync.lan_firewall_applying = true;
+            state.peer_sync.lan_firewall_copied = true;
+            state.peer_sync.lan_firewall_feedback =
+                Some("Allowed incoming UDP from 192.168.1.0/24.".to_owned());
+            state.peer_sync.vault_notice = Some("Adopted the paired device's vault.".to_owned());
             state.peer_sync.paste_draft = "ESSA1:draft".to_owned();
             state.peer_sync.status = crate::app::domain::peer_sync_status_line(1, 7);
             let _ = settings(&state);

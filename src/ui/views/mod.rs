@@ -23,7 +23,7 @@ use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
     AppMessage, AppState, Capture, CaptureKind, ClipboardPreview, ContextMenuState,
-    ContextMenuTarget, SidebarMode, ViewLoadState, WorkspaceView,
+    ContextMenuTarget, PendingPairRequest, SidebarMode, ViewLoadState, WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::{
@@ -170,6 +170,11 @@ pub fn root_main_window<'a>(
             err,
             AppMessage::CopyToClipboard(err.clone()),
         ));
+    }
+    // Inbound pair requests surface on EVERY tab while pending: the
+    // phone's 60s decision window must never hide behind navigation.
+    if let Some(pending) = &state.peer_sync.pending_pair_request {
+        main = main.push(pair_request_banner(mode, pending));
     }
     main = main.push(match state.view {
         WorkspaceView::ForYou => for_you::for_you_with_motion(state, motion),
@@ -596,6 +601,61 @@ pub fn clipboard_banner(
     .into()
 }
 
+/// Global pair-request banner for a vault-authenticated inbound
+/// `essencia-pair/v1` request: the requesting device's label, device
+/// id, and node id, with Accept & sync / Decline. Accept rides
+/// `Primary` and Decline `Secondary` — the shell's single `Execute`
+/// fill stays in the sidebar (DESIGN_SYSTEM §0.1), so this banner
+/// never adds a second yellow on screen.
+pub fn pair_request_banner(
+    mode: ThemeMode,
+    pending: &PendingPairRequest,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    surface_raised_panel(
+        mode,
+        column![
+            section_label(mode, "PAIR REQUEST"),
+            text(pending.label.clone())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+            text(format!("Device {}", pending.device_id))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+            text(format!("Node {}", pending.node_id))
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Primary,
+                    "Accept & sync",
+                    Some(AppMessage::PeerSyncPairRequestRespond { accepted: true }),
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Decline",
+                    Some(AppMessage::PeerSyncPairRequestRespond { accepted: false }),
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
 /// Scrollable content region filling the main column, capped and centered at
 /// `max_width`: the scrollable itself keeps the FULL window width (so the
 /// scrollbar rail stays pinned to the window's right edge on ultrawide
@@ -872,6 +932,41 @@ mod tests {
         };
         for mode in MODES {
             let _element: Element<'static, AppMessage> = clipboard_banner(mode, &preview);
+        }
+    }
+
+    #[test]
+    fn pair_request_banner_constructs_and_root_shows_it_on_any_tab() {
+        let pending = PendingPairRequest {
+            device_id: "d1d2d3d4d5d6d7d8".to_owned(),
+            label: "Essencia Mobile".to_owned(),
+            node_id: "e".repeat(64),
+        };
+        for mode in MODES {
+            let _element: Element<'static, AppMessage> = pair_request_banner(mode, &pending);
+        }
+        // Pending on every destination: root constructs (banner rides
+        // the shared main column, not a single view).
+        for mode in MODES {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+            );
+            assert!(state.peer_sync.pending_pair_request.is_some());
+            for view in VIEWS {
+                update(&mut state, AppMessage::SelectNav(view));
+                let _ = root(&state);
+            }
+            update(&mut state, AppMessage::SelectNav(WorkspaceView::Trash));
+            let _ = root(&state);
+            // Accept clears the banner state; root still constructs.
+            update(
+                &mut state,
+                AppMessage::PeerSyncPairRequestRespond { accepted: true },
+            );
+            assert!(state.peer_sync.pending_pair_request.is_none());
+            let _ = root(&state);
         }
     }
 

@@ -20,7 +20,33 @@ use crate::database::DbError;
 use crate::database::queries::{EntityStamp, META_LAST_HLC, PairedDeviceRow, SyncEventLogRow};
 use crate::database::queries::{PeerCaptureRow, PeerCollectionRow, PeerEventRow, PeerTaskRow};
 use crate::integrations::peer_sync::{PeerSyncError, SyncIdentity};
-use crate::services::core::crypto::{DeviceIdentity, SealedEnvelope};
+
+/// Layer-4 LAN firewall types, re-exported so `app`/`ui` reach the probe
+/// only through this Layer-5 service, never the integrations layer.
+pub use crate::integrations::lan_firewall::{LanFirewallKind, LanFirewallProbe};
+
+/// Non-privileged LAN firewall probe (Layer 4), run off the async
+/// runtime via `spawn_blocking` by callers that need it.
+pub fn probe_lan_firewall() -> LanFirewallProbe {
+    crate::integrations::lan_firewall::probe_lan_firewall()
+}
+
+/// Apply the LAN firewall rule via direct-argv `pkexec` (Layer 4).
+/// Blocking — callers on async runtimes must use `spawn_blocking`.
+pub fn apply_lan_firewall(kind: LanFirewallKind, cidr: &str) -> Result<String, String> {
+    crate::integrations::lan_firewall::apply_lan_firewall(kind, cidr)
+}
+/// Layer-4 pair-request types, re-exported so `app`/`ui` reach the
+/// pair handshake only through this Layer-5 service (never naming
+/// `crate::integrations` or `essencia_transport` above Layer 5).
+pub use crate::integrations::peer_transport::{
+    AcceptedOutcome, IncomingPairRequest, PairDecisionSender, PairRequestHandler,
+};
+use crate::integrations::peer_transport::{
+    InboundApplyStats, LanDiscovery, PeerEndpoint, PeerSyncBackend, PeerTransportError,
+    SessionStats,
+};
+use crate::services::core::crypto::SealedEnvelope;
 use crate::services::core::domain::{
     AiStamp, Capture, CaptureLink, Collection, SpaceEvent, SyncStamp, Task,
 };
@@ -29,6 +55,7 @@ use crate::services::core::ids::{DeviceId, EntityId};
 use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
 use crate::services::store::{LOCAL_SOURCE_ID, SpaceStore};
+use essencia_transport::{BlobExchange, BlobOffer};
 
 /// Default page size for outbound batches (matches the mobile transport's
 /// `events_since` default).
@@ -36,6 +63,16 @@ pub const DEFAULT_BATCH_LIMIT: i64 = 256;
 
 /// Human label carried by this desktop's pairing payloads (Phase B4a).
 pub const DEFAULT_DEVICE_LABEL: &str = "Essencia desktop";
+
+/// QR module ink for pairing-code SVGs: the design-token dark ink
+/// (`#111111`, essential-yellow ink / text-display on Light). Kept here
+/// in Layer 5 so view code never hardcodes hex literals (ADR-0009 §2:
+/// `qrcode` renders in services, views only display bytes).
+pub const PAIRING_QR_DARK_HEX: &str = "#111111";
+/// QR field color for pairing-code SVGs: the design-token light surface
+/// (`#FFFFFF`) — scannable in every theme because the SVG carries its
+/// own light field regardless of the surrounding panel.
+pub const PAIRING_QR_LIGHT_HEX: &str = "#FFFFFF";
 
 /// Everything the Settings -> Peer Sync panel needs in one snapshot
 /// (Phase B4a / D11). `pairing_code` embeds vault material — never log it
@@ -46,12 +83,20 @@ pub struct PeerSyncInfo {
     pub device_id: String,
     /// Human-comparable fingerprint (`abcd-ef01`).
     pub fingerprint: String,
-    /// Copyable `ESSA1:...` pairing code for this device.
+    /// Copyable `ESSA2:...` pairing code for this device (v1 `ESSA1:` codes still decode).
     pub pairing_code: String,
     /// Currently paired devices (public halves only).
     pub paired_devices: Vec<PairedDeviceRow>,
     /// Sealed sync events in the local log.
     pub sealed_event_count: i64,
+    /// This device's stable iroh `EndpointId` string, when minted.
+    pub node_id: Option<String>,
+    /// QR rendering of `pairing_code` as SVG bytes (dark ink on the
+    /// light field, [`PAIRING_QR_DARK_HEX`]/[`PAIRING_QR_LIGHT_HEX`]).
+    pub pairing_qr_svg: Vec<u8>,
+    /// Non-privileged Linux LAN firewall probe (detected firewall +
+    /// LAN subnet + exact `pkexec` command preview).
+    pub lan_firewall: LanFirewallProbe,
 }
 
 impl fmt::Debug for PeerSyncInfo {
@@ -62,6 +107,12 @@ impl fmt::Debug for PeerSyncInfo {
             .field("pairing_code", &"[redacted]")
             .field("paired_devices", &self.paired_devices)
             .field("sealed_event_count", &self.sealed_event_count)
+            .field("node_id", &self.node_id)
+            .field(
+                "pairing_qr_svg",
+                &format!("[{} bytes]", self.pairing_qr_svg.len()),
+            )
+            .field("lan_firewall", &self.lan_firewall)
             .finish()
     }
 }
@@ -210,31 +261,72 @@ impl PeerSyncService {
         self.store.as_ref()
     }
 
-    /// This device's sync identity.
-    pub fn identity(&self) -> &SyncIdentity {
+    /// This device's sync identity (owned snapshot; the live identity
+    /// sits behind the store's lock so vault adoption can swap it).
+    pub fn identity(&self) -> SyncIdentity {
         self.store.sync_identity()
     }
 
-    /// This device's pairing payload (Phase B4a). The X25519 device identity
-    /// is derived deterministically from the vault key bytes so the pairing
-    /// code (and its fingerprint) is stable across loads; persisting a real
-    /// keypair in the keyring is Phase B4b transport work. One scan of the
-    /// resulting code is enough for the peer to join this vault (D11).
+    /// This device's pairing payload (Phase B4b-1). Carries the real
+    /// persisted X25519 device identity and the stable endpoint
+    /// `node_id` derived from the persisted endpoint secret (ADR-0009
+    /// §3), so one scan is enough for the peer to join this vault and
+    /// dial this device directly (D11).
     pub fn local_pairing_payload(&self) -> Result<PairingPayload, PeerSyncError> {
         let identity = self.identity();
-        let device_identity = DeviceIdentity::from_secret(*identity.vault().as_bytes());
+        let device_identity = identity.device_identity();
         Ok(PairingPayload::new(
             DEFAULT_DEVICE_LABEL,
             identity.device_id().clone(),
             &device_identity,
             identity.vault(),
-            None,
+            identity.node_id(),
             None,
         ))
     }
 
+    /// QR rendering of this device's pairing code as SVG bytes
+    /// (dark modules on a light field, or the caller's theme colors).
+    /// `dark_hex`/`light_hex` accept `#rrggbb` or bare `rrggbb`.
+    pub fn pairing_qr_svg(
+        &self,
+        dark_hex: &str,
+        light_hex: &str,
+    ) -> Result<Vec<u8>, PeerSyncError> {
+        let (code, _fingerprint) = self.local_pairing_code()?;
+        Self::qr_svg_for_code(&code, dark_hex, light_hex)
+    }
+
+    /// QR SVG bytes for an arbitrary pairing code (`ESSA2:`, or legacy `ESSA1:`).
+    pub fn qr_svg_for_code(
+        code: &str,
+        dark_hex: &str,
+        light_hex: &str,
+    ) -> Result<Vec<u8>, PeerSyncError> {
+        fn normalize(hex: &str) -> Result<String, PeerSyncError> {
+            let bare = hex.trim().strip_prefix('#').unwrap_or_else(|| hex.trim());
+            if bare.len() == 6 && bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Ok(format!("#{bare}"))
+            } else {
+                Err(PeerSyncError(format!(
+                    "invalid QR color {hex:?}: expected #rrggbb"
+                )))
+            }
+        }
+        let dark = normalize(dark_hex)?;
+        let light = normalize(light_hex)?;
+        let qr = qrcode::QrCode::new(code.as_bytes())
+            .map_err(|err| PeerSyncError(format!("pairing QR encode failed: {err}")))?;
+        let svg = qr
+            .render::<qrcode::render::svg::Color>()
+            .dark_color(qrcode::render::svg::Color(&dark))
+            .light_color(qrcode::render::svg::Color(&light))
+            .build();
+        Ok(svg.into_bytes())
+    }
+
     /// `(pairing_code, fingerprint)` for this device — the copyable
-    /// `ESSA1:...` string and its human-comparable `abcd-ef01` fingerprint.
+    /// `ESSA2:...` string (compact binary, ADR-0091) and its human-comparable `abcd-ef01` fingerprint.
     pub fn local_pairing_code(&self) -> Result<(String, String), PeerSyncError> {
         let payload = self.local_pairing_payload()?;
         let code = payload
@@ -256,10 +348,33 @@ impl PeerSyncService {
         Ok(Self::decode_pairing_code(raw)?.fingerprint())
     }
 
-    /// Decode a pasted `ESSA1:...` code and register its emitter as a
-    /// paired device (public key/node/server persisted; the local identity
-    /// is never replaced — joining the peer's vault over the wire is
-    /// transport work). Pairing with this device's own code is rejected.
+    /// `true` when this device holds any non-sample user data (a UUID
+    /// capture row or any sealed sync event) — the ADR-0007 §4 gate for
+    /// vault adoption. Seeded sample rows never count.
+    async fn has_local_user_data(&self) -> Result<bool, PeerSyncError> {
+        let captures = self
+            .store
+            .database()
+            .list_captures(LOCAL_SOURCE_ID)
+            .await
+            .map_err(db_err)?;
+        if captures
+            .iter()
+            .any(|capture| EntityId::parse(&capture.capture_id).is_ok())
+        {
+            return Ok(true);
+        }
+        Ok(self.sealed_event_count().await? > 0)
+    }
+
+    /// Decode a pasted pairing code (`ESSA2:...`, or legacy `ESSA1:...`) and register its emitter as a
+    /// paired device (public key/node/server persisted). Vault rule
+    /// (mobile ADR-0007 §4, desktop ADR-0009 §4): a code carrying a
+    /// *different* vault key is refused when this device already has
+    /// local user captures/events; on a pristine device the peer's
+    /// vault is adopted in place (device/transport keys preserved) and
+    /// persisted before the peer is registered. Pairing with this
+    /// device's own code is rejected.
     pub async fn pair_from_pairing_code(
         &self,
         raw: &str,
@@ -273,6 +388,19 @@ impl PeerSyncService {
         let public = payload
             .peer_public()
             .map_err(|err| PeerSyncError(format!("invalid pairing code: {err}")))?;
+        let peer_vault = payload
+            .vault()
+            .map_err(|err| PeerSyncError(format!("invalid pairing code: {err}")))?;
+        if peer_vault.as_bytes() != self.identity().vault().as_bytes() {
+            if self.has_local_user_data().await? {
+                return Err(PeerSyncError(
+                    "pairing code carries a different vault key and this device \
+                     already has local captures or sync events; refusing to mix vaults"
+                        .to_owned(),
+                ));
+            }
+            self.store.adopt_vault_key(peer_vault)?;
+        }
         self.store
             .database()
             .upsert_paired_device(
@@ -301,15 +429,26 @@ impl PeerSyncService {
             .map_err(db_err)
     }
 
-    /// Full panel snapshot for Settings -> Peer Sync (D11).
+    /// Full panel snapshot for Settings -> Peer Sync (D11 + B4b-2 QR).
     pub async fn load_info(&self) -> Result<PeerSyncInfo, PeerSyncError> {
         let (pairing_code, fingerprint) = self.local_pairing_code()?;
+        let pairing_qr_svg = self.pairing_qr_svg(PAIRING_QR_DARK_HEX, PAIRING_QR_LIGHT_HEX)?;
+        // The probe shells out to `ip` (non-privileged); keep it off the
+        // async workers via `spawn_blocking`.
+        let lan_firewall = tokio::task::spawn_blocking(probe_lan_firewall)
+            .await
+            .unwrap_or_else(|err| {
+                LanFirewallProbe::unknown(format!("LAN firewall probe failed: {err}"))
+            });
         Ok(PeerSyncInfo {
             device_id: self.identity().device_id().as_str().to_owned(),
             fingerprint,
             pairing_code,
             paired_devices: self.list_paired().await?,
             sealed_event_count: self.sealed_event_count().await?,
+            node_id: self.identity().node_id(),
+            pairing_qr_svg,
+            lan_firewall,
         })
     }
 
@@ -363,7 +502,8 @@ impl PeerSyncService {
     }
 
     async fn apply_one(&self, event: &SyncEvent) -> Result<ApplyStep, String> {
-        let vault = self.store.sync_identity().vault();
+        let identity = self.store.sync_identity();
+        let vault = identity.vault();
         let incoming_user = SyncStamp {
             hlc: event.hlc,
             device: event.device_id.clone(),
@@ -648,6 +788,178 @@ impl PeerSyncService {
         }
     }
 
+    /// Blob phase plan for one session, from local capture rows: hashes
+    /// present in the blob store are offered (streamed from disk),
+    /// hashes referenced by captures but missing locally are wanted.
+    pub async fn compute_blob_exchange(&self) -> Result<BlobExchange, PeerSyncError> {
+        let captures = self
+            .store
+            .database()
+            .list_captures(LOCAL_SOURCE_ID)
+            .await
+            .map_err(db_err)?;
+        let mut hashes: Vec<String> = Vec::new();
+        for capture in &captures {
+            for asset in [&capture.audio_asset, &capture.image_asset] {
+                if let Some(hash) = asset.as_deref()
+                    && crate::services::blobs::is_blob_hash(hash)
+                    && !hashes.iter().any(|seen| seen == hash)
+                {
+                    hashes.push(hash.to_owned());
+                }
+            }
+        }
+        let mut offer = Vec::new();
+        let mut wanted = Vec::new();
+        for hash in hashes {
+            match self.store.blob_store().resolve_local_path(&hash) {
+                Some(path) => {
+                    let size = std::fs::metadata(&path)
+                        .map_err(|err| PeerSyncError(format!("blob stat failed: {err}")))?
+                        .len();
+                    offer.push(BlobOffer::file(hash, path, size));
+                }
+                None => wanted.push(hash),
+            }
+        }
+        Ok(BlobExchange { offer, wanted })
+    }
+
+    /// Binds a LAN-discoverable endpoint from this device's persisted
+    /// endpoint secret (stable `node_id`), registering + browsing
+    /// `_essencia-sync._tcp.local.` (Layer-4 transport). Keep the
+    /// returned discovery alive for the session; drop it to stop.
+    pub async fn bind_lan_endpoint(
+        &self,
+    ) -> Result<(PeerEndpoint, LanDiscovery), PeerTransportError> {
+        let identity = self.identity();
+        crate::integrations::peer_transport::bind_lan_endpoint(
+            identity.device_id(),
+            identity.iroh_secret_key(),
+        )
+        .await
+    }
+
+    /// Dials a paired peer by its `node_id` and runs one full symmetric
+    /// sync + blob session (Layer-4 transport driving this service).
+    pub async fn sync_with_peer_endpoint(
+        &self,
+        endpoint: &PeerEndpoint,
+        peer_node_id: &str,
+    ) -> Result<SessionStats, PeerTransportError> {
+        let peer = crate::integrations::peer_transport::parse_endpoint_id(peer_node_id)?;
+        crate::integrations::peer_transport::dial_and_sync(endpoint, peer, self).await
+    }
+
+    /// Waits for one inbound peer connection on `endpoint` and runs one
+    /// full symmetric sync + blob session (the listen counterpart of
+    /// [`Self::sync_with_peer_endpoint`]).
+    pub async fn serve_peer_once(
+        &self,
+        endpoint: &PeerEndpoint,
+    ) -> Result<SessionStats, PeerTransportError> {
+        crate::integrations::peer_transport::accept_and_sync(endpoint, self).await
+    }
+
+    /// Persists a vault-authenticated, user-accepted pair request into
+    /// `paired_devices` (device id, label, decoded X25519 public bytes,
+    /// node id). Runs BEFORE the `accepted: true` reply is written
+    /// (see `PairRequestHandler::on_pair_accepted`), so the phone's
+    /// immediate follow-up sync session authenticates against the
+    /// persisted row. Rejects own-device and malformed public keys.
+    pub async fn accept_incoming_pair_request(
+        &self,
+        request: &IncomingPairRequest,
+    ) -> Result<PairedDeviceRow, PeerSyncError> {
+        if request.device_id == *self.identity().device_id() {
+            return Err(PeerSyncError(
+                "pair request belongs to this device".to_owned(),
+            ));
+        }
+        let public =
+            crate::integrations::peer_transport::decode_public_key(&request.public_key_b64)
+                .ok_or_else(|| {
+                    PeerSyncError("pair request public key is not valid base64".to_owned())
+                })?;
+        if public.len() != 32 {
+            return Err(PeerSyncError(
+                "pair request public key must be 32 bytes".to_owned(),
+            ));
+        }
+        self.store
+            .database()
+            .upsert_paired_device(
+                request.device_id.as_str(),
+                &request.label,
+                &public,
+                Some(&request.node_id),
+                None,
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(PairedDeviceRow {
+            device_id: request.device_id.as_str().to_owned(),
+            label: request.label.clone(),
+            node_id: Some(request.node_id.clone()),
+            server_url: None,
+        })
+    }
+
+    /// Waits for one inbound connection on the dual-ALPN endpoint
+    /// (Layer-4 transport): a sync session, or a vault-authenticated
+    /// pair request decided through `handler`. The LAN listener loops
+    /// on this so an accepted pair is followed immediately by sync.
+    pub async fn serve_next_connection<H: PairRequestHandler>(
+        &self,
+        endpoint: &PeerEndpoint,
+        handler: &H,
+        notify_os: bool,
+    ) -> Result<AcceptedOutcome, PeerTransportError> {
+        crate::integrations::peer_transport::accept_next(endpoint, self, handler, notify_os).await
+    }
+
+    /// Phone-side counterpart (Slice 1 interop + tests): dials the
+    /// peer on `essencia-pair/v1` with this device's sealed pair
+    /// request and waits for the decision. The payload carries this
+    /// device's own id/label/X25519 public key and the endpoint's own
+    /// id as `node_id` (the serving side rejects mismatches).
+    pub async fn request_pairing(
+        &self,
+        endpoint: &PeerEndpoint,
+        peer_node_id: &str,
+        label: &str,
+    ) -> Result<bool, PeerTransportError> {
+        let identity = self.identity();
+        // The claimed node id must be the dialing endpoint's own id
+        // (the serving side compares it to the QUIC `remote_id`).
+        let payload = essencia_transport::PairRequestPayload {
+            device_id: identity.device_id().clone(),
+            label: label.to_owned(),
+            public_key_b64: identity.device_identity().public_base64(),
+            node_id: endpoint.id().to_string(),
+        };
+        let peer = crate::integrations::peer_transport::parse_endpoint_id(peer_node_id)?;
+        crate::integrations::peer_transport::send_pair_request(
+            endpoint,
+            peer,
+            &payload,
+            identity.vault(),
+        )
+        .await
+    }
+
+    /// Non-privileged LAN firewall probe (Layer 4; blocking — callers on
+    /// async runtimes should `spawn_blocking` this).
+    pub fn probe_lan_firewall(&self) -> LanFirewallProbe {
+        probe_lan_firewall()
+    }
+
+    /// Apply the LAN firewall rule for `cidr` via direct-argv `pkexec`
+    /// (Layer 4; blocking). The CIDR is re-validated in Layer 4.
+    pub fn apply_lan_firewall(&self, kind: LanFirewallKind, cidr: &str) -> Result<String, String> {
+        apply_lan_firewall(kind, cidr)
+    }
+
     /// D8 GC: permanently prunes tombstone stubs whose latest `op = delete`
     /// log event has been acked (cursor reached) by every paired peer other
     /// than the delete's author — the unpair quorum. Peers never paired for
@@ -698,6 +1010,89 @@ impl PeerSyncService {
             }
         }
         Ok(pruned)
+    }
+}
+
+fn transport_err(err: PeerSyncError) -> PeerTransportError {
+    PeerTransportError(err.0)
+}
+
+/// Layer-4 transport backend: the session driver in
+/// `integrations::peer_transport` pages/applies/acks/blobs through this
+/// service without the transport ever seeing SQL or plaintext.
+impl PeerSyncBackend for PeerSyncService {
+    fn device_id(&self) -> DeviceId {
+        self.identity().device_id().clone()
+    }
+
+    fn pair_vault(&self) -> crate::services::core::crypto::VaultKey {
+        self.identity().vault().clone()
+    }
+
+    async fn paired_node_id(&self, peer: &DeviceId) -> Option<String> {
+        let paired = self.list_paired().await.ok()?;
+        paired
+            .into_iter()
+            .find(|row| row.device_id == peer.as_str())
+            .and_then(|row| row.node_id)
+    }
+
+    async fn export_events(
+        &self,
+        peer: &DeviceId,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<SyncEvent>, PeerTransportError> {
+        self.export_batch(after_seq, Some(peer.as_str()), limit)
+            .await
+            .map_err(transport_err)
+    }
+
+    async fn apply_events(
+        &self,
+        events: &[SyncEvent],
+    ) -> Result<InboundApplyStats, PeerTransportError> {
+        let outcome = self.apply_peer_batch(events).await.map_err(transport_err)?;
+        Ok(InboundApplyStats {
+            applied: outcome.applied,
+            duplicate: 0,
+            stale: outcome.stale,
+            failed: outcome.rejected,
+        })
+    }
+
+    async fn ack_event(
+        &self,
+        peer: &DeviceId,
+        last_event_id: &str,
+    ) -> Result<bool, PeerTransportError> {
+        self.ack(peer.as_str(), last_event_id)
+            .await
+            .map_err(transport_err)
+    }
+
+    async fn cursor_for(&self, peer: &DeviceId) -> Result<i64, PeerTransportError> {
+        self.cursor(peer.as_str()).await.map_err(transport_err)
+    }
+
+    async fn blob_exchange(&self) -> Result<BlobExchange, PeerTransportError> {
+        self.compute_blob_exchange().await.map_err(transport_err)
+    }
+
+    async fn store_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> Result<(), PeerTransportError> {
+        for (hash, bytes) in blobs {
+            let stored = self
+                .store
+                .blob_store()
+                .put_bytes(&bytes)
+                .map_err(|err| PeerTransportError(format!("received blob rejected: {err}")))?;
+            if stored != hash {
+                return Err(PeerTransportError(
+                    "received blob does not match its content hash".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1044,7 +1439,7 @@ mod tests {
             .await
             .unwrap();
         // Re-seal with empty tags directly to isolate the tag-delete path.
-        let vault_a = a.service.identity().vault();
+        let vault_a = a.service.identity().vault().clone();
         let mut emptied = sample_capture(&capture_id, "Title", "body");
         emptied.links = capture.links.clone();
         let stamp = stamp_of(a.store.as_ref(), "capture", capture_id.as_str())
@@ -1055,7 +1450,7 @@ mod tests {
             device: DeviceId::parse(stamp.origin_device.as_deref().unwrap()).unwrap(),
             deleted: false,
         };
-        let delete_event = SyncEvent::capture_upsert(vault_a, &emptied).unwrap();
+        let delete_event = SyncEvent::capture_upsert(&vault_a, &emptied).unwrap();
         let outcome = b.service.apply_peer_batch(&[delete_event]).await.unwrap();
         assert_eq!(outcome.applied, 1);
         let row = b
@@ -1257,12 +1652,12 @@ mod tests {
         let vault = crate::services::core::crypto::VaultKey::generate();
         let (a, b) = pair_of(&vault).await;
 
-        // Local code: stable across loads, ESSA1-prefixed, 8-hex fingerprint.
+        // Local code: stable across loads, ESSA2-prefixed (compact v2; v1 still decodes), 8-hex fingerprint.
         let (code, fingerprint) = a.service.local_pairing_code().unwrap();
         let (code2, fingerprint2) = a.service.local_pairing_code().unwrap();
         assert_eq!(code, code2, "pairing code is stable for one identity");
         assert_eq!(fingerprint, fingerprint2);
-        assert!(code.starts_with("ESSA1:"));
+        assert!(code.starts_with("ESSA2:"));
         assert_eq!(fingerprint.len(), 9);
         assert_eq!(
             PeerSyncService::fingerprint_for_code(&code).unwrap(),
@@ -1319,7 +1714,7 @@ mod tests {
         // load_info aggregates identity, code, paired list, and event count.
         let info = b.service.load_info().await.unwrap();
         assert_eq!(info.device_id, b.device);
-        assert!(info.pairing_code.starts_with("ESSA1:"));
+        assert!(info.pairing_code.starts_with("ESSA2:"));
         assert_eq!(info.paired_devices.len(), 2);
         assert!(info.sealed_event_count >= 0);
         let debug = format!("{info:?}");
@@ -1520,5 +1915,330 @@ mod tests {
             before, after,
             "peer applies never fan out into the MCP outbox"
         );
+    }
+
+    #[tokio::test]
+    async fn pairing_payload_carries_persisted_node_id_and_real_x25519() {
+        use crate::services::core::crypto::DeviceIdentity;
+
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, _b) = pair_of(&vault).await;
+        let payload = a.service.local_pairing_payload().unwrap();
+        let identity = a.service.identity();
+        assert!(payload.node_id.is_some());
+        assert_eq!(payload.node_id, identity.node_id());
+        assert_eq!(
+            payload.peer_public().unwrap(),
+            identity.device_identity().public_bytes(),
+            "payload carries the real persisted X25519 public key"
+        );
+        assert_ne!(
+            payload.peer_public().unwrap(),
+            DeviceIdentity::from_secret(*vault.as_bytes()).public_bytes(),
+            "X25519 identity is persisted per device, not derived from the vault"
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_svg_emits_valid_svg_with_theme_colors() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, _b) = pair_of(&vault).await;
+        let svg = a.service.pairing_qr_svg("#111111", "#ffffff").unwrap();
+        let text = String::from_utf8(svg).unwrap();
+        assert!(text.starts_with("<?xml"), "svg prolog: {text:.40}");
+        assert!(text.contains("<svg"));
+        assert!(text.contains("#111111"), "dark color used: {text:.120}");
+        assert!(text.contains("#ffffff"), "light color used");
+        // Bare rrggbb (no '#') is accepted too.
+        assert!(a.service.pairing_qr_svg("000000", "eeeeee").is_ok());
+        // Garbage colors are honest errors, never panics.
+        assert!(a.service.pairing_qr_svg("#gggggg", "#ffffff").is_err());
+        assert!(a.service.pairing_qr_svg("red", "#ffffff").is_err());
+    }
+
+    fn peer_of(store: Arc<SpaceStore>) -> Peer {
+        Peer {
+            device: store.sync_identity().device_id().as_str().to_owned(),
+            service: PeerSyncService::new(Arc::clone(&store)),
+            store,
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_mismatch_adopts_peer_vault_on_pristine_device() {
+        let vault_a = crate::services::core::crypto::VaultKey::generate();
+        let vault_b = crate::services::core::crypto::VaultKey::generate();
+        let a = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_a)).await);
+        let b = peer_of(open_store(test_identity("b1b2b3b4b5b6b7b8", &vault_b)).await);
+        let node_before = b.service.identity().node_id();
+        let code = a.service.local_pairing_code().unwrap().0;
+
+        // B has only seeded samples: adoption is allowed (ADR-0007 §4).
+        let row = b.service.pair_from_pairing_code(&code).await.unwrap();
+        assert_eq!(row.device_id, a.device);
+        assert_eq!(
+            b.service.identity().vault().as_bytes(),
+            vault_a.as_bytes(),
+            "peer vault adopted in place"
+        );
+        assert_eq!(
+            b.service.identity().node_id(),
+            node_before,
+            "device endpoint identity survives adoption"
+        );
+        assert_eq!(
+            b.service
+                .local_pairing_payload()
+                .unwrap()
+                .vault()
+                .unwrap()
+                .as_bytes(),
+            vault_a.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_mismatch_with_user_data_is_refused() {
+        let vault_a = crate::services::core::crypto::VaultKey::generate();
+        let vault_c = crate::services::core::crypto::VaultKey::generate();
+        let a = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_a)).await);
+        let c = peer_of(open_store(test_identity("c1c2c3c4c5c6c7c8", &vault_c)).await);
+        // C holds a real (UUID) user capture + sealed sync event.
+        let capture_id = EntityId::new();
+        let seed =
+            SyncEvent::capture_upsert(&vault_c, &sample_capture(&capture_id, "Mine", "body"))
+                .unwrap();
+        c.service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        let code = a.service.local_pairing_code().unwrap().0;
+
+        let err = c.service.pair_from_pairing_code(&code).await.unwrap_err();
+        assert!(
+            err.to_string().contains("different vault"),
+            "honest refusal: {err}"
+        );
+        assert_eq!(c.service.identity().vault().as_bytes(), vault_c.as_bytes());
+        assert!(c.service.list_paired().await.unwrap().is_empty());
+    }
+
+    async fn bind_live_pair(
+        a: &Peer,
+        b: &Peer,
+    ) -> (
+        crate::integrations::peer_transport::PeerEndpoint,
+        crate::integrations::peer_transport::PeerEndpoint,
+    ) {
+        use crate::integrations::peer_transport::{
+            advertise_endpoint, bind_memory_endpoint, memory_lookup,
+        };
+        let lookup = memory_lookup();
+        let endpoint_a = bind_memory_endpoint(&lookup, a.service.identity().iroh_secret_key())
+            .await
+            .unwrap();
+        let endpoint_b = bind_memory_endpoint(&lookup, b.service.identity().iroh_secret_key())
+            .await
+            .unwrap();
+        assert_eq!(
+            endpoint_a.id().to_string(),
+            a.service.identity().node_id().unwrap()
+        );
+        assert_eq!(
+            endpoint_b.id().to_string(),
+            b.service.identity().node_id().unwrap()
+        );
+        advertise_endpoint(&lookup, &endpoint_a);
+        advertise_endpoint(&lookup, &endpoint_b);
+        a.service
+            .pair_device(&PairedDeviceRow {
+                device_id: b.device.clone(),
+                label: "peer b".to_owned(),
+                node_id: Some(endpoint_b.id().to_string()),
+                server_url: None,
+            })
+            .await
+            .unwrap();
+        b.service
+            .pair_device(&PairedDeviceRow {
+                device_id: a.device.clone(),
+                label: "peer a".to_owned(),
+                node_id: Some(endpoint_a.id().to_string()),
+                server_url: None,
+            })
+            .await
+            .unwrap();
+        (endpoint_a, endpoint_b)
+    }
+
+    #[tokio::test]
+    async fn live_two_endpoint_iroh_sync_exchanges_events_and_blobs() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let a_root = temp_blob_root("live-a");
+        let b_root = temp_blob_root("live-b");
+        let (a, b) = pair_of_with_blob_roots(&vault, a_root.clone(), b_root.clone()).await;
+
+        // A holds a blob; a capture referencing it is seeded on both
+        // devices (B's row carries the hash, B lacks the bytes).
+        let blob_bytes = b"live iroh sync audio bytes".to_vec();
+        let blob_hash = a.store.blob_store().put_bytes(&blob_bytes).unwrap();
+        let capture_id = EntityId::new();
+        let mut capture = sample_capture(&capture_id, "Title", "body");
+        capture.audio_asset = Some(blob_hash.clone());
+        let seed = SyncEvent::capture_upsert(&vault, &capture).unwrap();
+        a.service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        b.service.apply_peer_batch(&[seed]).await.unwrap();
+        assert!(!b.store.blob_store().exists(&blob_hash));
+
+        // A edits locally: a fresh sealed event for the wire.
+        a.store
+            .update_capture_content(
+                LOCAL_SOURCE_ID,
+                capture_id.as_str(),
+                "Title",
+                "edited over iroh",
+            )
+            .await
+            .unwrap();
+
+        let (endpoint_a, endpoint_b) = bind_live_pair(&a, &b).await;
+        let node_a = endpoint_a.id().to_string();
+        let session = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (serve, dial) = tokio::time::timeout(std::time::Duration::from_secs(60), session)
+            .await
+            .expect("live session completes");
+        let serve = serve.expect("serve session ok");
+        let dial = dial.expect("dial session ok");
+        assert!(serve.events_sent >= 1, "serve sent events: {serve:?}");
+        assert!(dial.applied >= 1, "dial applied events: {dial:?}");
+        assert_eq!(serve.blobs_sent, 1);
+        assert_eq!(dial.blobs_received, 1);
+
+        let row = b
+            .store
+            .database()
+            .get_capture(LOCAL_SOURCE_ID, capture_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.body, "edited over iroh", "sealed edit crossed the wire");
+        assert_eq!(
+            b.store.blob_store().verify_and_read(&blob_hash).unwrap(),
+            blob_bytes,
+            "BLAKE3 blob crossed the wire and verified"
+        );
+
+        // Resume: cursors advanced on Ack, second session sends nothing.
+        let session2 = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (serve2, dial2) = tokio::time::timeout(std::time::Duration::from_secs(60), session2)
+            .await
+            .expect("second live session completes");
+        assert_eq!(serve2.expect("serve2 ok").events_sent, 0);
+        assert_eq!(dial2.expect("dial2 ok").events_sent, 0);
+
+        let _ = std::fs::remove_dir_all(&a_root);
+        let _ = std::fs::remove_dir_all(&b_root);
+    }
+
+    #[tokio::test]
+    async fn live_endpoint_mismatch_is_rejected() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, b) = pair_of(&vault).await;
+        let (endpoint_a, endpoint_b) = bind_live_pair(&a, &b).await;
+        // Poison B's expectation of A's node id, then dial the real A.
+        b.service
+            .pair_device(&PairedDeviceRow {
+                device_id: a.device.clone(),
+                label: "peer a".to_owned(),
+                node_id: Some("not-the-real-node".to_owned()),
+                server_url: None,
+            })
+            .await
+            .unwrap();
+        let node_a = endpoint_a.id().to_string();
+        let session = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (_serve, dial) = tokio::time::timeout(std::time::Duration::from_secs(30), session)
+            .await
+            .expect("mismatch session resolves");
+        let error = dial.expect_err("mismatched endpoint must be rejected");
+        assert!(
+            error.0.contains("does not match the paired device"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_incoming_pair_request_persists_decoded_public_key() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, b) = pair_of(&vault).await;
+        let public = [9u8; 32];
+        let request = IncomingPairRequest {
+            device_id: DeviceId::parse(&b.device).unwrap(),
+            label: "Essencia Mobile".to_owned(),
+            public_key_b64: URL_SAFE_NO_PAD.encode(public),
+            node_id: "f".repeat(64),
+        };
+        let row = a
+            .service
+            .accept_incoming_pair_request(&request)
+            .await
+            .unwrap();
+        assert_eq!(row.device_id, b.device);
+        assert_eq!(row.label, "Essencia Mobile");
+        assert_eq!(row.node_id.as_deref(), Some("f".repeat(64).as_str()));
+        let paired = a.service.list_paired().await.unwrap();
+        assert_eq!(paired.len(), 1, "accepted peer appears in the paired list");
+        assert_eq!(paired[0].device_id, b.device);
+        // The decoded X25519 public bytes landed in `paired_devices`.
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT x25519_public FROM paired_devices WHERE device_id = ?")
+                .bind(&b.device)
+                .fetch_one(a.store.database().pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, public.to_vec());
+
+        // Malformed public keys reject and persist nothing new.
+        let bad = IncomingPairRequest {
+            public_key_b64: "not!base64!".to_owned(),
+            ..request.clone()
+        };
+        let err = a
+            .service
+            .accept_incoming_pair_request(&bad)
+            .await
+            .expect_err("malformed public key must reject");
+        assert!(err.0.contains("not valid base64"), "got: {err}");
+        let short = IncomingPairRequest {
+            public_key_b64: URL_SAFE_NO_PAD.encode([1u8; 16]),
+            ..request
+        };
+        let err = a
+            .service
+            .accept_incoming_pair_request(&short)
+            .await
+            .expect_err("short public key must reject");
+        assert!(err.0.contains("must be 32 bytes"), "got: {err}");
+        assert_eq!(a.service.list_paired().await.unwrap().len(), 1);
     }
 }

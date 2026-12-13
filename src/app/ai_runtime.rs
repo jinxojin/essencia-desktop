@@ -268,6 +268,10 @@ impl AiRuntime {
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
             | AppEffect::StoreUnpairDevice { .. }
+            | AppEffect::StoreSyncPeersNow
+            | AppEffect::StoreApplyLanFirewall { .. }
+            | AppEffect::StoreRespondPairRequest { .. }
+            | AppEffect::StoreSetLanListening { .. }
             | AppEffect::AiProcessCapture { .. }
             | AppEffect::AiCheckHealth { .. }
             | AppEffect::AiRefreshManagedStatus { .. }
@@ -449,6 +453,10 @@ impl AiRuntime {
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
             | AppEffect::StoreUnpairDevice { .. }
+            | AppEffect::StoreSyncPeersNow
+            | AppEffect::StoreApplyLanFirewall { .. }
+            | AppEffect::StoreRespondPairRequest { .. }
+            | AppEffect::StoreSetLanListening { .. }
             | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::McpStartOAuth { .. }
             | AppEffect::McpCompleteManualCallback(_)

@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::services::{
     AiConfig, AiHealthStatus, AiRuntimeMode, CaptureDetailRecord, CapturePipelineOutput,
     CaptureRecord, ClipboardRecord, CollectionRecord, ComputeTarget, EventRecord,
-    ExtractedLinkRecord, ExtractedTaskSpec, ManagedAiConfig, ManagedAiSnapshot,
-    McpWorkspaceSnapshot, ModelPreset, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus,
-    StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord, TranscriptChunkRecord,
-    WorkspaceData,
+    ExtractedLinkRecord, ExtractedTaskSpec, LanFirewallKind, LanFirewallProbe, ManagedAiConfig,
+    ManagedAiSnapshot, McpWorkspaceSnapshot, ModelPreset, SearchHitIds, ServiceCaptureKind,
+    ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord,
+    TranscriptChunkRecord, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -694,6 +694,91 @@ pub struct PairedDeviceSummary {
     pub server_url: Option<String>,
 }
 
+/// App-domain mirror of the service-layer LAN firewall kind: which host
+/// firewall (if any) the non-privileged probe detected on Linux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LanFirewallKindData {
+    /// No supported firewall detected.
+    #[default]
+    Unknown,
+    /// UFW.
+    Ufw,
+    /// firewalld.
+    Firewalld,
+}
+
+impl LanFirewallKindData {
+    /// Human label shown in Settings → Peer Sync.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Not detected",
+            Self::Ufw => "UFW",
+            Self::Firewalld => "firewalld",
+        }
+    }
+
+    /// `true` when a supported firewall was detected.
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+impl From<LanFirewallKind> for LanFirewallKindData {
+    fn from(kind: LanFirewallKind) -> Self {
+        match kind {
+            LanFirewallKind::Ufw => Self::Ufw,
+            LanFirewallKind::Firewalld => Self::Firewalld,
+            LanFirewallKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<LanFirewallKindData> for LanFirewallKind {
+    fn from(kind: LanFirewallKindData) -> Self {
+        match kind {
+            LanFirewallKindData::Ufw => Self::Ufw,
+            LanFirewallKindData::Firewalld => Self::Firewalld,
+            LanFirewallKindData::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// App-domain LAN firewall probe snapshot (Settings → Peer Sync helper):
+/// detected firewall, LAN subnet, and the exact `pkexec` command preview
+/// shown to the user (and copied by the Copy command fallback).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanFirewallInfoData {
+    /// Detected firewall kind.
+    pub kind: LanFirewallKindData,
+    /// Detected LAN subnet network CIDR, when found.
+    pub lan_cidr: Option<String>,
+    /// Exact command preview, when kind + subnet are known.
+    pub command_preview: Option<String>,
+    /// `true` when `pkexec` is available on PATH.
+    pub pkexec_available: bool,
+    /// Honest one-line probe explanation.
+    pub detail: String,
+}
+
+impl LanFirewallInfoData {
+    /// `true` when the opt-in Apply action can run.
+    pub fn can_apply(&self) -> bool {
+        self.kind.is_supported() && self.lan_cidr.is_some() && self.command_preview.is_some()
+    }
+}
+
+impl From<LanFirewallProbe> for LanFirewallInfoData {
+    fn from(probe: LanFirewallProbe) -> Self {
+        Self {
+            kind: probe.kind.into(),
+            lan_cidr: probe.lan_cidr,
+            command_preview: probe.command_preview,
+            pkexec_available: probe.pkexec_available,
+            detail: probe.detail,
+        }
+    }
+}
+
 /// Peer-sync identity snapshot loaded from the store (Phase B4a / D11).
 /// `pairing_code` embeds vault material (`ESSA1:...`), so `Debug` is
 /// redacted — it must never reach logs or panic messages.
@@ -709,6 +794,12 @@ pub struct PeerSyncInfoData {
     pub paired_devices: Vec<PairedDeviceSummary>,
     /// Sealed sync events recorded locally.
     pub sealed_event_count: i64,
+    /// This device's stable iroh `EndpointId` (`node_id`), when minted.
+    pub node_id: Option<String>,
+    /// QR rendering of `pairing_code` as SVG bytes for display.
+    pub pairing_qr_svg: Vec<u8>,
+    /// Non-privileged Linux LAN firewall probe for the helper panel.
+    pub lan_firewall: LanFirewallInfoData,
 }
 
 impl std::fmt::Debug for PeerSyncInfoData {
@@ -719,8 +810,92 @@ impl std::fmt::Debug for PeerSyncInfoData {
             .field("pairing_code", &"[redacted]")
             .field("paired_devices", &self.paired_devices)
             .field("sealed_event_count", &self.sealed_event_count)
+            .field("node_id", &self.node_id)
+            .field(
+                "pairing_qr_svg",
+                &format!("[{} bytes]", self.pairing_qr_svg.len()),
+            )
+            .field("lan_firewall", &self.lan_firewall)
             .finish()
     }
+}
+
+/// Honest record of the most recent peer-sync session (Sync now or a
+/// LAN-listener session): counters plus a human summary and timestamp.
+/// Pure data — the runtime formats `at`/`summary` strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncLastSync {
+    /// Human-readable one-line summary of the session.
+    pub summary: String,
+    /// Inbound events merged locally.
+    pub applied: usize,
+    /// Outbound events sent to peers.
+    pub sent: usize,
+    /// Blobs sent and ACKed by peers.
+    pub blobs_sent: usize,
+    /// Blobs received and verified locally.
+    pub blobs_received: usize,
+    /// Wall-clock label when the session finished.
+    pub at: String,
+}
+
+/// Aggregate outcome of one Sync now run (all paired peers) or one
+/// LAN-listener session, mapped from the transport's `SessionStats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncSyncOutcome {
+    /// Inbound events merged locally across sessions.
+    pub applied: usize,
+    /// Inbound events older than local rows.
+    pub stale: usize,
+    /// Inbound events that failed to open/validate.
+    pub failed: usize,
+    /// Outbound events sent across sessions.
+    pub events_sent: usize,
+    /// Outbound batch frames sent.
+    pub batches_sent: usize,
+    /// Blobs sent and ACKed by peers.
+    pub blobs_sent: usize,
+    /// Blobs received and verified.
+    pub blobs_received: usize,
+    /// Blobs that failed verification or never arrived.
+    pub blob_failed: usize,
+    /// Peers contacted successfully.
+    pub peers_contacted: usize,
+    /// Peers whose session failed (errors are collected, not fatal).
+    pub peers_failed: usize,
+    /// Human-readable one-line summary.
+    pub summary: String,
+    /// Wall-clock label when the run finished.
+    pub at: String,
+    /// `true` when inbound events/blobs landed and the workspace should
+    /// reload before the panel refreshes.
+    pub workspace_changed: bool,
+}
+
+/// Paste-to-pair reply payload: the paired device plus whether pairing
+/// adopted the peer's vault (ADR-0007 §4 pristine-device adoption).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncPairOutcome {
+    /// The newly paired device.
+    pub device: PairedDeviceSummary,
+    /// `true` when this device adopted the peer's vault key in place.
+    pub vault_adopted: bool,
+}
+
+/// A vault-authenticated pair request awaiting the user's decision
+/// (`essencia-pair/v1`). Set by the LAN listener only after the
+/// transport vault-opens the sealed payload and verifies the claimed
+/// node id — unauthenticated requests never reach this state. Shown
+/// as a global banner on every tab until answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairRequest {
+    /// Requesting device's id (16-hex).
+    pub device_id: String,
+    /// Human label carried by the requesting device.
+    pub label: String,
+    /// Requesting endpoint's id string (verified against the QUIC
+    /// remote endpoint by the transport).
+    pub node_id: String,
 }
 
 /// Pure Layer-1 peer-sync state (Settings -> Peer Sync). Deliberately
@@ -756,6 +931,31 @@ pub struct PeerSyncState {
     pub status: String,
     /// Recoverable peer-sync error banner, if any.
     pub error: Option<String>,
+    /// This device's stable iroh `EndpointId` (empty until loaded).
+    pub node_id: Option<String>,
+    /// QR SVG bytes for `pairing_code` (empty until loaded).
+    pub pairing_qr_svg: Vec<u8>,
+    /// `true` while the foreground LAN listener is active.
+    pub lan_listening: bool,
+    /// `true` while a LAN listen toggle request is in flight.
+    pub lan_listen_pending: bool,
+    /// `true` while a Sync now run is in flight.
+    pub syncing: bool,
+    /// Most recent finished session, if any.
+    pub last_sync: Option<PeerSyncLastSync>,
+    /// Vault-adoption feedback after a pristine-device pair, if any.
+    pub vault_notice: Option<String>,
+    /// Linux LAN firewall probe (detected firewall + subnet + preview).
+    pub lan_firewall: LanFirewallInfoData,
+    /// `true` while a `pkexec` firewall apply is in flight.
+    pub lan_firewall_applying: bool,
+    /// `true` after the Copy command fallback copied the preview.
+    pub lan_firewall_copied: bool,
+    /// Honest firewall-helper feedback (success/info line), if any.
+    pub lan_firewall_feedback: Option<String>,
+    /// Vault-authenticated inbound pair request awaiting the user's
+    /// Accept/Decline (global banner, any tab), if any.
+    pub pending_pair_request: Option<PendingPairRequest>,
 }
 
 impl Default for PeerSyncState {
@@ -774,6 +974,18 @@ impl Default for PeerSyncState {
             unpairing_device_id: None,
             status: "Peer sync not loaded yet".to_owned(),
             error: None,
+            node_id: None,
+            pairing_qr_svg: Vec::new(),
+            lan_listening: false,
+            lan_listen_pending: false,
+            syncing: false,
+            last_sync: None,
+            vault_notice: None,
+            lan_firewall: LanFirewallInfoData::default(),
+            lan_firewall_applying: false,
+            lan_firewall_copied: false,
+            lan_firewall_feedback: None,
+            pending_pair_request: None,
         }
     }
 }
@@ -794,20 +1006,36 @@ impl std::fmt::Debug for PeerSyncState {
             .field("unpairing_device_id", &self.unpairing_device_id)
             .field("status", &self.status)
             .field("error", &self.error)
+            .field("node_id", &self.node_id)
+            .field(
+                "pairing_qr_svg",
+                &format!("[{} bytes]", self.pairing_qr_svg.len()),
+            )
+            .field("lan_listening", &self.lan_listening)
+            .field("lan_listen_pending", &self.lan_listen_pending)
+            .field("syncing", &self.syncing)
+            .field("last_sync", &self.last_sync)
+            .field("vault_notice", &self.vault_notice)
+            .field("lan_firewall", &self.lan_firewall)
+            .field("lan_firewall_applying", &self.lan_firewall_applying)
+            .field("lan_firewall_copied", &self.lan_firewall_copied)
+            .field("lan_firewall_feedback", &self.lan_firewall_feedback)
+            .field("pending_pair_request", &self.pending_pair_request)
             .finish()
     }
 }
 
-/// Honest peer-sync status line derived from loaded counts. Live transport
-/// (Phase B4b) is named explicitly so B4a never over-claims connectivity.
+/// Honest peer-sync status line derived from loaded counts. Direct
+/// iroh/LAN transport (Phase B4b) runs only on demand (Sync now or the
+/// foreground LAN listener) — this line never claims a live connection.
 pub fn peer_sync_status_line(paired_count: usize, sealed_event_count: i64) -> String {
     if paired_count == 0 {
         format!(
-            "No paired devices · {sealed_event_count} sealed events queued locally · live transport arrives in a later update"
+            "No paired devices · {sealed_event_count} sealed events queued locally · pair a device, then use Sync now"
         )
     } else {
         format!(
-            "{paired_count} paired device(s) · {sealed_event_count} sealed events · live transport arrives in a later update"
+            "{paired_count} paired device(s) · {sealed_event_count} sealed events · Sync now dials paired devices directly"
         )
     }
 }

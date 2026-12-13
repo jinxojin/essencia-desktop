@@ -31,11 +31,13 @@ pub use domain::{
     CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection,
     ContextMenuState, ContextMenuTarget, ExtractedLink, GlobalHotkeyAction, GlobalHotkeyBackend,
     GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
-    ImageLightboxState, LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData,
-    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PairedDeviceSummary,
-    PeerSyncInfoData, PeerSyncState, PendingChange, QuickCaptureDraft, RecordedVoiceClip,
-    SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion,
-    TranscriptChunkData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+    ImageLightboxState, LanFirewallInfoData, LanFirewallKindData, LocalSearchHits,
+    LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData,
+    NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
+    PeerSyncState, PeerSyncSyncOutcome, PendingChange, PendingPairRequest, QuickCaptureDraft,
+    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
+    TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
+    WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -609,14 +611,59 @@ pub enum AppMessage {
     PeerSyncPasteDraftChanged(String),
     /// Pair with the device whose `ESSA1:...` code is in the paste draft.
     PeerSyncPairRequested,
-    /// Paste-to-pair reply: the newly paired device, or the failure reason.
-    PeerSyncPairFinished(Result<Box<PairedDeviceSummary>, String>),
+    /// Paste-to-pair reply: the newly paired device (plus vault-adoption
+    /// flag), or the failure reason.
+    PeerSyncPairFinished(Result<Box<PeerSyncPairOutcome>, String>),
+    /// Sync now: dial every paired device that announced a `node_id`
+    /// over the direct iroh/LAN transport and exchange events + blobs.
+    PeerSyncSyncNowRequested,
+    /// Sync now reply: aggregate session stats, or the failure reason.
+    /// `Ok` with `workspace_changed` triggers a workspace reload.
+    PeerSyncSyncFinished(Result<Box<PeerSyncSyncOutcome>, String>),
+    /// Toggle the foreground LAN listener (on-demand mDNS listen; never
+    /// an ambient background daemon when off).
+    PeerSyncListenToggleRequested,
+    /// LAN listener toggle reply: `Ok(true)` = now listening,
+    /// `Ok(false)` = stopped, or the failure reason.
+    PeerSyncListenFinished(Result<bool, String>),
+    /// A LAN-listener session finished (a peer connected while listening):
+    /// stats land in `last_sync` and the workspace reloads when changed.
+    /// The listener keeps running until toggled off.
+    PeerSyncListenSessionFinished(Result<Box<PeerSyncSyncOutcome>, String>),
+    /// A vault-authenticated `essencia-pair/v1` request arrived while
+    /// listening on LAN: raises the global pair banner (any tab).
+    /// Only ever delivered after transport vault + node-id checks.
+    PeerSyncPairRequestReceived(PendingPairRequest),
+    /// User answered the pair banner: `true` = Accept & sync,
+    /// `false` = Decline. Clears the banner and emits the decision
+    /// effect to the waiting transport task.
+    PeerSyncPairRequestRespond {
+        /// `true` accepts (persist + reply + immediate sync),
+        /// `false` declines (reply only, nothing persisted).
+        accepted: bool,
+    },
+    /// Runtime persisted an accepted peer into `paired_devices`:
+    /// adds it to the paired list and refreshes the panel snapshot.
+    PeerSyncPairRequestAccepted(PairedDeviceSummary),
+    /// The pending pair request for this device expired unanswered
+    /// (60s transport timeout): clears the banner if it still matches.
+    PeerSyncPairRequestCleared(String),
     /// Unpair the device with this id.
     PeerSyncUnpairRequested(String),
     /// Unpair reply: `Ok(device_id)` or the failure reason.
     PeerSyncUnpairFinished(Result<String, String>),
     /// Dismiss the peer-sync error banner.
     PeerSyncDismissError,
+    /// Opt-in: apply the previewed LAN firewall rule via `pkexec`
+    /// (executed by [`StoreRuntime`] on a blocking thread). No-op while
+    /// an apply is already in flight or no preview is available.
+    PeerSyncApplyLanFirewallRequested,
+    /// Firewall apply reply: `Ok(summary)` on success, or the failure
+    /// reason (including Polkit cancel / missing-agent guidance).
+    PeerSyncApplyLanFirewallFinished(Result<String, String>),
+    /// Copy the exact firewall command preview to the clipboard (the UI
+    /// shell performs the write, mirroring `PeerSyncCopyCodeRequested`).
+    PeerSyncCopyLanFirewallCommandRequested,
     /// Copy the given text to the system clipboard. Inert in this pure core
     /// transition — the UI shell executes it via `iced::clipboard::write`
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
@@ -830,6 +877,34 @@ pub enum AppEffect {
         /// Peer device id to remove.
         device_id: String,
     },
+    /// Run one Sync now pass against every paired device with a
+    /// `node_id` (direct iroh/LAN dial, executed by [`StoreRuntime`]).
+    StoreSyncPeersNow,
+    /// Start (`on: true`) or stop (`on: false`) the foreground LAN
+    /// listener (mDNS register/browse + accept loop, `StoreRuntime`
+    /// owned; cancelled cleanly on stop).
+    StoreSetLanListening {
+        /// `true` starts listening, `false` stops it.
+        on: bool,
+    },
+    /// Answer the pending pair request: sends the user's decision to
+    /// the transport task blocked in `handle_pair_connection`
+    /// (executed by [`StoreRuntime`]; no reply message — the listener
+    /// reports the outcome on its own channel).
+    StoreRespondPairRequest {
+        /// `true` accepts, `false` declines.
+        accepted: bool,
+    },
+    /// Apply the previewed LAN firewall rule via direct-argv `pkexec`
+    /// (executed by [`StoreRuntime`] via `spawn_blocking` through the
+    /// Layer-5 peer-sync service). Carries the exact kind + subnet the
+    /// user previewed; Layer 4 re-validates the CIDR before running.
+    StoreApplyLanFirewall {
+        /// Detected firewall kind at request time.
+        kind: LanFirewallKindData,
+        /// LAN subnet network CIDR at request time.
+        lan_cidr: String,
+    },
     /// Capture the current screen into `<media dir>/{stem}.png`; the reply
     /// echoes `seq` for staleness gating.
     MediaCaptureScreen {
@@ -1017,7 +1092,11 @@ impl AppEffect {
             | Self::StoreSaveManagedAiConfig { .. }
             | Self::StoreLoadPeerSyncInfo
             | Self::StorePairFromCode { .. }
-            | Self::StoreUnpairDevice { .. } => EffectFamily::Store,
+            | Self::StoreUnpairDevice { .. }
+            | Self::StoreSyncPeersNow
+            | Self::StoreApplyLanFirewall { .. }
+            | Self::StoreRespondPairRequest { .. }
+            | Self::StoreSetLanListening { .. } => EffectFamily::Store,
             Self::MediaCaptureScreen { .. }
             | Self::MediaPasteClipboard { .. }
             | Self::ProbeClipboard { .. }
@@ -3584,6 +3663,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     state.peer_sync.pairing_code_copied = false;
                     state.peer_sync.paired_devices = info.paired_devices;
                     state.peer_sync.sealed_event_count = info.sealed_event_count;
+                    state.peer_sync.node_id = info.node_id;
+                    state.peer_sync.pairing_qr_svg = info.pairing_qr_svg;
+                    state.peer_sync.lan_firewall = info.lan_firewall;
+                    if !state.peer_sync.lan_firewall_applying {
+                        state.peer_sync.lan_firewall_copied = false;
+                    }
                     state.peer_sync.status = domain::peer_sync_status_line(
                         state.peer_sync.paired_devices.len(),
                         state.peer_sync.sealed_event_count,
@@ -3614,7 +3699,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             let code = state.peer_sync.paste_draft.trim().to_owned();
             if code.is_empty() {
                 state.peer_sync.error =
-                    Some("Paste a pairing code starting with ESSA1: first.".to_owned());
+                    Some("Paste a pairing code starting with ESSA: first.".to_owned());
                 return effects;
             }
             if state.peer_sync.pairing_in_progress {
@@ -3622,12 +3707,20 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
             state.peer_sync.pairing_in_progress = true;
             state.peer_sync.error = None;
+            state.peer_sync.vault_notice = None;
             effects.push(AppEffect::StorePairFromCode { code });
         }
         AppMessage::PeerSyncPairFinished(result) => {
             state.peer_sync.pairing_in_progress = false;
             match result {
-                Ok(summary) => {
+                Ok(outcome) => {
+                    let summary = outcome.device;
+                    if outcome.vault_adopted {
+                        state.peer_sync.vault_notice = Some(
+                            "This device had no local user data yet, so it adopted the paired device's vault."
+                                .to_owned(),
+                        );
+                    }
                     let status = domain::peer_sync_status_line(
                         state
                             .peer_sync
@@ -3644,9 +3737,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                         .iter_mut()
                         .find(|d| d.device_id == summary.device_id)
                     {
-                        *existing = *summary;
+                        *existing = summary;
                     } else {
-                        state.peer_sync.paired_devices.push(*summary);
+                        state.peer_sync.paired_devices.push(summary);
                     }
                     state.peer_sync.paste_draft = String::new();
                     state.peer_sync.error = None;
@@ -3689,8 +3782,222 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.peer_sync.error = Some(err);
             }
         },
+        AppMessage::PeerSyncSyncNowRequested => {
+            if state.peer_sync.syncing {
+                return effects;
+            }
+            state.peer_sync.syncing = true;
+            state.peer_sync.error = None;
+            state.peer_sync.status = "Syncing with paired devices…".to_owned();
+            effects.push(AppEffect::StoreSyncPeersNow);
+        }
+        AppMessage::PeerSyncSyncFinished(result) => {
+            state.peer_sync.syncing = false;
+            match result {
+                Ok(outcome) => {
+                    state.peer_sync.error = None;
+                    state.peer_sync.status = outcome.summary.clone();
+                    state.peer_sync.last_sync = Some(PeerSyncLastSync {
+                        summary: outcome.summary.clone(),
+                        applied: outcome.applied,
+                        sent: outcome.events_sent,
+                        blobs_sent: outcome.blobs_sent,
+                        blobs_received: outcome.blobs_received,
+                        at: outcome.at.clone(),
+                    });
+                    if outcome.workspace_changed {
+                        // Inbound events/blobs landed: reload the workspace
+                        // so captures reflect peer writes, then refresh the
+                        // peer panel counts.
+                        effects.push(AppEffect::StoreReloadWorkspace);
+                        effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                    }
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncListenToggleRequested => {
+            if state.peer_sync.lan_listen_pending {
+                return effects;
+            }
+            state.peer_sync.lan_listen_pending = true;
+            let on = !state.peer_sync.lan_listening;
+            effects.push(AppEffect::StoreSetLanListening { on });
+        }
+        AppMessage::PeerSyncListenFinished(result) => {
+            state.peer_sync.lan_listen_pending = false;
+            match result {
+                Ok(on) => {
+                    state.peer_sync.lan_listening = on;
+                    state.peer_sync.error = None;
+                    state.peer_sync.status = if on {
+                        "Listening on LAN for a peer — toggle off to stop.".to_owned()
+                    } else {
+                        domain::peer_sync_status_line(
+                            state.peer_sync.paired_devices.len(),
+                            state.peer_sync.sealed_event_count,
+                        )
+                    };
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncListenSessionFinished(result) => {
+            // One foreground session per listen: the listener has ended.
+            state.peer_sync.lan_listening = false;
+            state.peer_sync.lan_listen_pending = false;
+            match result {
+                Ok(outcome) => {
+                    state.peer_sync.error = None;
+                    state.peer_sync.status = outcome.summary.clone();
+                    state.peer_sync.last_sync = Some(PeerSyncLastSync {
+                        summary: outcome.summary.clone(),
+                        applied: outcome.applied,
+                        sent: outcome.events_sent,
+                        blobs_sent: outcome.blobs_sent,
+                        blobs_received: outcome.blobs_received,
+                        at: outcome.at.clone(),
+                    });
+                    if outcome.workspace_changed {
+                        effects.push(AppEffect::StoreReloadWorkspace);
+                        effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                    }
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncPairRequestReceived(request) => {
+            // Vault-authenticated by the transport before this point;
+            // a second concurrent request never displaces the first.
+            if state.peer_sync.pending_pair_request.is_none() {
+                state.peer_sync.pending_pair_request = Some(request);
+                state.peer_sync.error = None;
+            }
+        }
+        AppMessage::PeerSyncPairRequestRespond { accepted } => {
+            if state.peer_sync.pending_pair_request.take().is_none() {
+                return effects;
+            }
+            state.peer_sync.status = if accepted {
+                "Pairing accepted — waiting for the device to sync…".to_owned()
+            } else {
+                domain::peer_sync_status_line(
+                    state.peer_sync.paired_devices.len(),
+                    state.peer_sync.sealed_event_count,
+                )
+            };
+            effects.push(AppEffect::StoreRespondPairRequest { accepted });
+        }
+        AppMessage::PeerSyncPairRequestAccepted(device) => {
+            let device_id = device.device_id.clone();
+            if let Some(existing) = state
+                .peer_sync
+                .paired_devices
+                .iter_mut()
+                .find(|row| row.device_id == device_id)
+            {
+                *existing = device;
+            } else {
+                state.peer_sync.paired_devices.push(device);
+            }
+            if state
+                .peer_sync
+                .pending_pair_request
+                .as_ref()
+                .is_some_and(|pending| pending.device_id == device_id)
+            {
+                state.peer_sync.pending_pair_request = None;
+            }
+            state.peer_sync.loaded = true;
+            state.peer_sync.error = None;
+            state.peer_sync.status = domain::peer_sync_status_line(
+                state.peer_sync.paired_devices.len(),
+                state.peer_sync.sealed_event_count,
+            );
+            // Authoritative counts/identity refresh from the store.
+            state.peer_sync.loading = true;
+            effects.push(AppEffect::StoreLoadPeerSyncInfo);
+        }
+        AppMessage::PeerSyncPairRequestCleared(device_id) => {
+            if state
+                .peer_sync
+                .pending_pair_request
+                .as_ref()
+                .is_some_and(|pending| pending.device_id == device_id)
+            {
+                state.peer_sync.pending_pair_request = None;
+            }
+        }
         AppMessage::PeerSyncDismissError => {
             state.peer_sync.error = None;
+        }
+        AppMessage::PeerSyncApplyLanFirewallRequested => {
+            if state.peer_sync.lan_firewall_applying {
+                return effects;
+            }
+            let probe = &state.peer_sync.lan_firewall;
+            if !probe.can_apply() {
+                let reason = if !probe.kind.is_supported() {
+                    "No supported Linux firewall (UFW or firewalld) was detected on this system."
+                } else if probe.lan_cidr.is_none() {
+                    "No private LAN subnet was detected, so there is no firewall rule to apply."
+                } else {
+                    "The firewall command preview is not available yet."
+                };
+                state.peer_sync.error = Some(reason.to_owned());
+                state.peer_sync.lan_firewall_feedback = None;
+                return effects;
+            }
+            let Some(lan_cidr) = probe.lan_cidr.clone() else {
+                return effects;
+            };
+            let kind = probe.kind;
+            state.peer_sync.lan_firewall_applying = true;
+            state.peer_sync.lan_firewall_copied = false;
+            state.peer_sync.lan_firewall_feedback = None;
+            state.peer_sync.error = None;
+            state.peer_sync.status =
+                "Applying the LAN firewall rule — approve the system prompt…".to_owned();
+            effects.push(AppEffect::StoreApplyLanFirewall { kind, lan_cidr });
+        }
+        AppMessage::PeerSyncApplyLanFirewallFinished(result) => {
+            state.peer_sync.lan_firewall_applying = false;
+            match result {
+                Ok(summary) => {
+                    state.peer_sync.error = None;
+                    state.peer_sync.lan_firewall_feedback = Some(summary.clone());
+                    state.peer_sync.status = summary;
+                }
+                Err(err) => {
+                    state.peer_sync.lan_firewall_feedback = None;
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        AppMessage::PeerSyncCopyLanFirewallCommandRequested => {
+            match &state.peer_sync.lan_firewall.command_preview {
+                Some(preview) if !preview.trim().is_empty() => {
+                    // The clipboard write itself runs in the UI shell
+                    // (`crate::ui::update_app` intercepts this message).
+                    state.peer_sync.lan_firewall_copied = true;
+                    state.peer_sync.lan_firewall_feedback = Some(
+                        "Firewall command copied — paste it into a terminal to apply the rule manually."
+                            .to_owned(),
+                    );
+                    state.peer_sync.error = None;
+                }
+                _ => {
+                    state.peer_sync.lan_firewall_copied = false;
+                    state.peer_sync.error =
+                        Some("No firewall command preview is available to copy yet.".to_owned());
+                }
+            }
         }
         // Deliberately inert here: the clipboard write is a UI-shell side
         // effect executed via `iced::clipboard::write` in
@@ -4349,6 +4656,18 @@ mod tests {
             pairing_code: "ESSA1:secret-payload".to_owned(),
             paired_devices: Vec::new(),
             sealed_event_count: 3,
+            node_id: Some("node-a".to_owned()),
+            pairing_qr_svg: b"<svg>qr</svg>".to_vec(),
+            lan_firewall: LanFirewallInfoData {
+                kind: LanFirewallKindData::Ufw,
+                lan_cidr: Some("192.168.1.0/24".to_owned()),
+                command_preview: Some(
+                    "pkexec ufw allow proto udp from 192.168.1.0/24 comment \"Essencia LAN sync\""
+                        .to_owned(),
+                ),
+                pkexec_available: true,
+                detail: "UFW detected · LAN subnet 192.168.1.0/24.".to_owned(),
+            },
         }
     }
 
@@ -4428,7 +4747,7 @@ mod tests {
         );
         let fx = update_with_effects(&mut blank, AppMessage::PeerSyncPairRequested);
         assert!(fx.is_empty());
-        assert!(blank.peer_sync.error.as_deref().unwrap().contains("ESSA1:"));
+        assert!(blank.peer_sync.error.as_deref().unwrap().contains("ESSA"));
 
         let fx = update_with_effects(&mut state, AppMessage::PeerSyncPairRequested);
         assert_eq!(
@@ -4448,7 +4767,10 @@ mod tests {
         };
         let fx = update_with_effects(
             &mut state,
-            AppMessage::PeerSyncPairFinished(Ok(Box::new(summary))),
+            AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
+                device: summary,
+                vault_adopted: false,
+            }))),
         );
         assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
         assert!(!state.peer_sync.pairing_in_progress);
@@ -4495,6 +4817,370 @@ mod tests {
         update(&mut state, AppMessage::PeerSyncDismissError);
         assert_eq!(state.peer_sync.error, None);
         assert_eq!(state.sync_status, mcp_before);
+    }
+
+    fn sample_sync_outcome(workspace_changed: bool) -> PeerSyncSyncOutcome {
+        PeerSyncSyncOutcome {
+            applied: 2,
+            stale: 0,
+            failed: 0,
+            events_sent: 3,
+            batches_sent: 1,
+            blobs_sent: 1,
+            blobs_received: 1,
+            blob_failed: 0,
+            peers_contacted: 1,
+            peers_failed: 0,
+            summary: "Synced with 1 peer(s): 3 sent · 2 applied".to_owned(),
+            at: "2026-12-13 10:00:00".to_owned(),
+            workspace_changed,
+        }
+    }
+
+    #[test]
+    fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+        update(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        );
+        assert_eq!(state.peer_sync.node_id.as_deref(), Some("node-a"));
+        assert!(!state.peer_sync.pairing_qr_svg.is_empty());
+
+        // Sync now: in-flight flag + effect exactly once.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncNowRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSyncPeersNow]);
+        assert!(state.peer_sync.syncing);
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncNowRequested);
+        assert!(fx.is_empty(), "duplicate sync-now is a no-op");
+
+        // Success with changed workspace: last_sync recorded, reload +
+        // info refresh emitted, MCP status untouched.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncSyncFinished(Ok(Box::new(sample_sync_outcome(true)))),
+        );
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreReloadWorkspace,
+                AppEffect::StoreLoadPeerSyncInfo
+            ]
+        );
+        assert!(!state.peer_sync.syncing);
+        let last = state
+            .peer_sync
+            .last_sync
+            .as_ref()
+            .expect("last sync recorded");
+        assert_eq!(last.applied, 2);
+        assert_eq!(last.sent, 3);
+        assert_eq!(last.blobs_received, 1);
+        assert!(last.summary.contains("Synced with 1 peer(s)"));
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.pending_changes.is_empty());
+
+        // Failure lands only in the peer channel.
+        update(&mut state, AppMessage::PeerSyncSyncNowRequested);
+        assert!(state.peer_sync.syncing);
+        update(
+            &mut state,
+            AppMessage::PeerSyncSyncFinished(Err("Sync now reached no peers".to_owned())),
+        );
+        assert!(!state.peer_sync.syncing);
+        assert_eq!(
+            state.peer_sync.error.as_deref(),
+            Some("Sync now reached no peers")
+        );
+        assert_eq!(state.sync_status, mcp_before);
+        update(&mut state, AppMessage::PeerSyncDismissError);
+
+        // Listen toggle on -> effect, reply flips state; toggle off again.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+        assert!(state.peer_sync.lan_listen_pending);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+        assert!(!state.peer_sync.lan_listen_pending);
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+        assert!(!state.peer_sync.lan_listening);
+
+        // A finished listen session records stats and ends listening.
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncListenSessionFinished(Ok(Box::new(sample_sync_outcome(false)))),
+        );
+        assert!(fx.is_empty(), "unchanged workspace needs no reload");
+        assert!(!state.peer_sync.lan_listening);
+        assert_eq!(
+            state
+                .peer_sync
+                .last_sync
+                .as_ref()
+                .expect("recorded")
+                .applied,
+            2
+        );
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.pending_changes.is_empty());
+
+        // Vault adoption feedback surfaces on the peer channel only.
+        let summary = PairedDeviceSummary {
+            device_id: "c1c2c3c4c5c6c7c8".to_owned(),
+            label: "Phone".to_owned(),
+            node_id: Some("node-c".to_owned()),
+            server_url: None,
+        };
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
+                device: summary,
+                vault_adopted: true,
+            }))),
+        );
+        assert!(
+            state
+                .peer_sync
+                .vault_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("adopted")),
+            "adoption notice shown: {:?}",
+            state.peer_sync.vault_notice
+        );
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.mcp_error.is_none());
+    }
+
+    #[test]
+    fn peer_sync_pair_request_banner_transitions() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+        update(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        );
+        let pending = PendingPairRequest {
+            device_id: "d1d2d3d4d5d6d7d8".to_owned(),
+            label: "Essencia Mobile".to_owned(),
+            node_id: "e".repeat(64),
+        };
+
+        // Received: banner state set, no effects, second request does
+        // not displace the first.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+        );
+        assert!(fx.is_empty());
+        assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairRequestReceived(PendingPairRequest {
+                device_id: "ffffffffffffffff".to_owned(),
+                ..pending.clone()
+            }),
+        );
+        assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
+
+        // Accept: banner clears and the decision effect fires.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairRequestRespond { accepted: true },
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreRespondPairRequest { accepted: true }]
+        );
+        assert!(state.peer_sync.pending_pair_request.is_none());
+        assert!(state.peer_sync.status.contains("Pairing accepted"));
+
+        // Runtime persisted the peer: it joins the paired list and an
+        // authoritative info refresh is requested.
+        let summary = PairedDeviceSummary {
+            device_id: pending.device_id.clone(),
+            label: pending.label.clone(),
+            node_id: Some(pending.node_id.clone()),
+            server_url: None,
+        };
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairRequestAccepted(summary.clone()),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+        assert!(state.peer_sync.loading);
+        assert!(
+            state.peer_sync.paired_devices.contains(&summary),
+            "accepted peer listed before refresh lands"
+        );
+
+        // Decline path: banner clears, decision effect fires, nothing
+        // else changes.
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairRequestReceived(PendingPairRequest {
+                device_id: "e1e2e3e4e5e6e7e8".to_owned(),
+                ..pending.clone()
+            }),
+        );
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairRequestRespond { accepted: false },
+        );
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreRespondPairRequest { accepted: false }]
+        );
+        assert!(state.peer_sync.pending_pair_request.is_none());
+        assert!(
+            !state
+                .peer_sync
+                .paired_devices
+                .iter()
+                .any(|row| row.device_id == "e1e2e3e4e5e6e7e8")
+        );
+
+        // Respond with nothing pending is a no-op; expiry clear only
+        // drops a matching banner.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncPairRequestRespond { accepted: true },
+        );
+        assert!(fx.is_empty());
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+        );
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairRequestCleared("ffffffffffffffff".to_owned()),
+        );
+        assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
+        update(
+            &mut state,
+            AppMessage::PeerSyncPairRequestCleared(pending.device_id.clone()),
+        );
+        assert!(state.peer_sync.pending_pair_request.is_none());
+
+        assert_eq!(state.sync_status, mcp_before, "MCP status untouched");
+        assert!(state.pending_changes.is_empty());
+    }
+
+    #[test]
+    fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+
+        // Loaded probe: UFW + subnet + preview ride the info payload.
+        update(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        );
+        assert_eq!(state.peer_sync.lan_firewall.kind, LanFirewallKindData::Ufw);
+        assert_eq!(
+            state.peer_sync.lan_firewall.lan_cidr.as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert!(state.peer_sync.lan_firewall.can_apply());
+        assert!(state.peer_sync.lan_firewall.command_preview.is_some());
+
+        // Apply: exactly one StoreApplyLanFirewall effect carrying the
+        // previewed kind+cidr; duplicate requests are no-ops.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreApplyLanFirewall {
+                kind: LanFirewallKindData::Ufw,
+                lan_cidr: "192.168.1.0/24".to_owned(),
+            }]
+        );
+        assert!(state.peer_sync.lan_firewall_applying);
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
+        assert!(fx.is_empty(), "duplicate apply is a no-op");
+
+        // Success: feedback + status, applying cleared, MCP untouched.
+        update(
+            &mut state,
+            AppMessage::PeerSyncApplyLanFirewallFinished(Ok(
+                "Allowed incoming UDP from 192.168.1.0/24 for LAN sync via UFW (pkexec)."
+                    .to_owned(),
+            )),
+        );
+        assert!(!state.peer_sync.lan_firewall_applying);
+        assert!(
+            state
+                .peer_sync
+                .lan_firewall_feedback
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Allowed incoming UDP"))
+        );
+        assert!(state.peer_sync.status.contains("Allowed incoming UDP"));
+        assert_eq!(state.peer_sync.error, None);
+        assert_eq!(state.sync_status, mcp_before);
+        assert!(state.pending_changes.is_empty());
+
+        // Copy fallback: marks copied + feedback (the shell writes the
+        // clipboard); an empty preview is an honest peer error.
+        update(
+            &mut state,
+            AppMessage::PeerSyncCopyLanFirewallCommandRequested,
+        );
+        assert!(state.peer_sync.lan_firewall_copied);
+        assert!(
+            state
+                .peer_sync
+                .lan_firewall_feedback
+                .as_deref()
+                .is_some_and(|msg| msg.contains("copied"))
+        );
+        assert_eq!(state.sync_status, mcp_before);
+
+        // Failure (e.g. Polkit cancel 126) lands in the peer channel only.
+        update(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
+        update(
+            &mut state,
+            AppMessage::PeerSyncApplyLanFirewallFinished(Err(
+                "Firewall change cancelled (pkexec exit 126).".to_owned(),
+            )),
+        );
+        assert!(!state.peer_sync.lan_firewall_applying);
+        assert_eq!(
+            state.peer_sync.error.as_deref(),
+            Some("Firewall change cancelled (pkexec exit 126).")
+        );
+        assert_eq!(state.peer_sync.lan_firewall_feedback, None);
+        assert_eq!(state.sync_status, mcp_before);
+        update(&mut state, AppMessage::PeerSyncDismissError);
+
+        // No detected firewall: apply and copy are honest errors, no effect.
+        let mut bare = boot();
+        let fx = update_with_effects(&mut bare, AppMessage::PeerSyncApplyLanFirewallRequested);
+        assert!(fx.is_empty());
+        assert!(
+            bare.peer_sync
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("UFW or firewalld")),
+            "honest no-firewall error: {:?}",
+            bare.peer_sync.error
+        );
+        assert!(!bare.peer_sync.lan_firewall_applying);
+        update(
+            &mut bare,
+            AppMessage::PeerSyncCopyLanFirewallCommandRequested,
+        );
+        assert!(!bare.peer_sync.lan_firewall_copied);
+        assert!(
+            bare.peer_sync
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("No firewall command preview"))
+        );
+        assert_eq!(bare.sync_status, mcp_before);
     }
 
     #[test]

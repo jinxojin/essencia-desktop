@@ -3,13 +3,27 @@
 //! `app` must never import this layer directly.
 
 pub mod ai;
+pub mod lan_firewall;
 pub mod mcp;
 pub mod mock;
 pub mod peer_sync;
+pub mod peer_transport;
+
+pub use lan_firewall::{LanFirewallKind, LanFirewallProbe, apply_lan_firewall, probe_lan_firewall};
 
 pub use peer_sync::{
     MemorySyncSecretStore, OsSyncKeyringStore, PEER_SYNC_KEYRING_ACCOUNT,
     PEER_SYNC_KEYRING_SERVICE, PeerSyncError, SyncIdentity, SyncSecretStore,
+};
+
+pub use peer_transport::{
+    ALPN as PEER_SYNC_ALPN, AcceptedOutcome, InboundApplyStats, IncomingPairRequest, LanDiscovery,
+    MDNS_SERVICE_TYPE, PAIR_ALPN as PEER_PAIR_ALPN, PairDecisionSender, PairRequestHandler,
+    PeerEndpoint, PeerEndpointId, PeerSyncBackend, PeerTransportError, SessionStats,
+    accept_and_sync, accept_next, advertise_endpoint as advertise_peer_endpoint,
+    authenticate_remote, bind_lan_endpoint, bind_memory_endpoint, decode_public_key, dial_and_sync,
+    handle_pair_connection, memory_lookup, notify_pair_request_os, parse_endpoint_id,
+    send_pair_request,
 };
 
 pub use mock::{

@@ -18,7 +18,11 @@ cpal = "0.15"
 essencia-core = { path = "../essencia-mobile/crates/essencia-core", default-features = false }
 global-hotkey = "0.11"
 iced = { version = "0.14", features = ["image", "svg", "tokio"] }
+essencia-transport = { path = "../essencia-mobile/crates/essencia-transport", default-features = false }
+iroh = "1.6"
 keyring = "4.2"
+mdns-sd = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.13", features = ["json", "form", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

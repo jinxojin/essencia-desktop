@@ -40,6 +40,9 @@ pub use crate::platform::global_hotkeys::{
 
 pub use crate::integrations::ai::catalog::{ComputeTarget, ModelPreset};
 pub use crate::integrations::peer_sync::{MemorySyncSecretStore, SyncIdentity, SyncSecretStore};
+/// Transport session stats/error re-exported so Layer 1 (`src/app`)
+/// maps outcomes without naming the integrations layer directly.
+pub use crate::integrations::peer_transport::{PeerTransportError, SessionStats};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
@@ -70,8 +73,10 @@ pub use media::{
     read_clipboard_media,
 };
 pub use peer_sync::{
-    DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, PeerBatchFailure, PeerBatchOutcome, PeerSyncInfo,
-    PeerSyncService,
+    AcceptedOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, IncomingPairRequest,
+    LanFirewallKind, LanFirewallProbe, PAIRING_QR_DARK_HEX, PAIRING_QR_LIGHT_HEX,
+    PairDecisionSender, PairRequestHandler, PeerBatchFailure, PeerBatchOutcome, PeerSyncInfo,
+    PeerSyncService, apply_lan_firewall, probe_lan_firewall,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
