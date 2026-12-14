@@ -86,9 +86,15 @@ pub fn sample_image_handle(key: &str) -> Option<Handle> {
     Some(handle.clone())
 }
 
-/// Resolve a real capture path on disk to a stable cached `Handle::from_path`.
+/// Resolve a real capture path on disk to a stable cached image `Handle`.
+///
+/// Paths with a file extension use `Handle::from_path`; extensionless files
+/// (such as content-addressed BLAKE3 peer-sync blobs under `blobs/<hex>`) are
+/// loaded via `Handle::from_bytes` so Iced decodes from magic bytes (JPEG,
+/// PNG, WebP, etc.) instead of failing extension-based format detection.
 fn disk_image_handle(key: &str) -> Option<Handle> {
-    if !Path::new(key).is_file() {
+    let path = Path::new(key);
+    if !path.is_file() {
         return None;
     }
     let cache = DISK_HANDLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -96,7 +102,12 @@ fn disk_image_handle(key: &str) -> Option<Handle> {
     if let Some(handle) = map.get(key) {
         return Some(handle.clone());
     }
-    let handle = Handle::from_path(Path::new(key).to_path_buf());
+    let handle = if path.extension().is_some() {
+        Handle::from_path(path.to_path_buf())
+    } else {
+        let bytes = std::fs::read(path).ok()?;
+        Handle::from_bytes(bytes)
+    };
     map.insert(key.to_owned(), handle.clone());
     Some(handle)
 }
