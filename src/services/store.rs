@@ -40,11 +40,11 @@ use super::blobs::{BlobStore, is_blob_hash};
 use super::core::{
     domain::{
         AiStamp, Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SpaceEvent,
-        SyncStamp, Task, TaskStatus,
+        SyncPrefs, SyncStamp, Task, TaskStatus,
     },
     hlc::{Hlc, HlcClock},
     ids::{DeviceId, EntityId},
-    sync::SyncEvent,
+    sync::{EntityKind, SyncEvent},
 };
 use super::datetime;
 use super::{
@@ -116,6 +116,14 @@ pub const DEFAULT_SIDEBAR_MODE: &str = "docked";
 pub const SIDEBAR_MODE_HIDDEN: &str = "hidden";
 /// Sidebar layout label for a floating overlay sidebar.
 pub const SIDEBAR_MODE_OVERLAY: &str = "overlay";
+
+/// `vault_meta` key carrying the synced `SyncPrefs` toggles JSON
+/// (mirrors mobile's `sync.prefs.json`).
+pub const SYNC_PREFS_JSON_KEY: &str = "sync.prefs.json";
+/// `vault_meta` key duplicating the `SyncPrefs` stamp HLC for cheap reads.
+pub const SYNC_PREFS_HLC_KEY: &str = "sync.prefs.hlc";
+/// `vault_meta` key duplicating the `SyncPrefs` stamp device.
+pub const SYNC_PREFS_DEVICE_KEY: &str = "sync.prefs.device";
 
 /// Collection kind label for rule-driven smart collections.
 pub const COLLECTION_KIND_SMART: &str = "smart";
@@ -828,6 +836,94 @@ impl SpaceStore {
             .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))
     }
 
+    /// Toggles-only JSON stored under `sync.prefs.json` — byte-compatible
+    /// with mobile's `upsert_sync_prefs_on` shape.
+    fn sync_prefs_toggles_json(prefs: &SyncPrefs) -> String {
+        serde_json::json!({
+            "sync_images": prefs.sync_images,
+            "sync_audio": prefs.sync_audio,
+        })
+        .to_string()
+    }
+
+    /// Writes the three `vault_meta` sync-prefs keys inside `tx`
+    /// (toggles JSON + stamp HLC/device duplicates, mirroring mobile).
+    pub(crate) async fn set_sync_prefs_tx(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
+        prefs: &SyncPrefs,
+    ) -> Result<(), DbError> {
+        let toggles = Self::sync_prefs_toggles_json(prefs);
+        self.db
+            .set_vault_meta_tx(tx, SYNC_PREFS_JSON_KEY, &toggles)
+            .await?;
+        self.db
+            .set_vault_meta_tx(tx, SYNC_PREFS_HLC_KEY, &prefs.stamp.hlc.encode())
+            .await?;
+        self.db
+            .set_vault_meta_tx(tx, SYNC_PREFS_DEVICE_KEY, prefs.stamp.device.as_str())
+            .await
+    }
+
+    /// The vault-synced sync preferences, or factory defaults (both media
+    /// kinds on, legacy stamp) when no prefs write has landed yet.
+    pub async fn load_sync_prefs(&self) -> Result<SyncPrefs, DbError> {
+        let toggles = self.db.get_vault_meta(SYNC_PREFS_JSON_KEY).await?;
+        let hlc = self.db.get_vault_meta(SYNC_PREFS_HLC_KEY).await?;
+        let device = self.db.get_vault_meta(SYNC_PREFS_DEVICE_KEY).await?;
+        if toggles.is_none() && hlc.is_none() {
+            return Ok(SyncPrefs::defaults());
+        }
+        let mut prefs = SyncPrefs::defaults();
+        if let Some(raw) = &toggles
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+        {
+            prefs.sync_images = value
+                .get("sync_images")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            prefs.sync_audio = value
+                .get("sync_audio")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+        }
+        prefs.stamp = SyncStamp {
+            hlc: hlc
+                .as_deref()
+                .and_then(|raw| Hlc::decode(raw).ok())
+                .unwrap_or(Hlc::ZERO),
+            device: device
+                .as_deref()
+                .and_then(|raw| DeviceId::parse(raw).ok())
+                .unwrap_or_else(DeviceId::legacy),
+            deleted: false,
+        };
+        Ok(prefs)
+    }
+
+    /// Stamp, persist, and seal-log the `SyncPrefs` singleton in ONE
+    /// transaction (meta keys + `hlc.last` + event commit together), so
+    /// peers converge on the fixed singleton id by HLC last-writer-wins.
+    pub async fn save_sync_prefs(
+        &self,
+        sync_images: bool,
+        sync_audio: bool,
+    ) -> Result<SyncPrefs, DbError> {
+        let hlc_enc = self.tick_sync_hlc();
+        let prefs = SyncPrefs {
+            sync_images,
+            sync_audio,
+            stamp: self.sync_stamp(&hlc_enc),
+        };
+        let event = SyncEvent::sync_prefs_upsert(self.sync.identity_snapshot().vault(), &prefs)
+            .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
+        let mut tx = self.db.pool().begin().await?;
+        self.set_sync_prefs_tx(&mut tx, &prefs).await?;
+        self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        tx.commit().await?;
+        Ok(prefs)
+    }
+
     /// Serialize a sealed event into the primitive log-row shape.
     pub(crate) fn sync_event_row(event: &SyncEvent) -> Result<NewSyncEvent, DbError> {
         let payload_json = serde_json::to_string(&event.payload).map_err(|err| {
@@ -835,9 +931,20 @@ impl SpaceStore {
                 "sealed payload encode failed: {err}"
             )))
         })?;
+        // Migration 0008's frozen CHECK constraint lists only the four
+        // classic kinds, and `INSERT OR IGNORE` would silently drop a
+        // `sync_prefs` row. The singleton therefore rides the log under
+        // `collection` (the same mapping mobile uses for its stamp
+        // table) and is restored to `SyncPrefs` on read — entity id
+        // `sync_prefs` can never name a real collection.
+        let stored_kind = if event.entity_kind == EntityKind::SyncPrefs {
+            EntityKind::Collection.as_str()
+        } else {
+            event.entity_kind.as_str()
+        };
         Ok(NewSyncEvent {
             event_id: event.event_id.as_str().to_owned(),
-            entity_kind: event.entity_kind.as_str().to_owned(),
+            entity_kind: stored_kind.to_owned(),
             entity_id: event.entity_id.clone(),
             op: event.op.as_str().to_owned(),
             hlc: event.hlc.encode(),
@@ -2152,13 +2259,37 @@ impl SpaceStore {
 
     /// Add the membership when absent, remove it when present, honoring the
     /// quiet outbox rule. The membership flip and the collection sync-state
-    /// update share one transaction.
+    /// update share one transaction. For local UUID captures/collections
+    /// this dual-writes a sealed capture upsert carrying the post-toggle
+    /// `collection_ids` (same USER-group edit mobile's
+    /// `set_capture_collections` performs via `engine.save_capture`):
+    /// the HLC tick, capture-row stamp, and the log event commit in the
+    /// same transaction as the membership rows.
     pub async fn toggle_collection_membership(
         &self,
         source_id: &str,
         collection_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
+        let dual =
+            dual_sync_target(source_id, capture_id) && EntityId::parse(collection_id).is_ok();
+        // Pre-read outside the tx (single-connection pool): the capture row
+        // and its current memberships seed the sealed payload.
+        let existing = if dual {
+            self.db.get_capture(source_id, capture_id).await?
+        } else {
+            None
+        };
+        let before: Vec<String> = if dual {
+            self.collection_ids_for_capture(capture_id).await?
+        } else {
+            Vec::new()
+        };
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
         let mut tx = self.db.pool().begin().await?;
         let present = sqlx::query_scalar::<_, i64>(MEMBERSHIP_EXISTS_SQL)
             .bind(collection_id)
@@ -2181,6 +2312,36 @@ impl SpaceStore {
             .bind(collection_id)
             .execute(&mut *tx)
             .await?;
+        if dual
+            && changed
+            && let Some(row) = existing.as_ref()
+        {
+            let mut updated = before.clone();
+            if present {
+                updated.retain(|id| id != collection_id);
+            } else if !updated.iter().any(|id| id == collection_id) {
+                updated.push(collection_id.to_owned());
+            }
+            self.db
+                .set_capture_sync_stamp_tx(
+                    &mut tx,
+                    source_id,
+                    capture_id,
+                    &hlc_enc,
+                    self.sync.identity_snapshot().device_id().as_str(),
+                )
+                .await?;
+            let payload = self.capture_payload_from_row(
+                row,
+                &updated,
+                &hlc_enc,
+                row.deleted_at.clone(),
+                &row.title,
+                &row.body,
+            )?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
         tx.commit().await?;
         self.record_outbox(
             source_id,
@@ -2937,6 +3098,128 @@ mod tests {
             .find(|c| c.id == "col-manual-1")
             .expect("col-manual-1");
         assert!(!manual1.capture_ids.contains(&"cap-web-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn toggle_collection_membership_dual_writes_capture_event() {
+        let store = dual_store().await;
+        let collection_id = EntityId::new();
+        let capture_id = EntityId::new();
+        store
+            .save_collection(
+                LOCAL_SOURCE_ID,
+                &CollectionRecord {
+                    id: collection_id.as_str().to_owned(),
+                    name: "UUID pile".to_owned(),
+                    smart: false,
+                    rule: None,
+                    capture_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_capture(
+                LOCAL_SOURCE_ID,
+                &sample_capture(capture_id.as_str(), ServiceCaptureKind::Note, "Member"),
+            )
+            .await
+            .unwrap();
+        let before = store.database().count_sync_events().await.unwrap();
+
+        // Add: a sealed capture upsert carrying the new membership lands
+        // in the same commit as the membership row.
+        assert!(
+            store
+                .toggle_collection_membership(
+                    LOCAL_SOURCE_ID,
+                    collection_id.as_str(),
+                    capture_id.as_str()
+                )
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), before as usize + 1, "one dual-write event");
+        let event = sync_event_from_row(rows.last().expect("toggle event"));
+        assert_eq!(event.entity_kind, EntityKind::Capture);
+        assert_eq!(event.entity_id, capture_id.as_str());
+        let opened = event
+            .open::<Capture>(store.sync.identity_snapshot().vault())
+            .expect("toggle payload opens");
+        assert_eq!(opened.collection_ids, vec![collection_id.clone()]);
+
+        // Remove: the next capture event carries the emptied membership.
+        assert!(
+            store
+                .toggle_collection_membership(
+                    LOCAL_SOURCE_ID,
+                    collection_id.as_str(),
+                    capture_id.as_str()
+                )
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        let event = sync_event_from_row(rows.last().expect("toggle-off event"));
+        let opened = event
+            .open::<Capture>(store.sync.identity_snapshot().vault())
+            .expect("toggle-off payload opens");
+        assert!(opened.collection_ids.is_empty(), "membership removed");
+    }
+
+    #[tokio::test]
+    async fn sync_prefs_default_save_and_sealed_event_round_trip() {
+        let store = dual_store().await;
+        let defaults = store.load_sync_prefs().await.unwrap();
+        assert!(
+            defaults.sync_images && defaults.sync_audio,
+            "both default on"
+        );
+        assert_eq!(defaults.stamp, SyncStamp::legacy());
+
+        let saved = store.save_sync_prefs(false, true).await.unwrap();
+        assert!(!saved.sync_images && saved.sync_audio);
+        assert_ne!(saved.stamp.hlc, Hlc::ZERO);
+        let loaded = store.load_sync_prefs().await.unwrap();
+        assert_eq!(loaded, saved);
+        let json = store
+            .database()
+            .get_vault_meta(SYNC_PREFS_JSON_KEY)
+            .await
+            .unwrap()
+            .expect("toggles persisted");
+        assert!(json.contains("\"sync_images\":false"), "got: {json}");
+        assert!(json.contains("\"sync_audio\":true"), "got: {json}");
+
+        let rows = store
+            .database()
+            .list_sync_events(0, None, 32)
+            .await
+            .unwrap();
+        let event = sync_event_from_row(rows.last().expect("prefs event"));
+        assert_eq!(event.entity_kind, EntityKind::SyncPrefs);
+        assert_eq!(
+            event.entity_id,
+            crate::services::core::domain::SYNC_PREFS_ENTITY_ID
+        );
+        let opened = event
+            .open::<SyncPrefs>(store.sync.identity_snapshot().vault())
+            .expect("prefs payload opens");
+        assert_eq!(opened, saved);
+
+        // A second write stamps strictly newer (LWW-ready).
+        let saved2 = store.save_sync_prefs(true, false).await.unwrap();
+        assert!(saved2.stamp.hlc > saved.stamp.hlc);
+        assert_eq!(store.load_sync_prefs().await.unwrap(), saved2);
     }
 
     #[tokio::test]
@@ -4025,12 +4308,19 @@ mod tests {
     fn sync_event_from_row(row: &SyncEventLogRow) -> SyncEvent {
         SyncEvent {
             event_id: EntityId::parse(&row.event_id).expect("event id is a UUID"),
-            entity_kind: match row.entity_kind.as_str() {
-                "capture" => EntityKind::Capture,
-                "task" => EntityKind::Task,
-                "event" => EntityKind::SpaceEvent,
-                "collection" => EntityKind::Collection,
-                other => panic!("unknown entity kind: {other}"),
+            // Stored-kind mapping: the prefs singleton rides as
+            // `collection` under migration 0008's frozen CHECK.
+            entity_kind: if row.entity_id == crate::services::core::domain::SYNC_PREFS_ENTITY_ID {
+                EntityKind::SyncPrefs
+            } else {
+                match row.entity_kind.as_str() {
+                    "capture" => EntityKind::Capture,
+                    "task" => EntityKind::Task,
+                    "event" => EntityKind::SpaceEvent,
+                    "collection" => EntityKind::Collection,
+                    "sync_prefs" => EntityKind::SyncPrefs,
+                    other => panic!("unknown entity kind: {other}"),
+                }
             },
             entity_id: row.entity_id.clone(),
             op: Op::parse(&row.op).expect("op is upsert/delete"),

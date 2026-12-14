@@ -271,6 +271,7 @@ impl AiRuntime {
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }
             | AppEffect::StoreRespondPairRequest { .. }
+            | AppEffect::StoreSaveSyncPrefs { .. }
             | AppEffect::StoreSetLanListening { .. }
             | AppEffect::AiProcessCapture { .. }
             | AppEffect::AiCheckHealth { .. }
@@ -456,6 +457,7 @@ impl AiRuntime {
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }
             | AppEffect::StoreRespondPairRequest { .. }
+            | AppEffect::StoreSaveSyncPrefs { .. }
             | AppEffect::StoreSetLanListening { .. }
             | AppEffect::StoreSaveManagedAiConfig { .. }
             | AppEffect::McpStartOAuth { .. }

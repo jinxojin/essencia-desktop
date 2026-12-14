@@ -48,13 +48,16 @@ use crate::integrations::peer_transport::{
 };
 use crate::services::core::crypto::SealedEnvelope;
 use crate::services::core::domain::{
-    AiStamp, Capture, CaptureLink, Collection, SpaceEvent, SyncStamp, Task,
+    AiStamp, Capture, CaptureLink, Collection, SYNC_PREFS_ENTITY_ID, SpaceEvent, SyncPrefs,
+    SyncStamp, Task,
 };
 use crate::services::core::hlc::Hlc;
 use crate::services::core::ids::{DeviceId, EntityId};
 use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
-use crate::services::store::{LOCAL_SOURCE_ID, SpaceStore};
+use crate::services::store::{
+    LOCAL_SOURCE_ID, SYNC_PREFS_HLC_KEY, SYNC_PREFS_JSON_KEY, SpaceStore,
+};
 use essencia_transport::{BlobExchange, BlobOffer};
 
 /// Default page size for outbound batches (matches the mobile transport's
@@ -97,6 +100,10 @@ pub struct PeerSyncInfo {
     /// Non-privileged Linux LAN firewall probe (detected firewall +
     /// LAN subnet + exact `pkexec` command preview).
     pub lan_firewall: LanFirewallProbe,
+    /// Sync image/screenshot blobs (`image_asset` hashes); default `true`.
+    pub sync_images: bool,
+    /// Sync voice-memo audio blobs (`audio_asset` hashes); default `true`.
+    pub sync_audio: bool,
 }
 
 impl fmt::Debug for PeerSyncInfo {
@@ -113,6 +120,8 @@ impl fmt::Debug for PeerSyncInfo {
                 &format!("[{} bytes]", self.pairing_qr_svg.len()),
             )
             .field("lan_firewall", &self.lan_firewall)
+            .field("sync_images", &self.sync_images)
+            .field("sync_audio", &self.sync_audio)
             .finish()
     }
 }
@@ -197,10 +206,20 @@ fn local_ai_stamp(stamp: Option<&EntityStamp>) -> AiStamp {
 /// Rebuilds a sealed wire event from its `sync_events` log row so it can be
 /// re-verified and re-encrypted toward another peer.
 fn event_from_log_row(row: &SyncEventLogRow) -> Result<SyncEvent, PeerSyncError> {
+    // Stored-kind mapping (see `SpaceStore::sync_event_row`): migration
+    // 0008's CHECK constraint has no `sync_prefs`, so the singleton rides
+    // the log as `collection` and is restored here on read.
+    let stored_prefs_row =
+        row.entity_kind == EntityKind::Collection.as_str() && row.entity_id == SYNC_PREFS_ENTITY_ID;
     Ok(SyncEvent {
         event_id: EntityId::parse(row.event_id.clone())
             .map_err(|err| PeerSyncError(format!("stored sync event id invalid: {err}")))?,
-        entity_kind: EntityKind::parse(&row.entity_kind).ok_or_else(|| {
+        entity_kind: (if stored_prefs_row {
+            Some(EntityKind::SyncPrefs)
+        } else {
+            EntityKind::parse(&row.entity_kind)
+        })
+        .ok_or_else(|| {
             PeerSyncError(format!(
                 "stored sync event kind invalid: {}",
                 row.entity_kind
@@ -420,6 +439,28 @@ impl PeerSyncService {
         })
     }
 
+    /// The vault-synced sync preferences (defaults `true`/`true` until a
+    /// prefs write lands locally or arrives from a peer).
+    pub async fn load_sync_prefs(&self) -> Result<SyncPrefs, PeerSyncError> {
+        self.store
+            .load_sync_prefs()
+            .await
+            .map_err(|err| PeerSyncError(err.to_string()))
+    }
+
+    /// Stamp, persist, and seal-log new sync preferences (one transaction
+    /// in the store; the event rides the next sync session).
+    pub async fn save_sync_prefs(
+        &self,
+        sync_images: bool,
+        sync_audio: bool,
+    ) -> Result<SyncPrefs, PeerSyncError> {
+        self.store
+            .save_sync_prefs(sync_images, sync_audio)
+            .await
+            .map_err(|err| PeerSyncError(err.to_string()))
+    }
+
     /// Sealed sync events currently in the local log.
     pub async fn sealed_event_count(&self) -> Result<i64, PeerSyncError> {
         self.store
@@ -440,6 +481,11 @@ impl PeerSyncService {
             .unwrap_or_else(|err| {
                 LanFirewallProbe::unknown(format!("LAN firewall probe failed: {err}"))
             });
+        let prefs = self
+            .store
+            .load_sync_prefs()
+            .await
+            .map_err(|err| PeerSyncError(err.to_string()))?;
         Ok(PeerSyncInfo {
             device_id: self.identity().device_id().as_str().to_owned(),
             fingerprint,
@@ -449,6 +495,8 @@ impl PeerSyncService {
             node_id: self.identity().node_id(),
             pairing_qr_svg,
             lan_firewall,
+            sync_images: prefs.sync_images,
+            sync_audio: prefs.sync_audio,
         })
     }
 
@@ -520,6 +568,65 @@ impl PeerSyncService {
             None => AiStamp::legacy(),
         };
         let db = self.store.database();
+        // SyncPrefs singleton: no entity table backs it — the stamp lives
+        // in `vault_meta` (`sync.prefs.*`), so it merges before the generic
+        // stamp read. HLC LWW via `should_apply`, exactly like mobile.
+        if event.entity_kind == EntityKind::SyncPrefs {
+            if event.entity_id != SYNC_PREFS_ENTITY_ID {
+                return Err(format!(
+                    "sync-prefs payload id '{}' does not match the singleton '{}'",
+                    event.entity_id, SYNC_PREFS_ENTITY_ID
+                ));
+            }
+            let payload: SyncPrefs = event
+                .open(vault)
+                .map_err(|err| format!("sync-prefs payload invalid: {err}"))?;
+            let user_stamp = SyncStamp {
+                deleted: incoming_user.deleted || payload.stamp.deleted,
+                ..incoming_user
+            };
+            let has_local = db
+                .get_vault_meta(SYNC_PREFS_HLC_KEY)
+                .await
+                .map_err(|err| err.to_string())?
+                .is_some()
+                || db
+                    .get_vault_meta(SYNC_PREFS_JSON_KEY)
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .is_some();
+            let local_stamp = if has_local {
+                Some(
+                    self.store
+                        .load_sync_prefs()
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .stamp,
+                )
+            } else {
+                None
+            };
+            let user_wins = should_apply(local_stamp.as_ref(), &user_stamp);
+            let mut tx = db.pool().begin().await.map_err(|err| err.to_string())?;
+            if user_wins {
+                let stored = SyncPrefs {
+                    sync_images: payload.sync_images,
+                    sync_audio: payload.sync_audio,
+                    stamp: user_stamp,
+                };
+                self.store
+                    .set_sync_prefs_tx(&mut tx, &stored)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            self.commit_stamp_and_log(&mut tx, event, None).await?;
+            tx.commit().await.map_err(|err| err.to_string())?;
+            return Ok(if user_wins {
+                ApplyStep::Applied
+            } else {
+                ApplyStep::Stale
+            });
+        }
         let kind = event.entity_kind.as_str();
         let local = db
             .get_entity_stamp(kind, LOCAL_SOURCE_ID, &event.entity_id)
@@ -684,7 +791,9 @@ impl PeerSyncService {
                             .await
                             .map_err(|err| err.to_string())?;
                     }
-                    EntityKind::Capture => unreachable!("handled above"),
+                    EntityKind::Capture | EntityKind::SyncPrefs => {
+                        unreachable!("handled above")
+                    }
                 }
             }
             self.commit_stamp_and_log(&mut tx, event, None).await?;
@@ -788,25 +897,41 @@ impl PeerSyncService {
         }
     }
 
-    /// Blob phase plan for one session, from local capture rows: hashes
-    /// present in the blob store are offered (streamed from disk),
-    /// hashes referenced by captures but missing locally are wanted.
+    /// Blob phase plan for one session, recomputed from the post-batch
+    /// local capture rows: hashes present in the blob store are offered
+    /// (streamed from disk), hashes referenced by captures but missing
+    /// locally are wanted — `image_asset` only when `SyncPrefs.sync_images`
+    /// is on, `audio_asset` only when `sync_audio` is on (mirroring
+    /// mobile's `dynamic_blob_exchange`). Trashed captures count too, so
+    /// a restore never has to wait for a later sync.
     pub async fn compute_blob_exchange(&self) -> Result<BlobExchange, PeerSyncError> {
-        let captures = self
+        let prefs = self
             .store
-            .database()
-            .list_captures(LOCAL_SOURCE_ID)
+            .load_sync_prefs()
             .await
-            .map_err(db_err)?;
+            .map_err(|err| PeerSyncError(err.to_string()))?;
+        let db = self.store.database();
+        let mut captures = db.list_captures(LOCAL_SOURCE_ID).await.map_err(db_err)?;
+        captures.extend(
+            db.list_trashed_captures(LOCAL_SOURCE_ID)
+                .await
+                .map_err(db_err)?,
+        );
         let mut hashes: Vec<String> = Vec::new();
         for capture in &captures {
-            for asset in [&capture.audio_asset, &capture.image_asset] {
+            let mut consider = |asset: &Option<String>| {
                 if let Some(hash) = asset.as_deref()
                     && crate::services::blobs::is_blob_hash(hash)
                     && !hashes.iter().any(|seen| seen == hash)
                 {
                     hashes.push(hash.to_owned());
                 }
+            };
+            if prefs.sync_audio {
+                consider(&capture.audio_asset);
+            }
+            if prefs.sync_images {
+                consider(&capture.image_asset);
             }
         }
         let mut offer = Vec::new();
@@ -822,7 +947,11 @@ impl PeerSyncService {
                 None => wanted.push(hash),
             }
         }
-        Ok(BlobExchange { offer, wanted })
+        Ok(BlobExchange {
+            offer,
+            wanted,
+            blob_dir: None,
+        })
     }
 
     /// Binds a LAN-discoverable endpoint from this device's persisted
@@ -2148,6 +2277,167 @@ mod tests {
             .expect("second live session completes");
         assert_eq!(serve2.expect("serve2 ok").events_sent, 0);
         assert_eq!(dial2.expect("dial2 ok").events_sent, 0);
+
+        let _ = std::fs::remove_dir_all(&a_root);
+        let _ = std::fs::remove_dir_all(&b_root);
+    }
+
+    #[tokio::test]
+    async fn sync_prefs_lww_converges_and_stale_write_is_logged_not_applied() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let (a, b) = pair_of(&vault).await;
+
+        // Defaults on both sides before any write lands.
+        assert_eq!(
+            a.service.load_sync_prefs().await.unwrap(),
+            SyncPrefs::defaults()
+        );
+        assert_eq!(
+            b.service.load_sync_prefs().await.unwrap(),
+            SyncPrefs::defaults()
+        );
+
+        // A turns images off; the singleton event converges B.
+        a.store.save_sync_prefs(false, true).await.unwrap();
+        let first = export_all(&a, &b.device).await;
+        assert!(
+            first.iter().any(|e| e.entity_kind == EntityKind::SyncPrefs),
+            "prefs event is in the outbound log"
+        );
+        let outcome = b.service.apply_peer_batch(&first).await.unwrap();
+        assert!(outcome.applied >= 1, "prefs applied: {outcome:?}");
+        let prefs_b = b.service.load_sync_prefs().await.unwrap();
+        assert!(!prefs_b.sync_images && prefs_b.sync_audio, "B converged");
+
+        // B turns audio off too (its clock observed A's stamp, so this
+        // write is newer); A converges on the way back.
+        b.store.save_sync_prefs(false, false).await.unwrap();
+        let second = export_all(&b, &a.device).await;
+        a.service.apply_peer_batch(&second).await.unwrap();
+        let prefs_a = a.service.load_sync_prefs().await.unwrap();
+        assert!(!prefs_a.sync_images && !prefs_a.sync_audio, "A converged");
+
+        // Re-delivering A's older write is stale: logged, not applied.
+        let stale = first
+            .iter()
+            .filter(|e| e.entity_kind == EntityKind::SyncPrefs)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(stale.len(), 1);
+        let outcome = b.service.apply_peer_batch(&stale).await.unwrap();
+        assert_eq!(outcome.stale, 1, "older prefs write loses LWW");
+        let prefs_b = b.service.load_sync_prefs().await.unwrap();
+        assert!(
+            !prefs_b.sync_images && !prefs_b.sync_audio,
+            "newer write kept"
+        );
+
+        // load_info carries the toggles for the settings panel.
+        let info = b.service.load_info().await.unwrap();
+        assert!(!info.sync_images && !info.sync_audio);
+    }
+
+    #[tokio::test]
+    async fn live_post_batch_media_sync_honors_sync_prefs_toggles() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let a_root = temp_blob_root("postbatch-a");
+        let b_root = temp_blob_root("postbatch-b");
+        let (a, b) = pair_of_with_blob_roots(&vault, a_root.clone(), b_root.clone()).await;
+        let (endpoint_a, endpoint_b) = bind_live_pair(&a, &b).await;
+        let node_a = endpoint_a.id().to_string();
+
+        // Stage 1: capture + blob exist ONLY on A. One session must
+        // deliver both (post-batch dynamic exchange): B learns the
+        // capture reference from the batch, then wants/receives the
+        // blob in the same session.
+        let blob_bytes = b"post-batch audio bytes".to_vec();
+        let blob_hash = a.store.blob_store().put_bytes(&blob_bytes).unwrap();
+        let capture_id = EntityId::new();
+        let mut capture = sample_capture(&capture_id, "Media", "body");
+        capture.audio_asset = Some(blob_hash.clone());
+        let seed = SyncEvent::capture_upsert(&vault, &capture).unwrap();
+        a.service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        assert!(!b.store.blob_store().exists(&blob_hash));
+
+        let session = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (serve, dial) = tokio::time::timeout(std::time::Duration::from_secs(60), session)
+            .await
+            .expect("stage-1 session completes");
+        let serve = serve.expect("stage-1 serve ok");
+        let dial = dial.expect("stage-1 dial ok");
+        assert_eq!(
+            serve.blobs_sent, 1,
+            "blob sent in the same session: {serve:?}"
+        );
+        assert_eq!(
+            dial.blobs_received, 1,
+            "blob received in the same session: {dial:?}"
+        );
+        assert_eq!(
+            b.store.blob_store().verify_and_read(&blob_hash).unwrap(),
+            blob_bytes
+        );
+
+        // Stage 2: A turns audio sync OFF and adds a second capture+blob.
+        // The prefs flip and the capture cross, but the blob is skipped.
+        a.store.save_sync_prefs(true, false).await.unwrap();
+        let blob2_bytes = b"skipped audio bytes".to_vec();
+        let blob2_hash = a.store.blob_store().put_bytes(&blob2_bytes).unwrap();
+        let capture2_id = EntityId::new();
+        let mut capture2 = sample_capture(&capture2_id, "Media 2", "body 2");
+        capture2.audio_asset = Some(blob2_hash.clone());
+        let seed2 = SyncEvent::capture_upsert(&vault, &capture2).unwrap();
+        a.service
+            .apply_peer_batch(std::slice::from_ref(&seed2))
+            .await
+            .unwrap();
+
+        let session2 = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (_serve2, dial2) = tokio::time::timeout(std::time::Duration::from_secs(60), session2)
+            .await
+            .expect("stage-2 session completes");
+        let dial2 = dial2.expect("stage-2 dial ok");
+        assert_eq!(
+            dial2.blobs_received, 0,
+            "audio off skips the blob: {dial2:?}"
+        );
+        assert!(
+            !b.store.blob_store().exists(&blob2_hash),
+            "skipped blob never landed"
+        );
+        let prefs_b = b.service.load_sync_prefs().await.unwrap();
+        assert!(!prefs_b.sync_audio, "prefs flip crossed in stage 2");
+
+        // Stage 3: toggling audio back ON backfills the skipped blob.
+        a.store.save_sync_prefs(true, true).await.unwrap();
+        let session3 = async {
+            tokio::join!(
+                a.service.serve_peer_once(&endpoint_a),
+                b.service.sync_with_peer_endpoint(&endpoint_b, &node_a),
+            )
+        };
+        let (_serve3, dial3) = tokio::time::timeout(std::time::Duration::from_secs(60), session3)
+            .await
+            .expect("stage-3 session completes");
+        let dial3 = dial3.expect("stage-3 dial ok");
+        assert_eq!(dial3.blobs_received, 1, "toggle-on backfills: {dial3:?}");
+        assert_eq!(
+            b.store.blob_store().verify_and_read(&blob2_hash).unwrap(),
+            blob2_bytes
+        );
 
         let _ = std::fs::remove_dir_all(&a_root);
         let _ = std::fs::remove_dir_all(&b_root);

@@ -1674,7 +1674,7 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "SYNC NOW"));
     body.push(
-        text("Direct device-to-device sync over your local network or iroh — separate from Essential MCP. Nothing syncs in the background: use Sync now, or listen on LAN while this panel is open.")
+        text("Direct device-to-device sync over your local network or iroh — separate from Essential MCP. With a paired device, Desktop listens on LAN automatically while open and quietly syncs a few seconds after you make changes; toggle Listen on LAN off to pause it, or use Sync now anytime.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -1717,7 +1717,7 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         );
     } else if peer.lan_listening {
         body.push(
-            text("Listening for a peer on this network — turn off when done.")
+            text("Listening for a peer on this network — turn off to pause automatic listening.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_muted))
@@ -1725,6 +1725,28 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .into(),
         );
     }
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "MEDIA SYNC"));
+    body.push(
+        text("Which media kinds travel with peer sync. These preferences are shared with your paired devices and converge automatically; turning one off skips that media in the next sync.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+    body.push(
+        toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
+            AppMessage::PeerSyncSyncImagesToggled(on)
+        })
+        .into(),
+    );
+    body.push(
+        toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
+            AppMessage::PeerSyncSyncAudioToggled(on)
+        })
+        .into(),
+    );
     if let Some(last) = &peer.last_sync {
         body.push(
             Row::with_children(vec![

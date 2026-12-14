@@ -31,6 +31,32 @@ use super::{AppEffect, AppMessage, EffectFamily};
 /// FTS5 hit cap applied to local BM25 searches.
 const SEARCH_LIMIT: i64 = 50;
 
+/// Debounce window for silent auto-sync after local writes: bursts of
+/// edits collapse into one LAN sync ~2.5s after the last write.
+const AUTO_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// `true` for local workspace writes that should schedule a debounced
+/// silent LAN auto-sync once persisted (capture/task/collection writes).
+fn is_local_write_effect(effect: &AppEffect) -> bool {
+    matches!(
+        effect,
+        AppEffect::StoreSaveCapture { .. }
+            | AppEffect::StoreSaveTask { .. }
+            | AppEffect::StoreToggleTask { .. }
+            | AppEffect::StoreDeleteCapture { .. }
+            | AppEffect::StoreTrashCapture { .. }
+            | AppEffect::StoreRestoreCapture { .. }
+            | AppEffect::StorePermanentlyDeleteCapture { .. }
+            | AppEffect::StoreEmptyTrash
+            | AppEffect::StoreUpdateCaptureContent { .. }
+            | AppEffect::StoreDeleteTask { .. }
+            | AppEffect::StoreDeleteEvent { .. }
+            | AppEffect::StoreSaveCollection { .. }
+            | AppEffect::StoreToggleCollectionMembership { .. }
+            | AppEffect::StoreDeleteCollection { .. }
+    )
+}
+
 /// Opaque async handle bridging local [`AppEffect`]s to [`SpaceStore`]
 /// (SQLite + FTS5 persistence). MCP effects belong to [`super::McpRuntime`]
 /// and are ignored here.
@@ -152,6 +178,13 @@ pub struct StoreRuntime {
     /// Outstanding pair prompt's decision sender (see
     /// [`PendingPairDecision`]).
     pending_pair: Arc<Mutex<Option<PendingPairDecision>>>,
+    /// Debounced silent auto-sync (after local writes): generation
+    /// counter (only the newest timer may fire), the timer task handle,
+    /// queued finished events, and the completion wake.
+    auto_sync_gen: Arc<Mutex<u64>>,
+    auto_sync_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    auto_events: Arc<Mutex<VecDeque<AppMessage>>>,
+    auto_done: Arc<Notify>,
     /// Best-effort OS (`notify-send`) prompt enabled. `true` for the
     /// live shell (`new`); `false` for injected-secret handles
     /// (tests) — and the transport helper additionally refuses under
@@ -181,6 +214,10 @@ impl StoreRuntime {
             lan_events: Arc::new(Mutex::new(VecDeque::new())),
             lan_done: Arc::new(Notify::new()),
             pending_pair: Arc::new(Mutex::new(None)),
+            auto_sync_gen: Arc::new(Mutex::new(0)),
+            auto_sync_handle: Arc::new(Mutex::new(None)),
+            auto_events: Arc::new(Mutex::new(VecDeque::new())),
+            auto_done: Arc::new(Notify::new()),
             pair_notifications_enabled: true,
         }
     }
@@ -198,6 +235,10 @@ impl StoreRuntime {
             lan_events: Arc::new(Mutex::new(VecDeque::new())),
             lan_done: Arc::new(Notify::new()),
             pending_pair: Arc::new(Mutex::new(None)),
+            auto_sync_gen: Arc::new(Mutex::new(0)),
+            auto_sync_handle: Arc::new(Mutex::new(None)),
+            auto_events: Arc::new(Mutex::new(VecDeque::new())),
+            auto_done: Arc::new(Notify::new()),
             // Injected-secret handles are test handles: never spawn
             // real OS notifications from them.
             pair_notifications_enabled: false,
@@ -249,6 +290,76 @@ impl StoreRuntime {
         self.lan_done.notify_waiters();
     }
 
+    /// Queues one auto-sync event for [`Self::await_auto_sync_event`]
+    /// and wakes its waiter.
+    async fn push_auto_event(&self, message: AppMessage) {
+        self.auto_events.lock().await.push_back(message);
+        self.auto_done.notify_waiters();
+    }
+
+    /// (Re)arms the debounced silent auto-sync: any pending timer is
+    /// superseded, and a fresh one fires after [`AUTO_SYNC_DEBOUNCE`]
+    /// of quiet. On fire it syncs with paired peers (skipped quietly
+    /// when none are paired) and queues a
+    /// [`AppMessage::PeerSyncAutoSyncFinished`] — failures ride that
+    /// same message and never become error banners.
+    async fn schedule_auto_sync(&self) {
+        self.schedule_auto_sync_delayed(AUTO_SYNC_DEBOUNCE).await;
+    }
+
+    async fn schedule_auto_sync_delayed(&self, delay: std::time::Duration) {
+        let generation = {
+            let mut guard = self.auto_sync_gen.lock().await;
+            *guard += 1;
+            *guard
+        };
+        if let Some(handle) = self.auto_sync_handle.lock().await.take() {
+            handle.abort();
+        }
+        let runtime = self.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if *runtime.auto_sync_gen.lock().await != generation {
+                return;
+            }
+            let Ok(store) = runtime.store_arc().await else {
+                return;
+            };
+            let service = PeerSyncService::new(store);
+            match service.list_paired().await {
+                Ok(paired) if paired.is_empty() => (),
+                Ok(_) => {
+                    let result = sync_peers_now(&service).await;
+                    runtime
+                        .push_auto_event(AppMessage::PeerSyncAutoSyncFinished(result.map(Box::new)))
+                        .await;
+                }
+                Err(_) => (),
+            }
+        });
+        *self.auto_sync_handle.lock().await = Some(handle);
+    }
+
+    /// Waits for the next auto-sync finished event (parks until one
+    /// lands; the shell re-arms it per finished event, like the LAN
+    /// listener await).
+    pub async fn await_auto_sync_event(self) -> Option<AppMessage> {
+        loop {
+            if let Some(message) = self.auto_events.lock().await.pop_front() {
+                return Some(message);
+            }
+            let notified = self.auto_done.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                continue;
+            }
+            if let Some(message) = self.auto_events.lock().await.pop_front() {
+                return Some(message);
+            }
+            notified.await;
+        }
+    }
+
     /// Sends the user's pair decision to the transport task blocked
     /// awaiting it. A missing slot (already answered or expired) is a
     /// quiet no-op.
@@ -270,7 +381,9 @@ impl StoreRuntime {
         }
         let gated = matches!(
             effect,
-            AppEffect::StorePairFromCode { .. } | AppEffect::StoreUnpairDevice { .. }
+            AppEffect::StorePairFromCode { .. }
+                | AppEffect::StoreUnpairDevice { .. }
+                | AppEffect::StoreSaveSyncPrefs { .. }
         );
         let _write_guard = if gated {
             Some(self.write_gate.lock().await)
@@ -294,6 +407,9 @@ impl StoreRuntime {
                     }
                     AppEffect::StoreApplyLanFirewall { .. } => {
                         AppMessage::PeerSyncApplyLanFirewallFinished(Err(msg))
+                    }
+                    AppEffect::StoreSaveSyncPrefs { .. } => {
+                        AppMessage::PeerSyncSyncPrefsSaved(Err(msg))
                     }
                     _ => unreachable!("checked by execute_peer_sync dispatch"),
                 });
@@ -337,6 +453,22 @@ impl StoreRuntime {
                     Err(err) => Err(err.to_string()),
                 };
                 AppMessage::PeerSyncUnpairFinished(result)
+            }
+            AppEffect::StoreSaveSyncPrefs {
+                sync_images,
+                sync_audio,
+            } => {
+                let result = service
+                    .save_sync_prefs(sync_images, sync_audio)
+                    .await
+                    .map(|prefs| (prefs.sync_images, prefs.sync_audio))
+                    .map_err(|err| err.to_string());
+                if result.is_ok() {
+                    // The flip applies to peers immediately: debounced
+                    // silent sync carries it (and any backfilled blobs).
+                    self.schedule_auto_sync().await;
+                }
+                AppMessage::PeerSyncSyncPrefsSaved(result)
             }
             AppEffect::StoreSyncPeersNow => {
                 AppMessage::PeerSyncSyncFinished(sync_peers_now(&service).await.map(Box::new))
@@ -430,7 +562,9 @@ impl StoreRuntime {
                                 Box::new(outcome),
                             )))
                             .await;
-                        break;
+                        // Auto-listen: stay up across sessions until the
+                        // user toggles Listen on LAN off.
+                        continue;
                     }
                     Ok(AcceptedOutcome::Pair { request, .. }) => {
                         // A decision slot still holding a sender means
@@ -462,7 +596,9 @@ impl StoreRuntime {
                                 error.to_string()
                             )))
                             .await;
-                        break;
+                        // Per-connection failures (wrong ALPN, aborted
+                        // handshake) must not tear down auto-listen.
+                        continue;
                     }
                 }
             }
@@ -575,6 +711,7 @@ impl StoreRuntime {
                 | AppEffect::StoreUnpairDevice { .. }
                 | AppEffect::StoreSyncPeersNow
                 | AppEffect::StoreApplyLanFirewall { .. }
+                | AppEffect::StoreSaveSyncPrefs { .. }
                 | AppEffect::StoreRespondPairRequest { .. }
                 | AppEffect::StoreSetLanListening { .. }
         ) {
@@ -593,7 +730,8 @@ impl StoreRuntime {
             Ok(store) => store,
             Err(msg) => return Some(AppMessage::PersistenceFailed(msg)),
         };
-        match effect {
+        let schedule_auto_sync = is_local_write_effect(&effect);
+        let reply = match effect {
             AppEffect::StoreSearch { seq, query } => {
                 match store.search(LOCAL_SOURCE_ID, &query, SEARCH_LIMIT).await {
                     Ok(hits) => Some(AppMessage::SearchResultsReady {
@@ -853,6 +991,7 @@ impl StoreRuntime {
             | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }
+            | AppEffect::StoreSaveSyncPrefs { .. }
             | AppEffect::StoreRespondPairRequest { .. }
             | AppEffect::StoreSetLanListening { .. } => {
                 unreachable!("dispatched to execute_peer_sync above")
@@ -895,7 +1034,14 @@ impl StoreRuntime {
             | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
                 unreachable!("checked by EffectFamily::Store")
             }
+        };
+        // Debounced silent auto-sync after successful local writes
+        // (`None` = quiet success; a workspace reload = landed write).
+        let write_succeeded = matches!(reply, None | Some(AppMessage::WorkspaceLoaded(Ok(_))));
+        if schedule_auto_sync && write_succeeded {
+            self.schedule_auto_sync().await;
         }
+        reply
     }
 }
 
@@ -1028,6 +1174,8 @@ fn peer_info_data(info: crate::services::PeerSyncInfo) -> PeerSyncInfoData {
         node_id: info.node_id,
         pairing_qr_svg: info.pairing_qr_svg,
         lan_firewall: info.lan_firewall.into(),
+        sync_images: info.sync_images,
+        sync_audio: info.sync_audio,
     }
 }
 
@@ -1866,6 +2014,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_prefs_save_persists_and_info_carries_toggles() {
+        let runtime = runtime();
+        match runtime
+            .clone()
+            .execute(AppEffect::StoreSaveSyncPrefs {
+                sync_images: false,
+                sync_audio: true,
+            })
+            .await
+        {
+            Some(AppMessage::PeerSyncSyncPrefsSaved(Ok((false, true)))) => {}
+            other => panic!("expected prefs save reply, got {other:?}"),
+        }
+        let info = peer_info(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .await,
+        );
+        assert!(!info.sync_images && info.sync_audio, "info carries toggles");
+    }
+
+    #[tokio::test]
+    async fn debounced_auto_sync_fires_once_and_fails_silently() {
+        use crate::services::core::crypto::DeviceIdentity;
+        use crate::services::core::ids::DeviceId;
+        use crate::services::core::pairing::PairingPayload;
+
+        let runtime = runtime();
+        // Pair a fake peer whose node id can never be dialed: the
+        // auto-sync must still finish (as a silent Err event), fast.
+        let store = runtime.store_arc().await.unwrap();
+        let service = PeerSyncService::new(store);
+        let payload = PairingPayload::new(
+            "Fake peer",
+            DeviceId::generate(),
+            &DeviceIdentity::generate(),
+            service.identity().vault(),
+            Some("not-a-node".to_owned()),
+            None,
+        );
+        match runtime
+            .clone()
+            .execute(AppEffect::StorePairFromCode {
+                code: payload.encode().unwrap(),
+            })
+            .await
+        {
+            Some(AppMessage::PeerSyncPairFinished(Ok(_))) => {}
+            other => panic!("expected fake pairing, got {other:?}"),
+        }
+
+        // Two rapid schedules debounce into ONE finished event.
+        runtime
+            .schedule_auto_sync_delayed(std::time::Duration::from_millis(200))
+            .await;
+        runtime
+            .schedule_auto_sync_delayed(std::time::Duration::from_millis(200))
+            .await;
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.clone().await_auto_sync_event(),
+        )
+        .await
+        .expect("auto-sync event lands");
+        match event {
+            Some(AppMessage::PeerSyncAutoSyncFinished(Err(_))) => {}
+            other => panic!("expected silent auto-sync failure, got {other:?}"),
+        }
+        // The superseded timer never fires a second event.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(600),
+                runtime.await_auto_sync_event(),
+            )
+            .await
+            .is_err(),
+            "debounce collapsed the burst into one sync"
+        );
+    }
+
+    #[tokio::test]
     async fn lan_listen_toggle_on_then_off() {
         let runtime = runtime();
         assert!(!runtime.lan_listening_active().await);
@@ -1993,8 +2223,12 @@ mod tests {
             data.captures.iter().any(|c| c.id == capture_id),
             "B capture crossed to A"
         );
-        // Listener ended after its one session; toggle-off stays clean.
-        assert!(!runtime_b.lan_listening_active().await);
+        // Auto-listen: the listener stays up after its session; the
+        // toggle-off below stops it cleanly.
+        assert!(
+            runtime_b.lan_listening_active().await,
+            "listener survives its first session"
+        );
         match runtime_b
             .clone()
             .execute(AppEffect::StoreSetLanListening { on: false })
@@ -2162,7 +2396,10 @@ mod tests {
             data.captures.iter().any(|c| c.id == capture_id),
             "phone capture crossed to Desktop on the follow-up sync"
         );
-        assert!(!desktop_runtime.lan_listening_active().await);
+        assert!(
+            desktop_runtime.lan_listening_active().await,
+            "auto-listen survives the follow-up sync session"
+        );
         match desktop_runtime
             .clone()
             .execute(AppEffect::StoreSetLanListening { on: false })

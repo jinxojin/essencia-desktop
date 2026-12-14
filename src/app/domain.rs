@@ -800,6 +800,10 @@ pub struct PeerSyncInfoData {
     pub pairing_qr_svg: Vec<u8>,
     /// Non-privileged Linux LAN firewall probe for the helper panel.
     pub lan_firewall: LanFirewallInfoData,
+    /// Sync image/screenshot blobs (`image_asset` hashes); default `true`.
+    pub sync_images: bool,
+    /// Sync voice-memo audio blobs (`audio_asset` hashes); default `true`.
+    pub sync_audio: bool,
 }
 
 impl std::fmt::Debug for PeerSyncInfoData {
@@ -816,6 +820,8 @@ impl std::fmt::Debug for PeerSyncInfoData {
                 &format!("[{} bytes]", self.pairing_qr_svg.len()),
             )
             .field("lan_firewall", &self.lan_firewall)
+            .field("sync_images", &self.sync_images)
+            .field("sync_audio", &self.sync_audio)
             .finish()
     }
 }
@@ -956,6 +962,13 @@ pub struct PeerSyncState {
     /// Vault-authenticated inbound pair request awaiting the user's
     /// Accept/Decline (global banner, any tab), if any.
     pub pending_pair_request: Option<PendingPairRequest>,
+    /// Sync image/screenshot blobs with peers (`SyncPrefs.sync_images`).
+    pub sync_images: bool,
+    /// Sync voice-memo audio blobs with peers (`SyncPrefs.sync_audio`).
+    pub sync_audio: bool,
+    /// `true` after the user toggles `Listen on LAN` OFF: auto-listen
+    /// stays paused until the toggle is switched back on.
+    pub lan_paused_by_user: bool,
 }
 
 impl Default for PeerSyncState {
@@ -986,6 +999,9 @@ impl Default for PeerSyncState {
             lan_firewall_copied: false,
             lan_firewall_feedback: None,
             pending_pair_request: None,
+            sync_images: true,
+            sync_audio: true,
+            lan_paused_by_user: false,
         }
     }
 }
@@ -1021,6 +1037,9 @@ impl std::fmt::Debug for PeerSyncState {
             .field("lan_firewall_copied", &self.lan_firewall_copied)
             .field("lan_firewall_feedback", &self.lan_firewall_feedback)
             .field("pending_pair_request", &self.pending_pair_request)
+            .field("sync_images", &self.sync_images)
+            .field("sync_audio", &self.sync_audio)
+            .field("lan_paused_by_user", &self.lan_paused_by_user)
             .finish()
     }
 }

@@ -590,6 +590,7 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
         effects,
         false,
         false,
+        false,
     )
 }
 
@@ -1188,6 +1189,10 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     (Task::batch(tasks), effects)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "runtime handles plus three edge-triggered await arms; grouping would obscure the dispatch"
+)]
 fn batch_effects(
     mcp: Option<&McpRuntime>,
     store: Option<&StoreRuntime>,
@@ -1196,6 +1201,7 @@ fn batch_effects(
     effects: Vec<AppEffect>,
     start_loopback: bool,
     start_lan_listen: bool,
+    start_auto_sync: bool,
 ) -> Task<UiMessage> {
     let mut tasks = vec![ui_task];
     if let Some(runtime) = mcp {
@@ -1217,6 +1223,14 @@ fn batch_effects(
             // it back into the pure app core.
             let rt = runtime.clone();
             tasks.push(Task::perform(rt.await_lan_listen(), |opt| {
+                opt.map_or(UiMessage::Noop, UiMessage::App)
+            }));
+        }
+        if start_auto_sync {
+            // Debounced silent auto-sync finishes (after local writes):
+            // await the next one and deliver it into the pure core.
+            let rt = runtime.clone();
+            tasks.push(Task::perform(rt.await_auto_sync_event(), |opt| {
                 opt.map_or(UiMessage::Noop, UiMessage::App)
             }));
         }
@@ -1467,6 +1481,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                     | AppMessage::PeerSyncListenSessionFinished(_)
             );
             let workspace_loaded_ok = matches!(message, AppMessage::WorkspaceLoaded(Ok(_)));
+            // Silent auto-sync await arms at boot (first workspace load)
+            // and re-arms on every finished debounced sync.
+            let start_auto_sync =
+                workspace_loaded_ok || matches!(message, AppMessage::PeerSyncAutoSyncFinished(_));
             // Captured BEFORE the message moves into the core update: opening
             // Settings with an unknown managed status probes hardware & preset
             // installs immediately instead of waiting for a manual Refresh.
@@ -1553,6 +1571,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 effects,
                 start_loopback,
                 start_lan_listen,
+                start_auto_sync,
             ));
             if probe_managed_status {
                 tasks.push(dispatch_app(shell, AppMessage::AiRefreshManagedStatus));

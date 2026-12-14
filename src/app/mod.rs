@@ -664,6 +664,17 @@ pub enum AppMessage {
     /// Copy the exact firewall command preview to the clipboard (the UI
     /// shell performs the write, mirroring `PeerSyncCopyCodeRequested`).
     PeerSyncCopyLanFirewallCommandRequested,
+    /// Settings → Peer Sync toggle: sync picture (image) blobs with peers.
+    PeerSyncSyncImagesToggled(bool),
+    /// Settings → Peer Sync toggle: sync voice-memo (audio) blobs with peers.
+    PeerSyncSyncAudioToggled(bool),
+    /// `SyncPrefs` save reply: the persisted `(sync_images, sync_audio)`
+    /// pair, or the failure reason (the panel reloads to the truth).
+    PeerSyncSyncPrefsSaved(Result<(bool, bool), String>),
+    /// Silent debounced auto-sync finished after a local write. Failures
+    /// are delivered here too and never raise an error banner (the phone
+    /// may simply be offline).
+    PeerSyncAutoSyncFinished(Result<Box<PeerSyncSyncOutcome>, String>),
     /// Copy the given text to the system clipboard. Inert in this pure core
     /// transition — the UI shell executes it via `iced::clipboard::write`
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
@@ -905,6 +916,15 @@ pub enum AppEffect {
         /// LAN subnet network CIDR at request time.
         lan_cidr: String,
     },
+    /// Persist + seal-log the vault-synced `SyncPrefs` singleton
+    /// (executed by [`StoreRuntime`] via `PeerSyncService`); success
+    /// also schedules a debounced silent auto-sync.
+    StoreSaveSyncPrefs {
+        /// Sync image/screenshot blobs.
+        sync_images: bool,
+        /// Sync voice-memo audio blobs.
+        sync_audio: bool,
+    },
     /// Capture the current screen into `<media dir>/{stem}.png`; the reply
     /// echoes `seq` for staleness gating.
     MediaCaptureScreen {
@@ -1095,6 +1115,7 @@ impl AppEffect {
             | Self::StoreUnpairDevice { .. }
             | Self::StoreSyncPeersNow
             | Self::StoreApplyLanFirewall { .. }
+            | Self::StoreSaveSyncPrefs { .. }
             | Self::StoreRespondPairRequest { .. }
             | Self::StoreSetLanListening { .. } => EffectFamily::Store,
             Self::MediaCaptureScreen { .. }
@@ -3093,6 +3114,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     state.context_menu = None;
                 }
                 state.load_state = ViewLoadState::Ready;
+                // Boot-time peer-sync probe (once): with >= 1 paired
+                // device the LAN listener auto-starts on the info reply.
+                if !state.peer_sync.loaded && !state.peer_sync.loading {
+                    state.peer_sync.loading = true;
+                    effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                }
                 // persistence_error deliberately survives a successful reload:
                 // the banner stays visible until DismissPersistenceError.
                 debug!("local workspace loaded from store");
@@ -3666,6 +3693,19 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     state.peer_sync.node_id = info.node_id;
                     state.peer_sync.pairing_qr_svg = info.pairing_qr_svg;
                     state.peer_sync.lan_firewall = info.lan_firewall;
+                    state.peer_sync.sync_images = info.sync_images;
+                    state.peer_sync.sync_audio = info.sync_audio;
+                    // Auto-listen: paired devices exist and the user has
+                    // not paused the listener — start it (and keep it
+                    // across sessions; toggling OFF pauses via the flag).
+                    if !state.peer_sync.paired_devices.is_empty()
+                        && !state.peer_sync.lan_listening
+                        && !state.peer_sync.lan_listen_pending
+                        && !state.peer_sync.lan_paused_by_user
+                    {
+                        state.peer_sync.lan_listen_pending = true;
+                        effects.push(AppEffect::StoreSetLanListening { on: true });
+                    }
                     if !state.peer_sync.lan_firewall_applying {
                         state.peer_sync.lan_firewall_copied = false;
                     }
@@ -3824,6 +3864,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
             state.peer_sync.lan_listen_pending = true;
             let on = !state.peer_sync.lan_listening;
+            // Toggling OFF pauses auto-listen until toggled back on.
+            state.peer_sync.lan_paused_by_user = !on;
             effects.push(AppEffect::StoreSetLanListening { on });
         }
         AppMessage::PeerSyncListenFinished(result) => {
@@ -3847,8 +3889,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::PeerSyncListenSessionFinished(result) => {
-            // One foreground session per listen: the listener has ended.
-            state.peer_sync.lan_listening = false;
+            // The listener stays up across sessions (auto-listen): a
+            // finished session never flips `lan_listening` off — only
+            // the user's toggle (or app exit) stops it.
             state.peer_sync.lan_listen_pending = false;
             match result {
                 Ok(outcome) => {
@@ -3932,6 +3975,51 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 .is_some_and(|pending| pending.device_id == device_id)
             {
                 state.peer_sync.pending_pair_request = None;
+            }
+        }
+        AppMessage::PeerSyncSyncImagesToggled(on) => {
+            state.peer_sync.sync_images = on;
+            effects.push(AppEffect::StoreSaveSyncPrefs {
+                sync_images: on,
+                sync_audio: state.peer_sync.sync_audio,
+            });
+        }
+        AppMessage::PeerSyncSyncAudioToggled(on) => {
+            state.peer_sync.sync_audio = on;
+            effects.push(AppEffect::StoreSaveSyncPrefs {
+                sync_images: state.peer_sync.sync_images,
+                sync_audio: on,
+            });
+        }
+        AppMessage::PeerSyncSyncPrefsSaved(result) => match result {
+            Ok((sync_images, sync_audio)) => {
+                state.peer_sync.sync_images = sync_images;
+                state.peer_sync.sync_audio = sync_audio;
+            }
+            Err(err) => {
+                state.peer_sync.error = Some(err);
+                // Reload to the persisted truth (optimistic flips revert).
+                state.peer_sync.loading = true;
+                effects.push(AppEffect::StoreLoadPeerSyncInfo);
+            }
+        },
+        AppMessage::PeerSyncAutoSyncFinished(result) => {
+            // Silent debounced auto-sync: success records last_sync and
+            // reloads on inbound change; failure (phone offline) never
+            // raises an error banner or touches the visible status.
+            if let Ok(outcome) = result {
+                state.peer_sync.last_sync = Some(PeerSyncLastSync {
+                    summary: outcome.summary.clone(),
+                    applied: outcome.applied,
+                    sent: outcome.events_sent,
+                    blobs_sent: outcome.blobs_sent,
+                    blobs_received: outcome.blobs_received,
+                    at: outcome.at.clone(),
+                });
+                if outcome.workspace_changed {
+                    effects.push(AppEffect::StoreReloadWorkspace);
+                    effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                }
             }
         }
         AppMessage::PeerSyncDismissError => {
@@ -4668,6 +4756,8 @@ mod tests {
                 pkexec_available: true,
                 detail: "UFW detected · LAN subnet 192.168.1.0/24.".to_owned(),
             },
+            sync_images: true,
+            sync_audio: true,
         }
     }
 
@@ -4908,7 +4998,8 @@ mod tests {
         update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
         assert!(!state.peer_sync.lan_listening);
 
-        // A finished listen session records stats and ends listening.
+        // A finished listen session records stats; the listener stays
+        // up across sessions (auto-listen until toggled off).
         update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
         assert!(state.peer_sync.lan_listening);
         let fx = update_with_effects(
@@ -4916,7 +5007,10 @@ mod tests {
             AppMessage::PeerSyncListenSessionFinished(Ok(Box::new(sample_sync_outcome(false)))),
         );
         assert!(fx.is_empty(), "unchanged workspace needs no reload");
-        assert!(!state.peer_sync.lan_listening);
+        assert!(
+            state.peer_sync.lan_listening,
+            "listener survives the session"
+        );
         assert_eq!(
             state
                 .peer_sync
@@ -4954,6 +5048,100 @@ mod tests {
         );
         assert_eq!(state.sync_status, mcp_before);
         assert!(state.mcp_error.is_none());
+    }
+
+    #[test]
+    fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+        let mut info = sample_peer_info();
+        info.paired_devices = vec![PairedDeviceSummary {
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            label: "Pixel".to_owned(),
+            node_id: Some("node-b".to_owned()),
+            server_url: None,
+        }];
+        info.sync_images = false;
+
+        // Paired info load auto-starts the listener and adopts prefs.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(info))),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+        assert!(state.peer_sync.lan_listen_pending);
+        assert!(!state.peer_sync.sync_images);
+        assert!(state.peer_sync.sync_audio);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+
+        // Toggling Listen OFF pauses auto-listen: a later info refresh
+        // does not restart it.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
+        assert!(state.peer_sync.lan_paused_by_user);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        );
+        assert!(
+            fx.is_empty(),
+            "paused listener must not auto-restart: {fx:?}"
+        );
+        assert!(!state.peer_sync.lan_listening);
+
+        // Sync pictures toggle persists the full prefs pair.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncAudioToggled(false));
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveSyncPrefs {
+                sync_images: true,
+                sync_audio: false,
+            }]
+        );
+        assert!(!state.peer_sync.sync_audio);
+        update(
+            &mut state,
+            AppMessage::PeerSyncSyncPrefsSaved(Ok((true, false))),
+        );
+        assert!(state.peer_sync.sync_images && !state.peer_sync.sync_audio);
+
+        // Silent auto-sync failure: no banner, no status change.
+        let status_before = state.peer_sync.status.clone();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncAutoSyncFinished(Err("peer unreachable".to_owned())),
+        );
+        assert!(fx.is_empty());
+        assert_eq!(state.peer_sync.error, None);
+        assert_eq!(state.peer_sync.status, status_before);
+        assert_eq!(state.sync_status, mcp_before);
+
+        // Silent auto-sync success with inbound change reloads quietly.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncAutoSyncFinished(Ok(Box::new(sample_sync_outcome(true)))),
+        );
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreReloadWorkspace,
+                AppEffect::StoreLoadPeerSyncInfo
+            ]
+        );
+        assert_eq!(state.peer_sync.error, None);
+    }
+
+    fn sample_peer_info_with_pair() -> PeerSyncInfoData {
+        let mut info = sample_peer_info();
+        info.paired_devices = vec![PairedDeviceSummary {
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            label: "Pixel".to_owned(),
+            node_id: Some("node-b".to_owned()),
+            server_url: None,
+        }];
+        info
     }
 
     #[test]
