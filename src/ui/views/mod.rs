@@ -23,7 +23,8 @@ use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
     AppMessage, AppState, Capture, CaptureKind, ClipboardPreview, ContextMenuState,
-    ContextMenuTarget, PendingPairRequest, SidebarMode, ViewLoadState, WorkspaceView,
+    ContextMenuTarget, PendingPairRequest, SidebarMode, ToastState, ToastTone, ViewLoadState,
+    WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::{
@@ -309,6 +310,16 @@ pub fn root_main_window<'a>(
         stack![modal_layer, modals::image_lightbox_modal(state, lightbox)].into()
     } else {
         modal_layer
+    };
+
+    // Global floating toast (§0): one pill pinned bottom-right above every
+    // tab — above modals and the lightbox, below the context menu. Info
+    // toasts expire via the shell's deferred reply; error toasts stay
+    // pinned until Dismiss. Only the card's buttons consume touches.
+    let top: Element<'_, AppMessage> = if let Some(toast) = &state.toast {
+        stack![top, toast_overlay(state, toast)].into()
+    } else {
+        top
     };
 
     // Slice 3: the right-click context menu is the topmost layer — it rides
@@ -882,6 +893,86 @@ pub fn context_menu_overlay<'a>(
     .into()
 }
 
+/// Width of the floating toast card (multiple of 4, on the spacing grid).
+pub const TOAST_WIDTH: f32 = 360.0;
+
+/// The global floating toast layer (§0): the single toast card pinned to
+/// the window's bottom-right corner above every tab, mirroring Mobile's
+/// `AppToastHost` — tone header, message, then Copy / Dismiss actions.
+/// Red is signal-only: the ERROR header glyph + label carry
+/// `accent_text`, the card itself stays the raised surface with a strong
+/// hairline, `medium` radius, and no shadow. Copy puts the full message
+/// on the clipboard (errors are always copyable); Dismiss is the explicit
+/// close — the only exit for a pinned error toast. Buttons ride
+/// `Secondary`/`Ghost` (never `Execute`: the sidebar keeps the screen's
+/// single yellow fill, §0.1).
+pub fn toast_overlay<'a>(state: &'a AppState, toast: &ToastState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let is_error = matches!(toast.tone, ToastTone::Error);
+    let signal = if is_error {
+        parse_hex(tokens.accent_text)
+    } else {
+        parse_hex(tokens.text_muted)
+    };
+    let glyph = if is_error {
+        crate::ui::components::state::ComponentState::Error.shape_glyph()
+    } else {
+        crate::ui::components::state::ComponentState::Done.shape_glyph()
+    };
+    let card = surface_raised_panel(
+        mode,
+        column![
+            Row::with_children(vec![
+                text(glyph)
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::BODY)
+                    .color(signal)
+                    .into(),
+                text(if is_error { "ERROR" } else { "NOTICE" })
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::CAPTION)
+                    .color(signal)
+                    .into(),
+            ])
+            .spacing(spacing::SM)
+            .align_y(Alignment::Center),
+            text(toast.text.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Copy",
+                    Some(AppMessage::CopyToClipboard(toast.text.clone())),
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Dismiss",
+                    Some(AppMessage::DismissToast),
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fixed(TOAST_WIDTH));
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::End)
+        .padding(spacing::LG)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1137,42 @@ mod tests {
         let _ = root(&state);
         update(&mut state, AppMessage::DismissError);
         let _ = root(&state);
+    }
+
+    #[test]
+    fn toast_overlay_floats_on_every_tab_and_dismiss_clears_it() {
+        use crate::app::{show_error_toast, show_info_toast};
+        for mode in MODES {
+            let mut state = boot_with_theme(mode);
+            // Info toast: overlay constructs and rides the root on any tab.
+            show_info_toast(&mut state, "Backup exported".to_owned());
+            let toast = state.toast.clone().expect("info toast showing");
+            let _ = toast_overlay(&state, &toast);
+            for view in VIEWS {
+                update(&mut state, AppMessage::SelectNav(view));
+                let _ = root(&state);
+            }
+            update(&mut state, AppMessage::SelectNav(WorkspaceView::Trash));
+            let _ = root(&state);
+            update(&mut state, AppMessage::DismissToast);
+            assert!(state.toast.is_none());
+            let _ = root(&state);
+
+            // Pinned error toast constructs over an open modal too, and
+            // survives Esc tiers until explicitly dismissed.
+            show_error_toast(&mut state, "Sync failed: unreachable".to_owned());
+            let toast = state.toast.clone().expect("error toast showing");
+            assert!(toast.is_pinned());
+            let _ = toast_overlay(&state, &toast);
+            update(&mut state, AppMessage::ToggleQuickCapture);
+            let _ = root(&state);
+            update(&mut state, AppMessage::CloseOverlay);
+            assert!(state.toast.is_some(), "pinned error survives CloseOverlay");
+            let _ = root(&state);
+            update(&mut state, AppMessage::DismissToast);
+            assert!(state.toast.is_none());
+        }
+        assert_eq!(TOAST_WIDTH, 360.0);
     }
 
     #[test]

@@ -10,3 +10,25 @@
 //! Phase A2.
 
 pub use essencia_core::{backup, crypto, derive, domain, hlc, ids, pairing, sync};
+
+/// Semver of the shared `essencia-core` — re-exported through Layer 5 so
+/// app/ui reach it only as `crate::services::core::CORE_VERSION` (the
+/// ADR-0008 layer gate forbids `essencia_core` imports outside
+/// services/integrations, plus the app `derive` exception). Surfaced in
+/// Settings alongside the desktop app version; tracks the mobile
+/// workspace version (`1.0.0` today) by construction, never by hand.
+pub const CORE_VERSION: &str = essencia_core::CORE_VERSION;
+
+#[cfg(test)]
+mod tests {
+    use super::CORE_VERSION;
+
+    #[test]
+    fn core_version_matches_the_shared_crate_exactly() {
+        // Parity: the Layer-5 re-export is the upstream constant verbatim.
+        assert_eq!(CORE_VERSION, essencia_core::CORE_VERSION);
+        // Pin the current shared release so a core bump is a deliberate,
+        // reviewed change on desktop too (Mobile workspace = 1.0.0).
+        assert_eq!(CORE_VERSION, "1.0.0");
+    }
+}

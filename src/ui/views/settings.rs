@@ -10,7 +10,7 @@
 
 use crate::app::ipc_runtime::global_compositor_snippet;
 use crate::app::{
-    AiConfigData, AiRuntimeMode, AppMessage, AppState, ComputeTarget, EngineRunState,
+    AiConfigData, AiRuntimeMode, AppMessage, AppState, ComputeTarget, EngineRunState, GgufKindData,
     GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction, ManagedAiConfigData, McpAuthState,
     ModelPreset, PresetStatusSummary, SettingsTab, ThemeMode, ViewLoadState, WorkspaceView,
 };
@@ -1113,6 +1113,16 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
             .width(Length::Fill)
             .into(),
         );
+        if let Some(badge) = custom_gguf_kind_badge(state.custom_llm_gguf_kind, false) {
+            body.push(
+                text(badge)
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         let mmproj_value = managed.custom_mmproj_model.as_deref().unwrap_or("");
         body.push(
             container(labeled_input_advanced(
@@ -1137,6 +1147,16 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
             .width(Length::Fill)
             .into(),
         );
+        if let Some(badge) = custom_gguf_kind_badge(state.custom_mmproj_gguf_kind, true) {
+            body.push(
+                text(badge)
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         let stt_value = managed.custom_whisper_model.as_deref().unwrap_or("");
         body.push(
             container(labeled_input_advanced(
@@ -1340,6 +1360,40 @@ fn custom_model_status_line(
     match (llm, stt) {
         ("READY", Some(stt)) => format!("READY · {stt}"),
         (llm, _) => llm.to_owned(),
+    }
+}
+
+/// One-line version readout for Settings → About: the desktop app version
+/// beside the shared `essencia-core` version (carried in state from
+/// Layer 5's `CORE_VERSION` re-export, never hardcoded here).
+fn about_version_line(app_version: &str, core_version: &str) -> String {
+    format!("Essencia {app_version} · Core {core_version}")
+}
+
+/// Kind badge line under a Custom GGUF path field, from the Layer-5 header
+/// probe verdict carried in state: `None` (no path set) renders nothing,
+/// a slot/kind mismatch names the expected kind, and an unprobeable file
+/// reads as invalid instead of silently passing as a model.
+fn custom_gguf_kind_badge(kind: Option<GgufKindData>, mmproj_slot: bool) -> Option<String> {
+    match kind {
+        None => None,
+        Some(GgufKindData::Text) => Some(
+            if mmproj_slot {
+                "TEXT GGUF · EXPECTED VISION / MMPROJ"
+            } else {
+                "TEXT GGUF"
+            }
+            .to_owned(),
+        ),
+        Some(GgufKindData::Vision) => Some(
+            if mmproj_slot {
+                "VISION GGUF · MMPROJ"
+            } else {
+                "VISION GGUF · EXPECTED TEXT"
+            }
+            .to_owned(),
+        ),
+        Some(GgufKindData::Unknown) => Some("NOT A VALID GGUF".to_owned()),
     }
 }
 
@@ -2641,6 +2695,11 @@ pub fn settings_with_motion<'a>(
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
                 .width(Length::Fill),
+            text(about_version_line(state.app_version, state.core_version))
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
             note,
         ]
         .spacing(spacing::SM),
@@ -3337,6 +3396,57 @@ mod tests {
         }
         assert_eq!(preset_for_option_label("Unknown tier"), None);
         assert_eq!(preset_for_option_label("Lite (recommended) extra"), None);
+    }
+
+    #[test]
+    fn custom_gguf_kind_badge_names_slot_mismatches_and_invalid_files() {
+        // No path configured: no badge line at all.
+        assert_eq!(custom_gguf_kind_badge(None, false), None);
+        assert_eq!(custom_gguf_kind_badge(None, true), None);
+        // Correct slots badge plainly.
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Text), false).as_deref(),
+            Some("TEXT GGUF")
+        );
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Vision), true).as_deref(),
+            Some("VISION GGUF · MMPROJ")
+        );
+        // Swapped files name the expected kind instead of passing silently.
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Vision), false).as_deref(),
+            Some("VISION GGUF · EXPECTED TEXT")
+        );
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Text), true).as_deref(),
+            Some("TEXT GGUF · EXPECTED VISION / MMPROJ")
+        );
+        // Unprobeable files are invalid, never a silent pass.
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Unknown), false).as_deref(),
+            Some("NOT A VALID GGUF")
+        );
+        assert_eq!(
+            custom_gguf_kind_badge(Some(GgufKindData::Unknown), true).as_deref(),
+            Some("NOT A VALID GGUF")
+        );
+    }
+
+    #[test]
+    fn about_version_line_pairs_app_and_core_versions() {
+        assert_eq!(
+            about_version_line("0.1.0", "1.0.0"),
+            "Essencia 0.1.0 · Core 1.0.0"
+        );
+        // The boot state's carried versions feed the same line (parity
+        // with Layer 5's CORE_VERSION is asserted in the app core tests).
+        let state = boot_with_theme(crate::app::ThemeMode::Light);
+        assert_eq!(
+            about_version_line(state.app_version, state.core_version),
+            format!("Essencia {} · Core 1.0.0", env!("CARGO_PKG_VERSION"))
+        );
+        // Settings (About tab included) still constructs cleanly.
+        let _ = settings(&state);
     }
 
     #[test]

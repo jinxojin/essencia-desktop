@@ -9,6 +9,7 @@ use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
 pub mod ai;
+pub mod ai_catalog;
 pub mod ai_supervisor;
 pub mod backup;
 pub mod blobs;
@@ -49,6 +50,10 @@ pub use ai::{
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
     LocalAiProcessor, McpUploadSlot, check_ai_health, discard_unneeded_image, fallback_process,
     tasks_from_candidates,
+};
+pub use ai_catalog::{
+    GGUF_HEADER_WINDOW_BYTES, GgufKind, GgufProbe, classify_gguf_header, is_gguf_header,
+    probe_gguf_header, probe_gguf_path,
 };
 pub use ai_supervisor::{
     AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,

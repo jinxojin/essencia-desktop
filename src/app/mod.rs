@@ -29,16 +29,16 @@ pub use ai_runtime::AiRuntime;
 pub use domain::{
     AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, BackupExportOutcome,
     BackupImportOutcome, Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardAttach,
-    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink,
+    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink, GgufKindData,
     GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
-    HotkeyAction, HotkeyBindings, HotkeyCombo, ImageLightboxState, LanFirewallInfoData,
-    LanFirewallKindData, LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData,
-    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PairedDeviceSummary,
-    PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome,
-    PeerSyncVaultResolveOutcome, PendingChange, PendingPairRequest, QuickCaptureDraft,
-    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
-    TodoSuggestion, TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, ImageLightboxState,
+    LanFirewallInfoData, LanFirewallKindData, LocalSearchHits, LocalWorkspaceData,
+    ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination,
+    PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState,
+    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingChange, PendingPairRequest,
+    QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget,
+    SyncStatus, TaskStatus, ToastState, ToastTone, TodoSuggestion, TranscriptChunkData,
+    VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -710,6 +710,14 @@ pub enum AppMessage {
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
     /// and error banners are otherwise uncopiable.
     CopyToClipboard(String),
+    /// Dismiss the global floating toast explicitly (its Dismiss action);
+    /// the only way a pinned error toast leaves the screen.
+    DismissToast,
+    /// Deferred expiry for an info toast, armed by the shell when the
+    /// toast appeared ([`INFO_TOAST_TTL_MS`]) and echoed back with the
+    /// toast id: a stale id (toast replaced/dismissed) is dropped, and a
+    /// pinned error toast ignores expiry entirely.
+    ToastExpire(u64),
 }
 
 /// Async side effects emitted by [`update_with_effects`] for the UI shell to run.
@@ -1446,6 +1454,27 @@ pub struct AppState {
     /// Runtime-reported global hotkey backend (ADR-0007 tier) shown in
     /// Settings → Hotkeys; `Inactive` until the runtime reports otherwise.
     pub global_hotkey_status: GlobalHotkeyStatus,
+    /// Desktop app version (`CARGO_PKG_VERSION`) shown in Settings →
+    /// About alongside [`AppState::core_version`].
+    pub app_version: &'static str,
+    /// Shared `essencia-core` version (`CORE_VERSION` via Layer 5) shown
+    /// in Settings → About; the single source of truth lives in the core
+    /// crate, this field only carries it into the UI.
+    pub core_version: &'static str,
+    /// The global floating toast (§0: one pill above every tab): info
+    /// toasts expire via the shell's deferred [`AppMessage::ToastExpire`],
+    /// error toasts stay pinned until [`AppMessage::DismissToast`].
+    pub toast: Option<ToastState>,
+    /// Monotonic toast id source; incremented on every show so a deferred
+    /// expiry for a replaced toast is recognised as stale and dropped.
+    pub toast_seq: u64,
+    /// Probed kind of the Custom LLM `.gguf` (`None` until a path is set):
+    /// refreshed by the Layer-5 probe whenever the managed-AI config
+    /// changes or a workspace loads, then badged in Settings → Local AI.
+    pub custom_llm_gguf_kind: Option<GgufKindData>,
+    /// Probed kind of the Custom vision-projector `.gguf`, same lifecycle
+    /// as [`AppState::custom_llm_gguf_kind`].
+    pub custom_mmproj_gguf_kind: Option<GgufKindData>,
 }
 
 /// Initial honest status line for the offline space.
@@ -1572,6 +1601,12 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         rebinding_global_hotkey: None,
         global_hotkey_rebind_feedback: None,
         global_hotkey_status: GlobalHotkeyStatus::default(),
+        app_version: env!("CARGO_PKG_VERSION"),
+        core_version: crate::services::core::CORE_VERSION,
+        toast: None,
+        toast_seq: 0,
+        custom_llm_gguf_kind: None,
+        custom_mmproj_gguf_kind: None,
     }
 }
 
@@ -2816,6 +2851,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.confirming_empty_trash = false;
             cancel_inline_edit(state);
             state.context_menu = None;
+            state.toast = None;
             effects.push(AppEffect::StoreResetSampleData);
             debug!("synthetic sample data reset");
         }
@@ -3156,6 +3192,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.global_hotkey_bindings = data.global_hotkeys;
                 state.ai_config = data.ai_config;
                 state.managed_ai = data.managed_ai;
+                refresh_custom_gguf_kinds(state);
                 state.db_location = data.db_location;
                 state.store_backed = true;
                 // Honest status: the SQLite workspace is live, MCP is not.
@@ -3657,6 +3694,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::AiManagedConfigChanged(config) => {
             let managed = *config;
             state.managed_ai = managed.clone();
+            refresh_custom_gguf_kinds(state);
             state.ai_managed_error = None;
             debug!("managed AI configuration updated");
             effects.push(AppEffect::StoreSaveManagedAiConfig {
@@ -3742,9 +3780,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                         outcome.folder, outcome.media_exported, outcome.media_referenced
                     );
                     debug!(folder = %outcome.folder, "workspace backup export finished");
+                    show_info_toast(state, format!("Backup exported to {}", outcome.folder));
                     state.last_export_result = Some(Ok(outcome));
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Backup export failed: {err}"));
                     state.last_export_result = Some(Err(err));
                     debug!("workspace backup export failed");
                 }
@@ -3774,11 +3814,13 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 Ok(outcome) => {
                     state.status = outcome.summary_line();
                     debug!("workspace backup import finished");
+                    show_info_toast(state, outcome.summary_line());
                     state.last_import_result = Some(Ok(outcome));
                     // Merged rows must show immediately.
                     effects.push(AppEffect::StoreReloadWorkspace);
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Backup import failed: {err}"));
                     state.last_import_result = Some(Err(err));
                     debug!("workspace backup import failed");
                 }
@@ -4087,6 +4129,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     }
                 }
                 Err(err) => {
+                    // Sync failures are pinned error toasts (visible on any
+                    // tab) on top of the panel-local error copy. Silent
+                    // auto-sync failures never reach this arm.
+                    show_error_toast(state, format!("Sync failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -4346,10 +4392,71 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         // Deliberately inert here: the clipboard write is a UI-shell side
         // effect executed via `iced::clipboard::write` in
-        // `crate::ui::update_app`.
+        // `crate::ui::update_app`, which also raises the "Copied" info
+        // toast — the core transition itself stays effect-free.
         AppMessage::CopyToClipboard(_) => {}
+        AppMessage::DismissToast => {
+            state.toast = None;
+        }
+        AppMessage::ToastExpire(id) => {
+            // Only the live info toast expires: a stale id (the toast was
+            // replaced or dismissed meanwhile) is dropped, and a pinned
+            // error toast ignores expiry until explicitly dismissed.
+            if state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.id == id && !toast.is_pinned())
+            {
+                state.toast = None;
+            }
+        }
     }
     effects
+}
+
+/// Shows the one global info toast, replacing whatever is showing and
+/// minting a fresh id so the shell's deferred expiry matches this toast.
+pub fn show_info_toast(state: &mut AppState, text: String) {
+    state.toast_seq += 1;
+    state.toast = Some(ToastState {
+        id: state.toast_seq,
+        text,
+        tone: ToastTone::Info,
+    });
+}
+
+/// Shows the one global error toast, pinned until
+/// [`AppMessage::DismissToast`] — expiry replies never clear it.
+pub fn show_error_toast(state: &mut AppState, text: String) {
+    state.toast_seq += 1;
+    state.toast = Some(ToastState {
+        id: state.toast_seq,
+        text,
+        tone: ToastTone::Error,
+    });
+}
+
+/// Re-probes the Custom preset's GGUF files through Layer 5
+/// (`crate::services::ai_catalog`) into the badge kinds carried by state.
+/// A blank path clears the verdict (`None`); a configured path that is
+/// missing or not a readable GGUF probes [`GgufKindData::Unknown`].
+fn refresh_custom_gguf_kinds(state: &mut AppState) {
+    state.custom_llm_gguf_kind = state
+        .managed_ai
+        .custom_llm_model
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| {
+            GgufKindData::from(crate::services::probe_gguf_path(std::path::Path::new(path)))
+        });
+    state.custom_mmproj_gguf_kind = state
+        .managed_ai
+        .custom_mmproj_model
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| {
+            GgufKindData::from(crate::services::probe_gguf_path(std::path::Path::new(path)))
+        });
 }
 
 fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
@@ -5908,6 +6015,183 @@ mod tests {
         let fx = update_with_effects(&mut state, AppMessage::CopyToClipboard("boom".to_owned()));
         assert!(fx.is_empty());
         assert!(state.pending_changes.is_empty());
+        // The shell raises the "Copied" toast around the write; the pure
+        // core transition itself never shows one.
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn info_toast_expires_on_matching_id_only_and_error_toast_stays_pinned() {
+        let mut state = boot();
+        show_info_toast(&mut state, "Backup exported".to_owned());
+        let info = state.toast.clone().expect("info toast showing");
+        assert_eq!(info.tone, ToastTone::Info);
+        assert!(!info.is_pinned());
+        // A stale expiry (wrong id) is dropped; the matching id expires it.
+        update(&mut state, AppMessage::ToastExpire(info.id + 99));
+        assert!(
+            state.toast.is_some(),
+            "stale expiry must not clear the toast"
+        );
+        update(&mut state, AppMessage::ToastExpire(info.id));
+        assert!(
+            state.toast.is_none(),
+            "matching expiry clears an info toast"
+        );
+
+        show_error_toast(&mut state, "Sync failed: unreachable".to_owned());
+        let error = state.toast.clone().expect("error toast showing");
+        assert!(error.is_pinned());
+        // Pinned: expiry — even with the matching id — and Esc-tier closes
+        // never clear an error toast; only explicit Dismiss does.
+        update(&mut state, AppMessage::ToastExpire(error.id));
+        assert!(state.toast.is_some(), "pinned error ignores expiry");
+        update(&mut state, AppMessage::CloseOverlay);
+        assert!(state.toast.is_some(), "pinned error ignores CloseOverlay");
+        update(&mut state, AppMessage::DismissToast);
+        assert!(state.toast.is_none(), "Dismiss clears a pinned error");
+    }
+
+    #[test]
+    fn backup_and_sync_outcomes_raise_global_toasts() {
+        let mut state = boot();
+        // Export success: info toast naming the folder.
+        update(
+            &mut state,
+            AppMessage::ExportBackupFinished(Ok(BackupExportOutcome {
+                folder: "/data/exports/essencia-backup-20261215-101500".to_owned(),
+                media_referenced: 0,
+                media_exported: 0,
+                media_skipped: 0,
+            })),
+        );
+        let toast = state.toast.clone().expect("export success toast");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert!(
+            toast
+                .text
+                .contains("/data/exports/essencia-backup-20261215-101500")
+        );
+        update(&mut state, AppMessage::DismissToast);
+
+        // Export failure: pinned error toast with the reason verbatim.
+        update(
+            &mut state,
+            AppMessage::ExportBackupFinished(Err("disk full".to_owned())),
+        );
+        let toast = state.toast.clone().expect("export failure toast");
+        assert_eq!(toast.tone, ToastTone::Error);
+        assert!(toast.text.contains("disk full"));
+        update(&mut state, AppMessage::DismissToast);
+
+        // Import success: info toast with the honest counts summary.
+        update(
+            &mut state,
+            AppMessage::ImportBackupFinished(Ok(BackupImportOutcome {
+                captures: 2,
+                trashed_captures: 0,
+                tasks: 1,
+                collections: 1,
+                events: 0,
+                media_referenced: 0,
+                media_imported: 0,
+                media_skipped: 0,
+            })),
+        );
+        let toast = state.toast.clone().expect("import success toast");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert!(toast.text.contains("Imported 2 captures"));
+        update(&mut state, AppMessage::DismissToast);
+
+        // Import failure: pinned error toast.
+        update(
+            &mut state,
+            AppMessage::ImportBackupFinished(Err("no backup.json found".to_owned())),
+        );
+        let toast = state.toast.clone().expect("import failure toast");
+        assert_eq!(toast.tone, ToastTone::Error);
+        assert!(toast.text.contains("no backup.json found"));
+        update(&mut state, AppMessage::DismissToast);
+
+        // Peer sync failure: pinned error toast over the panel copy.
+        update(
+            &mut state,
+            AppMessage::PeerSyncSyncFinished(Err("Sync now reached no peers".to_owned())),
+        );
+        let toast = state.toast.clone().expect("sync failure toast");
+        assert_eq!(toast.tone, ToastTone::Error);
+        assert!(toast.text.contains("Sync now reached no peers"));
+    }
+
+    #[test]
+    fn boot_state_carries_app_and_core_versions_in_parity() {
+        let state = boot();
+        assert_eq!(state.app_version, env!("CARGO_PKG_VERSION"));
+        // Parity through Layer 5: state carries the shared core constant.
+        assert_eq!(state.core_version, crate::services::core::CORE_VERSION);
+        assert_eq!(state.core_version, "1.0.0");
+    }
+
+    /// Minimal synthetic GGUF v3 header with the given tensor names (no KV
+    /// section) for on-disk probe tests through the app transition.
+    fn synthetic_gguf_header(tensors: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for name in tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn managed_config_change_reprobes_custom_gguf_kinds_into_state() {
+        let dir = std::env::temp_dir().join(format!("essencia-app-gguf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create gguf probe temp dir");
+        let llm_path = dir.join("model.gguf");
+        let mmproj_path = dir.join("mmproj.gguf");
+        std::fs::write(&llm_path, synthetic_gguf_header(&["token_embd.weight"]))
+            .expect("write text gguf fixture");
+        std::fs::write(&mmproj_path, synthetic_gguf_header(&["v.conv.weight"]))
+            .expect("write vision gguf fixture");
+
+        let mut state = boot();
+        assert_eq!(state.custom_llm_gguf_kind, None);
+        assert_eq!(state.custom_mmproj_gguf_kind, None);
+        let llm = llm_path.to_string_lossy().into_owned();
+        let mmproj = mmproj_path.to_string_lossy().into_owned();
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                custom_llm_model: Some(llm.clone()),
+                custom_mmproj_model: Some(mmproj.clone()),
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
+        assert_eq!(state.custom_mmproj_gguf_kind, Some(GgufKindData::Vision));
+
+        // A missing configured file probes Unknown; clearing the path
+        // clears the verdict entirely.
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                custom_llm_model: Some(dir.join("gone.gguf").to_string_lossy().into_owned()),
+                custom_mmproj_model: None,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Unknown));
+        assert_eq!(state.custom_mmproj_gguf_kind, None);
+
+        let _ = (llm, mmproj);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Attach a local WAV path to the boot voice memo.

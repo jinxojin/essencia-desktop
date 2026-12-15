@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::services::{
     AiConfig, AiHealthStatus, AiRuntimeMode, CaptureDetailRecord, CapturePipelineOutput,
     CaptureRecord, ClipboardRecord, CollectionRecord, ComputeTarget, EventRecord,
-    ExtractedLinkRecord, ExtractedTaskSpec, LanFirewallKind, LanFirewallProbe, ManagedAiConfig,
-    ManagedAiSnapshot, McpWorkspaceSnapshot, ModelPreset, SearchHitIds, ServiceCaptureKind,
-    ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord,
-    TranscriptChunkRecord, VaultConflict, WorkspaceData,
+    ExtractedLinkRecord, ExtractedTaskSpec, GgufKind, LanFirewallKind, LanFirewallProbe,
+    ManagedAiConfig, ManagedAiSnapshot, McpWorkspaceSnapshot, ModelPreset, SearchHitIds,
+    ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord,
+    TodoSuggestionRecord, TranscriptChunkRecord, VaultConflict, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -544,6 +544,77 @@ impl From<ManagedAiConfig> for ManagedAiConfigData {
             custom_mmproj_model: config.custom_mmproj_model,
             custom_whisper_model: config.custom_whisper_model,
         }
+    }
+}
+
+/// App-domain mirror of the service-layer [`GgufKind`] probe outcome for a
+/// Custom preset file (Layer 5 probes the header; Layer 1 only carries the
+/// verdict into state so Settings can badge the LLM/mmproj fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufKindData {
+    /// Text LLM GGUF (header carries `token_embd.weight`).
+    Text,
+    /// Vision projector GGUF (`--mmproj`).
+    Vision,
+    /// Truncated, non-GGUF, unsupported, or tensor-name silent.
+    Unknown,
+}
+
+impl GgufKindData {
+    /// Human badge label shared with the service-layer probe.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text GGUF",
+            Self::Vision => "Vision GGUF",
+            Self::Unknown => "Unknown GGUF",
+        }
+    }
+}
+
+impl From<GgufKind> for GgufKindData {
+    fn from(kind: GgufKind) -> Self {
+        match kind {
+            GgufKind::Text => Self::Text,
+            GgufKind::Vision => Self::Vision,
+            GgufKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Tone of the global floating toast (§0: red is a signal color only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    /// Transient confirmation ("Backup exported…", "Copied…"): the shell
+    /// expires it after [`INFO_TOAST_TTL_MS`]; Dismiss hides it sooner.
+    Info,
+    /// Failure the user must acknowledge: **pinned** until explicitly
+    /// dismissed — never auto-expired, never cleared by Esc tiers.
+    Error,
+}
+
+/// How long an info toast stays up before the shell expires it (mirrors
+/// Mobile's ~3 s one-shot `notify`).
+pub const INFO_TOAST_TTL_MS: u64 = 3_000;
+
+/// The single global floating toast: one message, one slot, visible on
+/// every tab. `id` is a per-show sequence (minted by the app core) so the
+/// shell's deferred expiry reply can be matched to its toast — a stale
+/// reply for a replaced toast is dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastState {
+    /// Monotonic per-show id guarding the deferred expiry.
+    pub id: u64,
+    /// Full message text (copyable verbatim from the toast's Copy action).
+    pub text: String,
+    /// Info (auto-expires) vs error (pinned until dismissed).
+    pub tone: ToastTone,
+}
+
+impl ToastState {
+    /// `true` while this toast must never auto-expire: errors stay pinned
+    /// until [`AppMessage::DismissToast`](super::AppMessage::DismissToast).
+    pub fn is_pinned(&self) -> bool {
+        matches!(self.tone, ToastTone::Error)
     }
 }
 

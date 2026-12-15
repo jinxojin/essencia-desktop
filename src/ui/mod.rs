@@ -1110,12 +1110,32 @@ fn share_clipboard_text(state: &AppState, message: &AppMessage) -> Option<String
     }
 }
 
+/// Deferred expiry for one info toast, armed whenever a *new* info toast
+/// appears through [`update_app`]. The sleep is created inside the async
+/// block (deferred), mirroring the Essential Key hold timer, so building
+/// the task in headless unit tests never needs a live reactor.
+fn toast_expire_task(id: u64) -> Task<AppMessage> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(Duration::from_millis(crate::app::INFO_TOAST_TTL_MS)).await;
+            AppMessage::ToastExpire(id)
+        },
+        |message| message,
+    )
+}
+
 fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, Vec<AppEffect>) {
     // Copy-to-clipboard is executed by the shell (the core transition is a
     // deliberate no-op): iced text is not mouse-selectable, so this is the
-    // only way users can lift error strings out of banners.
+    // only way users can lift error strings out of banners. The write is
+    // confirmed with the global info toast (which expires on its own).
     if let AppMessage::CopyToClipboard(text) = message {
-        return (iced::clipboard::write(text), Vec::new());
+        crate::app::show_info_toast(state, "Copied to clipboard.".to_owned());
+        let id = state.toast.as_ref().map_or(0, |toast| toast.id);
+        return (
+            Task::batch(vec![iced::clipboard::write(text), toast_expire_task(id)]),
+            Vec::new(),
+        );
     }
     // Slice 3: the Share submenu's Copy as Plaintext / Markdown is formatted
     // by the pure core and written here — capture BEFORE the core transition
@@ -1157,11 +1177,22 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     let capture_before = state.quick_capture_open;
     let query_before = state.search_query.clone();
     let index_before = state.search_selected_index;
+    // Global toast: remember the showing toast id so a transition that
+    // raises a fresh info toast arms exactly one deferred expiry for it
+    // (pinned error toasts never expire; a replaced toast's stale expiry
+    // is dropped by the core id match).
+    let toast_before = state.toast.as_ref().map(|toast| toast.id);
     let query_changed = matches!(message, AppMessage::SearchQueryChanged(_));
     let field_cycled = matches!(message, AppMessage::QuickCaptureCycleField { .. });
     let effects = crate::app::update_with_effects(state, message);
 
     let mut tasks: Vec<Task<AppMessage>> = Vec::new();
+    if let Some(toast) = &state.toast
+        && !toast.is_pinned()
+        && Some(toast.id) != toast_before
+    {
+        tasks.push(toast_expire_task(toast.id));
+    }
     if let Some(text) = share_copy {
         tasks.push(iced::clipboard::write(text));
     }
@@ -2107,6 +2138,28 @@ mod tests {
         let _ = update_shell(&mut live, UiMessage::App(AppMessage::ToggleReducedMotion));
         assert!(!live.motion.is_animating());
         assert!(!should_request_frames(&live));
+    }
+
+    #[test]
+    fn shell_copy_action_raises_an_expiring_info_toast() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(shell.app.toast.is_none());
+        // The shell executes the clipboard write and confirms with the
+        // global info toast (expiry armed by its deferred task).
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::CopyToClipboard("boom".to_owned())),
+        );
+        let toast = shell.app.toast.clone().expect("copy raises an info toast");
+        assert_eq!(toast.tone, app::ToastTone::Info);
+        assert!(!toast.is_pinned());
+        assert!(toast.text.contains("Copied"));
+        // Matching deferred expiry clears it.
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::ToastExpire(toast.id)),
+        );
+        assert!(shell.app.toast.is_none());
     }
 
     #[test]

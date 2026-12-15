@@ -205,6 +205,7 @@ fn services_and_integrations_layers_stay_one_way() {
     for rel in [
         "src/services/mod.rs",
         "src/services/ai.rs",
+        "src/services/ai_catalog.rs",
         "src/services/ai_supervisor.rs",
         "src/services/media.rs",
         "src/services/blobs.rs",
@@ -732,6 +733,55 @@ fn essencia_transport_iroh_and_qrcode_stay_layer_isolated() {
         transport.contains("essencia-pair/v1"),
         "peer_transport.rs must register the essencia-pair/v1 ALPN"
     );
+}
+
+/// Step 5 parity sweep: `CORE_VERSION` reaches the UI only through Layer 5
+/// (`services::core`) into app state, and the Layer-5 GGUF probe classifies
+/// the Custom slots without the UI ever naming the services layer.
+#[test]
+fn core_version_and_gguf_probe_parity_across_layers() {
+    use essencia::app::{GgufKindData, ToastTone};
+    use essencia::services::ai_catalog::{GgufKind, probe_gguf_header};
+
+    // CORE_VERSION parity: upstream constant == Layer-5 re-export == the
+    // value carried in boot app state (what Settings → About renders).
+    assert_eq!(essencia::services::core::CORE_VERSION, "1.0.0");
+    let state = boot();
+    assert_eq!(state.core_version, essencia::services::core::CORE_VERSION);
+    assert_eq!(state.app_version, env!("CARGO_PKG_VERSION"));
+
+    // GGUF probe parity through the public Layer-5 surface.
+    let mut text_bytes = Vec::new();
+    text_bytes.extend_from_slice(b"GGUF");
+    text_bytes.extend_from_slice(&3u32.to_le_bytes());
+    text_bytes.extend_from_slice(&1u64.to_le_bytes());
+    text_bytes.extend_from_slice(&0u64.to_le_bytes());
+    let name = "token_embd.weight";
+    text_bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    text_bytes.extend_from_slice(name.as_bytes());
+    text_bytes.extend_from_slice(&0u32.to_le_bytes());
+    text_bytes.extend_from_slice(&0u32.to_le_bytes());
+    text_bytes.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        probe_gguf_header(&text_bytes),
+        essencia::services::GgufProbe::Text
+    );
+    assert_eq!(
+        GgufKindData::from(GgufKind::Text),
+        GgufKindData::Text,
+        "app mirror matches the Layer-5 verdict"
+    );
+    assert_eq!(
+        probe_gguf_header(b"not a gguf"),
+        essencia::services::GgufProbe::Unknown
+    );
+
+    // Toast state is pure app data: errors pin, info does not.
+    let mut toast_state = boot();
+    essencia::app::show_error_toast(&mut toast_state, "sync failed".to_owned());
+    let toast = toast_state.toast.clone().expect("error toast showing");
+    assert!(toast.is_pinned());
+    assert_eq!(toast.tone, ToastTone::Error);
 }
 
 fn hex_color_literals(source: &str) -> Vec<String> {
