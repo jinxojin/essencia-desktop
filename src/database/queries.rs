@@ -2242,6 +2242,27 @@ impl Database {
         Ok(())
     }
 
+    /// Stamp the sync triple on one event row inside an open transaction.
+    pub async fn set_event_sync_stamp_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        source_id: &str,
+        event_id: &str,
+        hlc: &str,
+        origin_device: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE events SET hlc = ?, origin_device = ? WHERE source_id = ? AND event_id = ?",
+        )
+        .bind(hlc)
+        .bind(origin_device)
+        .bind(source_id)
+        .bind(event_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
     /// Append one sealed event to the append-only `sync_events` log inside an
     /// open transaction. Duplicate `event_id`s are ignored, matching mobile's
     /// `append_event` idempotency rule.

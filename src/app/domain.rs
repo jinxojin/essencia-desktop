@@ -915,6 +915,58 @@ impl From<VaultConflict> for VaultConflictData {
     }
 }
 
+/// Backup export reply payload (ADR-0075/0096): exported folder plus
+/// honest media-sidecar counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupExportOutcome {
+    /// Exported backup folder path.
+    pub folder: String,
+    /// Distinct referenced media hashes in the workspace.
+    pub media_referenced: usize,
+    /// Blobs verified and copied into `media/<hash>`.
+    pub media_exported: usize,
+    /// Referenced blobs skipped (missing/tampered, or media off).
+    pub media_skipped: usize,
+}
+
+/// Backup import-merge reply payload (ADR-0075): records actually
+/// applied plus media ingest counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupImportOutcome {
+    /// Active captures applied.
+    pub captures: usize,
+    /// Trashed captures applied.
+    pub trashed_captures: usize,
+    /// Tasks applied.
+    pub tasks: usize,
+    /// Collections applied.
+    pub collections: usize,
+    /// Calendar events applied.
+    pub events: usize,
+    /// Distinct media hashes referenced by the imported captures.
+    pub media_referenced: usize,
+    /// Blobs newly ingested into the blob store (verified).
+    pub media_imported: usize,
+    /// Referenced blobs skipped (missing/corrupt/already present).
+    pub media_skipped: usize,
+}
+
+impl BackupImportOutcome {
+    /// One-line honest summary for the Settings status copy.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Imported {} captures, {} tasks, {} collections, {} events · media {}/{} files ({} skipped)",
+            self.captures,
+            self.tasks,
+            self.collections,
+            self.events,
+            self.media_imported,
+            self.media_referenced,
+            self.media_skipped
+        )
+    }
+}
+
 /// Vault-conflict resolution reply payload (ADR-0090): the newly paired
 /// device plus how the conflict was resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]

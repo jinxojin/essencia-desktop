@@ -19,14 +19,14 @@ use crate::services::{
     AcceptedOutcome, AiConfig, CaptureRecord, CollectionRecord, IncomingPairRequest,
     LOCAL_SOURCE_ID, ManagedAiConfig, PairDecisionSender, PairFromCodeOutcome, PairRequestHandler,
     PeerSyncService, PeerTransportError, ServiceTaskStatus, SpaceStore, StoreOpenMode,
-    SyncSecretStore, TaskRecord, default_exports_dir, export_workspace_backup, format_local_iso,
-    now_local,
+    SyncSecretStore, TaskRecord, default_exports_dir, export_workspace_backup_with_media,
+    format_local_iso, import_backup_merge, now_local,
 };
 
 use super::domain::{
-    LocalSearchHits, LocalWorkspaceData, PairedDeviceSummary, PeerSyncInfoData,
-    PeerSyncPairOutcome, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest,
-    StoreOpenTarget,
+    BackupExportOutcome, BackupImportOutcome, LocalSearchHits, LocalWorkspaceData,
+    PairedDeviceSummary, PeerSyncInfoData, PeerSyncPairOutcome, PeerSyncSyncOutcome,
+    PeerSyncVaultResolveOutcome, PendingPairRequest, StoreOpenTarget,
 };
 use super::{AppEffect, AppMessage, EffectFamily};
 
@@ -1035,14 +1035,38 @@ impl StoreRuntime {
                 }
             }
             AppEffect::StoreReloadWorkspace => Some(self.reload_message().await),
-            AppEffect::StoreExportBackup { exports_root } => {
+            AppEffect::StoreExportBackup {
+                exports_root,
+                include_media,
+            } => {
                 let root = exports_root
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(default_exports_dir);
-                let result = export_workspace_backup(store, &root, now_local())
-                    .await
-                    .map(|summary| summary.folder.display().to_string());
+                let result =
+                    export_workspace_backup_with_media(store, &root, now_local(), include_media)
+                        .await
+                        .map(|summary| BackupExportOutcome {
+                            folder: summary.export.folder.display().to_string(),
+                            media_referenced: summary.media_referenced,
+                            media_exported: summary.media_exported,
+                            media_skipped: summary.media_skipped,
+                        });
                 Some(AppMessage::ExportBackupFinished(result))
+            }
+            AppEffect::StoreImportBackup { path } => {
+                let result = import_backup_merge(store, std::path::Path::new(&path))
+                    .await
+                    .map(|summary| BackupImportOutcome {
+                        captures: summary.captures,
+                        trashed_captures: summary.trashed_captures,
+                        tasks: summary.tasks,
+                        collections: summary.collections,
+                        events: summary.events,
+                        media_referenced: summary.media_referenced,
+                        media_imported: summary.media_imported,
+                        media_skipped: summary.media_skipped,
+                    });
+                Some(AppMessage::ImportBackupFinished(result))
             }
             // Peer-sync effects were dispatched to `execute_peer_sync`
             // above; they can never reach this match.
@@ -1898,11 +1922,12 @@ mod tests {
         let message = runtime()
             .execute(AppEffect::StoreExportBackup {
                 exports_root: Some(root.display().to_string()),
+                include_media: true,
             })
             .await
             .expect("export reply");
         let path = match message {
-            AppMessage::ExportBackupFinished(Ok(path)) => path,
+            AppMessage::ExportBackupFinished(Ok(outcome)) => outcome.folder,
             AppMessage::ExportBackupFinished(Err(err)) => panic!("export failed: {err}"),
             other => panic!("unexpected reply: {other:?}"),
         };
@@ -1931,6 +1956,7 @@ mod tests {
         let message = runtime()
             .execute(AppEffect::StoreExportBackup {
                 exports_root: Some(blocker.display().to_string()),
+                include_media: true,
             })
             .await
             .expect("export reply");

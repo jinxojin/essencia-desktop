@@ -214,6 +214,7 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/services/datetime.rs",
         "src/services/core.rs",
         "src/services/export.rs",
+        "src/services/backup.rs",
     ] {
         let services = strip_comment_lines(&read_source(rel));
         assert!(!services.contains("use iced") && !services.contains("iced::"));

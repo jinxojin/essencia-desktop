@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::database::queries::{
     AiEnrichment, DbCapture, DbTask, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection,
-    NewLink, NewSyncEvent, NewTask, SyncMeta,
+    NewEvent, NewLink, NewSyncEvent, NewTask, SyncMeta,
 };
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
@@ -138,6 +138,9 @@ const TASK_SYNC_STATE_SQL: &str =
     "UPDATE tasks SET sync_state = ? WHERE source_id = ? AND task_id = ?";
 const COLLECTION_SYNC_STATE_SQL: &str =
     "UPDATE collections SET sync_state = ? WHERE source_id = ? AND collection_id = ?";
+const EVENT_SYNC_STATE_SQL: &str =
+    "UPDATE events SET sync_state = ? WHERE source_id = ? AND event_id = ?";
+const EVENT_UPDATE_SQL: &str = "UPDATE events SET title = ?, time_label = ?, location = ? WHERE source_id = ? AND event_id = ?";
 
 /// How a [`SpaceStore`] should be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +542,41 @@ impl SpaceStore {
     /// carry only BLAKE3 hashes; this resolves them to per-device paths.
     pub fn blob_store(&self) -> &BlobStore {
         &self.blobs
+    }
+
+    /// Every distinct BLAKE3 media hash referenced by active or trashed
+    /// local captures (ADR-0096 backup sidecar), first-seen order: the
+    /// `audio_asset` / `image_asset` wire columns plus hash-shaped
+    /// `audio_path` values and blob-store paths whose file name is a hash.
+    /// Sample keys and plain device paths are not content addresses and
+    /// are dropped.
+    pub async fn referenced_media_hashes(&self) -> Result<Vec<String>, DbError> {
+        fn hash_of(value: Option<&str>) -> Option<String> {
+            let value = value?;
+            if is_blob_hash(value) {
+                return Some(value.to_owned());
+            }
+            let name = Path::new(value).file_name()?.to_str()?;
+            is_blob_hash(name).then(|| name.to_owned())
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut rows = self.db.list_captures(LOCAL_SOURCE_ID).await?;
+        rows.extend(self.db.list_trashed_captures(LOCAL_SOURCE_ID).await?);
+        for row in &rows {
+            for candidate in [
+                hash_of(row.image_asset.as_deref()),
+                hash_of(row.audio_asset.as_deref()),
+                hash_of(row.audio_path.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !seen.contains(&candidate) {
+                    seen.push(candidate);
+                }
+            }
+        }
+        Ok(seen)
     }
 
     /// Resolve a synced capture's `audio_asset` hash to this device's local
@@ -2049,6 +2087,87 @@ impl SpaceStore {
                 .await?;
         }
         Ok(deleted)
+    }
+
+    /// Insert-or-update a calendar event in `source_id`, honoring the
+    /// quiet outbox rule. Local UUID-ID rows dual-write a sealed
+    /// `space_event` upsert in the same transaction (ADR-0075 import-merge
+    /// rides this path so imported events enter the sync log too).
+    pub async fn save_event(&self, source_id: &str, record: &EventRecord) -> Result<(), DbError> {
+        let sync_state = outbox_sync_state(source_id);
+        let dual = dual_sync_target(source_id, &record.id);
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
+        let existing = self
+            .db
+            .list_events(source_id)
+            .await?
+            .into_iter()
+            .any(|row| row.event_id == record.id);
+        let mut tx = self.db.pool().begin().await?;
+        if existing {
+            sqlx::query(EVENT_UPDATE_SQL)
+                .bind(&record.title)
+                .bind(&record.time_label)
+                .bind(&record.location)
+                .bind(source_id)
+                .bind(&record.id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            self.db
+                .insert_event_tx(
+                    &mut tx,
+                    &NewEvent {
+                        event_id: record.id.clone(),
+                        source_id: source_id.to_owned(),
+                        title: record.title.clone(),
+                        time_label: record.time_label.clone(),
+                        location: record.location.clone(),
+                        remote_id: None,
+                        sync_state: sync_state.to_owned(),
+                        remote_updated_at: None,
+                        raw_payload_json: None,
+                    },
+                )
+                .await?;
+        }
+        sqlx::query(EVENT_SYNC_STATE_SQL)
+            .bind(sync_state)
+            .bind(source_id)
+            .bind(&record.id)
+            .execute(&mut *tx)
+            .await?;
+        if dual {
+            let device = self.sync.identity_snapshot().device_id().clone();
+            self.db
+                .set_event_sync_stamp_tx(&mut tx, source_id, &record.id, &hlc_enc, device.as_str())
+                .await?;
+            let payload = SpaceEvent {
+                id: EntityId::parse(&record.id).map_err(|err| {
+                    DbError::from(sqlx::Error::Protocol(format!("event id invalid: {err}")))
+                })?,
+                source_id: LOCAL_SOURCE_ID.to_owned(),
+                title: record.title.clone(),
+                time_label: record.time_label.clone(),
+                location: record.location.clone(),
+                stamp: SyncStamp {
+                    hlc: Hlc::decode(&hlc_enc).unwrap_or(Hlc::ZERO),
+                    device,
+                    deleted: false,
+                },
+            };
+            let event =
+                SyncEvent::space_event_upsert(self.sync.identity_snapshot().vault(), &payload)
+                    .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
+        tx.commit().await?;
+        self.record_outbox(source_id, "event-save", &format!("event {}", record.id))
+            .await
     }
 
     /// Delete an event within `source_id`; queues an outbox entry only for

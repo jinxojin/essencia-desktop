@@ -88,6 +88,23 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         body.push(ai_processing_badge(mode, "EXPORTING"));
     }
     body.push(
+        toggle_switch(
+            mode,
+            "Include media files",
+            state.backup_include_media,
+            AppMessage::BackupIncludeMediaToggled,
+        )
+        .into(),
+    );
+    body.push(
+        text("Also copies verified image and audio blobs into a media/ sidecar folder (named by content hash).")
+            .font(UI_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill)
+            .into(),
+    );
+    body.push(
         action_button(
             mode,
             ButtonVariant::Primary,
@@ -101,7 +118,8 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .into(),
     );
     match &state.last_export_result {
-        Some(Ok(path)) => {
+        Some(Ok(outcome)) => {
+            let path = outcome.folder.clone();
             body.push(
                 Row::with_children(vec![
                     text(path.clone())
@@ -110,11 +128,86 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         .color(parse_hex(tokens.text_primary))
                         .width(Length::Fill)
                         .into(),
-                    compact_copy_button(mode, AppMessage::CopyToClipboard(path.clone())),
+                    compact_copy_button(mode, AppMessage::CopyToClipboard(path)),
                 ])
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
                 .into(),
+            );
+            body.push(
+                text(format!(
+                    "Media: {} of {} files exported ({} skipped).",
+                    outcome.media_exported, outcome.media_referenced, outcome.media_skipped
+                ))
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        Some(Err(err)) => {
+            body.push(copyable_error_banner(
+                mode,
+                err,
+                AppMessage::CopyToClipboard(err.clone()),
+            ));
+        }
+        None => {}
+    }
+
+    body.push(divider_subtle(mode).into());
+    body.push(section_label(mode, "IMPORT BACKUP"));
+    body.push(
+        text("Merge a backup folder (or its backup.json) into this workspace by id. Existing captures, tasks, and collections are kept; a media/ sidecar, when present, is verified by hash before its files are imported.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+    );
+    body.push(
+        container(labeled_input_advanced(
+            mode,
+            "BACKUP FOLDER OR backup.json PATH",
+            "/home/user/exports/essencia-backup-20261212-093000",
+            state.backup_import_path.as_str(),
+            AppMessage::BackupImportPathChanged,
+            InputExtras {
+                hint: None,
+                mono: true,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+    );
+    if state.import_in_progress {
+        body.push(ai_processing_badge(mode, "IMPORTING"));
+    }
+    body.push(
+        action_button(
+            mode,
+            ButtonVariant::Secondary,
+            "Import backup",
+            if state.import_in_progress || state.backup_import_path.trim().is_empty() {
+                None
+            } else {
+                Some(AppMessage::ImportBackupRequested)
+            },
+        )
+        .into(),
+    );
+    match &state.last_import_result {
+        Some(Ok(outcome)) => {
+            body.push(
+                text(outcome.summary_line())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill)
+                    .into(),
             );
         }
         Some(Err(err)) => {
@@ -3179,11 +3272,17 @@ mod tests {
             // Succeeded: exported path row + copy button.
             update(
                 &mut state,
-                AppMessage::ExportBackupFinished(Ok(
-                    "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
-                        .to_owned(),
-                )),
+                AppMessage::ExportBackupFinished(Ok(crate::app::BackupExportOutcome {
+                    folder:
+                        "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
+                            .to_owned(),
+                    media_referenced: 2,
+                    media_exported: 2,
+                    media_skipped: 0,
+                })),
             );
+            // Import block renders in its idle state too.
+            let _ = settings(&state);
             assert!(!state.export_in_progress);
             let _ = settings(&state);
             // Failed: copyable error banner instead of a path row.

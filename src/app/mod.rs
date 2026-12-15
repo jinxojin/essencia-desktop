@@ -27,17 +27,18 @@ use uuid::Uuid;
 
 pub use ai_runtime::AiRuntime;
 pub use domain::{
-    AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, Capture, CaptureDetail,
-    CaptureDetailData, CaptureKind, ClipboardAttach, ClipboardPreview, Collection,
-    ContextMenuState, ContextMenuTarget, ExtractedLink, GlobalHotkeyAction, GlobalHotkeyBackend,
-    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
-    ImageLightboxState, LanFirewallInfoData, LanFirewallKindData, LocalSearchHits,
-    LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData,
-    NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
-    PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingChange,
-    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
-    StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData,
-    VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+    AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, BackupExportOutcome,
+    BackupImportOutcome, Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardAttach,
+    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink,
+    GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
+    HotkeyAction, HotkeyBindings, HotkeyCombo, ImageLightboxState, LanFirewallInfoData,
+    LanFirewallKindData, LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData,
+    ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination, PairedDeviceSummary,
+    PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome,
+    PeerSyncVaultResolveOutcome, PendingChange, PendingPairRequest, QuickCaptureDraft,
+    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
+    TodoSuggestion, TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -593,11 +594,22 @@ pub enum AppMessage {
     /// 1-click workspace backup: export every capture (with tags,
     /// transcripts, links, and tasks), tasks, collections, and events to
     /// portable Markdown files plus a lossless `backup.json` inside a
-    /// timestamped folder in the exports directory.
+    /// timestamped folder in the exports directory. The
+    /// "Include media files" toggle (`backup_include_media`, default ON)
+    /// also copies the verified `media/<hash>` sidecar (ADR-0096).
     ExportBackupRequested,
-    /// Backup export finished: `Ok(<export folder path>)` on success or
-    /// `Err(reason)` when the export could not be written.
-    ExportBackupFinished(Result<String, String>),
+    /// Toggle the media sidecar on backup export (ADR-0096).
+    BackupIncludeMediaToggled(bool),
+    /// Backup export finished: `Ok(outcome)` on success or `Err(reason)`
+    /// when the export could not be written.
+    ExportBackupFinished(Result<BackupExportOutcome, String>),
+    /// Edit the backup import path draft (backup folder or `backup.json`).
+    BackupImportPathChanged(String),
+    /// Import-merge the drafted backup path (ADR-0075): merges by id
+    /// without wiping existing data, ingesting any `media/` sidecar.
+    ImportBackupRequested,
+    /// Import-merge finished: honest applied counts, or the failure.
+    ImportBackupFinished(Result<BackupImportOutcome, String>),
     /// Load (or refresh) the peer-sync identity panel: device id,
     /// fingerprint, pairing code, paired devices, and sealed-event count.
     /// Separate from Essential MCP sync — never touches `sync_status`.
@@ -881,6 +893,13 @@ pub enum AppEffect {
         /// directory. Tests pass an isolated tempdir so the user's real
         /// exports folder is never touched.
         exports_root: Option<String>,
+        /// Copy the verified `media/<hash>` sidecar (ADR-0096).
+        include_media: bool,
+    },
+    /// Import-merge a backup folder / `backup.json` by path (ADR-0075).
+    StoreImportBackup {
+        /// Backup folder path, or a direct `backup.json` path.
+        path: String,
     },
     /// Persist the five Local AI endpoint settings rows.
     StoreSaveAiConfig {
@@ -1142,6 +1161,7 @@ impl AppEffect {
             | Self::StoreResetSampleData
             | Self::StoreReloadWorkspace
             | Self::StoreExportBackup { .. }
+            | Self::StoreImportBackup { .. }
             | Self::StoreSaveAiConfig { .. }
             | Self::StoreSaveManagedAiConfig { .. }
             | Self::StoreLoadPeerSyncInfo
@@ -1372,9 +1392,18 @@ pub struct AppState {
     /// `true` while a workspace backup export is in flight; re-requests are
     /// ignored until [`AppMessage::ExportBackupFinished`] clears it.
     pub export_in_progress: bool,
-    /// Last backup export outcome: the exported folder path, or the
-    /// failure reason (`None` until the first export is attempted).
-    pub last_export_result: Option<Result<String, String>>,
+    /// Last backup export outcome: the exported folder + media counts,
+    /// or the failure reason (`None` until the first export).
+    pub last_export_result: Option<Result<BackupExportOutcome, String>>,
+    /// "Include media files" export toggle (ADR-0096), default ON.
+    pub backup_include_media: bool,
+    /// Backup import path draft (folder or `backup.json` file path).
+    pub backup_import_path: String,
+    /// `true` while a backup import-merge is in flight.
+    pub import_in_progress: bool,
+    /// Last import-merge outcome: honest applied counts, or the failure
+    /// reason (`None` until the first import is attempted).
+    pub last_import_result: Option<Result<BackupImportOutcome, String>>,
     /// Inline Detail Inspector voice memo player state.
     pub audio_playback: AudioPlaybackState,
     /// Opened image lightbox modal (Slice 2B), if any — rendered above
@@ -1523,6 +1552,10 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         media_request_seq: 0,
         export_in_progress: false,
         last_export_result: None,
+        backup_include_media: true,
+        backup_import_path: String::new(),
+        import_in_progress: false,
+        last_import_result: None,
         audio_playback: AudioPlaybackState::default(),
         image_lightbox: None,
         trashed_captures: Vec::new(),
@@ -3692,19 +3725,62 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.export_in_progress = true;
             state.last_export_result = None;
             debug!("workspace backup export requested");
-            effects.push(AppEffect::StoreExportBackup { exports_root: None });
+            effects.push(AppEffect::StoreExportBackup {
+                exports_root: None,
+                include_media: state.backup_include_media,
+            });
+        }
+        AppMessage::BackupIncludeMediaToggled(on) => {
+            state.backup_include_media = on;
         }
         AppMessage::ExportBackupFinished(result) => {
             state.export_in_progress = false;
             match result {
-                Ok(path) => {
-                    state.last_export_result = Some(Ok(path.clone()));
-                    state.status = format!("Workspace backup exported to {path}");
-                    debug!(path, "workspace backup export finished");
+                Ok(outcome) => {
+                    state.status = format!(
+                        "Workspace backup exported to {} · media {}/{} files",
+                        outcome.folder, outcome.media_exported, outcome.media_referenced
+                    );
+                    debug!(folder = %outcome.folder, "workspace backup export finished");
+                    state.last_export_result = Some(Ok(outcome));
                 }
                 Err(err) => {
                     state.last_export_result = Some(Err(err));
                     debug!("workspace backup export failed");
+                }
+            }
+        }
+        AppMessage::BackupImportPathChanged(path) => {
+            state.backup_import_path = path;
+        }
+        AppMessage::ImportBackupRequested => {
+            // Single-flight and path-gated: an empty draft never fires.
+            if state.import_in_progress {
+                debug!("backup import already in flight; ignoring duplicate request");
+                return effects;
+            }
+            let path = state.backup_import_path.trim().to_owned();
+            if path.is_empty() {
+                return effects;
+            }
+            state.import_in_progress = true;
+            state.last_import_result = None;
+            debug!("workspace backup import requested");
+            effects.push(AppEffect::StoreImportBackup { path });
+        }
+        AppMessage::ImportBackupFinished(result) => {
+            state.import_in_progress = false;
+            match result {
+                Ok(outcome) => {
+                    state.status = outcome.summary_line();
+                    debug!("workspace backup import finished");
+                    state.last_import_result = Some(Ok(outcome));
+                    // Merged rows must show immediately.
+                    effects.push(AppEffect::StoreReloadWorkspace);
+                }
+                Err(err) => {
+                    state.last_import_result = Some(Err(err));
+                    debug!("workspace backup import failed");
                 }
             }
         }
@@ -8996,8 +9072,9 @@ mod tests {
         assert!(state.export_in_progress);
         assert!(matches!(
             &fx[fx.len() - 1],
-            AppEffect::StoreExportBackup { exports_root } if exports_root.is_none()
+            AppEffect::StoreExportBackup { exports_root, include_media: true } if exports_root.is_none()
         ));
+        assert!(state.backup_include_media, "media sidecar defaults ON");
         assert_eq!(fx.len(), 1);
         // Re-click while in flight: no duplicate effect, flag stays raised.
         let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
@@ -9009,19 +9086,18 @@ mod tests {
     fn export_backup_success_records_path_and_allows_retry() {
         let mut state = boot();
         update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+        let outcome = BackupExportOutcome {
+            folder: "/data/exports/essencia-backup-20261209-101500".to_owned(),
+            media_referenced: 3,
+            media_exported: 2,
+            media_skipped: 1,
+        };
         update(
             &mut state,
-            AppMessage::ExportBackupFinished(Ok(
-                "/data/exports/essencia-backup-20261209-101500".to_owned()
-            )),
+            AppMessage::ExportBackupFinished(Ok(outcome.clone())),
         );
         assert!(!state.export_in_progress);
-        assert_eq!(
-            state.last_export_result,
-            Some(Ok(
-                "/data/exports/essencia-backup-20261209-101500".to_owned()
-            ))
-        );
+        assert_eq!(state.last_export_result, Some(Ok(outcome)));
         assert!(state.status.contains("essencia-backup-20261209-101500"));
         // Finished clears the guard so a new request is accepted again.
         let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
@@ -9048,6 +9124,52 @@ mod tests {
                 "create export folder failed: permission denied".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn backup_import_request_gates_on_path_and_single_flight() {
+        let mut state = boot();
+        assert!(state.backup_include_media, "media sidecar defaults ON");
+        // Empty path draft never fires an import effect.
+        let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
+        assert!(fx.is_empty());
+        assert!(!state.import_in_progress);
+        // Toggle round-trips.
+        update(&mut state, AppMessage::BackupIncludeMediaToggled(false));
+        assert!(!state.backup_include_media);
+        update(&mut state, AppMessage::BackupIncludeMediaToggled(true));
+        assert!(state.backup_include_media);
+        // Path + request fires exactly one import effect; re-clicks are ignored.
+        update(
+            &mut state,
+            AppMessage::BackupImportPathChanged("/data/backup".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
+        assert!(state.import_in_progress);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            AppEffect::StoreImportBackup { path } if path == "/data/backup"
+        )));
+        let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
+        assert!(fx.is_empty());
+        // Success records honest counts and schedules a workspace reload.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::ImportBackupFinished(Ok(BackupImportOutcome {
+                captures: 2,
+                trashed_captures: 0,
+                tasks: 1,
+                collections: 1,
+                events: 0,
+                media_referenced: 4,
+                media_imported: 3,
+                media_skipped: 1,
+            })),
+        );
+        assert!(!state.import_in_progress);
+        assert!(fx.contains(&AppEffect::StoreReloadWorkspace));
+        assert!(state.status.contains("Imported 2 captures"));
+        assert!(state.status.contains("media 3/4 files"));
     }
 
     #[test]

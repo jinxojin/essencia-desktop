@@ -265,6 +265,7 @@ impl AiRuntime {
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
             | AppEffect::StoreExportBackup { .. }
+            | AppEffect::StoreImportBackup { .. }
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
             | AppEffect::StoreMergeAndPairFromCode { .. }
@@ -453,6 +454,7 @@ impl AiRuntime {
             | AppEffect::StoreResetSampleData
             | AppEffect::StoreReloadWorkspace
             | AppEffect::StoreExportBackup { .. }
+            | AppEffect::StoreImportBackup { .. }
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
             | AppEffect::StoreMergeAndPairFromCode { .. }
