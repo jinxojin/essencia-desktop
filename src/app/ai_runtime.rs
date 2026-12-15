@@ -267,6 +267,8 @@ impl AiRuntime {
             | AppEffect::StoreExportBackup { .. }
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreMergeAndPairFromCode { .. }
+            | AppEffect::StoreEraseAndPairFromCode { .. }
             | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }
@@ -453,6 +455,8 @@ impl AiRuntime {
             | AppEffect::StoreExportBackup { .. }
             | AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreMergeAndPairFromCode { .. }
+            | AppEffect::StoreEraseAndPairFromCode { .. }
             | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }

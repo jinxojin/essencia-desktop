@@ -14,7 +14,7 @@ use crate::services::{
     ExtractedLinkRecord, ExtractedTaskSpec, LanFirewallKind, LanFirewallProbe, ManagedAiConfig,
     ManagedAiSnapshot, McpWorkspaceSnapshot, ModelPreset, SearchHitIds, ServiceCaptureKind,
     ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord, TodoSuggestionRecord,
-    TranscriptChunkRecord, WorkspaceData,
+    TranscriptChunkRecord, VaultConflict, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -892,6 +892,40 @@ pub struct PeerSyncPairOutcome {
     pub vault_adopted: bool,
 }
 
+/// App-domain mirror of the service-layer vault conflict (ADR-0090):
+/// the pasted code carries a different vault while this device holds
+/// local user data. Public peer identity only — never vault material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultConflictData {
+    /// Human label carried by the peer's pairing payload.
+    pub label: String,
+    /// Peer device id (16-hex).
+    pub device_id: String,
+    /// Human-comparable fingerprint (`abcd-ef01`) of the peer's code.
+    pub fingerprint: String,
+}
+
+impl From<VaultConflict> for VaultConflictData {
+    fn from(conflict: VaultConflict) -> Self {
+        Self {
+            label: conflict.label,
+            device_id: conflict.device_id,
+            fingerprint: conflict.fingerprint,
+        }
+    }
+}
+
+/// Vault-conflict resolution reply payload (ADR-0090): the newly paired
+/// device plus how the conflict was resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncVaultResolveOutcome {
+    /// The newly paired device.
+    pub device: PairedDeviceSummary,
+    /// `true` when resolution erased the local workspace (`false` =
+    /// merged by re-sealing the log under the peer vault).
+    pub erased: bool,
+}
+
 /// A vault-authenticated pair request awaiting the user's decision
 /// (`essencia-pair/v1`). Set by the LAN listener only after the
 /// transport vault-opens the sealed payload and verifies the claimed
@@ -976,6 +1010,14 @@ pub struct PeerSyncState {
     /// `true` after the user toggles `Listen on LAN` OFF: auto-listen
     /// stays paused until the toggle is switched back on.
     pub lan_paused_by_user: bool,
+    /// ADR-0090 vault conflict awaiting the user's choice (merge or
+    /// two-step erase), if the last pairing attempt hit one.
+    pub vault_conflict: Option<VaultConflictData>,
+    /// `true` after the first Erase click armed the destructive
+    /// confirm; the second click executes.
+    pub vault_erase_armed: bool,
+    /// `true` while a merge/erase resolution is in flight.
+    pub vault_resolving: bool,
 }
 
 impl Default for PeerSyncState {
@@ -1010,6 +1052,9 @@ impl Default for PeerSyncState {
             sync_audio: true,
             allow_relay: false,
             lan_paused_by_user: false,
+            vault_conflict: None,
+            vault_erase_armed: false,
+            vault_resolving: false,
         }
     }
 }
@@ -1049,6 +1094,9 @@ impl std::fmt::Debug for PeerSyncState {
             .field("sync_audio", &self.sync_audio)
             .field("allow_relay", &self.allow_relay)
             .field("lan_paused_by_user", &self.lan_paused_by_user)
+            .field("vault_conflict", &self.vault_conflict)
+            .field("vault_erase_armed", &self.vault_erase_armed)
+            .field("vault_resolving", &self.vault_resolving)
             .finish()
     }
 }

@@ -75,8 +75,9 @@ pub use media::{
 pub use peer_sync::{
     AcceptedOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, IncomingPairRequest,
     LanFirewallKind, LanFirewallProbe, PAIRING_QR_DARK_HEX, PAIRING_QR_LIGHT_HEX,
-    PairDecisionSender, PairRequestHandler, PeerBatchFailure, PeerBatchOutcome, PeerSyncInfo,
-    PeerSyncService, apply_lan_firewall, probe_lan_firewall,
+    PairDecisionSender, PairFromCodeOutcome, PairRequestHandler, PeerBatchFailure,
+    PeerBatchOutcome, PeerSyncInfo, PeerSyncService, VaultConflict, apply_lan_firewall,
+    probe_lan_firewall,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,

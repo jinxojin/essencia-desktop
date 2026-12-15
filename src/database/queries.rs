@@ -2340,6 +2340,41 @@ impl Database {
         Ok(count)
     }
 
+    /// Every row in the local event log in ascending `seq` order (ADR-0090
+    /// vault merge: the whole log is re-read so each payload can be
+    /// re-sealed before anything is written). Primitive rows only — this
+    /// layer never opens a payload or names `essencia_core` types.
+    pub async fn list_all_sync_events(&self) -> Result<Vec<SyncEventLogRow>, DbError> {
+        self.list_sync_events(0, None, i64::MAX).await
+    }
+
+    /// Atomically replace `payload_json` for `(event_id, payload_json)`
+    /// pairs inside the caller's open transaction (ADR-0090 vault merge).
+    /// A pair naming an unknown event aborts the whole update with an
+    /// error, so the caller can roll the transaction back untouched.
+    /// Returns the number of payloads updated.
+    pub async fn update_sync_event_payloads_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        updates: &[(String, String)],
+    ) -> Result<usize, DbError> {
+        let mut updated = 0usize;
+        for (event_id, payload_json) in updates {
+            let result = sqlx::query("UPDATE sync_events SET payload_json = ? WHERE event_id = ?")
+                .bind(payload_json)
+                .bind(event_id)
+                .execute(tx.as_mut())
+                .await?;
+            if result.rows_affected() != 1 {
+                return Err(DbError::from(sqlx::Error::Protocol(format!(
+                    "sync event '{event_id}' missing during payload update"
+                ))));
+            }
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
     /// Transaction-scoped variant of [`Self::trash_capture`], so the Trash
     /// stamp, the sync stamp, the HLC meta write, and the log event can
     /// commit atomically.
@@ -2890,6 +2925,17 @@ impl Database {
             .await?;
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Remove every paired peer (ADR-0090 erase-and-pair: the fresh
+    /// workspace under the peer vault starts with no pairings, mirroring
+    /// mobile's delete-and-reopen). Per-peer cursors are dropped by
+    /// [`Self::clear_source_data`] for the local source.
+    pub async fn clear_all_paired_devices(&self) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM paired_devices")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// The per-peer sync cursor from `vault_meta` (`0` when absent). A

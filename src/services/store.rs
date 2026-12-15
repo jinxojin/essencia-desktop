@@ -2608,6 +2608,18 @@ impl SpaceStore {
         self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await
     }
 
+    /// ADR-0090 erase-and-pair wipe: clear the local workspace (entity
+    /// rows, sealed log, and per-peer cursors via
+    /// [`Database::clear_source_data`]) AND every paired-device row, so
+    /// the workspace reopens fresh under the peer vault with only the
+    /// new pairing — the desktop mirror of mobile's delete-DB erase.
+    /// The seeded flag stays set, so samples never resurrect.
+    pub(crate) async fn clear_workspace_and_pairings(&self) -> Result<(), DbError> {
+        self.db.clear_source_data(LOCAL_SOURCE_ID).await?;
+        self.db.clear_all_paired_devices().await?;
+        self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await
+    }
+
     /// Clear local rows and reseed the pristine synthetic samples (seed rows
     /// and the seeded flag commit in one transaction).
     pub async fn reset_sample_data(&self) -> Result<(), DbError> {

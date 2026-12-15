@@ -1652,17 +1652,28 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .width(Length::Fill)
         .into(),
     );
-    // The single Execute fill on this screen: pairing is the forward action.
+    // The single Execute fill on this screen: pairing is the forward
+    // action — unless a vault conflict is open, where "Merge & pair"
+    // below takes the Execute fill and this button steps back.
+    let conflict_open = peer.vault_conflict.is_some();
     body.push(
         action_button(
             mode,
-            ButtonVariant::Execute,
+            if conflict_open {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Execute
+            },
             if peer.pairing_in_progress {
                 "Pairing…"
             } else {
                 "Pair device"
             },
-            if peer.pairing_in_progress || peer.paste_draft.trim().is_empty() {
+            if peer.pairing_in_progress
+                || peer.vault_resolving
+                || conflict_open
+                || peer.paste_draft.trim().is_empty()
+            {
                 None
             } else {
                 Some(AppMessage::PeerSyncPairRequested)
@@ -1670,6 +1681,99 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         )
         .into(),
     );
+
+    // ADR-0090 vault conflict: both sides hold data under different
+    // vault keys. Merge re-seals this desktop's log under the peer
+    // vault (records kept); Erase wipes this desktop first. Erase is
+    // two-step: the first click arms a warning, the second confirms.
+    if let Some(conflict) = &peer.vault_conflict {
+        body.push(divider_subtle(mode).into());
+        body.push(section_label(mode, "VAULT CONFLICT"));
+        body.push(
+            text(format!(
+                "{} ({}) uses a different vault key, and this desktop already holds local data — the two vaults cannot pair directly.",
+                conflict.label, conflict.device_id
+            ))
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+        );
+        body.push(
+            meta_pair(
+                mode,
+                "PEER FINGERPRINT".to_owned(),
+                conflict.fingerprint.clone(),
+            )
+            .into(),
+        );
+        body.push(
+            text("Merge & pair re-seals this desktop's sync log under the other device's vault and keeps every local record here. Erase desktop & pair permanently deletes this desktop's local workspace first, then pairs under the other device's vault.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+        if peer.vault_erase_armed {
+            body.push(
+                text("Erase armed: this desktop's local captures, tasks, collections, and sync log will be permanently deleted. Press the erase button again to confirm, or Cancel to keep everything.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                if peer.vault_resolving {
+                    "Merging…"
+                } else {
+                    "Merge & pair"
+                },
+                if peer.vault_resolving {
+                    None
+                } else {
+                    Some(AppMessage::PeerSyncVaultMergeRequested)
+                },
+            )
+            .into(),
+        );
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Destructive,
+                if peer.vault_erase_armed {
+                    "Erase desktop & pair — confirm erase"
+                } else {
+                    "Erase desktop & pair"
+                },
+                if peer.vault_resolving {
+                    None
+                } else {
+                    Some(AppMessage::PeerSyncVaultEraseRequested)
+                },
+            )
+            .into(),
+        );
+        body.push(
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Cancel",
+                if peer.vault_resolving {
+                    None
+                } else {
+                    Some(AppMessage::PeerSyncVaultConflictCancelled)
+                },
+            )
+            .into(),
+        );
+    }
 
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "SYNC NOW"));

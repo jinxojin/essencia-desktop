@@ -17,14 +17,16 @@ use tracing::debug;
 
 use crate::services::{
     AcceptedOutcome, AiConfig, CaptureRecord, CollectionRecord, IncomingPairRequest,
-    LOCAL_SOURCE_ID, ManagedAiConfig, PairDecisionSender, PairRequestHandler, PeerSyncService,
-    PeerTransportError, ServiceTaskStatus, SpaceStore, StoreOpenMode, SyncSecretStore, TaskRecord,
-    default_exports_dir, export_workspace_backup, format_local_iso, now_local,
+    LOCAL_SOURCE_ID, ManagedAiConfig, PairDecisionSender, PairFromCodeOutcome, PairRequestHandler,
+    PeerSyncService, PeerTransportError, ServiceTaskStatus, SpaceStore, StoreOpenMode,
+    SyncSecretStore, TaskRecord, default_exports_dir, export_workspace_backup, format_local_iso,
+    now_local,
 };
 
 use super::domain::{
     LocalSearchHits, LocalWorkspaceData, PairedDeviceSummary, PeerSyncInfoData,
-    PeerSyncPairOutcome, PeerSyncSyncOutcome, PendingPairRequest, StoreOpenTarget,
+    PeerSyncPairOutcome, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest,
+    StoreOpenTarget,
 };
 use super::{AppEffect, AppMessage, EffectFamily};
 
@@ -382,6 +384,8 @@ impl StoreRuntime {
         let gated = matches!(
             effect,
             AppEffect::StorePairFromCode { .. }
+                | AppEffect::StoreMergeAndPairFromCode { .. }
+                | AppEffect::StoreEraseAndPairFromCode { .. }
                 | AppEffect::StoreUnpairDevice { .. }
                 | AppEffect::StoreSaveSyncPrefs { .. }
         );
@@ -397,6 +401,10 @@ impl StoreRuntime {
                     AppEffect::StoreLoadPeerSyncInfo => AppMessage::PeerSyncInfoLoaded(Err(msg)),
                     AppEffect::StorePairFromCode { .. } => {
                         AppMessage::PeerSyncPairFinished(Err(msg))
+                    }
+                    AppEffect::StoreMergeAndPairFromCode { .. }
+                    | AppEffect::StoreEraseAndPairFromCode { .. } => {
+                        AppMessage::PeerSyncVaultResolveFinished(Err(msg))
                     }
                     AppEffect::StoreUnpairDevice { .. } => {
                         AppMessage::PeerSyncUnpairFinished(Err(msg))
@@ -425,11 +433,9 @@ impl StoreRuntime {
             ),
             AppEffect::StorePairFromCode { code } => {
                 let vault_before = service.identity().vault().as_bytes().to_owned();
-                let result = service
-                    .pair_from_pairing_code(&code)
-                    .await
-                    .map(|row| {
-                        Box::new(PeerSyncPairOutcome {
+                match service.pair_from_pairing_code(&code).await {
+                    Ok(PairFromCodeOutcome::Paired(row)) => {
+                        AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
                             vault_adopted: service.identity().vault().as_bytes()
                                 != vault_before.as_slice(),
                             device: PairedDeviceSummary {
@@ -438,10 +444,53 @@ impl StoreRuntime {
                                 node_id: row.node_id,
                                 server_url: row.server_url,
                             },
+                        })))
+                    }
+                    // ADR-0090: both sides hold data under different
+                    // vaults — raise the resolution panel, not an error.
+                    Ok(PairFromCodeOutcome::VaultConflict(conflict)) => {
+                        AppMessage::PeerSyncVaultConflictDetected(conflict.into())
+                    }
+                    Err(err) => AppMessage::PeerSyncPairFinished(Err(err.to_string())),
+                }
+            }
+            AppEffect::StoreMergeAndPairFromCode { code } => {
+                AppMessage::PeerSyncVaultResolveFinished(
+                    service
+                        .merge_and_pair_from_code(&code)
+                        .await
+                        .map(|row| {
+                            Box::new(PeerSyncVaultResolveOutcome {
+                                erased: false,
+                                device: PairedDeviceSummary {
+                                    device_id: row.device_id,
+                                    label: row.label,
+                                    node_id: row.node_id,
+                                    server_url: row.server_url,
+                                },
+                            })
                         })
-                    })
-                    .map_err(|err| err.to_string());
-                AppMessage::PeerSyncPairFinished(result)
+                        .map_err(|err| err.to_string()),
+                )
+            }
+            AppEffect::StoreEraseAndPairFromCode { code } => {
+                AppMessage::PeerSyncVaultResolveFinished(
+                    service
+                        .erase_and_pair_from_code(&code)
+                        .await
+                        .map(|row| {
+                            Box::new(PeerSyncVaultResolveOutcome {
+                                erased: true,
+                                device: PairedDeviceSummary {
+                                    device_id: row.device_id,
+                                    label: row.label,
+                                    node_id: row.node_id,
+                                    server_url: row.server_url,
+                                },
+                            })
+                        })
+                        .map_err(|err| err.to_string()),
+                )
             }
             AppEffect::StoreUnpairDevice { device_id } => {
                 let result = match service.unpair_device(&device_id).await {
@@ -717,6 +766,8 @@ impl StoreRuntime {
             effect,
             AppEffect::StoreLoadPeerSyncInfo
                 | AppEffect::StorePairFromCode { .. }
+                | AppEffect::StoreMergeAndPairFromCode { .. }
+                | AppEffect::StoreEraseAndPairFromCode { .. }
                 | AppEffect::StoreUnpairDevice { .. }
                 | AppEffect::StoreSyncPeersNow
                 | AppEffect::StoreApplyLanFirewall { .. }
@@ -997,6 +1048,8 @@ impl StoreRuntime {
             // above; they can never reach this match.
             AppEffect::StoreLoadPeerSyncInfo
             | AppEffect::StorePairFromCode { .. }
+            | AppEffect::StoreMergeAndPairFromCode { .. }
+            | AppEffect::StoreEraseAndPairFromCode { .. }
             | AppEffect::StoreUnpairDevice { .. }
             | AppEffect::StoreSyncPeersNow
             | AppEffect::StoreApplyLanFirewall { .. }
@@ -1510,6 +1563,142 @@ mod tests {
                 .await,
         );
         assert!(noise.capture_ids.is_empty() && noise.task_ids.is_empty());
+    }
+
+    fn runtime_with_identity(
+        device_id: &str,
+        vault: &crate::services::core::crypto::VaultKey,
+    ) -> StoreRuntime {
+        use crate::services::core::ids::DeviceId;
+        StoreRuntime::with_secret_store(
+            StoreOpenTarget::InMemory,
+            Arc::new(crate::services::MemorySyncSecretStore::with_identity(
+                crate::services::SyncIdentity::with_material(
+                    DeviceId::parse(device_id).unwrap(),
+                    vault.clone(),
+                ),
+            )),
+        )
+    }
+
+    /// A phone-side pairing code under `vault` (own throwaway store).
+    async fn phone_code(
+        device_id: &str,
+        vault: &crate::services::core::crypto::VaultKey,
+    ) -> (String, String) {
+        use crate::services::core::ids::DeviceId;
+        let store = Arc::new(
+            SpaceStore::open_with(
+                StoreOpenMode::InMemory,
+                Arc::new(crate::services::MemorySyncSecretStore::with_identity(
+                    crate::services::SyncIdentity::with_material(
+                        DeviceId::parse(device_id).unwrap(),
+                        vault.clone(),
+                    ),
+                )),
+            )
+            .await
+            .unwrap(),
+        );
+        PeerSyncService::new(store).local_pairing_code().unwrap()
+    }
+
+    #[tokio::test]
+    async fn vault_conflict_detected_then_merge_through_runtime() {
+        let vault_a = crate::services::core::crypto::VaultKey::generate();
+        let vault_c = crate::services::core::crypto::VaultKey::generate();
+        let desktop = runtime_with_identity("a1a2a3a4a5a6a7a8", &vault_c);
+        // Desktop holds a real UUID capture (sealed local data).
+        let capture_id = uuid::Uuid::now_v7().to_string();
+        assert_eq!(
+            desktop
+                .clone()
+                .execute(AppEffect::StoreSaveCapture {
+                    capture: Box::new(sample_capture(&capture_id, "Desktop mine")),
+                })
+                .await,
+            None
+        );
+        let (code, fingerprint) = phone_code("b1b2b3b4b5b6b7b8", &vault_a).await;
+
+        // Plain pairing surfaces the typed conflict, not an error.
+        match desktop
+            .clone()
+            .execute(AppEffect::StorePairFromCode { code: code.clone() })
+            .await
+        {
+            Some(AppMessage::PeerSyncVaultConflictDetected(conflict)) => {
+                assert_eq!(conflict.device_id, "b1b2b3b4b5b6b7b8");
+                assert_eq!(conflict.fingerprint, fingerprint);
+            }
+            other => panic!("expected vault conflict, got {other:?}"),
+        }
+
+        // Merge resolves it and pairs the phone.
+        match desktop
+            .clone()
+            .execute(AppEffect::StoreMergeAndPairFromCode { code: code.clone() })
+            .await
+        {
+            Some(AppMessage::PeerSyncVaultResolveFinished(Ok(outcome))) => {
+                assert!(!outcome.erased);
+                assert_eq!(outcome.device.device_id, "b1b2b3b4b5b6b7b8");
+            }
+            other => panic!("expected merge resolution, got {other:?}"),
+        }
+
+        // The desktop now lives under the phone vault: the same code
+        // pairs directly, and the local capture survived the merge.
+        match desktop
+            .clone()
+            .execute(AppEffect::StorePairFromCode { code })
+            .await
+        {
+            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+                assert!(!outcome.vault_adopted);
+            }
+            other => panic!("expected direct pairing after merge, got {other:?}"),
+        }
+        let data = loaded(desktop.boot_load().await);
+        assert!(data.captures.iter().any(|c| c.title == "Desktop mine"));
+    }
+
+    #[tokio::test]
+    async fn erase_and_pair_through_runtime_wipes_and_adopts() {
+        let vault_a = crate::services::core::crypto::VaultKey::generate();
+        let vault_e = crate::services::core::crypto::VaultKey::generate();
+        let desktop = runtime_with_identity("a1a2a3a4a5a6a7a8", &vault_e);
+        let capture_id = uuid::Uuid::now_v7().to_string();
+        assert_eq!(
+            desktop
+                .clone()
+                .execute(AppEffect::StoreSaveCapture {
+                    capture: Box::new(sample_capture(&capture_id, "Desktop mine")),
+                })
+                .await,
+            None
+        );
+        let (code, _fingerprint) = phone_code("b1b2b3b4b5b6b7b8", &vault_a).await;
+
+        match desktop
+            .clone()
+            .execute(AppEffect::StoreEraseAndPairFromCode { code: code.clone() })
+            .await
+        {
+            Some(AppMessage::PeerSyncVaultResolveFinished(Ok(outcome))) => {
+                assert!(outcome.erased);
+                assert_eq!(outcome.device.device_id, "b1b2b3b4b5b6b7b8");
+            }
+            other => panic!("expected erase resolution, got {other:?}"),
+        }
+        let data = loaded(desktop.clone().boot_load().await);
+        assert!(data.captures.is_empty(), "erase emptied the workspace");
+        match desktop.execute(AppEffect::StorePairFromCode { code }).await {
+            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+                assert!(!outcome.vault_adopted, "peer vault already adopted");
+            }
+            other => panic!("expected direct pairing after erase, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -46,7 +46,7 @@ use crate::integrations::peer_transport::{
     InboundApplyStats, LanDiscovery, PeerEndpoint, PeerSyncBackend, PeerTransportError,
     SessionStats,
 };
-use crate::services::core::crypto::SealedEnvelope;
+use crate::services::core::crypto::{SealedEnvelope, VaultKey};
 use crate::services::core::domain::{
     AiStamp, Capture, CaptureLink, Collection, SYNC_PREFS_ENTITY_ID, SpaceEvent, SyncPrefs,
     SyncStamp, Task,
@@ -162,6 +162,33 @@ impl fmt::Display for PeerBatchOutcome {
             self.applied, self.stale, self.rejected
         )
     }
+}
+
+/// ADR-0090 vault conflict: a pasted pairing code carries a different
+/// vault key while this device already holds local user data, so plain
+/// pairing cannot proceed. Carries only the peer's public identity
+/// (label, device id, fingerprint) for the resolution panel — never
+/// vault material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultConflict {
+    /// Human label carried by the peer's pairing payload.
+    pub label: String,
+    /// Peer device id (16-hex).
+    pub device_id: String,
+    /// Human-comparable fingerprint (`abcd-ef01`) of the peer's code.
+    pub fingerprint: String,
+}
+
+/// Outcome of a paste-to-pair attempt. `VaultConflict` means nothing was
+/// paired or adopted: the user resolves it via
+/// [`PeerSyncService::merge_and_pair_from_code`] or
+/// [`PeerSyncService::erase_and_pair_from_code`] with the same code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairFromCodeOutcome {
+    /// The peer is registered in `paired_devices`.
+    Paired(PairedDeviceRow),
+    /// Both sides hold data under different vaults (ADR-0090).
+    VaultConflict(VaultConflict),
 }
 
 fn db_err(err: DbError) -> PeerSyncError {
@@ -390,18 +417,15 @@ impl PeerSyncService {
         Ok(self.sealed_event_count().await? > 0)
     }
 
-    /// Decode a pasted pairing code (`ESSA2:...`, or legacy `ESSA1:...`) and register its emitter as a
-    /// paired device (public key/node/server persisted). Vault rule
-    /// (mobile ADR-0007 §4, desktop ADR-0009 §4): a code carrying a
-    /// *different* vault key is refused when this device already has
-    /// local user captures/events; on a pristine device the peer's
-    /// vault is adopted in place (device/transport keys preserved) and
-    /// persisted before the peer is registered. Pairing with this
-    /// device's own code is rejected.
-    pub async fn pair_from_pairing_code(
+    /// Decode + validate a pasted pairing code for a pairing attempt:
+    /// rejects this device's own code and undecodable public/vault
+    /// material, returning the payload plus the decoded peer halves.
+    /// Pure validation — no side effects, so merge/erase callers can
+    /// validate BEFORE any destructive or vault-changing step.
+    fn validate_pairing_code(
         &self,
         raw: &str,
-    ) -> Result<PairedDeviceRow, PeerSyncError> {
+    ) -> Result<(PairingPayload, Vec<u8>, VaultKey), PeerSyncError> {
         let payload = Self::decode_pairing_code(raw)?;
         if payload.device_id == *self.identity().device_id() {
             return Err(PeerSyncError(
@@ -414,22 +438,22 @@ impl PeerSyncService {
         let peer_vault = payload
             .vault()
             .map_err(|err| PeerSyncError(format!("invalid pairing code: {err}")))?;
-        if peer_vault.as_bytes() != self.identity().vault().as_bytes() {
-            if self.has_local_user_data().await? {
-                return Err(PeerSyncError(
-                    "pairing code carries a different vault key and this device \
-                     already has local captures or sync events; refusing to mix vaults"
-                        .to_owned(),
-                ));
-            }
-            self.store.adopt_vault_key(peer_vault)?;
-        }
+        Ok((payload, public.to_vec(), peer_vault))
+    }
+
+    /// Register a validated peer in `paired_devices` (public halves
+    /// only) and return its row.
+    async fn register_peer(
+        &self,
+        payload: &PairingPayload,
+        public: &[u8],
+    ) -> Result<PairedDeviceRow, PeerSyncError> {
         self.store
             .database()
             .upsert_paired_device(
                 payload.device_id.as_str(),
                 &payload.label,
-                &public,
+                public,
                 payload.node_id.as_deref(),
                 payload.server_url.as_deref(),
             )
@@ -441,6 +465,100 @@ impl PeerSyncService {
             node_id: payload.node_id.clone(),
             server_url: payload.server_url.clone(),
         })
+    }
+
+    /// Decode a pasted pairing code (`ESSA2:...`, or legacy `ESSA1:...`) and register its emitter as a
+    /// paired device (public key/node/server persisted). Vault rule
+    /// (mobile ADR-0007 §4, desktop ADR-0009 §4, extended by ADR-0090):
+    /// a code carrying a *different* vault key on a pristine device
+    /// adopts the peer vault in place (device/transport keys preserved)
+    /// before registering; when this device already has local user
+    /// captures/events the attempt instead returns
+    /// [`PairFromCodeOutcome::VaultConflict`] with no side effects, so
+    /// the user can choose merge or erase. Pairing with this device's
+    /// own code is rejected.
+    pub async fn pair_from_pairing_code(
+        &self,
+        raw: &str,
+    ) -> Result<PairFromCodeOutcome, PeerSyncError> {
+        let (payload, public, peer_vault) = self.validate_pairing_code(raw)?;
+        if peer_vault.as_bytes() != self.identity().vault().as_bytes() {
+            if self.has_local_user_data().await? {
+                return Ok(PairFromCodeOutcome::VaultConflict(VaultConflict {
+                    label: payload.label.clone(),
+                    device_id: payload.device_id.as_str().to_owned(),
+                    fingerprint: payload.fingerprint(),
+                }));
+            }
+            self.store.adopt_vault_key(peer_vault)?;
+        }
+        let row = self.register_peer(&payload, &public).await?;
+        Ok(PairFromCodeOutcome::Paired(row))
+    }
+
+    /// ADR-0090 merge: re-seal every `sync_events` payload from this
+    /// device's vault to the peer code's vault (all-or-nothing,
+    /// mirroring mobile's `rewrap_vault`), adopt the peer vault
+    /// (persisted to the secret store + live identity), and register
+    /// the peer. Every payload is opened/resealed in memory first:
+    /// one unopenable event aborts before any write, leaving the log,
+    /// the vault, and the pairing untouched. Event ids, headers, and
+    /// seq order are preserved, so peer cursors stay valid; plaintext
+    /// entity rows need no migration. A same-vault code simply
+    /// registers the peer.
+    pub async fn merge_and_pair_from_code(
+        &self,
+        raw: &str,
+    ) -> Result<PairedDeviceRow, PeerSyncError> {
+        let (payload, public, peer_vault) = self.validate_pairing_code(raw)?;
+        let old_vault = self.identity().vault().clone();
+        if peer_vault.as_bytes() != old_vault.as_bytes() {
+            let db = self.store.database();
+            let rows = db.list_all_sync_events().await.map_err(db_err)?;
+            let mut updates: Vec<(String, String)> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let event = event_from_log_row(row)?;
+                let resealed = event.reseal(&old_vault, &peer_vault).map_err(|err| {
+                    PeerSyncError(format!(
+                        "vault merge aborted — a sealed event could not be opened \
+                         under this device's vault: {err}"
+                    ))
+                })?;
+                let payload_json = serde_json::to_string(&resealed.payload)
+                    .map_err(|err| PeerSyncError(format!("sealed payload encode failed: {err}")))?;
+                updates.push((resealed.event_id.as_str().to_owned(), payload_json));
+            }
+            // One transaction: every payload swaps or none does.
+            let mut tx = db.pool().begin().await.map_err(sql_err)?;
+            db.update_sync_event_payloads_tx(&mut tx, &updates)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(sql_err)?;
+            // Persist + swap the live identity only once the log opens
+            // under the peer vault (adopt saves to the secret store
+            // before swapping, so a save failure keeps the old vault).
+            self.store.adopt_vault_key(peer_vault)?;
+        }
+        self.register_peer(&payload, &public).await
+    }
+
+    /// ADR-0090 erase: wipe the local workspace (rows, sealed log,
+    /// cursors, and prior pairings — the desktop mirror of mobile's
+    /// delete-DB erase), adopt the peer code's vault, and register
+    /// the peer. The code is validated before anything destructive;
+    /// local-only data is lost by design (the UI arms this behind a
+    /// two-step confirm). Seeded samples never resurrect.
+    pub async fn erase_and_pair_from_code(
+        &self,
+        raw: &str,
+    ) -> Result<PairedDeviceRow, PeerSyncError> {
+        let (payload, public, peer_vault) = self.validate_pairing_code(raw)?;
+        self.store
+            .clear_workspace_and_pairings()
+            .await
+            .map_err(db_err)?;
+        self.store.adopt_vault_key(peer_vault)?;
+        self.register_peer(&payload, &public).await
     }
 
     /// The vault-synced sync preferences (defaults `true`/`true` until a
@@ -1831,7 +1949,11 @@ mod tests {
         );
 
         // B pairs from A's pasted code; the registration lists A.
-        let row = b.service.pair_from_pairing_code(&code).await.unwrap();
+        let PairFromCodeOutcome::Paired(row) =
+            b.service.pair_from_pairing_code(&code).await.unwrap()
+        else {
+            panic!("same-vault pairing must register the peer");
+        };
         assert_eq!(row.device_id, a.device);
         let paired = b.service.list_paired().await.unwrap();
         assert_eq!(paired.len(), 1);
@@ -1860,7 +1982,11 @@ mod tests {
         )
         .encode()
         .unwrap();
-        let row = b.service.pair_from_pairing_code(&crafted).await.unwrap();
+        let PairFromCodeOutcome::Paired(row) =
+            b.service.pair_from_pairing_code(&crafted).await.unwrap()
+        else {
+            panic!("crafted same-vault pairing must register the peer");
+        };
         assert_eq!(row.label, "Pixel 8");
         assert_eq!(row.node_id.as_deref(), Some("node-xyz"));
         assert_eq!(row.server_url.as_deref(), Some("https://sync.example.com"));
@@ -2130,7 +2256,11 @@ mod tests {
         let code = a.service.local_pairing_code().unwrap().0;
 
         // B has only seeded samples: adoption is allowed (ADR-0007 §4).
-        let row = b.service.pair_from_pairing_code(&code).await.unwrap();
+        let PairFromCodeOutcome::Paired(row) =
+            b.service.pair_from_pairing_code(&code).await.unwrap()
+        else {
+            panic!("empty-device adoption must register the peer");
+        };
         assert_eq!(row.device_id, a.device);
         assert_eq!(
             b.service.identity().vault().as_bytes(),
@@ -2154,7 +2284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vault_mismatch_with_user_data_is_refused() {
+    async fn vault_mismatch_with_user_data_reports_conflict() {
         let vault_a = crate::services::core::crypto::VaultKey::generate();
         let vault_c = crate::services::core::crypto::VaultKey::generate();
         let a = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_a)).await);
@@ -2168,15 +2298,175 @@ mod tests {
             .apply_peer_batch(std::slice::from_ref(&seed))
             .await
             .unwrap();
-        let code = a.service.local_pairing_code().unwrap().0;
+        let (code, fingerprint) = a.service.local_pairing_code().unwrap();
 
-        let err = c.service.pair_from_pairing_code(&code).await.unwrap_err();
-        assert!(
-            err.to_string().contains("different vault"),
-            "honest refusal: {err}"
+        // Both sides hold data: a typed conflict, no side effects.
+        let outcome = c.service.pair_from_pairing_code(&code).await.unwrap();
+        assert_eq!(
+            outcome,
+            PairFromCodeOutcome::VaultConflict(VaultConflict {
+                label: DEFAULT_DEVICE_LABEL.to_owned(),
+                device_id: a.device.clone(),
+                fingerprint,
+            })
         );
         assert_eq!(c.service.identity().vault().as_bytes(), vault_c.as_bytes());
         assert!(c.service.list_paired().await.unwrap().is_empty());
+    }
+
+    /// ADR-0090 merge fixture: desktop C (`vault_c`) holds a sealed user
+    /// capture; peer A offers its code under `vault_a`.
+    async fn vault_conflict_fixture() -> (Peer, Peer, EntityId, String) {
+        let vault_a = crate::services::core::crypto::VaultKey::generate();
+        let vault_c = crate::services::core::crypto::VaultKey::generate();
+        let a = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_a)).await);
+        let c = peer_of(open_store(test_identity("c1c2c3c4c5c6c7c8", &vault_c)).await);
+        let capture_id = EntityId::new();
+        let seed =
+            SyncEvent::capture_upsert(&vault_c, &sample_capture(&capture_id, "Mine", "body"))
+                .unwrap();
+        c.service
+            .apply_peer_batch(std::slice::from_ref(&seed))
+            .await
+            .unwrap();
+        let code = a.service.local_pairing_code().unwrap().0;
+        (a, c, capture_id, code)
+    }
+
+    #[tokio::test]
+    async fn vault_merge_reseals_log_and_pairs_under_peer_vault() {
+        let (a, c, capture_id, code) = vault_conflict_fixture().await;
+        let vault_a = a.service.identity().vault().clone();
+        let vault_c_before = c.service.identity().vault().clone();
+        let payloads_before: Vec<(String, String)> = c
+            .store
+            .database()
+            .list_all_sync_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.event_id, row.payload_json))
+            .collect();
+        assert_eq!(payloads_before.len(), 1);
+        let count_before = c.service.sealed_event_count().await.unwrap();
+
+        let row = c.service.merge_and_pair_from_code(&code).await.unwrap();
+        assert_eq!(row.device_id, a.device);
+        assert_eq!(
+            c.service.identity().vault().as_bytes(),
+            vault_a.as_bytes(),
+            "peer vault adopted after the re-seal"
+        );
+        let paired = c.service.list_paired().await.unwrap();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].device_id, a.device);
+
+        // Records kept; only envelopes changed (same ids, same count).
+        assert_eq!(
+            title_of(c.store.as_ref(), capture_id.as_str()).await,
+            Some("Mine".to_owned())
+        );
+        assert_eq!(c.service.sealed_event_count().await.unwrap(), count_before);
+        let rows_after = c.store.database().list_all_sync_events().await.unwrap();
+        assert_eq!(rows_after.len(), payloads_before.len());
+        for (before, after) in payloads_before.iter().zip(rows_after.iter()) {
+            assert_eq!(before.0, after.event_id, "event ids preserved");
+            assert_ne!(before.1, after.payload_json, "envelope re-sealed");
+        }
+
+        // Every logged payload now opens under the peer vault (and not
+        // the retired one).
+        let events = c.service.export_batch(0, None, 1024).await.unwrap();
+        assert_eq!(events.len(), 1);
+        let opened: Capture = events[0].open(&vault_a).unwrap();
+        assert_eq!(opened.title, "Mine");
+        assert!(events[0].open::<Capture>(&vault_c_before).is_err());
+    }
+
+    #[tokio::test]
+    async fn vault_merge_rollback_on_corrupt_event_leaves_everything_untouched() {
+        let (_a, c, capture_id, code) = vault_conflict_fixture().await;
+        let vault_c = c.service.identity().vault().clone();
+        // Corrupt the sole payload's ciphertext (valid envelope JSON,
+        // unopenable under any vault): the merge must abort untouched.
+        let rows = c.store.database().list_all_sync_events().await.unwrap();
+        sqlx::query(
+            "UPDATE sync_events SET payload_json = \
+             '{\"v\":1,\"nonce\":\"AAAAAAAAAAAAAAAA\",\"ciphertext\":\"AAAA\"}' \
+             WHERE event_id = ?",
+        )
+        .bind(&rows[0].event_id)
+        .execute(c.store.database().pool())
+        .await
+        .unwrap();
+        let baseline: Vec<(String, String)> = c
+            .store
+            .database()
+            .list_all_sync_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.event_id, row.payload_json))
+            .collect();
+
+        let err = c.service.merge_and_pair_from_code(&code).await.unwrap_err();
+        assert!(
+            err.to_string().contains("vault merge aborted"),
+            "honest abort: {err}"
+        );
+        assert_eq!(c.service.identity().vault().as_bytes(), vault_c.as_bytes());
+        assert!(c.service.list_paired().await.unwrap().is_empty());
+        let after: Vec<(String, String)> = c
+            .store
+            .database()
+            .list_all_sync_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.event_id, row.payload_json))
+            .collect();
+        assert_eq!(after, baseline, "log untouched on abort");
+        assert_eq!(
+            title_of(c.store.as_ref(), capture_id.as_str()).await,
+            Some("Mine".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn erase_and_pair_wipes_workspace_and_adopts_peer_vault() {
+        let (a, c, capture_id, code) = vault_conflict_fixture().await;
+        let vault_a = a.service.identity().vault().clone();
+        // A pre-existing pairing from the old vault must not survive.
+        c.service
+            .pair_device(&PairedDeviceRow {
+                device_id: "d1d2d3d4d5d6d7d8".to_owned(),
+                label: "Old phone".to_owned(),
+                node_id: None,
+                server_url: None,
+            })
+            .await
+            .unwrap();
+
+        let row = c.service.erase_and_pair_from_code(&code).await.unwrap();
+        assert_eq!(row.device_id, a.device);
+        assert_eq!(
+            c.service.identity().vault().as_bytes(),
+            vault_a.as_bytes(),
+            "peer vault adopted"
+        );
+        assert_eq!(
+            title_of(c.store.as_ref(), capture_id.as_str()).await,
+            None,
+            "local user capture wiped"
+        );
+        assert_eq!(c.service.sealed_event_count().await.unwrap(), 0);
+        let data = c.store.load_workspace().await.unwrap();
+        assert!(data.captures.is_empty(), "workspace empty after erase");
+        assert!(data.tasks.is_empty());
+        assert!(data.collections.is_empty());
+        let paired = c.service.list_paired().await.unwrap();
+        assert_eq!(paired.len(), 1, "only the new peer is paired");
+        assert_eq!(paired[0].device_id, a.device);
     }
 
     async fn bind_live_pair(

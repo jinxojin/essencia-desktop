@@ -34,10 +34,10 @@ pub use domain::{
     ImageLightboxState, LanFirewallInfoData, LanFirewallKindData, LocalSearchHits,
     LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData,
     NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
-    PeerSyncState, PeerSyncSyncOutcome, PendingChange, PendingPairRequest, QuickCaptureDraft,
-    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
-    TodoSuggestion, TranscriptChunkData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
-    WorkspaceView,
+    PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingChange,
+    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
+    StoreOpenTarget, SyncStatus, TaskStatus, TodoSuggestion, TranscriptChunkData,
+    VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -614,6 +614,21 @@ pub enum AppMessage {
     /// Paste-to-pair reply: the newly paired device (plus vault-adoption
     /// flag), or the failure reason.
     PeerSyncPairFinished(Result<Box<PeerSyncPairOutcome>, String>),
+    /// ADR-0090: the pasted code carries a different vault while this
+    /// device holds local user data — raises the resolution panel
+    /// (Merge & pair / two-step Erase desktop & pair / Cancel) instead
+    /// of an error banner.
+    PeerSyncVaultConflictDetected(VaultConflictData),
+    /// Merge & pair: re-seal the local log under the peer vault and pair.
+    PeerSyncVaultMergeRequested,
+    /// Erase desktop & pair: first click arms the destructive confirm,
+    /// second click executes.
+    PeerSyncVaultEraseRequested,
+    /// Cancel the vault-conflict choice (nothing paired, nothing erased).
+    PeerSyncVaultConflictCancelled,
+    /// Merge/erase resolution reply: the newly paired device (plus how
+    /// it resolved), or the failure reason (conflict stays up to retry).
+    PeerSyncVaultResolveFinished(Result<Box<PeerSyncVaultResolveOutcome>, String>),
     /// Sync now: dial every paired device that announced a `node_id`
     /// over the direct iroh/LAN transport and exchange events + blobs.
     PeerSyncSyncNowRequested,
@@ -886,6 +901,20 @@ pub enum AppEffect {
         /// Raw pasted pairing code.
         code: String,
     },
+    /// ADR-0090 merge: re-seal every sealed log payload under the peer
+    /// code's vault (all-or-nothing), adopt that vault, and register
+    /// the peer (executed by [`StoreRuntime`] via `PeerSyncService`).
+    StoreMergeAndPairFromCode {
+        /// Raw pasted pairing code (the conflicted draft).
+        code: String,
+    },
+    /// ADR-0090 erase: wipe the local workspace, adopt the peer code's
+    /// vault, and register the peer (executed by [`StoreRuntime`] via
+    /// `PeerSyncService`).
+    StoreEraseAndPairFromCode {
+        /// Raw pasted pairing code (the conflicted draft).
+        code: String,
+    },
     /// Remove a paired device and prune acked tombstones (ADR-0005 §5).
     StoreUnpairDevice {
         /// Peer device id to remove.
@@ -1117,6 +1146,8 @@ impl AppEffect {
             | Self::StoreSaveManagedAiConfig { .. }
             | Self::StoreLoadPeerSyncInfo
             | Self::StorePairFromCode { .. }
+            | Self::StoreMergeAndPairFromCode { .. }
+            | Self::StoreEraseAndPairFromCode { .. }
             | Self::StoreUnpairDevice { .. }
             | Self::StoreSyncPeersNow
             | Self::StoreApplyLanFirewall { .. }
@@ -3739,6 +3770,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::PeerSyncPasteDraftChanged(draft) => {
+            // Editing the draft invalidates any vault-conflict choice
+            // made against the previous code.
+            if draft != state.peer_sync.paste_draft {
+                state.peer_sync.vault_conflict = None;
+                state.peer_sync.vault_erase_armed = false;
+            }
             state.peer_sync.paste_draft = draft;
         }
         AppMessage::PeerSyncPairRequested => {
@@ -3754,6 +3791,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.peer_sync.pairing_in_progress = true;
             state.peer_sync.error = None;
             state.peer_sync.vault_notice = None;
+            state.peer_sync.vault_conflict = None;
+            state.peer_sync.vault_erase_armed = false;
             effects.push(AppEffect::StorePairFromCode { code });
         }
         AppMessage::PeerSyncPairFinished(result) => {
@@ -3789,6 +3828,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     }
                     state.peer_sync.paste_draft = String::new();
                     state.peer_sync.error = None;
+                    state.peer_sync.vault_conflict = None;
+                    state.peer_sync.vault_erase_armed = false;
                     state.peer_sync.loaded = true;
                     state.peer_sync.status = status;
                     // Refresh counts/identity from the store.
@@ -3796,6 +3837,116 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     effects.push(AppEffect::StoreLoadPeerSyncInfo);
                 }
                 Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        // -- ADR-0090 vault conflict resolution ----------------------------
+        AppMessage::PeerSyncVaultConflictDetected(conflict) => {
+            state.peer_sync.pairing_in_progress = false;
+            state.peer_sync.vault_conflict = Some(conflict);
+            state.peer_sync.vault_erase_armed = false;
+            state.peer_sync.vault_resolving = false;
+            state.peer_sync.error = None;
+            state.peer_sync.status =
+                "This device's vault differs from the paired device's — choose how to resolve."
+                    .to_owned();
+        }
+        AppMessage::PeerSyncVaultMergeRequested => {
+            if state.peer_sync.vault_conflict.is_none() || state.peer_sync.vault_resolving {
+                return effects;
+            }
+            let code = state.peer_sync.paste_draft.trim().to_owned();
+            if code.is_empty() {
+                state.peer_sync.error =
+                    Some("Paste the pairing code again to merge vaults.".to_owned());
+                return effects;
+            }
+            state.peer_sync.vault_resolving = true;
+            state.peer_sync.error = None;
+            state.peer_sync.status = "Merging vaults — re-sealing this device's log…".to_owned();
+            effects.push(AppEffect::StoreMergeAndPairFromCode { code });
+        }
+        AppMessage::PeerSyncVaultEraseRequested => {
+            if state.peer_sync.vault_conflict.is_none() || state.peer_sync.vault_resolving {
+                return effects;
+            }
+            // Two-step arm: the first click only raises the warning.
+            if !state.peer_sync.vault_erase_armed {
+                state.peer_sync.vault_erase_armed = true;
+                return effects;
+            }
+            let code = state.peer_sync.paste_draft.trim().to_owned();
+            if code.is_empty() {
+                state.peer_sync.error =
+                    Some("Paste the pairing code again to erase and pair.".to_owned());
+                state.peer_sync.vault_erase_armed = false;
+                return effects;
+            }
+            state.peer_sync.vault_resolving = true;
+            state.peer_sync.error = None;
+            state.peer_sync.status = "Erasing this desktop and pairing…".to_owned();
+            effects.push(AppEffect::StoreEraseAndPairFromCode { code });
+        }
+        AppMessage::PeerSyncVaultConflictCancelled => {
+            if state.peer_sync.vault_resolving {
+                return effects;
+            }
+            state.peer_sync.vault_conflict = None;
+            state.peer_sync.vault_erase_armed = false;
+            state.peer_sync.status = domain::peer_sync_status_line(
+                state.peer_sync.paired_devices.len(),
+                state.peer_sync.sealed_event_count,
+            );
+        }
+        AppMessage::PeerSyncVaultResolveFinished(result) => {
+            state.peer_sync.vault_resolving = false;
+            match result {
+                Ok(outcome) => {
+                    let summary = outcome.device;
+                    state.peer_sync.vault_notice = Some(if outcome.erased {
+                        "This desktop's local workspace was erased and the paired device's vault was adopted."
+                            .to_owned()
+                    } else {
+                        "This desktop's sync log was re-sealed under the paired device's vault — all local records were kept."
+                            .to_owned()
+                    });
+                    let status = domain::peer_sync_status_line(
+                        state
+                            .peer_sync
+                            .paired_devices
+                            .iter()
+                            .filter(|d| d.device_id != summary.device_id)
+                            .count()
+                            + 1,
+                        state.peer_sync.sealed_event_count,
+                    );
+                    if let Some(existing) = state
+                        .peer_sync
+                        .paired_devices
+                        .iter_mut()
+                        .find(|d| d.device_id == summary.device_id)
+                    {
+                        *existing = summary;
+                    } else {
+                        state.peer_sync.paired_devices.push(summary);
+                    }
+                    state.peer_sync.paste_draft = String::new();
+                    state.peer_sync.error = None;
+                    state.peer_sync.vault_conflict = None;
+                    state.peer_sync.vault_erase_armed = false;
+                    state.peer_sync.loaded = true;
+                    state.peer_sync.status = status;
+                    // Erase emptied the workspace and merge swapped the
+                    // vault identity: reload both from the store.
+                    state.peer_sync.loading = true;
+                    effects.push(AppEffect::StoreReloadWorkspace);
+                    effects.push(AppEffect::StoreLoadPeerSyncInfo);
+                }
+                Err(err) => {
+                    // The conflict stays up (merge aborts untouched);
+                    // a failed erase must be re-armed before retrying.
+                    state.peer_sync.vault_erase_armed = false;
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -4938,6 +5089,122 @@ mod tests {
         update(&mut state, AppMessage::PeerSyncDismissError);
         assert_eq!(state.peer_sync.error, None);
         assert_eq!(state.sync_status, mcp_before);
+    }
+
+    #[test]
+    fn peer_sync_vault_conflict_merge_erase_arm_and_cancel_transitions() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::PeerSyncPasteDraftChanged("ESSA2:conflict-code".to_owned()),
+        );
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncPairRequested);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StorePairFromCode {
+                code: "ESSA2:conflict-code".to_owned()
+            }]
+        );
+        assert!(state.peer_sync.pairing_in_progress);
+
+        // Conflict arrives: panel state only, no error banner.
+        let conflict = VaultConflictData {
+            label: "Pixel".to_owned(),
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            fingerprint: "abcd-ef01".to_owned(),
+        };
+        update(
+            &mut state,
+            AppMessage::PeerSyncVaultConflictDetected(conflict.clone()),
+        );
+        assert_eq!(state.peer_sync.vault_conflict, Some(conflict.clone()));
+        assert!(!state.peer_sync.pairing_in_progress);
+        assert!(state.peer_sync.error.is_none());
+
+        // Merge emits the merge effect with the conflicted draft.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultMergeRequested);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreMergeAndPairFromCode {
+                code: "ESSA2:conflict-code".to_owned()
+            }]
+        );
+        assert!(state.peer_sync.vault_resolving);
+
+        // A failed merge leaves the conflict up for another choice.
+        update(
+            &mut state,
+            AppMessage::PeerSyncVaultResolveFinished(Err("vault merge aborted".to_owned())),
+        );
+        assert!(!state.peer_sync.vault_resolving);
+        assert_eq!(state.peer_sync.vault_conflict, Some(conflict.clone()));
+        assert_eq!(
+            state.peer_sync.error.as_deref(),
+            Some("vault merge aborted")
+        );
+        update(&mut state, AppMessage::PeerSyncDismissError);
+
+        // Erase is two-step: first click arms only, second executes.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultEraseRequested);
+        assert!(fx.is_empty(), "first erase click only arms");
+        assert!(state.peer_sync.vault_erase_armed);
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultEraseRequested);
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreEraseAndPairFromCode {
+                code: "ESSA2:conflict-code".to_owned()
+            }]
+        );
+
+        // Resolution clears the conflict and reloads workspace + panel.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncVaultResolveFinished(Ok(Box::new(PeerSyncVaultResolveOutcome {
+                device: PairedDeviceSummary {
+                    device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+                    label: "Pixel".to_owned(),
+                    node_id: None,
+                    server_url: None,
+                },
+                erased: true,
+            }))),
+        );
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreReloadWorkspace,
+                AppEffect::StoreLoadPeerSyncInfo
+            ]
+        );
+        assert!(state.peer_sync.vault_conflict.is_none());
+        assert!(!state.peer_sync.vault_erase_armed);
+        assert!(state.peer_sync.paste_draft.is_empty());
+        assert_eq!(state.peer_sync.paired_devices.len(), 1);
+        assert!(
+            state
+                .peer_sync
+                .vault_notice
+                .as_deref()
+                .unwrap()
+                .contains("erased")
+        );
+
+        // Cancel dismisses a fresh conflict; editing the draft clears it.
+        update(
+            &mut state,
+            AppMessage::PeerSyncVaultConflictDetected(conflict.clone()),
+        );
+        update(&mut state, AppMessage::PeerSyncVaultConflictCancelled);
+        assert!(state.peer_sync.vault_conflict.is_none());
+        update(
+            &mut state,
+            AppMessage::PeerSyncVaultConflictDetected(conflict),
+        );
+        update(
+            &mut state,
+            AppMessage::PeerSyncPasteDraftChanged("ESSA2:other".to_owned()),
+        );
+        assert!(state.peer_sync.vault_conflict.is_none());
     }
 
     fn sample_sync_outcome(workspace_changed: bool) -> PeerSyncSyncOutcome {
