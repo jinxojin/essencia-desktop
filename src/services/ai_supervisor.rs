@@ -28,7 +28,7 @@ use tokio::process::Child;
 
 use crate::integrations::ai::catalog::{
     ArtifactKind, ComputeTarget, ModelPreset, artifacts_for_preset, discover_binaries,
-    inspect_preset_install,
+    inspect_preset_install, present_llm_path,
 };
 use crate::integrations::ai::downloader::{DownloadProgress, delete_file, download_file};
 use crate::platform::hardware::{HardwareTier, SystemHardware, probe_hardware, recommend_hardware};
@@ -562,19 +562,16 @@ impl AiSupervisor {
                     install.total_files
                 ));
             }
-            let llm_name = artifacts
-                .iter()
-                .find(|a| a.kind == ArtifactKind::Llm)
-                .map(|a| a.filename)
-                .ok_or("preset has no LLM artifact")?;
+            // `present_llm_path` prefers the curated file but, for Lite,
+            // still resolves an already-downloaded legacy Q4_K_M file so
+            // existing installs keep launching after the Q6_K upgrade.
+            let llm_path =
+                present_llm_path(cfg.preset, &models_dir).ok_or("preset has no LLM artifact")?;
             let mmproj_name = artifacts
                 .iter()
                 .find(|a| a.kind == ArtifactKind::Mmproj)
                 .map(|a| a.filename);
-            (
-                models_dir.join(llm_name),
-                mmproj_name.map(|name| models_dir.join(name)),
-            )
+            (llm_path, mmproj_name.map(|name| models_dir.join(name)))
         };
         let bins = discover_binaries(
             &default_bin_dir(),

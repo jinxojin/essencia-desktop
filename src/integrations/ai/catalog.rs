@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// Curated model preset tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelPreset {
-    /// Tiny text model + base Whisper (~590 MB total).
+    /// Small text model + base Whisper (~904 MB total, Q6_K since ADR-0098).
     Lite,
     /// Gemma 4 E2B Q4 + fp16 vision projector + turbo Whisper (~4.1 GB).
     Balanced,
@@ -55,7 +55,7 @@ impl ModelPreset {
     /// One-line description for the settings UI.
     pub fn description(self) -> &'static str {
         match self {
-            Self::Lite => "Qwen 3.5 0.8B Q4_K_M + Whisper base — runs on 4 GB machines",
+            Self::Lite => "Qwen 3.5 0.8B Q6_K + Whisper base — runs on 4 GB machines",
             Self::Balanced => "Gemma 4 E2B Q4_K_M + vision + Whisper large-v3-turbo",
             Self::Quality => "Gemma 4 E2B Q8_K_M quant + vision + Whisper turbo Q8 — 8 GB+ VRAM",
             Self::Custom => "Bring your own model files or URLs",
@@ -139,17 +139,30 @@ pub struct ModelArtifact {
 /// the upstream Hugging Face listing (`mmproj-F16.gguf`).
 const QWEN_MMPROJ_BYTES: u64 = 204_987_232;
 
+/// Lite text-model size in bytes and SHA-256 for `Qwen3.5-0.8B-Q6_K.gguf`,
+/// from the upstream `unsloth/Qwen3.5-0.8B-GGUF` listing (same verified
+/// record as mobile's catalog v3, ADR-0098: Q6_K is the bench-best Lite
+/// quant at 24.3/35 with the rules-only Prompt v5).
+const QWEN_Q6_BYTES: u64 = 639_029_504;
+const QWEN_Q6_SHA256: &str = "8408c5c222111cec253682b49eece2a02ed641ded68490001ec4ee160e71098e";
+
+/// Lite LLM filename retired when Lite moved from Q4_K_M to Q6_K. An
+/// already-downloaded copy is still recognized (see
+/// [`inspect_preset_install`] / [`present_llm_path`]) so existing Lite
+/// installs keep working until the user re-downloads the preset.
+pub const LEGACY_LITE_LLM_FILENAME: &str = "Qwen3.5-0.8B-Q4_K_M.gguf";
+
 /// Curated artifacts for a preset ([`ModelPreset::Custom`] yields none).
 pub fn artifacts_for_preset(preset: ModelPreset) -> Vec<ModelArtifact> {
     match preset {
         ModelPreset::Lite => vec![
             ModelArtifact {
-                id: "qwen3.5-0.8b-q4",
-                display_name: "Qwen 3.5 0.8B Q4_K_M",
-                filename: "Qwen3.5-0.8B-Q4_K_M.gguf",
-                url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
-                size_mb: 508,
-                sha256: None,
+                id: "qwen3.5-0.8b-q6",
+                display_name: "Qwen 3.5 0.8B Q6_K",
+                filename: "Qwen3.5-0.8B-Q6_K.gguf",
+                url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q6_K.gguf",
+                size_mb: QWEN_Q6_BYTES.div_ceil(1_048_576),
+                sha256: Some(QWEN_Q6_SHA256),
                 kind: ArtifactKind::Llm,
             },
             ModelArtifact {
@@ -256,7 +269,19 @@ pub fn inspect_preset_install(preset: ModelPreset, models_dir: &Path) -> PresetI
     let mut total_size_mb = 0_u64;
     for artifact in &artifacts {
         total_size_mb += artifact.size_mb;
-        if let Ok(meta) = std::fs::metadata(models_dir.join(artifact.filename))
+        // Graceful legacy recognition: a Lite install still holding the
+        // retired Q4_K_M LLM counts as having its LLM file (and its size);
+        // `present_llm_path` resolves the legacy file for launch.
+        let legacy_path = models_dir.join(LEGACY_LITE_LLM_FILENAME);
+        let mut present_path = models_dir.join(artifact.filename);
+        if preset == ModelPreset::Lite
+            && artifact.kind == ArtifactKind::Llm
+            && !present_path.is_file()
+            && legacy_path.is_file()
+        {
+            present_path = legacy_path;
+        }
+        if let Ok(meta) = std::fs::metadata(&present_path)
             && meta.is_file()
         {
             installed_files += 1;
@@ -270,6 +295,28 @@ pub fn inspect_preset_install(preset: ModelPreset, models_dir: &Path) -> PresetI
         installed_size_bytes,
         ready: !artifacts.is_empty() && installed_files == artifacts.len(),
     }
+}
+
+/// Path of the preset's LLM file present in `models_dir`, preferring the
+/// curated artifact. For Lite, an already-downloaded legacy Q4_K_M file
+/// (see [`LEGACY_LITE_LLM_FILENAME`]) resolves when the Q6_K file is
+/// absent, so existing installs keep launching. `None` when neither the
+/// curated file nor (for Lite) the legacy file is present.
+pub fn present_llm_path(preset: ModelPreset, models_dir: &Path) -> Option<PathBuf> {
+    let current = artifacts_for_preset(preset)
+        .into_iter()
+        .find(|a| a.kind == ArtifactKind::Llm)
+        .map(|a| models_dir.join(a.filename))?;
+    if current.is_file() {
+        return Some(current);
+    }
+    if preset == ModelPreset::Lite {
+        let legacy = models_dir.join(LEGACY_LITE_LLM_FILENAME);
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    None
 }
 
 /// Discovered engine runtime executables.
@@ -432,7 +479,19 @@ mod tests {
     fn curated_presets_have_expected_files() {
         let lite = artifacts_for_preset(ModelPreset::Lite);
         assert_eq!(lite.len(), 3);
-        assert_eq!(lite[0].filename, "Qwen3.5-0.8B-Q4_K_M.gguf");
+        // ADR-0098: Lite upgraded Q4_K_M -> Q6_K (mobile-verified record).
+        assert_eq!(lite[0].id, "qwen3.5-0.8b-q6");
+        assert_eq!(lite[0].display_name, "Qwen 3.5 0.8B Q6_K");
+        assert_eq!(lite[0].filename, "Qwen3.5-0.8B-Q6_K.gguf");
+        assert_eq!(
+            lite[0].url,
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q6_K.gguf"
+        );
+        assert_eq!(lite[0].size_mb, 639_029_504_u64.div_ceil(1_048_576));
+        assert_eq!(
+            lite[0].sha256,
+            Some("8408c5c222111cec253682b49eece2a02ed641ded68490001ec4ee160e71098e")
+        );
         assert_eq!(lite[0].kind, ArtifactKind::Llm);
         assert_eq!(lite[1].filename, "mmproj-Qwen3.5-0.8B-F16.gguf");
         assert_eq!(
@@ -496,6 +555,38 @@ mod tests {
         let custom = inspect_preset_install(ModelPreset::Custom, &dir);
         assert_eq!(custom.total_files, 0);
         assert!(!custom.ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_lite_q4_file_still_resolves_and_counts_installed() {
+        // An existing Lite install holding only the retired Q4_K_M file
+        // must keep resolving (and count) until re-downloaded as Q6_K.
+        let dir = std::env::temp_dir().join("oe-catalog-test-legacy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join(LEGACY_LITE_LLM_FILENAME), b"legacy").unwrap();
+        assert_eq!(
+            present_llm_path(ModelPreset::Lite, &dir),
+            Some(dir.join(LEGACY_LITE_LLM_FILENAME))
+        );
+        let status = inspect_preset_install(ModelPreset::Lite, &dir);
+        assert_eq!(status.installed_files, 1);
+        assert_eq!(status.installed_size_bytes, 6);
+        assert!(!status.ready);
+
+        // The current Q6_K file wins when both are present.
+        std::fs::write(dir.join("Qwen3.5-0.8B-Q6_K.gguf"), b"current").unwrap();
+        assert_eq!(
+            present_llm_path(ModelPreset::Lite, &dir),
+            Some(dir.join("Qwen3.5-0.8B-Q6_K.gguf"))
+        );
+
+        // Other presets never fall back to the legacy Lite filename.
+        assert_eq!(present_llm_path(ModelPreset::Balanced, &dir), None);
+        assert_eq!(present_llm_path(ModelPreset::Custom, &dir), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

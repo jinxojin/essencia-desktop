@@ -3101,11 +3101,11 @@ mod tests {
                 PresetStatusSummary {
                     preset_id: "lite".to_owned(),
                     label: "Lite".to_owned(),
-                    description: "Qwen 3.5 0.8B Q4_K_M + Whisper base".to_owned(),
+                    description: "Qwen 3.5 0.8B Q6_K + Whisper base".to_owned(),
                     installed_files: 3,
                     total_files: 3,
-                    total_size_mb: 590,
-                    installed_size_bytes: 590_000_000,
+                    total_size_mb: 863,
+                    installed_size_bytes: 863_000_000,
                     ready: true,
                 },
                 PresetStatusSummary {

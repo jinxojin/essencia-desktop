@@ -554,6 +554,51 @@ pub fn tasks_from_candidates(
         .collect()
 }
 
+/// Deterministic narrator-voice strip for model-written fields
+/// (title/summary/task titles), mirroring mobile's `strip_narrator_prefix`
+/// (ADR-0098 v5): small models still slip into "User requests to …" /
+/// "Remind user to …" despite the prompt's positive-voice rule
+/// (bench-measured residual), so the pipeline rewrites those leading
+/// patterns instead of trusting compliance. Only leading prefixes are
+/// touched; mid-sentence pronouns stay.
+fn strip_narrator_prefix(text: &str) -> String {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    let capitalize = |rest: &str| -> String {
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
+    if lower.starts_with("remind user to ") {
+        return format!("Remind me to {}", &trimmed["remind user to ".len()..]);
+    }
+    for verb in [
+        "requests",
+        "wants",
+        "needs",
+        "asks",
+        "requested",
+        "wanted",
+        "needed",
+        "asked",
+    ] {
+        for lead in ["the user ", "user "] {
+            let pattern = format!("{lead}{verb} to ");
+            if lower.starts_with(&pattern) {
+                return capitalize(&trimmed[pattern.len()..]);
+            }
+        }
+    }
+    for lead in ["the user ", "user "] {
+        if lower.starts_with(lead) {
+            return capitalize(&trimmed[lead.len()..]);
+        }
+    }
+    trimmed.to_string()
+}
+
 async fn from_extraction(
     input: &CapturePipelineInput,
     extraction: LlmExtraction,
@@ -585,17 +630,18 @@ async fn from_extraction(
         let title = if extraction.title.trim().is_empty() {
             fallback_title(utterance)
         } else {
-            extraction.title.trim().to_owned()
+            strip_narrator_prefix(extraction.title.trim())
         };
         let summary = if extraction.summary.trim().is_empty() {
             title.clone()
         } else {
-            extraction.summary.trim().to_owned()
+            strip_narrator_prefix(extraction.summary.trim())
         };
         (title, summary)
     };
     let mut extracted_tasks = tasks_from_candidates(&extraction.extracted_tasks, now);
     for task in &mut extracted_tasks {
+        task.title = strip_narrator_prefix(&task.title);
         task.title = enrich_verb_only_task_title(&task.title, &title, utterance);
     }
     // A small model splits a shopping/packing list into one task per item;
@@ -1025,6 +1071,62 @@ mod tests {
             output.extracted_tasks[0].due_at.as_deref(),
             Some("2026-12-07T14:30:00"),
             "enrichment must not disturb the resolved due date"
+        );
+    }
+
+    #[test]
+    fn narrator_prefixes_are_stripped_from_model_fields() {
+        // Mirror of mobile's strip_narrator_prefix cases (ADR-0098 v5).
+        assert_eq!(
+            strip_narrator_prefix("User requests to call the dentist tomorrow."),
+            "Call the dentist tomorrow."
+        );
+        assert_eq!(
+            strip_narrator_prefix("The user wants to buy milk today."),
+            "Buy milk today."
+        );
+        assert_eq!(
+            strip_narrator_prefix("User missed the dentist yesterday and needs to rebook."),
+            "Missed the dentist yesterday and needs to rebook."
+        );
+        assert_eq!(
+            strip_narrator_prefix("Remind user to purchase sweets for their girlfriend."),
+            "Remind me to purchase sweets for their girlfriend."
+        );
+        // Untouched: ordinary field text and bare words.
+        assert_eq!(
+            strip_narrator_prefix("Call the dentist tomorrow."),
+            "Call the dentist tomorrow."
+        );
+        assert_eq!(strip_narrator_prefix("User"), "User");
+    }
+
+    #[tokio::test]
+    async fn narrator_voice_is_stripped_from_extraction_fields() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-narrator".to_owned(),
+            text: "Call the dentist tomorrow".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "User requests to call the dentist tomorrow".to_owned(),
+            summary: "The user wants to call the dentist tomorrow.".to_owned(),
+            tags: Vec::new(),
+            extracted_tasks: vec![ExtractedTaskCandidate {
+                title: "Remind user to call the dentist tomorrow".to_owned(),
+                due_text: Some("tomorrow 09:00".to_owned()),
+            }],
+        };
+        let output =
+            from_extraction(&input, extraction, None, input.text.as_str(), fixed_now()).await;
+        assert_eq!(output.title, "Call the dentist tomorrow");
+        assert_eq!(output.summary, "Call the dentist tomorrow.");
+        assert_eq!(output.extracted_tasks.len(), 1);
+        assert_eq!(
+            output.extracted_tasks[0].title,
+            "Remind me to call the dentist tomorrow"
         );
     }
 
