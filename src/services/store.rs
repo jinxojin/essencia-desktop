@@ -842,6 +842,7 @@ impl SpaceStore {
         serde_json::json!({
             "sync_images": prefs.sync_images,
             "sync_audio": prefs.sync_audio,
+            "allow_relay": prefs.allow_relay,
         })
         .to_string()
     }
@@ -886,6 +887,11 @@ impl SpaceStore {
                 .get("sync_audio")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true);
+            // Pre-relay payloads have no key: opt-in defaults to `false`.
+            prefs.allow_relay = value
+                .get("allow_relay")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
         }
         prefs.stamp = SyncStamp {
             hlc: hlc
@@ -908,11 +914,13 @@ impl SpaceStore {
         &self,
         sync_images: bool,
         sync_audio: bool,
+        allow_relay: bool,
     ) -> Result<SyncPrefs, DbError> {
         let hlc_enc = self.tick_sync_hlc();
         let prefs = SyncPrefs {
             sync_images,
             sync_audio,
+            allow_relay,
             stamp: self.sync_stamp(&hlc_enc),
         };
         let event = SyncEvent::sync_prefs_upsert(self.sync.identity_snapshot().vault(), &prefs)
@@ -3184,10 +3192,11 @@ mod tests {
             defaults.sync_images && defaults.sync_audio,
             "both default on"
         );
+        assert!(!defaults.allow_relay, "relay is opt-in (default off)");
         assert_eq!(defaults.stamp, SyncStamp::legacy());
 
-        let saved = store.save_sync_prefs(false, true).await.unwrap();
-        assert!(!saved.sync_images && saved.sync_audio);
+        let saved = store.save_sync_prefs(false, true, true).await.unwrap();
+        assert!(!saved.sync_images && saved.sync_audio && saved.allow_relay);
         assert_ne!(saved.stamp.hlc, Hlc::ZERO);
         let loaded = store.load_sync_prefs().await.unwrap();
         assert_eq!(loaded, saved);
@@ -3199,6 +3208,7 @@ mod tests {
             .expect("toggles persisted");
         assert!(json.contains("\"sync_images\":false"), "got: {json}");
         assert!(json.contains("\"sync_audio\":true"), "got: {json}");
+        assert!(json.contains("\"allow_relay\":true"), "got: {json}");
 
         let rows = store
             .database()
@@ -3217,9 +3227,24 @@ mod tests {
         assert_eq!(opened, saved);
 
         // A second write stamps strictly newer (LWW-ready).
-        let saved2 = store.save_sync_prefs(true, false).await.unwrap();
+        let saved2 = store.save_sync_prefs(true, false, false).await.unwrap();
         assert!(saved2.stamp.hlc > saved.stamp.hlc);
+        assert!(!saved2.allow_relay);
         assert_eq!(store.load_sync_prefs().await.unwrap(), saved2);
+
+        // Backward compat: a pre-relay toggles payload (no `allow_relay`
+        // key) loads as opt-in `false`, not an error.
+        store
+            .database()
+            .set_vault_meta(
+                SYNC_PREFS_JSON_KEY,
+                r#"{"sync_images":true,"sync_audio":false}"#,
+            )
+            .await
+            .unwrap();
+        let legacy = store.load_sync_prefs().await.unwrap();
+        assert!(legacy.sync_images && !legacy.sync_audio);
+        assert!(!legacy.allow_relay, "missing allow_relay defaults to false");
     }
 
     #[tokio::test]

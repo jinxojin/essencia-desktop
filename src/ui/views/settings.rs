@@ -1725,6 +1725,20 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .into(),
         );
     }
+    body.push(
+        toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
+            AppMessage::PeerSyncAllowRelayToggled(on)
+        })
+        .into(),
+    );
+    body.push(
+        text("Off keeps sync on your local network only. On also reaches peers over VPN or 5G through an encrypted relay; flipping this restarts the listener so it takes effect right away.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill)
+            .into(),
+    );
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "MEDIA SYNC"));
     body.push(

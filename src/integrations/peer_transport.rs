@@ -31,7 +31,7 @@ use iroh::EndpointId;
 use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::address_lookup::{EndpointData, EndpointInfo};
-use iroh::endpoint::presets::Minimal;
+use iroh::endpoint::presets::{Minimal, N0};
 use iroh::endpoint::{Connection, Endpoint, RecvStream};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -330,10 +330,29 @@ pub async fn bind_lan_endpoint(
     device: &DeviceId,
     secret: Option<SecretKey>,
 ) -> Result<(Endpoint, LanDiscovery), PeerTransportError> {
+    bind_lan_endpoint_with_relay(device, secret, false).await
+}
+
+/// Like [`bind_lan_endpoint`], but with opt-in relay: when `allow_relay`
+/// is true the endpoint uses `presets::N0` (n0 relay + DNS/Pkarr
+/// discovery + NAT hole-punching) for VPN / 5G reachability by
+/// `EndpointId`; when false it keeps the LAN-only `presets::Minimal`
+/// binding. Both paths attach the same mDNS `MemoryLookup`, so local
+/// Wi-Fi discovery works either way (mirrors mobile's
+/// `bind_endpoint_lan_with_relay`).
+pub async fn bind_lan_endpoint_with_relay(
+    device: &DeviceId,
+    secret: Option<SecretKey>,
+    allow_relay: bool,
+) -> Result<(Endpoint, LanDiscovery), PeerTransportError> {
     let lookup = memory_lookup();
-    let mut builder = Endpoint::builder(Minimal)
-        .address_lookup(lookup.clone())
-        .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()]);
+    let mut builder = if allow_relay {
+        Endpoint::builder(N0)
+    } else {
+        Endpoint::builder(Minimal)
+    }
+    .address_lookup(lookup.clone())
+    .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()]);
     if let Some(secret) = secret {
         builder = builder.secret_key(secret);
     }
@@ -1526,6 +1545,32 @@ mod tests {
         drop(_disc);
         let (endpoint, _disc) = bind_lan_endpoint(&device, Some(secret)).await.unwrap();
         assert_eq!(endpoint.id(), first);
+    }
+
+    #[tokio::test]
+    async fn relay_flag_binds_cleanly_with_stable_endpoint_id() {
+        // Both presets share the dual-ALPN (`ALPN` + `PAIR_ALPN`) +
+        // mDNS lookup wiring in `bind_lan_endpoint_with_relay`; relay
+        // on/off must bind cleanly and keep the secret-derived
+        // EndpointId stable (mirrors mobile's lan_discovery test).
+        let device = DeviceId::generate();
+        let secret = SecretKey::generate();
+        for allow_relay in [false, true] {
+            let (endpoint, _disc) =
+                bind_lan_endpoint_with_relay(&device, Some(secret.clone()), allow_relay)
+                    .await
+                    .unwrap();
+            assert_eq!(endpoint.id().to_string(), secret.public().to_string());
+            drop(_disc);
+            endpoint.close().await;
+        }
+        // The legacy wrapper is the LAN-only (`false`) path.
+        let (endpoint, _disc) = bind_lan_endpoint(&device, Some(secret.clone()))
+            .await
+            .unwrap();
+        assert_eq!(endpoint.id().to_string(), secret.public().to_string());
+        drop(_disc);
+        endpoint.close().await;
     }
 
     #[test]

@@ -668,9 +668,12 @@ pub enum AppMessage {
     PeerSyncSyncImagesToggled(bool),
     /// Settings → Peer Sync toggle: sync voice-memo (audio) blobs with peers.
     PeerSyncSyncAudioToggled(bool),
-    /// `SyncPrefs` save reply: the persisted `(sync_images, sync_audio)`
-    /// pair, or the failure reason (the panel reloads to the truth).
-    PeerSyncSyncPrefsSaved(Result<(bool, bool), String>),
+    /// Settings → Peer Sync toggle: opt-in iroh relay (VPN & 5G) with peers.
+    PeerSyncAllowRelayToggled(bool),
+    /// `SyncPrefs` save reply: the persisted
+    /// `(sync_images, sync_audio, allow_relay)` triple, or the failure
+    /// reason (the panel reloads to the truth).
+    PeerSyncSyncPrefsSaved(Result<(bool, bool, bool), String>),
     /// Silent debounced auto-sync finished after a local write. Failures
     /// are delivered here too and never raise an error banner (the phone
     /// may simply be offline).
@@ -924,6 +927,8 @@ pub enum AppEffect {
         sync_images: bool,
         /// Sync voice-memo audio blobs.
         sync_audio: bool,
+        /// Opt-in iroh relay (VPN & 5G); `false` stays LAN-only.
+        allow_relay: bool,
     },
     /// Capture the current screen into `<media dir>/{stem}.png`; the reply
     /// echoes `seq` for staleness gating.
@@ -3695,6 +3700,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     state.peer_sync.lan_firewall = info.lan_firewall;
                     state.peer_sync.sync_images = info.sync_images;
                     state.peer_sync.sync_audio = info.sync_audio;
+                    state.peer_sync.allow_relay = info.allow_relay;
                     // Auto-listen: paired devices exist and the user has
                     // not paused the listener — start it (and keep it
                     // across sessions; toggling OFF pauses via the flag).
@@ -3982,6 +3988,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::StoreSaveSyncPrefs {
                 sync_images: on,
                 sync_audio: state.peer_sync.sync_audio,
+                allow_relay: state.peer_sync.allow_relay,
             });
         }
         AppMessage::PeerSyncSyncAudioToggled(on) => {
@@ -3989,12 +3996,35 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::StoreSaveSyncPrefs {
                 sync_images: state.peer_sync.sync_images,
                 sync_audio: on,
+                allow_relay: state.peer_sync.allow_relay,
             });
         }
+        AppMessage::PeerSyncAllowRelayToggled(on) => {
+            let changed = state.peer_sync.allow_relay != on;
+            state.peer_sync.allow_relay = on;
+            effects.push(AppEffect::StoreSaveSyncPrefs {
+                sync_images: state.peer_sync.sync_images,
+                sync_audio: state.peer_sync.sync_audio,
+                allow_relay: on,
+            });
+            // The relay preset is bound at endpoint-bind time, so a live
+            // listener must restart to pick the new `Minimal`/`N0`
+            // endpoint up. Store effects chain in emission order: save,
+            // then stop, then start (the `Ok(true)` reply re-arms the
+            // shell's LAN await). A pending (not yet listening) start
+            // binds after this save in the same chain order only when
+            // it was already queued ahead — restart only when live.
+            if changed && state.peer_sync.lan_listening {
+                state.peer_sync.lan_listen_pending = true;
+                effects.push(AppEffect::StoreSetLanListening { on: false });
+                effects.push(AppEffect::StoreSetLanListening { on: true });
+            }
+        }
         AppMessage::PeerSyncSyncPrefsSaved(result) => match result {
-            Ok((sync_images, sync_audio)) => {
+            Ok((sync_images, sync_audio, allow_relay)) => {
                 state.peer_sync.sync_images = sync_images;
                 state.peer_sync.sync_audio = sync_audio;
+                state.peer_sync.allow_relay = allow_relay;
             }
             Err(err) => {
                 state.peer_sync.error = Some(err);
@@ -4758,6 +4788,7 @@ mod tests {
             },
             sync_images: true,
             sync_audio: true,
+            allow_relay: false,
         }
     }
 
@@ -5098,14 +5129,51 @@ mod tests {
             vec![AppEffect::StoreSaveSyncPrefs {
                 sync_images: true,
                 sync_audio: false,
+                allow_relay: false,
             }]
         );
         assert!(!state.peer_sync.sync_audio);
         update(
             &mut state,
-            AppMessage::PeerSyncSyncPrefsSaved(Ok((true, false))),
+            AppMessage::PeerSyncSyncPrefsSaved(Ok((true, false, false))),
         );
         assert!(state.peer_sync.sync_images && !state.peer_sync.sync_audio);
+        assert!(!state.peer_sync.allow_relay, "relay defaults off");
+
+        // Relay toggle while NOT listening: save only, no restart.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncAllowRelayToggled(true));
+        assert_eq!(
+            fx,
+            vec![AppEffect::StoreSaveSyncPrefs {
+                sync_images: true,
+                sync_audio: false,
+                allow_relay: true,
+            }]
+        );
+        assert!(state.peer_sync.allow_relay);
+
+        // Relay toggle while listening: save, then a clean stop/start
+        // restart (chained in order) so the new preset binds at once.
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncAllowRelayToggled(false));
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreSaveSyncPrefs {
+                    sync_images: true,
+                    sync_audio: false,
+                    allow_relay: false,
+                },
+                AppEffect::StoreSetLanListening { on: false },
+                AppEffect::StoreSetLanListening { on: true },
+            ]
+        );
+        assert!(state.peer_sync.lan_listen_pending);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+        assert!(!state.peer_sync.lan_listening);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening && !state.peer_sync.allow_relay);
 
         // Silent auto-sync failure: no banner, no status change.
         let status_before = state.peer_sync.status.clone();

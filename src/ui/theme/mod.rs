@@ -126,11 +126,12 @@ pub mod spacing {
 }
 
 /// Corner-radius scale (px) — mirror of `[radius]` in design/TOKENS.toml.
-/// Cards never exceed `MEDIUM` (8px); there is no large radius.
+/// Surfaces (cards/panels) use `MEDIUM` (20px; overwritten from the
+/// previous 8px cap, 2026-12-14 official-reference rework).
 pub mod radius {
     pub const NONE: f32 = 0.0;
     pub const SMALL: f32 = 6.0;
-    pub const MEDIUM: f32 = 8.0;
+    pub const MEDIUM: f32 = 20.0;
     pub const PILL: f32 = 9999.0;
 }
 
@@ -451,7 +452,7 @@ mod tests {
         assert_eq!((spacing::MLG, spacing::LG, spacing::XL), (20.0, 24.0, 32.0));
         assert_eq!((spacing::XXL, spacing::XXXL), (48.0, 64.0));
         assert_eq!((radius::NONE, radius::SMALL), (0.0, 6.0));
-        assert_eq!((radius::MEDIUM, radius::PILL), (8.0, 9999.0));
+        assert_eq!((radius::MEDIUM, radius::PILL), (20.0, 9999.0));
     }
 
     #[test]

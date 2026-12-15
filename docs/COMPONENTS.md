@@ -85,7 +85,7 @@ in lists, inset 16px in sidebar rows. No 2px rules, no colored rules.
 ## SurfacePanel / Card
 
 Background `surface` (`surface_panel`), 1px `divider_subtle` hairline,
-radius `medium`=8 (the maximum), padding md=16; header row caption/small +
+radius `medium`=20, padding md=16; header row caption/small +
 body. Insets use `surface_raised` (`surface_raised_panel`), not shadows.
 Interactive cards: hover → surface_raised + cursor pointer; selected →
 inversion of the header row only.

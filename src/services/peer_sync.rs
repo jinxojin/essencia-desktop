@@ -104,6 +104,9 @@ pub struct PeerSyncInfo {
     pub sync_images: bool,
     /// Sync voice-memo audio blobs (`audio_asset` hashes); default `true`.
     pub sync_audio: bool,
+    /// Opt-in iroh relay for VPN / 5G sync (`SyncPrefs.allow_relay`);
+    /// default `false` (LAN-only).
+    pub allow_relay: bool,
 }
 
 impl fmt::Debug for PeerSyncInfo {
@@ -122,6 +125,7 @@ impl fmt::Debug for PeerSyncInfo {
             .field("lan_firewall", &self.lan_firewall)
             .field("sync_images", &self.sync_images)
             .field("sync_audio", &self.sync_audio)
+            .field("allow_relay", &self.allow_relay)
             .finish()
     }
 }
@@ -454,9 +458,10 @@ impl PeerSyncService {
         &self,
         sync_images: bool,
         sync_audio: bool,
+        allow_relay: bool,
     ) -> Result<SyncPrefs, PeerSyncError> {
         self.store
-            .save_sync_prefs(sync_images, sync_audio)
+            .save_sync_prefs(sync_images, sync_audio, allow_relay)
             .await
             .map_err(|err| PeerSyncError(err.to_string()))
     }
@@ -497,6 +502,7 @@ impl PeerSyncService {
             lan_firewall,
             sync_images: prefs.sync_images,
             sync_audio: prefs.sync_audio,
+            allow_relay: prefs.allow_relay,
         })
     }
 
@@ -612,6 +618,7 @@ impl PeerSyncService {
                 let stored = SyncPrefs {
                     sync_images: payload.sync_images,
                     sync_audio: payload.sync_audio,
+                    allow_relay: payload.allow_relay,
                     stamp: user_stamp,
                 };
                 self.store
@@ -956,15 +963,35 @@ impl PeerSyncService {
 
     /// Binds a LAN-discoverable endpoint from this device's persisted
     /// endpoint secret (stable `node_id`), registering + browsing
-    /// `_essencia-sync._tcp.local.` (Layer-4 transport). Keep the
-    /// returned discovery alive for the session; drop it to stop.
+    /// `_essencia-sync._tcp.local.` (Layer-4 transport). Honors the
+    /// opt-in `SyncPrefs.allow_relay`: when on, the endpoint binds the
+    /// `presets::N0` relay preset (still mDNS-attached); when off it
+    /// stays LAN-only `presets::Minimal`. Both the LAN listener and
+    /// `sync_peers_now` bind through here, so both honor the toggle.
+    /// Keep the returned discovery alive for the session; drop it to stop.
     pub async fn bind_lan_endpoint(
         &self,
     ) -> Result<(PeerEndpoint, LanDiscovery), PeerTransportError> {
+        let allow_relay = self
+            .store
+            .load_sync_prefs()
+            .await
+            .map(|prefs| prefs.allow_relay)
+            .unwrap_or(false);
+        self.bind_lan_endpoint_with_relay(allow_relay).await
+    }
+
+    /// Binds a LAN-discoverable endpoint with an explicit relay flag
+    /// (see [`Self::bind_lan_endpoint`]).
+    pub async fn bind_lan_endpoint_with_relay(
+        &self,
+        allow_relay: bool,
+    ) -> Result<(PeerEndpoint, LanDiscovery), PeerTransportError> {
         let identity = self.identity();
-        crate::integrations::peer_transport::bind_lan_endpoint(
+        crate::integrations::peer_transport::bind_lan_endpoint_with_relay(
             identity.device_id(),
             identity.iroh_secret_key(),
+            allow_relay,
         )
         .await
     }
@@ -2297,8 +2324,9 @@ mod tests {
             SyncPrefs::defaults()
         );
 
-        // A turns images off; the singleton event converges B.
-        a.store.save_sync_prefs(false, true).await.unwrap();
+        // A turns images off and opts into relay; the singleton event
+        // converges B (relay included).
+        a.store.save_sync_prefs(false, true, true).await.unwrap();
         let first = export_all(&a, &b.device).await;
         assert!(
             first.iter().any(|e| e.entity_kind == EntityKind::SyncPrefs),
@@ -2307,15 +2335,21 @@ mod tests {
         let outcome = b.service.apply_peer_batch(&first).await.unwrap();
         assert!(outcome.applied >= 1, "prefs applied: {outcome:?}");
         let prefs_b = b.service.load_sync_prefs().await.unwrap();
-        assert!(!prefs_b.sync_images && prefs_b.sync_audio, "B converged");
+        assert!(
+            !prefs_b.sync_images && prefs_b.sync_audio && prefs_b.allow_relay,
+            "B converged incl. relay opt-in"
+        );
 
-        // B turns audio off too (its clock observed A's stamp, so this
-        // write is newer); A converges on the way back.
-        b.store.save_sync_prefs(false, false).await.unwrap();
+        // B turns audio off and relay back off (its clock observed A's
+        // stamp, so this write is newer); A converges on the way back.
+        b.store.save_sync_prefs(false, false, false).await.unwrap();
         let second = export_all(&b, &a.device).await;
         a.service.apply_peer_batch(&second).await.unwrap();
         let prefs_a = a.service.load_sync_prefs().await.unwrap();
-        assert!(!prefs_a.sync_images && !prefs_a.sync_audio, "A converged");
+        assert!(
+            !prefs_a.sync_images && !prefs_a.sync_audio && !prefs_a.allow_relay,
+            "A converged incl. relay opt-out"
+        );
 
         // Re-delivering A's older write is stale: logged, not applied.
         let stale = first
@@ -2334,7 +2368,7 @@ mod tests {
 
         // load_info carries the toggles for the settings panel.
         let info = b.service.load_info().await.unwrap();
-        assert!(!info.sync_images && !info.sync_audio);
+        assert!(!info.sync_images && !info.sync_audio && !info.allow_relay);
     }
 
     #[tokio::test]
@@ -2388,7 +2422,7 @@ mod tests {
 
         // Stage 2: A turns audio sync OFF and adds a second capture+blob.
         // The prefs flip and the capture cross, but the blob is skipped.
-        a.store.save_sync_prefs(true, false).await.unwrap();
+        a.store.save_sync_prefs(true, false, false).await.unwrap();
         let blob2_bytes = b"skipped audio bytes".to_vec();
         let blob2_hash = a.store.blob_store().put_bytes(&blob2_bytes).unwrap();
         let capture2_id = EntityId::new();
@@ -2422,7 +2456,7 @@ mod tests {
         assert!(!prefs_b.sync_audio, "prefs flip crossed in stage 2");
 
         // Stage 3: toggling audio back ON backfills the skipped blob.
-        a.store.save_sync_prefs(true, true).await.unwrap();
+        a.store.save_sync_prefs(true, true, false).await.unwrap();
         let session3 = async {
             tokio::join!(
                 a.service.serve_peer_once(&endpoint_a),

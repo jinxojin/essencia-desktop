@@ -128,14 +128,15 @@ xxl = 48
 xxxl = 64
 
 # ---------------------------------------------------------------------------
-# Radius — controls 6px, cards max 8px (no 16px cards), full-round for
-# switches/chips/pills.
+# Radius — controls 6px, surfaces 20px (official-reference rework,
+# 2026-12-14: the previous 8px card cap is overwritten), full-round
+# for switches/chips/pills.
 # ---------------------------------------------------------------------------
 
 [radius]
 none = 0
 small = 6      # controls: buttons, inputs
-medium = 8     # surfaces: cards/panels (maximum)
+medium = 20    # surfaces: cards/panels
 pill = 9999    # switches, chips, filter tags, pills
 
 # ---------------------------------------------------------------------------

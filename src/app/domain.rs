@@ -804,6 +804,9 @@ pub struct PeerSyncInfoData {
     pub sync_images: bool,
     /// Sync voice-memo audio blobs (`audio_asset` hashes); default `true`.
     pub sync_audio: bool,
+    /// Opt-in iroh relay for VPN / 5G sync (`SyncPrefs.allow_relay`);
+    /// default `false` (LAN-only).
+    pub allow_relay: bool,
 }
 
 impl std::fmt::Debug for PeerSyncInfoData {
@@ -822,6 +825,7 @@ impl std::fmt::Debug for PeerSyncInfoData {
             .field("lan_firewall", &self.lan_firewall)
             .field("sync_images", &self.sync_images)
             .field("sync_audio", &self.sync_audio)
+            .field("allow_relay", &self.allow_relay)
             .finish()
     }
 }
@@ -966,6 +970,9 @@ pub struct PeerSyncState {
     pub sync_images: bool,
     /// Sync voice-memo audio blobs with peers (`SyncPrefs.sync_audio`).
     pub sync_audio: bool,
+    /// Opt-in iroh relay (VPN & 5G) with peers (`SyncPrefs.allow_relay`);
+    /// default OFF (LAN-only).
+    pub allow_relay: bool,
     /// `true` after the user toggles `Listen on LAN` OFF: auto-listen
     /// stays paused until the toggle is switched back on.
     pub lan_paused_by_user: bool,
@@ -1001,6 +1008,7 @@ impl Default for PeerSyncState {
             pending_pair_request: None,
             sync_images: true,
             sync_audio: true,
+            allow_relay: false,
             lan_paused_by_user: false,
         }
     }
@@ -1039,6 +1047,7 @@ impl std::fmt::Debug for PeerSyncState {
             .field("pending_pair_request", &self.pending_pair_request)
             .field("sync_images", &self.sync_images)
             .field("sync_audio", &self.sync_audio)
+            .field("allow_relay", &self.allow_relay)
             .field("lan_paused_by_user", &self.lan_paused_by_user)
             .finish()
     }

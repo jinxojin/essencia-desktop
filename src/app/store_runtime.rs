@@ -457,11 +457,12 @@ impl StoreRuntime {
             AppEffect::StoreSaveSyncPrefs {
                 sync_images,
                 sync_audio,
+                allow_relay,
             } => {
                 let result = service
-                    .save_sync_prefs(sync_images, sync_audio)
+                    .save_sync_prefs(sync_images, sync_audio, allow_relay)
                     .await
-                    .map(|prefs| (prefs.sync_images, prefs.sync_audio))
+                    .map(|prefs| (prefs.sync_images, prefs.sync_audio, prefs.allow_relay))
                     .map_err(|err| err.to_string());
                 if result.is_ok() {
                     // The flip applies to peers immediately: debounced
@@ -505,13 +506,21 @@ impl StoreRuntime {
     /// completed sync session (or a transport error) ends the loop
     /// with a `PeerSyncListenSessionFinished` lane event for
     /// [`Self::await_lan_listen`]. Idempotent while running.
-    /// `on: false` cancels via the token and drops the task handle —
-    /// no ambient daemon survives the toggle.
+    /// `on: false` cancels via the token and AWAITS the task, so its
+    /// graceful `endpoint.close().await` + discovery drop finish before
+    /// this returns — a following `on: true` (the relay-toggle restart)
+    /// then rebinds a fresh endpoint with no stale task left to clear
+    /// the new handle slot. No ambient daemon survives the toggle.
     async fn set_lan_listening(&self, service: &PeerSyncService, on: bool) -> Result<bool, String> {
         if !on {
             let token = Arc::clone(&*self.lan_token.lock().await);
             token.cancel();
-            let _ = self.lan_handle.lock().await.take();
+            let handle = self.lan_handle.lock().await.take();
+            if let Some(handle) = handle {
+                // Bounded: a wedged close must not hang the toggle
+                // forever (dropping the handle detaches the task).
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
+            }
             self.lan_events.lock().await.clear();
             *self.pending_pair.lock().await = None;
             self.lan_done.notify_waiters();
@@ -1176,6 +1185,7 @@ fn peer_info_data(info: crate::services::PeerSyncInfo) -> PeerSyncInfoData {
         lan_firewall: info.lan_firewall.into(),
         sync_images: info.sync_images,
         sync_audio: info.sync_audio,
+        allow_relay: info.allow_relay,
     }
 }
 
@@ -2021,10 +2031,11 @@ mod tests {
             .execute(AppEffect::StoreSaveSyncPrefs {
                 sync_images: false,
                 sync_audio: true,
+                allow_relay: true,
             })
             .await
         {
-            Some(AppMessage::PeerSyncSyncPrefsSaved(Ok((false, true)))) => {}
+            Some(AppMessage::PeerSyncSyncPrefsSaved(Ok((false, true, true)))) => {}
             other => panic!("expected prefs save reply, got {other:?}"),
         }
         let info = peer_info(
@@ -2033,7 +2044,10 @@ mod tests {
                 .execute(AppEffect::StoreLoadPeerSyncInfo)
                 .await,
         );
-        assert!(!info.sync_images && info.sync_audio, "info carries toggles");
+        assert!(
+            !info.sync_images && info.sync_audio && info.allow_relay,
+            "info carries toggles incl. relay"
+        );
     }
 
     #[tokio::test]
