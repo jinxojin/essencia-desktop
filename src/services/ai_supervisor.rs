@@ -28,7 +28,7 @@ use tokio::process::Child;
 
 use crate::integrations::ai::catalog::{
     ArtifactKind, ComputeTarget, ModelPreset, artifacts_for_preset, discover_binaries,
-    inspect_preset_install, present_llm_path,
+    inspect_preset_install, present_llm_path, with_exe_suffix,
 };
 use crate::integrations::ai::downloader::{DownloadProgress, delete_file, download_file};
 use crate::platform::hardware::{HardwareTier, SystemHardware, probe_hardware, recommend_hardware};
@@ -1412,23 +1412,61 @@ pub fn find_extracted_binary(extract_root: &Path, name: &str) -> Option<PathBuf>
     None
 }
 
+/// Pure predicate: does `file_name` name a shared library an engine binary
+/// needs beside it? Covers the three platform layouts of the official
+/// llama.cpp / whisper.cpp archives: Linux `lib*.so` and versioned
+/// `lib*.so.0.0.0`, Windows `*.dll` in any casing (`ggml.dll`, `GGML.DLL`),
+/// and macOS `*.dylib` plus versioned `lib*.dylib.1`.
+pub fn is_shared_library_name(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
+    if name.ends_with(".so") || name.ends_with(".dll") || name.ends_with(".dylib") {
+        return true;
+    }
+    // Versioned Unix library names end in a numeric release suffix:
+    // `libggml-base.so.0.0.0`, `libggml-base.dylib.1`. Anything else after the
+    // marker (`.so.exe`, `.so.txt`) is not a library and must stay behind.
+    [".so.", ".dylib."]
+        .iter()
+        .filter_map(|marker| name.rsplit_once(*marker))
+        .any(|(_, version)| {
+            !version.is_empty() && version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        })
+}
+
 /// Pure installer step (no network): finds every [`LLAMA_INSTALL_BINARIES`]
-/// inside `extract_root`, copies it together with its sibling `*.so` /
-/// `*.so.*` shared libraries into `bin_dir`, and marks the binaries
+/// inside `extract_root`, copies it together with its sibling shared
+/// libraries (`.so`, `.so.*`, `.dll`, `.dylib` — see
+/// [`is_shared_library_name`]) into `bin_dir`, and marks the binaries
 /// executable. Returns the installed `llama-server` path. Unit-tested
 /// against a fake extracted tree in a temp directory.
 pub fn install_llama_from_extract(extract_root: &Path, bin_dir: &Path) -> Result<PathBuf, String> {
+    install_llama_from_extract_for_suffix(extract_root, bin_dir, std::env::consts::EXE_SUFFIX)
+}
+
+/// Same install step as [`install_llama_from_extract`], but with
+/// `exe_suffix` injected instead of read from the environment: the
+/// platform-suffixed name (`llama-server.exe` on Windows) is looked for
+/// first, the bare name second, so the Linux, macOS and Windows extract
+/// layouts are all unit-testable on any host.
+pub fn install_llama_from_extract_for_suffix(
+    extract_root: &Path,
+    bin_dir: &Path,
+    exe_suffix: &str,
+) -> Result<PathBuf, String> {
     let mut installed: Option<PathBuf> = None;
     for name in LLAMA_INSTALL_BINARIES {
-        let found = find_extracted_binary(extract_root, name)
-            .ok_or_else(|| format!("llama.cpp archive did not contain a {name} binary"))?;
-        let dest = bin_dir.join(name);
-        std::fs::copy(&found, &dest).map_err(|err| format!("could not install {name}: {err}"))?;
+        let suffixed = with_exe_suffix(name, exe_suffix);
+        let found = find_extracted_binary(extract_root, &suffixed)
+            .or_else(|| find_extracted_binary(extract_root, name))
+            .ok_or_else(|| format!("llama.cpp archive did not contain a {suffixed} binary"))?;
+        let dest = bin_dir.join(found.file_name().unwrap_or(std::ffi::OsStr::new(name)));
+        std::fs::copy(&found, &dest)
+            .map_err(|err| format!("could not install {}: {err}", dest.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
-                .map_err(|err| format!("could not make {name} executable: {err}"))?;
+                .map_err(|err| format!("could not make {} executable: {err}", dest.display()))?;
         }
         if let Some(parent) = found.parent()
             && let Ok(entries) = std::fs::read_dir(parent)
@@ -1439,7 +1477,7 @@ pub fn install_llama_from_extract(extract_root: &Path, bin_dir: &Path) -> Result
                 else {
                     continue;
                 };
-                if file_name == name || !(file_name.ends_with(".so") || file_name.contains(".so."))
+                if file_name == suffixed || file_name == name || !is_shared_library_name(file_name)
                 {
                     continue;
                 }
@@ -1971,7 +2009,144 @@ mod tests {
         std::fs::create_dir_all(&empty).expect("create empty dir");
         let err =
             install_llama_from_extract(&empty, &dest).expect_err("empty extract tree must fail");
-        assert!(err.contains("did not contain a llama-server binary"));
+        assert!(err.contains("did not contain a llama-server"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_shared_library_name_covers_all_platform_layouts() {
+        // Linux: plain and versioned `.so`.
+        assert!(is_shared_library_name("libggml.so"));
+        assert!(is_shared_library_name("libggml-base.so.0.0.0"));
+        assert!(is_shared_library_name("libcudart.so.13"));
+        // Windows: `.dll` in any casing.
+        assert!(is_shared_library_name("ggml.dll"));
+        assert!(is_shared_library_name("libggml-base.dll"));
+        assert!(is_shared_library_name("GGML.CPU.DLL"));
+        assert!(is_shared_library_name("libomp140.x86_64.dll"));
+        // macOS: plain and versioned `.dylib`.
+        assert!(is_shared_library_name("libggml.dylib"));
+        assert!(is_shared_library_name("libggml-base.0.0.0.dylib"));
+        assert!(is_shared_library_name("libggml-base.dylib.1"));
+        // Not libraries: the binaries themselves and archive extras.
+        assert!(!is_shared_library_name("llama-server"));
+        assert!(!is_shared_library_name("llama-server.exe"));
+        assert!(!is_shared_library_name("libggml.h"));
+        assert!(!is_shared_library_name("README.md"));
+        assert!(!is_shared_library_name("models"));
+        // Non-numeric junk after a library marker is not a library either.
+        assert!(!is_shared_library_name("libggml.so.exe"));
+        assert!(!is_shared_library_name("libggml.so.txt"));
+        assert!(!is_shared_library_name("libggml.dylib.bak"));
+    }
+
+    #[test]
+    fn install_llama_from_extract_for_suffix_installs_windows_exe_and_dlls() {
+        // Official `llama-bXXXX-bin-win-cpu-x64.zip` layout: everything flat
+        // in `bin/`, binaries carry `.exe`, libraries `.dll`.
+        let root = temp_test_dir("llama-extract-win");
+        let bin_root = root.join("llama_b9999").join("bin");
+        std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
+        std::fs::write(bin_root.join("llama-server.exe"), b"pe").expect("write fake exe");
+        std::fs::write(bin_root.join("ggml.dll"), b"lib").expect("write fake dll");
+        std::fs::write(bin_root.join("libggml-base.dll"), b"lib").expect("write fake dll");
+        std::fs::write(bin_root.join("llama-bench.exe"), b"pe").expect("write extra exe");
+        std::fs::write(bin_root.join("README.md"), b"doc").expect("write fake doc");
+        let dest = root.join("bin-dir");
+        std::fs::create_dir_all(&dest).expect("create dest dir");
+
+        assert_eq!(
+            find_extracted_binary(&root, "llama-server.exe"),
+            Some(bin_root.join("llama-server.exe"))
+        );
+        assert_eq!(find_extracted_binary(&root, "llama-server"), None);
+
+        let installed = install_llama_from_extract_for_suffix(&root, &dest, ".exe")
+            .expect("install from fake Windows extract");
+        assert_eq!(installed, dest.join("llama-server.exe"));
+        assert!(dest.join("llama-server.exe").is_file());
+        assert!(dest.join("ggml.dll").is_file());
+        assert!(dest.join("libggml-base.dll").is_file());
+        // Only the installed engine binary and its libraries land in bin_dir.
+        assert!(!dest.join("llama-bench.exe").exists());
+        assert!(!dest.join("README.md").exists());
+        // The bare Linux name is never installed from a Windows archive.
+        assert!(!dest.join("llama-server").exists());
+
+        // Missing `.exe` but bare binary present: still installs (Unix-style
+        // tree read with a Windows suffix), and the library filter applies.
+        let unix_tree = root.join("unix");
+        let unix_bin = unix_tree.join("llama_b9999").join("bin");
+        std::fs::create_dir_all(&unix_bin).expect("create unix-style bin dir");
+        std::fs::write(unix_bin.join("llama-server"), b"elf").expect("write bare binary");
+        std::fs::write(unix_bin.join("libggml.so.1"), b"lib").expect("write fake so");
+        std::fs::write(unix_bin.join("libggml.so.exe"), b"lib").expect("write fake so exe");
+        let unix_dest = root.join("unix-bin-dir");
+        std::fs::create_dir_all(&unix_dest).expect("create unix dest dir");
+        assert_eq!(
+            install_llama_from_extract_for_suffix(&unix_tree, &unix_dest, ".exe"),
+            Ok(unix_dest.join("llama-server"))
+        );
+        assert!(unix_dest.join("libggml.so.1").is_file());
+        assert!(!unix_dest.join("libggml.so.exe").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_llama_from_extract_for_suffix_installs_macos_dylibs() {
+        // macOS release archives nest `llama_<build>/bin/` with extension-less
+        // binaries plus sibling `*.dylib` libraries.
+        let root = temp_test_dir("llama-extract-mac");
+        let bin_root = root.join("llama_b9999").join("bin");
+        std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
+        std::fs::write(bin_root.join("llama-server"), b"macho").expect("write fake binary");
+        std::fs::write(bin_root.join("libggml.dylib"), b"lib").expect("write fake dylib");
+        std::fs::write(bin_root.join("libggml-base.0.0.0.dylib"), b"lib")
+            .expect("write fake versioned dylib");
+        std::fs::write(bin_root.join("LICENSE"), b"doc").expect("write fake license");
+        let dest = root.join("bin-dir");
+        std::fs::create_dir_all(&dest).expect("create dest dir");
+
+        let installed = install_llama_from_extract_for_suffix(&root, &dest, "")
+            .expect("install from fake macOS extract");
+        assert_eq!(installed, dest.join("llama-server"));
+        assert!(dest.join("llama-server").is_file());
+        assert!(dest.join("libggml.dylib").is_file());
+        assert!(dest.join("libggml-base.0.0.0.dylib").is_file());
+        assert!(!dest.join("LICENSE").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = dest
+                .join("llama-server")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert!(mode & 0o111 > 0, "llama-server must be executable");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_llama_from_extract_uses_exe_suffix_on_windows() {
+        // Exercises the real `std::env::consts::EXE_SUFFIX` path.
+        let root = temp_test_dir("llama-extract-host-suffix");
+        let bin_root = root.join("llama_b9999").join("bin");
+        std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
+        std::fs::write(bin_root.join("llama-server.exe"), b"pe").expect("write fake exe");
+        std::fs::write(bin_root.join("ggml.dll"), b"lib").expect("write fake dll");
+        let dest = root.join("bin-dir");
+        std::fs::create_dir_all(&dest).expect("create dest dir");
+
+        let installed =
+            install_llama_from_extract(&root, &dest).expect("install from fake Windows extract");
+        assert_eq!(installed, dest.join("llama-server.exe"));
+        assert!(dest.join("ggml.dll").is_file());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

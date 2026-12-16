@@ -347,27 +347,67 @@ pub fn discover_binaries(
 }
 
 fn discover(binary: &str, bin_dir: &Path, custom: Option<&str>) -> Option<PathBuf> {
+    discover_for_suffix(binary, bin_dir, custom, std::env::consts::EXE_SUFFIX)
+}
+
+/// Same discovery rules as [`discover`], but with `exe_suffix` injected
+/// instead of read from the environment, so the Windows (`.exe`) and Unix
+/// (`""`) layouts are unit-testable on any host.
+fn discover_for_suffix(
+    binary: &str,
+    bin_dir: &Path,
+    custom: Option<&str>,
+    exe_suffix: &str,
+) -> Option<PathBuf> {
     if let Some(path) = custom.map(str::trim).filter(|p| !p.is_empty()) {
         let candidate = PathBuf::from(path);
         if is_executable(&candidate) {
             return Some(candidate);
         }
+        // A custom path written without the platform extension (a common
+        // habit on Windows, where `llama-server` really is `llama-server.exe`)
+        // still resolves to the suffixed file.
+        let suffixed = PathBuf::from(with_exe_suffix(path, exe_suffix));
+        if suffixed != candidate && is_executable(&suffixed) {
+            return Some(suffixed);
+        }
         // A custom bare command name (not a path) resolves via PATH.
         if !path.contains(std::path::MAIN_SEPARATOR)
-            && let Some(found) = search_path(path)
+            && let Some(found) = search_path_for_suffix(path, exe_suffix)
         {
             return Some(found);
         }
     }
-    let in_dir = bin_dir.join(binary);
+    let in_dir = bin_dir.join(with_exe_suffix(binary, exe_suffix));
     if is_executable(&in_dir) {
         return Some(in_dir);
+    }
+    if !exe_suffix.is_empty() {
+        // Extension-less helpers occasionally ship next to the `.exe` entry
+        // point (or a Unix-style install was copied onto Windows).
+        let bare = bin_dir.join(binary);
+        if is_executable(&bare) {
+            return Some(bare);
+        }
     }
     // A PATH fallback must be RUNNABLE, not merely executable: a broken
     // install (e.g. llama-server failing on a missing libcudart.so.13)
     // would otherwise shadow the self-contained official Vulkan release
     // auto-downloaded into default_bin_dir().
-    search_path(binary).filter(|candidate| runs_version_probe(candidate))
+    search_path_for_suffix(binary, exe_suffix).filter(|candidate| runs_version_probe(candidate))
+}
+
+/// Pure helper: append the platform executable suffix (`std::env::consts::
+/// EXE_SUFFIX`: `.exe` on Windows, empty on Unix/macOS) unless `name` already
+/// carries it, so `llama-server` becomes `llama-server.exe` on Windows while
+/// extension-qualified paths stay untouched. Shared by the llama.cpp
+/// installer in `crate::services::ai_supervisor`.
+pub fn with_exe_suffix(name: &str, exe_suffix: &str) -> String {
+    if exe_suffix.is_empty() || name.ends_with(exe_suffix) {
+        name.to_owned()
+    } else {
+        format!("{name}{exe_suffix}")
+    }
 }
 
 /// Cheap liveness probe: `<path> --version` must exit with status 0. A
@@ -380,11 +420,37 @@ fn runs_version_probe(path: &std::path::Path) -> bool {
     }
 }
 
-fn search_path(binary: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(binary))
+fn search_path_for_suffix(binary: &str, exe_suffix: &str) -> Option<PathBuf> {
+    search_path_in(std::env::var_os("PATH").as_deref(), binary, exe_suffix)
+}
+
+/// Discovery over an explicit `PATH` value (instead of the process
+/// environment), so both executable suffixes are unit-testable anywhere.
+fn search_path_in(
+    path_env: Option<&std::ffi::OsStr>,
+    binary: &str,
+    exe_suffix: &str,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    path_candidates(path_env, binary, exe_suffix)
+        .into_iter()
         .find(|candidate| is_executable(candidate))
+}
+
+/// Pure helper: candidate paths for `binary` inside every `PATH` entry,
+/// platform-suffixed name first (`llama-server.exe`), bare name second
+/// (identical on Unix, so only one candidate is produced there).
+fn path_candidates(path_env: &std::ffi::OsStr, binary: &str, exe_suffix: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for dir in std::env::split_paths(path_env) {
+        let suffixed = dir.join(with_exe_suffix(binary, exe_suffix));
+        let bare = dir.join(binary);
+        candidates.push(suffixed.clone());
+        if bare != suffixed {
+            candidates.push(bare);
+        }
+    }
+    candidates
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -624,6 +690,162 @@ mod tests {
                     || none.llama_server.as_deref() != Some(llama.as_path())
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
+    #[test]
+    fn exe_suffix_helper_is_platform_aware_and_idempotent() {
+        assert_eq!(with_exe_suffix("llama-server", ""), "llama-server");
+        assert_eq!(with_exe_suffix("llama-server", ".exe"), "llama-server.exe");
+        assert_eq!(
+            with_exe_suffix("whisper-server", ".exe"),
+            "whisper-server.exe"
+        );
+        // Already-suffixed or extension-qualified names are never doubled.
+        assert_eq!(
+            with_exe_suffix("llama-server.exe", ".exe"),
+            "llama-server.exe"
+        );
+        assert_eq!(
+            with_exe_suffix("/opt/llama/llama-server.exe", ".exe"),
+            "/opt/llama/llama-server.exe"
+        );
+        assert_eq!(with_exe_suffix("llama-server.exe", ""), "llama-server.exe");
+    }
+
+    #[test]
+    fn path_candidates_prefer_suffixed_name_then_bare() {
+        let dir = std::env::temp_dir().join("oe-catalog-test-pathcand");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_env = std::env::join_paths([&dir]).unwrap();
+
+        // Windows layout: `llama-server.exe` probed first, bare name second.
+        assert_eq!(
+            path_candidates(&path_env, "llama-server", ".exe"),
+            [dir.join("llama-server.exe"), dir.join("llama-server")]
+        );
+        // Unix layout: empty suffix, so only the bare name is probed.
+        assert_eq!(
+            path_candidates(&path_env, "whisper-cli", ""),
+            [dir.join("whisper-cli")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_path_in_resolves_windows_exe_and_bare_custom_names() {
+        let dir = std::env::temp_dir().join("oe-catalog-test-search");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+        make_executable(&exe);
+        let path_env = std::env::join_paths([&dir]).unwrap();
+
+        // A bare custom command name (what the settings field stores) resolves
+        // to the `.exe` file on a Windows-style install.
+        assert_eq!(
+            search_path_in(Some(&path_env), "llama-server", ".exe"),
+            Some(exe.clone())
+        );
+        // The Unix suffix must never match the extension-qualified file.
+        assert_eq!(search_path_in(Some(&path_env), "llama-server", ""), None);
+        // Missing PATH: nothing to search.
+        assert_eq!(search_path_in(None, "llama-server", ".exe"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_for_suffix_matches_windows_and_unix_layouts() {
+        let dir = std::env::temp_dir().join("oe-catalog-test-suffix");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A Windows-style runtime dir ships `llama-server.exe` only.
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+        make_executable(&exe);
+        assert_eq!(
+            discover_for_suffix("llama-server", &dir, None, ".exe"),
+            Some(exe.clone())
+        );
+        // Custom paths are resolved both exactly and extension-agnostically.
+        assert_eq!(
+            discover_for_suffix(
+                "llama-server",
+                &dir,
+                Some(&dir.join("llama-server").display().to_string()),
+                ".exe",
+            ),
+            Some(exe.clone())
+        );
+        assert_eq!(
+            discover_for_suffix("llama-server", &dir, Some(&exe.display().to_string()), "",),
+            Some(exe.clone())
+        );
+        // With the Unix suffix the `.exe` file is not picked from `bin_dir`;
+        // only a genuinely runnable PATH binary could still be reported.
+        let unix_layout = discover_for_suffix("llama-server", &dir, None, "");
+        assert!(
+            unix_layout
+                .as_deref()
+                .is_none_or(|found| found.parent() != Some(dir.as_path()))
+        );
+
+        // A Unix-style install keeps resolving bare names (both on Unix and,
+        // as an extension-less fallback, on Windows).
+        let bare = dir.join("whisper-cli");
+        std::fs::write(&bare, b"fake").unwrap();
+        make_executable(&bare);
+        assert_eq!(
+            discover_for_suffix("whisper-cli", &dir, None, ""),
+            Some(bare.clone())
+        );
+        assert_eq!(
+            discover_for_suffix("whisper-cli", &dir, None, ".exe"),
+            Some(bare.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discover_binaries_finds_exe_binaries_on_windows() {
+        let dir = std::env::temp_dir().join("oe-catalog-test-win-bins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+
+        let found = discover_binaries(&dir, None, None);
+        assert_eq!(found.llama_server, Some(exe.clone()));
+        // A custom bare command name must still resolve to the `.exe` file.
+        assert_eq!(
+            discover_binaries(
+                &dir,
+                Some(&dir.join("llama-server").display().to_string()),
+                None
+            )
+            .llama_server,
+            Some(exe)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

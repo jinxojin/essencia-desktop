@@ -177,9 +177,23 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   Credential Manager and macOS Keychain stores (no manifest change needed).
   Fixed: `integrations/lan_firewall.rs::apply_lan_firewall` now refuses
   honestly off Linux instead of spawning `pkexec` (OS-gated tests added).
-  Recorded as follow-ups: AI engine discovery never matches `*.exe`
-  (`integrations/ai/catalog.rs`) and the llama.cpp installer copies only
-  `*.so`, not `*.dll` (`services/ai_supervisor.rs`).
+  Fixed: Managed AI engine discovery is now platform-suffix aware — the pure
+  `integrations/ai/catalog.rs::with_exe_suffix` helper (reused by the
+  services layer) appends `std::env::consts::EXE_SUFFIX`, so `bin_dir` and
+  `PATH` probes match `llama-server.exe` / `whisper-server.exe` /
+  `whisper-cli.exe` on Windows (with an extension-less fallback) and custom
+  paths typed without the extension resolve too. The llama.cpp installer
+  likewise looks for `llama-server.exe` first and copies `.so`, versioned
+  `.so.N.M`, `.dll` (any casing) and `.dylib` siblings via the pure
+  `services/ai_supervisor.rs::is_shared_library_name` helper; both are
+  unit-tested against Linux, macOS and Windows extract layouts (plus
+  `#[cfg(windows)]` tests that run on the CI Windows runner).
+  Recorded follow-ups (out of this fix's scope): release asset selection +
+  extraction still assume the Linux `.tar.gz` + `tar` path
+  (`select_llama_release_asset`), and the Whisper build step copies the bare
+  `whisper-server` / `whisper-cli` names out of `build/bin` where cmake
+  produces `.exe` outputs — so the 1-click engine install on Windows/macOS
+  needs `.zip` support and a suffix-aware Whisper install step next.
 - [x] Tag-driven `release.yml`: builds the Linux x86_64 release binary,
   packages `essencia-<version>-linux-x86_64.tar.gz` (binary + desktop entry +
   icon + `LICENSE` + `THIRD_PARTY_NOTICES.md`), verifies the archive contents,
