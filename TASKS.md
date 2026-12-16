@@ -215,6 +215,11 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   emits `SHA256SUMS`, and publishes a GitHub release — full release for stable
   tags, prerelease for suffixed ones; `workflow_dispatch` uploads an artifact
   only.
+- [x] Cross-platform contributor guide `CONTRIBUTING.md` (Linux/macOS/Windows
+  setup incl. the sibling `essencia-mobile` path-dep checkout,
+  `AWS_LC_SYS_USE_SYSTEM=0`, boundary + platform-compat PR verification
+  checklist, manual desktop smoke-check lists, GPL licensing policy), linked
+  from `README.md`.
 - [ ] Release notes automation + 0.1 tag once `essencia-mobile` is published
   (until then CI/release need `ESSENCIA_MOBILE_REPO` pointed at a reachable sibling).
 - [ ] License audit refresh (`THIRD_PARTY_NOTICES.md`) covering the

@@ -129,6 +129,12 @@ AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 `AWS_LC_SYS_USE_SYSTEM=0` keeps aws-lc building from source on hosts without
 the system lib; set it for `test`/`build --release` on Linux.
 
+## Contributing
+
+Setup (Linux/macOS/Windows, incl. the sibling `essencia-mobile` checkout),
+architecture guardrails, and the PR verification checklist live in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## Layout
 
 - `src/app` — pure application core (state, messages, transitions, IPC triggers, peer-sync + toast state)
@@ -140,5 +146,6 @@ the system lib; set it for `test`/`build --release` on Linux.
 - `migrations/` — embedded SQLite schema migrations 0001–0008 (0001–0007 shared with mobile, never edited)
 - `design/TOKENS.toml` — design-token source of truth (`radius.medium = 20`)
 - `docs/` — product, architecture, platform, accessibility docs and ADRs
+- `CONTRIBUTING.md` — cross-platform (Linux/macOS/Windows) development & contributing guide
 - `AGENTS.md` — rules for AI agents working in this repo
 - `THIRD_PARTY_NOTICES.md` — dependency and reference notices
