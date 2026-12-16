@@ -466,6 +466,7 @@ impl From<&AiConfigData> for AiConfig {
             whisper_base_url: config.whisper_base_url.clone(),
             whisper_model: config.whisper_model.clone(),
             whisper_cli_path: config.whisper_cli_path.clone(),
+            enable_thinking: false,
         }
     }
 }
@@ -495,6 +496,8 @@ pub struct ManagedAiConfigData {
     pub compute_target: ComputeTarget,
     /// Keep engines warm after use instead of auto-unloading them.
     pub keep_warm: bool,
+    /// Enable low-effort reasoning for non-Lite presets (default `true`).
+    pub reasoning: bool,
     /// Explicit `llama-server` path overriding discovery.
     pub custom_llama_bin: Option<String>,
     /// Explicit `whisper-server`/`whisper-cli` path overriding discovery.
@@ -522,6 +525,7 @@ impl From<&ManagedAiConfigData> for ManagedAiConfig {
             preset: config.preset,
             compute_target: config.compute_target,
             keep_warm: config.keep_warm,
+            reasoning: config.reasoning,
             custom_llama_bin: config.custom_llama_bin.clone(),
             custom_whisper_bin: config.custom_whisper_bin.clone(),
             custom_llm_model: config.custom_llm_model.clone(),
@@ -538,6 +542,7 @@ impl From<ManagedAiConfig> for ManagedAiConfigData {
             preset: config.preset,
             compute_target: config.compute_target,
             keep_warm: config.keep_warm,
+            reasoning: config.reasoning,
             custom_llama_bin: config.custom_llama_bin,
             custom_whisper_bin: config.custom_whisper_bin,
             custom_llm_model: config.custom_llm_model,
@@ -1482,6 +1487,7 @@ impl LocalWorkspaceData {
                 preset: ModelPreset::from_id(&data.preferences.ai_preset),
                 compute_target: ComputeTarget::from_id(&data.preferences.ai_compute_target),
                 keep_warm: data.preferences.ai_keep_warm,
+                reasoning: data.preferences.ai_reasoning,
                 custom_llama_bin: data.preferences.ai_llama_bin.clone(),
                 custom_whisper_bin: data.preferences.ai_whisper_bin.clone(),
                 custom_llm_model: data.preferences.ai_custom_llm_model.clone(),

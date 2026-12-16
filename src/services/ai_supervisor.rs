@@ -82,6 +82,10 @@ pub struct ManagedAiConfig {
     pub compute_target: ComputeTarget,
     /// Keep engines warm after use instead of auto-unloading them.
     pub keep_warm: bool,
+    /// Enable low-effort reasoning (`--reasoning on --reasoning-effort low
+    /// --reasoning-budget 192`) for non-Lite presets. Default `true` on
+    /// desktop; always forced `false` for `ModelPreset::Lite`.
+    pub reasoning: bool,
     /// Explicit `llama-server` path overriding discovery.
     pub custom_llama_bin: Option<String>,
     /// Explicit `whisper-server`/`whisper-cli` path overriding discovery.
@@ -106,6 +110,7 @@ impl Default for ManagedAiConfig {
             preset: ModelPreset::Balanced,
             compute_target: ComputeTarget::Auto,
             keep_warm: false,
+            reasoning: true,
             custom_llama_bin: None,
             custom_whisper_bin: None,
             custom_llm_model: None,
@@ -217,6 +222,17 @@ pub fn is_gpu_oom_error(stderr: &str) -> bool {
         || lower.contains("failed to fit params to free device memory")
 }
 
+/// Reasoning budget (tokens) for `llama-server --reasoning-budget` when
+/// low-effort reasoning is active (bench-proven sweet spot on Qwen 3.5 2B).
+pub const REASONING_BUDGET_TOKENS: u32 = 192;
+
+/// Whether reasoning should actually be active for `preset` given the user's
+/// `reasoning` preference: always `false` for [`ModelPreset::Lite`] (0.8B
+/// degrades with thinking on), otherwise follows `reasoning`.
+pub fn effective_reasoning(preset: ModelPreset, reasoning: bool) -> bool {
+    preset != ModelPreset::Lite && reasoning
+}
+
 /// Build the `llama-server` argument vector (pure, unit-tested).
 pub fn llama_server_args(
     model: &Path,
@@ -243,6 +259,33 @@ pub fn llama_server_args(
         "--ctx-size".to_owned(),
         ctx_size.to_string(),
     ]);
+    args
+}
+
+/// Build the `llama-server` argument vector including explicit reasoning
+/// flags: `--reasoning on --reasoning-effort low --reasoning-budget 192`
+/// when `reasoning` is true, or `--reasoning off` when false.
+pub fn llama_server_args_with_reasoning(
+    model: &Path,
+    mmproj: Option<&Path>,
+    port: u16,
+    ngl: u32,
+    ctx_size: u32,
+    reasoning: bool,
+) -> Vec<String> {
+    let mut args = llama_server_args(model, mmproj, port, ngl, ctx_size);
+    if reasoning {
+        args.extend([
+            "--reasoning".to_owned(),
+            "on".to_owned(),
+            "--reasoning-effort".to_owned(),
+            "low".to_owned(),
+            "--reasoning-budget".to_owned(),
+            REASONING_BUDGET_TOKENS.to_string(),
+        ]);
+    } else {
+        args.extend(["--reasoning".to_owned(), "off".to_owned()]);
+    }
     args
 }
 
@@ -601,14 +644,17 @@ impl AiSupervisor {
             self.stop_whisper().await;
         }
 
+        let enable_reasoning = effective_reasoning(cfg.preset, cfg.reasoning);
+
         if !self.llm_running() {
             let port = port_from_base_url(&base_ai_cfg.llm_base_url, DEFAULT_LLM_PORT);
-            let args = llama_server_args(
+            let args = llama_server_args_with_reasoning(
                 &llm_path,
                 mmproj_path.as_deref(),
                 port,
                 ngl,
                 DEFAULT_CTX_SIZE,
+                enable_reasoning,
             );
             let label = llm_path
                 .file_name()
@@ -623,12 +669,13 @@ impl AiSupervisor {
                         ngl,
                         "llama-server hit GPU OOM; retrying on CPU (-ngl 0 --no-mmproj-offload)"
                     );
-                    let cpu_args = llama_server_args(
+                    let cpu_args = llama_server_args_with_reasoning(
                         &llm_path,
                         mmproj_path.as_deref(),
                         port,
                         0,
                         DEFAULT_CTX_SIZE,
+                        enable_reasoning,
                     );
                     self.launch_llm(&llama_bin, &cpu_args, &label, 0, base_ai_cfg)
                         .await?;
@@ -639,6 +686,7 @@ impl AiSupervisor {
         }
 
         let mut config = base_ai_cfg.clone();
+        config.enable_thinking = enable_reasoning;
         if let Some(cli) = bins.whisper_cli {
             // whisper-cli offline transcription supersedes the HTTP server.
             config.whisper_cli_path = Some(cli.display().to_string());
@@ -1653,6 +1701,39 @@ mod tests {
                 Vec::new()
             },
         }
+    }
+
+    #[test]
+    fn effective_reasoning_forces_off_for_lite_and_follows_setting_otherwise() {
+        assert!(!effective_reasoning(ModelPreset::Lite, true));
+        assert!(!effective_reasoning(ModelPreset::Lite, false));
+        assert!(effective_reasoning(ModelPreset::Balanced, true));
+        assert!(!effective_reasoning(ModelPreset::Balanced, false));
+        assert!(effective_reasoning(ModelPreset::Quality, true));
+        assert!(effective_reasoning(ModelPreset::Custom, true));
+
+        let on = llama_server_args_with_reasoning(
+            Path::new("/models/qwen2b.gguf"),
+            None,
+            18080,
+            99,
+            4096,
+            true,
+        );
+        assert!(on.windows(2).any(|w| w == ["--reasoning", "on"]));
+        assert!(on.windows(2).any(|w| w == ["--reasoning-effort", "low"]));
+        assert!(on.windows(2).any(|w| w == ["--reasoning-budget", "192"]));
+
+        let off = llama_server_args_with_reasoning(
+            Path::new("/models/lite.gguf"),
+            None,
+            18080,
+            0,
+            4096,
+            false,
+        );
+        assert!(off.windows(2).any(|w| w == ["--reasoning", "off"]));
+        assert!(!off.iter().any(|a| a == "--reasoning-budget"));
     }
 
     #[test]

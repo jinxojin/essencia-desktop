@@ -97,6 +97,8 @@ pub const SETTING_AI_PRESET: &str = "ai_preset";
 pub const SETTING_AI_COMPUTE_TARGET: &str = "ai_compute_target";
 /// Settings key for the keep-engines-warm flag (`"1"` / `"0"`).
 pub const SETTING_AI_KEEP_WARM: &str = "ai_keep_warm";
+/// Settings key for the low-effort reasoning flag (`"1"` / `"0"`, default `"1"`).
+pub const SETTING_AI_REASONING: &str = "ai_reasoning";
 /// Settings key for the optional custom `llama-server` path (empty = unset).
 pub const SETTING_AI_LLAMA_BIN: &str = "ai_llama_bin";
 /// Settings key for the optional custom `whisper-server` path (empty = unset).
@@ -204,6 +206,8 @@ pub struct WorkspacePreferences {
     pub ai_compute_target: String,
     /// Keep managed engines warm after use instead of auto-unloading (`1`).
     pub ai_keep_warm: bool,
+    /// Enable low-effort reasoning for non-Lite managed presets (default `true`).
+    pub ai_reasoning: bool,
     /// Optional custom `llama-server` path (empty row = unset).
     pub ai_llama_bin: Option<String>,
     /// Optional custom `whisper-server`/`whisper-cli` path (empty = unset).
@@ -245,6 +249,7 @@ impl Default for WorkspacePreferences {
             ai_preset: managed.preset.id().to_owned(),
             ai_compute_target: managed.compute_target.id().to_owned(),
             ai_keep_warm: managed.keep_warm,
+            ai_reasoning: managed.reasoning,
             ai_llama_bin: managed.custom_llama_bin,
             ai_whisper_bin: managed.custom_whisper_bin,
             ai_custom_llm_model: managed.custom_llm_model,
@@ -2626,6 +2631,12 @@ impl SpaceStore {
             .await?;
         self.db
             .set_setting(
+                SETTING_AI_REASONING,
+                if config.reasoning { "1" } else { "0" },
+            )
+            .await?;
+        self.db
+            .set_setting(
                 SETTING_AI_LLAMA_BIN,
                 config.custom_llama_bin.as_deref().unwrap_or(""),
             )
@@ -2739,6 +2750,7 @@ impl SpaceStore {
                 .await?
                 .unwrap_or(defaults.ai_compute_target),
             ai_keep_warm: self.db.get_setting(SETTING_AI_KEEP_WARM).await?.as_deref() == Some("1"),
+            ai_reasoning: self.db.get_setting(SETTING_AI_REASONING).await?.as_deref() != Some("0"),
             ai_llama_bin: self
                 .db
                 .get_setting(SETTING_AI_LLAMA_BIN)
@@ -3623,6 +3635,7 @@ mod tests {
         assert_eq!(fresh.ai_preset, "balanced");
         assert_eq!(fresh.ai_compute_target, "auto");
         assert!(!fresh.ai_keep_warm);
+        assert!(fresh.ai_reasoning);
         assert_eq!(fresh.ai_llama_bin, None);
         assert_eq!(fresh.ai_whisper_bin, None);
         assert_eq!(fresh.ai_custom_llm_model, None);
@@ -3634,6 +3647,7 @@ mod tests {
             preset: ModelPreset::Lite,
             compute_target: ComputeTarget::GpuVram,
             keep_warm: true,
+            reasoning: false,
             custom_llama_bin: Some("/opt/llama-server".to_owned()),
             custom_whisper_bin: None,
             custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
@@ -3646,6 +3660,7 @@ mod tests {
         assert_eq!(saved.ai_preset, "lite");
         assert_eq!(saved.ai_compute_target, "gpu");
         assert!(saved.ai_keep_warm);
+        assert!(!saved.ai_reasoning);
         assert_eq!(saved.ai_llama_bin.as_deref(), Some("/opt/llama-server"));
         assert_eq!(saved.ai_whisper_bin, None);
         assert_eq!(

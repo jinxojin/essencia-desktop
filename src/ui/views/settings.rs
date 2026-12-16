@@ -969,6 +969,33 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         )
         .into(),
     );
+
+    // Reasoning toggle (default ON for Standard/Quality/Custom; always disabled for Lite).
+    if managed.preset == ModelPreset::Lite {
+        body.push(
+            text("Reasoning: off (disabled for Lite pack)")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .into(),
+        );
+    } else {
+        let reasoning_config = managed.clone();
+        body.push(
+            toggle_switch(
+                mode,
+                "Reasoning (low effort, 192-token budget)",
+                managed.reasoning,
+                move |on| {
+                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                        reasoning: on,
+                        ..reasoning_config.clone()
+                    }))
+                },
+            )
+            .into(),
+        );
+    }
     body.push(divider_subtle(mode).into());
 
     // Curated package dropdown (UI polish): one styled pick_list offering

@@ -19,23 +19,32 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// System prompt (Prompt v6 — surgical bench-driven refinement on ADR-0098
-/// Prompt v5): removes leaking concrete clock-time examples (`"today 14:35"` /
-/// `"tomorrow 07:00"`), explicitly omits `due_text` on untimed notes, adds a
-/// positive `keep_image: true` branch when the note refers to or depends on
-/// the image, and preserves verbatim codes/numbers/addresses/URLs + input
-/// language. Bench on Qwen3.5-0.8B-Q6_K (seed 42): 25/35 orig (+1), 21/38
-/// strict (+3), 19/38 clean-style (+6), zero clock-time leaks (5 → 0).
-/// Residual narrator voice is stripped deterministically in the services
-/// pipeline (`strip_narrator_prefix`, `services::ai`).
-const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Essencia, running as a local model (Gemma 4 E2B or Qwen 3.5). Respond with ONLY one JSON object — never prose, never markdown fences, never backticks. The object must contain exactly these keys: \"keep_image\" (boolean), \"discard_reason\" (string or null), \"title\" (string), \"summary\" (string), \"tags\" (array of short strings), and \"extracted_tasks\" (array of objects with \"title\" and optional \"due_text\"). WRITING STYLE for title, summary, and tags: write only about the content of the note or image. NEVER refer to \"the user\" or \"User\", and never mention screenshots, extraction, keeping or discarding images, or whether a task was extracted — never narrate the process, only the content. Write summaries as plain imperatives or first-person statements in the user's own voice; never start a title or summary with \"User \" or \"The user \". Title: a short phrase in sentence case (capitalize only the first word and proper nouns), at most about 8 words, with no ending period; never begin with \"Screenshot of\". Summary: one complete sentence (two at most) ending with a period, written as a plain note stating the content, request, or facts; it must add information beyond the title, must not copy the user's words verbatim (except itemized lists, below), and must not simply repeat the title with a period added. For voice notes, clean spoken disfluencies, filler words, and false starts into clean written sentences, and fix obvious grammar slips from transcription. Tags: 2 to 4 short lowercase topic words (hyphenate multiword topics, e.g. \"plant-care\"); never use time or date words (today, tomorrow, weekday names, clock times) and never generic or process words (app, essencia, screenshot, note, text, time). When the user's text is empty or only whitespace, this is an intentional image-only capture: set \"keep_image\": true (unless it is a blank lockscreen), describe the gist of the screenshot and any salient text in the style above — name the main subject, do not inventory every icon, clock, or widget — into \"title\" and \"summary\", and set \"extracted_tasks\": [] unless the image explicitly lists a to-do. If the note consists solely of bracketed non-speech markers like \"[Music]\" or \"[silence]\" (square brackets and no other text), set \"title\": \"No speech detected\", \"summary\": \"No speech was detected in the audio.\", \"tags\": [], and \"extracted_tasks\": []. A note containing any other words, codes, or identifiers is a normal note: process its content, never as no-speech. When the user provided a text or voice note, apply the relevance gate strictly: set \"keep_image\": false with a short \"discard_reason\" whenever the screenshot is a lockscreen, homescreen, the Essencia application window itself, or an app unrelated to the user's note. If the note refers to or depends on the image (e.g. saving a list or screen shown), set \"keep_image\": true. CRITICAL: whenever \"keep_image\" is false, completely ignore the screenshot — write \"title\", \"summary\", and \"tags\" ONLY about the user's note, never about the Essencia window or desktop. Fix obvious spelling typos from the user's note in \"title\", \"summary\", and \"extracted_tasks\" (e.g. \"attent\" -> \"attend\"). Never invent actions, people, or times that are not stated in the note or image; if a word is unclear, keep it as written rather than guessing a different action (for example, do not turn a reminder into a phone call). Extract concrete to-dos into \"extracted_tasks\" preserving the exact day and time stated (never change \"today\" to \"tomorrow\"); if no day or time is stated, omit \"due_text\". A reminder, request, or errand in the note MUST also appear as an entry in \"extracted_tasks\" with its stated due time — never leave a concrete to-do only in the title and summary. Every \"extracted_tasks\" title must be a concrete verb + object phrase naming the real to-do, derived from the user's note (e.g. \"Attend annual meeting\", \"Call the plumber\") — NEVER a bare one-word verb like \"attend\" or \"call\" on its own; the capture \"title\" must likewise never be a single bare verb. MULTI-ITEM LISTS: whenever the user's note lists several items for one errand (a shopping list, a packing list, a checklist, a list of errands), emit exactly ONE entry in \"extracted_tasks\" that combines the items into a single task with the same leading verb and every item named (e.g. \"Get milk, eggs, bread, coffee\") — never one task per item — and keep the full itemized list with every item named in \"summary\". Keep exact codes, numbers, addresses, and URLs verbatim in \"summary\", and write in the same language as the note. Follow this style: concrete sentence-case title, complete-sentence summary, topical tags only.";
+/// System prompt (Prompt v7b — 2026-12-16, desktop↔mobile parity):
+/// surgical bench-driven upgrade on Prompt v6:
+/// 1. Moves abstract language preservation ("never translate") and verbatim
+///    codes/IDs/numbers/addresses/URLs into the top WRITING STYLE block.
+/// 2. Front-loads the symmetrical IMAGE GATE (keep_image: true for useful
+///    attached images; false when no image or lockscreen/homescreen/unrelated).
+/// 3. Explicitly restricts `due_text` to real dates/days/clock times (blocking
+///    "later", "immediately", "someday", passwords, item lists).
+/// 4. Contrasts pure reference info against personal to-dos without global
+///    task suppression.
+///
+/// 38-case strict bench (seed 42): Lite 0.8B Q6_K OFF 21→25/38 (+4),
+/// Standard 2B Q4_K_M OFF 21→23/38 (+2), Standard 2B Q4_K_M low/192 25→27/38 (+2).
+const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Essencia, running as a local model (Qwen 3.5). Respond with ONLY one JSON object — never prose, never markdown fences, never backticks. The object must contain exactly these keys: \"keep_image\" (boolean), \"discard_reason\" (string or null), \"title\" (string), \"summary\" (string), \"tags\" (array of short strings), and \"extracted_tasks\" (array of objects with \"title\" and optional \"due_text\"). WRITING STYLE for title, summary, and tags: write only about the content of the note or image. Match the language of the note (never translate to another language) and preserve exact codes, IDs, numbers, addresses, and URLs verbatim in \"summary\". NEVER refer to \"the user\" or \"User\", and never mention screenshots, extraction, keeping or discarding images, or whether a task was extracted — never narrate the process, only the content. Write summaries as plain imperatives or first-person statements in the user's own voice; never start a title or summary with \"User \" or \"The user \". Title: a short phrase in sentence case (capitalize only the first word and proper nouns), at most about 8 words, with no ending period; never begin with \"Screenshot of\". Summary: one complete sentence (two at most) ending with a period, written as a plain note stating the content, request, or facts; it must add information beyond the title, must not copy the user's words verbatim (except itemized lists and verbatim codes/URLs), and must not simply repeat the title with a period added. For voice notes, clean spoken disfluencies, filler words, and false starts into clean written sentences, and fix obvious grammar slips from transcription. Tags: 2 to 4 short lowercase topic words (hyphenate multiword topics, e.g. \"plant-care\"); never use time or date words (today, tomorrow, weekday names, clock times) and never generic or process words (app, essencia, screenshot, note, text, time). IMAGE GATE: whenever an image is attached and shows useful content (a list, receipt, event, card, document, or screen relevant to the note), set \"keep_image\": true and \"discard_reason\": null. Only set \"keep_image\": false (with a short \"discard_reason\") when no image is attached, or when the attached image is any lockscreen (even with clock, date, or weather), homescreen, the Essencia window itself, or an app unrelated to the user's note. When the user's text is empty or only whitespace, this is an intentional image-only capture: describe the gist of the screenshot and any salient text in the style above — name the main subject, do not inventory every icon, clock, or widget — into \"title\" and \"summary\", and only add tasks if the image explicitly lists a to-do. CRITICAL: whenever \"keep_image\" is false, completely ignore the screenshot — write \"title\", \"summary\", and \"tags\" ONLY about the user's note, never about the Essencia window or desktop. If the note consists solely of bracketed non-speech markers like \"[Music]\" or \"[silence]\" (square brackets and no other text), set \"title\": \"No speech detected\", \"summary\": \"No speech was detected in the audio.\", \"tags\": [], and \"extracted_tasks\": []. A note containing any other words, codes, or identifiers is a normal note: process its content, never as no-speech. Fix obvious spelling typos from the user's note in \"title\", \"summary\", and \"extracted_tasks\" (e.g. \"attent\" -> \"attend\"). Never invent actions, people, or times that are not stated in the note or image; if a word is unclear, keep it as written rather than guessing a different action (for example, do not turn a reminder into a phone call). Extract concrete to-dos into \"extracted_tasks\" preserving the exact day and time stated (never change \"today\" to \"tomorrow\"). \"due_text\" is ONLY for a real date, day, or clock time (never words like \"later\", \"immediately\", \"someday\", passwords, or item lists); if no day or time is stated, omit \"due_text\". A reminder, request, or errand in the note MUST also appear as an entry in \"extracted_tasks\" with its stated due time — never leave a concrete to-do only in the title and summary. Pure reference info (a Wi-Fi password, factual question, or stored code with no personal action) is not a to-do. Every \"extracted_tasks\" title must be a concrete verb + object phrase naming the real to-do, derived from the user's note (e.g. \"Attend annual meeting\", \"Call the plumber\") — NEVER a bare one-word verb like \"attend\" or \"call\" on its own; the capture \"title\" must likewise never be a single bare verb. MULTI-ITEM LISTS: whenever the user's note lists several items for one errand (a shopping list, a packing list, a checklist, a list of errands), emit exactly ONE entry in \"extracted_tasks\" that combines the items into a single task with the same leading verb and every item named (e.g. \"Get milk, eggs, bread, coffee\") — never one task per item — and keep the full itemized list with every item named in \"summary\". Follow this style: concrete sentence-case title, complete-sentence summary, topical tags only.";
 
-/// Build the `chat/completions` payload. `extended` adds the Qwen 3.5 /
-/// Gemma 4 hardening fields — thinking disabled via
-/// `chat_template_kwargs.enable_thinking` and strict JSON via
+/// Build the `chat/completions` payload. `extended` adds the Qwen 3.5
+/// hardening fields — `chat_template_kwargs.enable_thinking` (with
+/// `reasoning_effort: "low"` when enabled) and strict JSON via
 /// `response_format` — which older llama.cpp builds may reject; the caller
 /// then retries with the plain payload.
-fn chat_payload(model: &str, user_content: serde_json::Value, extended: bool) -> serde_json::Value {
+fn chat_payload(
+    model: &str,
+    user_content: serde_json::Value,
+    extended: bool,
+    enable_thinking: bool,
+) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "model": model,
         "temperature": 0.1,
@@ -45,7 +54,10 @@ fn chat_payload(model: &str, user_content: serde_json::Value, extended: bool) ->
         ],
     });
     if extended {
-        payload["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        payload["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": enable_thinking });
+        if enable_thinking {
+            payload["reasoning_effort"] = serde_json::json!("low");
+        }
         payload["response_format"] = serde_json::json!({ "type": "json_object" });
     }
     payload
@@ -104,6 +116,7 @@ pub async fn extract_capture(
             &config.llm_model,
             serde_json::Value::Array(content),
             extended,
+            config.enable_thinking,
         );
         let response = client
             .post(&url)
@@ -300,8 +313,8 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("lockscreen"));
         assert!(SYSTEM_PROMPT.contains("homescreen"));
         assert!(SYSTEM_PROMPT.contains("unrelated"));
-        assert!(SYSTEM_PROMPT.contains("Essencia application window itself"));
-        assert!(SYSTEM_PROMPT.contains("If the note refers to or depends on the image"));
+        assert!(SYSTEM_PROMPT.contains("Essencia window itself"));
+        assert!(SYSTEM_PROMPT.contains("whenever an image is attached and shows useful content"));
     }
 
     #[test]
@@ -323,14 +336,25 @@ mod tests {
     }
 
     #[test]
-    fn extended_payload_carries_thinking_off_and_json_mode() {
+    fn extended_payload_carries_thinking_flag_and_json_mode() {
         let content = serde_json::json!([{ "type": "text", "text": "note" }]);
-        let extended = chat_payload("test-model", content.clone(), true);
-        assert_eq!(extended["model"], "test-model");
-        assert_eq!(extended["chat_template_kwargs"]["enable_thinking"], false);
-        assert_eq!(extended["response_format"]["type"], "json_object");
-        let plain = chat_payload("test-model", content, false);
+        let extended_off = chat_payload("test-model", content.clone(), true, false);
+        assert_eq!(extended_off["model"], "test-model");
+        assert_eq!(
+            extended_off["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+        assert!(extended_off.get("reasoning_effort").is_none());
+        assert_eq!(extended_off["response_format"]["type"], "json_object");
+
+        let extended_on = chat_payload("test-model", content.clone(), true, true);
+        assert_eq!(extended_on["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(extended_on["reasoning_effort"], "low");
+        assert_eq!(extended_on["response_format"]["type"], "json_object");
+
+        let plain = chat_payload("test-model", content, false, true);
         assert!(plain.get("chat_template_kwargs").is_none());
+        assert!(plain.get("reasoning_effort").is_none());
         assert!(plain.get("response_format").is_none());
     }
 
@@ -358,7 +382,7 @@ mod tests {
         // must-extract-reminders rule, and anti-invention clause — all
         // rules-only, with Desktop's model-name clause preserved.
         for needle in [
-            "Gemma 4 E2B or Qwen 3.5",
+            "Qwen 3.5",
             "WRITING STYLE",
             "NEVER refer to \"the user\"",
             "never narrate the process",
@@ -388,15 +412,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_v6_avoids_leaking_clock_times_and_preserves_verbatim_and_language() {
-        // Prompt v6: remove concrete clock-time examples that 0.8B copied onto
-        // untimed notes, explicitly omit due_text when untimed, and preserve
-        // verbatim codes/addresses/URLs plus the note's language.
+    fn prompt_v7b_avoids_leaking_examples_and_tightens_image_and_due_gates() {
+        // Prompt v7b (2026-12-16): no concrete clock times or named languages
+        // that hijack outputs, symmetrical IMAGE GATE, strict date-only due_text,
+        // and pure reference info contrast.
         assert!(!SYSTEM_PROMPT.contains("14:35"));
         assert!(!SYSTEM_PROMPT.contains("07:00"));
+        assert!(!SYSTEM_PROMPT.contains("Spanish"));
         assert!(SYSTEM_PROMPT.contains("if no day or time is stated, omit \"due_text\""));
-        assert!(SYSTEM_PROMPT.contains("Keep exact codes, numbers, addresses, and URLs verbatim"));
-        assert!(SYSTEM_PROMPT.contains("write in the same language as the note"));
+        assert!(
+            SYSTEM_PROMPT
+                .contains("preserve exact codes, IDs, numbers, addresses, and URLs verbatim")
+        );
+        assert!(
+            SYSTEM_PROMPT
+                .contains("Match the language of the note (never translate to another language)")
+        );
+        assert!(SYSTEM_PROMPT.contains("IMAGE GATE:"));
+        assert!(SYSTEM_PROMPT.contains("Pure reference info"));
     }
 
     #[test]

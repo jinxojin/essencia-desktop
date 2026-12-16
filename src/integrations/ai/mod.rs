@@ -28,16 +28,21 @@ pub struct AiConfig {
     pub whisper_model: String,
     /// Optional `whisper-cli` binary used when the ASR HTTP server is off.
     pub whisper_cli_path: Option<String>,
+    /// Enable low-effort reasoning (`enable_thinking: true`, `reasoning_effort: "low"`)
+    /// on the LLM extraction request. Set by `AiSupervisor` from the active preset
+    /// and user setting (always false for Lite).
+    pub enable_thinking: bool,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
-            llm_model: "gemma-4-e2b".to_owned(),
+            llm_model: "qwen3.5-2b".to_owned(),
             whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
-            whisper_model: "whisper-large-v3-turbo".to_owned(),
+            whisper_model: "whisper-small".to_owned(),
             whisper_cli_path: None,
+            enable_thinking: false,
         }
     }
 }
