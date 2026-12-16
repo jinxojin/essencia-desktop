@@ -132,13 +132,27 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   `button_with_tooltip("View full image")`. Screen-reader/AccessKit and the
   Iced 0.14 button-focus gap documented honestly (no TOKENS.toml changes).
 
-## Phase 8 — Packaging — 🔄 in progress (Linux entry shipped 2026-12-16)
+## Phase 8 — Packaging — 🔄 in progress (Linux entry + AppImage/Flatpak manifests shipped 2026-12-16)
 - [x] Linux desktop entry `packaging/linux/essencia.desktop` (freedesktop
   Desktop Entry: `Exec=essencia`, `Icon=essencia`, `StartupWMClass=essencia`,
   `Categories=Office;Utility;`) + monochrome dot-matrix app icon
   `assets/branding/essencia.svg`; both staged at their FHS paths by the
   release tarball (`share/applications/`, `share/icons/hicolor/scalable/apps/`).
-- [ ] Flatpak, AppImage, Windows, macOS targets (`packaging/`).
+- [x] AppImage builder `packaging/appimage/build-appimage.sh`: classic
+  AppDir staging (`AppRun`, `usr/bin/essencia`, desktop entry, icon +
+  `.DirIcon`, license files), `--stage-only` dry-run + required-entry
+  verification, `appimagetool` packing when present; documented in
+  `packaging/README.md`.
+- [x] Flatpak manifest `packaging/flatpak/io.essencia.Essencia.yml`
+  (freedesktop 24.08 + rust-stable SDK extension, bundled Wayland/
+  wayland-protocols/libxkbcommon/alsa-lib, nasm for vendored aws-lc-sys
+  asm, honest Wayland/XWayland/DRI/audio/network/SecretService finish-args)
+  + AppStream metadata `io.essencia.Essencia.metainfo.xml`
+  (GPL-3.0-or-later, OARS-1.1, no fake screenshots); `appstreamcli validate`
+  clean.
+- [ ] First real AppImage + Flatpak builds in CI, pinned/vendored sources
+  once `essencia-mobile` is published (Flathub policy); Windows + macOS
+  targets (placeholders only so far, Phase 9 CI matrix).
 
 ## Phase 9 — Release hardening — 🔄 in progress (CI + Linux release shipped 2026-12-16)
 - [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as

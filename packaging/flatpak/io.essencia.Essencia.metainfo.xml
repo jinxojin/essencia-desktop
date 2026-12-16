@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AppStream metadata for the Flatpak build of Essencia (Phase 8,
+  packaging/flatpak). The component id matches the Flatpak app id; the
+  desktop entry is installed as io.essencia.Essencia.desktop by the
+  manifest. The plain `essencia` desktop entry of the release tarball
+  (packaging/linux/) intentionally has no metainfo file of its own.
+  Deliberately no screenshots until real app screenshots exist — no fake
+  imagery.
+-->
+<component type="desktop-application">
+  <id>io.essencia.Essencia</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="com.github.jinxojin">
+    <name>jinxojin</name>
+  </developer>
+  <name>Essencia</name>
+  <summary>Local-first notes, tasks and captures — no accounts, no cloud</summary>
+  <description>
+    <p>
+      Essencia is an independent, open-source desktop client for Essential
+      Space, inspired by the Nothing OS design language. It is not
+      affiliated with, endorsed by, or sponsored by Essential or Nothing
+      Technology Ltd.
+    </p>
+    <p>
+      Quick-capture text, voice notes and clipboard history into a local
+      SQLite database: everything stays on your device, no accounts and no
+      cloud storage are required.
+    </p>
+    <p>
+      Peer Sync mirrors notes and tasks to your paired phone over local
+      encrypted networking (QUIC), with a QR code pairing flow — no server
+      in between. Task due reminders and global hotkeys integrate with your
+      desktop environment.
+    </p>
+  </description>
+  <categories>
+    <category>Office</category>
+    <category>Utility</category>
+  </categories>
+  <url type="homepage">https://github.com/jinxojin/essencia</url>
+  <url type="bugtracker">https://github.com/jinxojin/essencia/issues</url>
+  <url type="vcs-browser">https://github.com/jinxojin/essencia</url>
+  <launchable type="desktop-id">io.essencia.Essencia.desktop</launchable>
+  <!--
+    OARS-1.1 with no descriptors = everything rated "none" (AppStream omits
+    none-level descriptors): the app itself contains no violence, drugs,
+    language, humor, sex or gambling. User content (your own notes) is
+    never rated; there is no online chat, no user-generated content sharing
+    to third parties, and no advertising or purchases in the app.
+  -->
+  <content_rating type="oars-1.1"/>
+  <!-- No <releases> block yet: the first tagged release ships with the
+       Flatpak build and will add it here. -->
+</component>

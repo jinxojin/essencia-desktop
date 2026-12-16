@@ -1,0 +1,147 @@
+# ============================================================================
+# Essencia — Flatpak manifest (Phase 8, packaging/flatpak).
+#
+# Build locally with flatpak-builder:
+#   flatpak-builder --user --install --force-clean build-dir \
+#     packaging/flatpak/io.essencia.Essencia.yml
+#
+# Honest status: this manifest is complete and lint-clean, but it has not
+# been built end-to-end yet. Two things must settle before a Flathub
+# submission —
+#   1. the sibling `essencia-mobile` repo (Cargo path dependency, ADR-0008)
+#      is not published yet, so its git source below tracks `main` and must
+#      later be pinned to a commit (same `vars.ESSENCIA_MOBILE_REPO` reality
+#      as .github/workflows/release.yml);
+#   2. cargo deps should be vendored (`cargo vendor` + `--offline`) per
+#      Flathub policy; until then the build sandbox needs network (below).
+# ============================================================================
+app-id: io.essencia.Essencia
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: essencia
+
+# Cargo downloads crates.io dependencies inside the build sandbox. Flathub
+# submission requires a vendored source + `cargo build --offline` instead.
+build-args:
+  - --share=network
+
+finish-args:
+  # Rendering: Wayland preferred, X11 through the XWayland fallback
+  # (iced 0.14 → winit; StartupWMClass=essencia covers both).
+  - --socket=wayland
+  - --socket=fallback-x11
+  # GPU command submission (wgpu Vulkan/GL) needs direct rendering access.
+  - --device=dri
+  # Microphone capture + playback for Quick Capture voice notes (cpal →
+  # PipeWire/PulseAudio).
+  - --socket=pulseaudio
+  # Peer sync (iroh QUIC over UDP) and Essential Space MCP over HTTPS.
+  - --share=network
+  # Secret Service keyring (keyring 4.2 over zbus) and `notify-send` task
+  # reminders (ADR-0010) both need the D-Bus session bus. The full session
+  # bus is the honest grant here: no narrower talk-name covers
+  # org.freedesktop.secrets and org.freedesktop.Notifications together.
+  - --socket=session-bus
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  append-ld-library-path: /usr/lib/sdk/rust-stable/lib
+
+modules:
+  # --- C toolchain bits the Freedesktop SDK does not ship ------------------
+  - name: nasm
+    # aws-lc-sys assembles the vendored x86_64 crypto asm with nasm
+    # (AWS_LC_SYS_USE_SYSTEM stays 0, same as CI/release.yml). Harmless on
+    # aarch64, where the build uses the C code path.
+    buildsystem: simple
+    build-only: true
+    build-options:
+      prefix: /usr
+    build-commands:
+      - ./configure --prefix=/usr
+      - make
+      - make install
+    sources:
+      - type: git
+        url: https://github.com/netwide-assembler/nasm.git
+        commit: b9b8718a0878523d5c45f0ab583261a3ab835ae6
+
+  # --- Runtime libraries + pkg-config headers (bundled at /app) ------------
+  - name: wayland
+    # libwayland-client/-cursor + wayland-scanner for winit's Wayland backend.
+    buildsystem: meson
+    config-args:
+      - -Ddocumentation=disabled
+    sources:
+      - type: git
+        url: https://gitlab.freedesktop.org/wayland/wayland.git
+        commit: b14b08044b58c36eba8a931baf7c3ba9bce8cf2f
+
+  - name: wayland-protocols
+    # XML protocol definitions consumed at build time by wayland-scanner.
+    buildsystem: meson
+    sources:
+      - type: git
+        url: https://gitlab.freedesktop.org/wayland/wayland-protocols.git
+        commit: 82d199b5a98a4dc2dcb759abbb527c3df998966c
+
+  - name: libxkbcommon
+    # Keyboard decoding on Wayland (winit); its own Wayland support is unused.
+    buildsystem: meson
+    config-args:
+      - -Denable-wayland=false
+      - -Denable-docs=false
+      - -Dtests=false
+      - -Ddefault_library=shared
+    sources:
+      - type: git
+        url: https://github.com/xkbcommon/libxkbcommon.git
+        commit: dd642359f8d43c09968e34ca7f1eb1121b2dfd70
+
+  - name: alsa-lib
+    # cpal's ALSA backend; the freedesktop runtime ships no libasound.so.
+    buildsystem: autotools
+    config-args:
+      - --disable-python
+    sources:
+      - type: git
+        url: https://github.com/alsa-project/alsa-lib.git
+        commit: a7babcb8e6361719bf18fa96f11354d125447500
+
+  # --- Essencia ------------------------------------------------------------
+  - name: essencia
+    buildsystem: simple
+    build-options:
+      env:
+        # Keep cargo's registry/git cache inside the build sandbox so the
+        # final app never carries it.
+        CARGO_HOME: /run/build/essencia/.cargo
+    build-commands:
+      # Both repos sit side-by-side in the module build dir, which is what
+      # Cargo.toml's `../essencia-mobile/crates/...` path deps (ADR-0008)
+      # require.
+      - cd open-essential && cargo build --release
+      - install -Dm755 open-essential/target/release/essencia /app/bin/essencia
+      - install -Dm644 open-essential/LICENSE /app/share/doc/io.essencia.Essencia/LICENSE
+      - install -Dm644 open-essential/THIRD_PARTY_NOTICES.md /app/share/doc/io.essencia.Essencia/THIRD_PARTY_NOTICES.md
+      - install -Dm644 open-essential/assets/branding/essencia.svg /app/share/icons/hicolor/scalable/apps/io.essencia.Essencia.svg
+      - install -Dm644 open-essential/packaging/linux/essencia.desktop /app/share/applications/io.essencia.Essencia.desktop
+      # Flatpak convention: the desktop entry points at the app-id wrapper
+      # and references the icon by component id. StartupWMClass stays the
+      # real WM_CLASS (`essencia`) winit reports inside the sandbox.
+      - sed -i -e 's|^Exec=essencia$|Exec=io.essencia.Essencia|' -e 's|^Icon=essencia$|Icon=io.essencia.Essencia|' /app/share/applications/io.essencia.Essencia.desktop
+      - install -Dm644 open-essential/packaging/flatpak/io.essencia.Essencia.metainfo.xml /app/share/metainfo/io.essencia.Essencia.metainfo.xml
+    sources:
+      # Placeholder tracking: pin both to commits once the repos are
+      # published (Flathub requires pinned sources; see header comment).
+      - type: git
+        url: https://github.com/jinxojin/essencia.git
+        branch: main
+        dest: open-essential
+      - type: git
+        url: https://github.com/jinxojin/essencia-mobile.git
+        branch: main
+        dest: essencia-mobile
