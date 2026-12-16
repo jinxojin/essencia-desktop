@@ -1,11 +1,12 @@
 name: CI
 
-# Desktop CI (Linux, the primary target in docs/PLATFORM_SUPPORT.md).
+# CI across the three desktop targets from docs/PLATFORM_SUPPORT.md:
+# ubuntu-latest (primary), windows-latest, and macos-14 (Apple silicon).
 #
 # The Cargo manifest reaches two path dependencies in the sibling mobile
 # repo (ADR-0008/0009): `../essencia-mobile/crates/essencia-core` and
-# `../essencia-mobile/crates/essencia-transport`. CI therefore checks out
-# both repos side by side — desktop into `open-essential`, mobile into
+# `../essencia-mobile/crates/essencia-transport`. Every job therefore checks
+# out both repos side by side — desktop into `open-essential`, mobile into
 # `essencia-mobile` — and runs every cargo step with
 # `working-directory: open-essential`, so `../essencia-mobile` resolves
 # exactly as it does on a maintainer's machine.
@@ -14,6 +15,12 @@ name: CI
 # `vars.ESSENCIA_MOBILE_REPO` overrides the default
 # `<github.repository_owner>/essencia-mobile`, and a private sibling needs
 # `secrets.ESSENCIA_MOBILE_TOKEN` (falls back to the built-in token).
+#
+# `fail-fast: false` keeps a Linux red build from hiding a Windows or macOS
+# regression, and vice versa. Linux-only steps (apt packages, the free-disk
+# step, and the format check — one canonical runner is enough for rustfmt)
+# are gated to `ubuntu-latest`; fmt/check/clippy/boundaries/test run on all
+# three OSes.
 
 on:
   push:
@@ -21,9 +28,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # aws-lc must compile from source in CI: the runner image has no
-  # compatible system libcrypto, and `AWS_LC_SYS_USE_SYSTEM=0` is also what
-  # README.md prescribes locally. cmake + nasm are installed below.
+  # aws-lc must compile from source in CI: no runner guarantees a compatible
+  # system libcrypto (and macOS ships none usable), and `AWS_LC_SYS_USE_SYSTEM=0`
+  # is also what README.md prescribes locally. cmake + nasm are installed on
+  # the Linux and Windows runners below.
   AWS_LC_SYS_USE_SYSTEM: "0"
 
 permissions:
@@ -31,12 +39,18 @@ permissions:
 
 jobs:
   rust:
-    name: fmt / clippy / boundaries / test (linux)
-    runs-on: ubuntu-latest
+    name: check / clippy / boundaries / test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
     steps:
       # Runner disks are small and this build compiles aws-lc, iroh, iced
       # and sqlx from source — same reclaim the mobile repo's CI uses.
+      # Linux-only tool (it deletes Android/Docker artifacts on the runner).
       - name: Free disk space
+        if: matrix.os == 'ubuntu-latest'
         uses: jlumbroso/free-disk-space@main
         with:
           preinstalled-runtimes: true
@@ -61,6 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -72,11 +87,32 @@ jobs:
             cmake \
             nasm
 
+      # aws-lc-sys needs cmake + NASM to assemble on MSVC; the runner image
+      # may already carry cmake, so install only what is missing and publish
+      # the Chocolatey install dirs on PATH for later steps.
+      - name: Install Windows build dependencies (cmake + nasm for aws-lc-sys)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\CMake\bin'
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\Nasm'
+          }
+
+      # macOS: clang (from the Xcode toolchain), cmake and pkg-config are all
+      # preinstalled on the macos-14 image; sqlx's bundled SQLite and cpal's
+      # CoreAudio backend need no extra system packages. Nothing to install.
+
       - name: Verify the sibling path deps resolved
-        working-directory: open-essential
+        shell: bash
         run: |
           test -d ../essencia-mobile/crates/essencia-core
           test -d ../essencia-mobile/crates/essencia-transport
+        working-directory: open-essential
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,7 +122,10 @@ jobs:
         with:
           workspaces: open-essential
 
+      # rustfmt output is line-ending sensitive (CRLF on Windows), so the
+      # format check has exactly one canonical home: Linux.
       - name: Format check
+        if: matrix.os == 'ubuntu-latest'
         working-directory: open-essential
         run: cargo fmt --check
 
@@ -98,7 +137,7 @@ jobs:
         working-directory: open-essential
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      # AGENTS rule 7: the 5-layer boundary suite must stay green.
+      # AGENTS rule 7: the 5-layer boundary suite must stay green on every OS.
       - name: Boundary tests (tests/boundaries.rs)
         working-directory: open-essential
         run: cargo test --test boundaries

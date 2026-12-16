@@ -152,16 +152,34 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   clean.
 - [ ] First real AppImage + Flatpak builds in CI, pinned/vendored sources
   once `essencia-mobile` is published (Flathub policy); Windows + macOS
-  targets (placeholders only so far, Phase 9 CI matrix).
+  `.exe`/`.app` packaging targets (placeholders only so far — the Phase 9 CI
+  matrix now compiles and tests on those OSes, but produces no artifacts).
 
-## Phase 9 — Release hardening — 🔄 in progress (CI + Linux release shipped 2026-12-16)
+## Phase 9 — Release hardening — 🔄 in progress (3-OS CI matrix + Linux release shipped 2026-12-16)
 - [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as
   `open-essential` with the sibling `essencia-mobile` beside it
   (`vars.ESSENCIA_MOBILE_REPO`, default `<owner>/essencia-mobile`, optional
-  `secrets.ESSENCIA_MOBILE_TOKEN` for a private sibling), Linux build deps
-  (pkg-config, libasound2/libxkbcommon/libwayland/libdbus-dev, cmake, nasm),
-  `AWS_LC_SYS_USE_SYSTEM=0`, then fmt → check → clippy `-D warnings` →
-  `cargo test --test boundaries` → `cargo test`.
+  `secrets.ESSENCIA_MOBILE_TOKEN` for a private sibling), now on a
+  `fail-fast: false` **3-OS matrix: `ubuntu-latest`, `windows-latest`,
+  `macos-14`**. `AWS_LC_SYS_USE_SYSTEM=0` on every OS; apt build deps
+  (pkg-config, libasound2/libxkbcommon/libwayland/libdbus-dev, cmake, nasm)
+  and the free-disk step stay Linux-only, windows-latest installs cmake +
+  nasm via Chocolatey (aws-lc-sys needs NASM under MSVC), macos-14 needs no
+  extra packages (clang/cmake preinstalled). `cargo fmt --check` has one
+  canonical home (Linux: rustfmt output is CRLF-sensitive on Windows), while
+  `cargo check --all-features` → `clippy -D warnings` →
+  `cargo test --test boundaries` → `cargo test` run on all three OSes.
+- [x] Cross-platform portability audit (Windows/macOS): every Unix/Wayland-only
+  API is cfg-gated — `platform/ipc.rs` stubs non-Unix IPC,
+  `platform/clipboard.rs` gates `wl-paste`, `platform/global_hotkeys.rs` gates
+  `ashpd` behind a Linux-only `start_portal` plus a `#[allow(dead_code)]`
+  non-Linux stub, and `keyring` 4.2 defaults already carry the Windows
+  Credential Manager and macOS Keychain stores (no manifest change needed).
+  Fixed: `integrations/lan_firewall.rs::apply_lan_firewall` now refuses
+  honestly off Linux instead of spawning `pkexec` (OS-gated tests added).
+  Recorded as follow-ups: AI engine discovery never matches `*.exe`
+  (`integrations/ai/catalog.rs`) and the llama.cpp installer copies only
+  `*.so`, not `*.dll` (`services/ai_supervisor.rs`).
 - [x] Tag-driven `release.yml`: builds the Linux x86_64 release binary,
   packages `essencia-<version>-linux-x86_64.tar.gz` (binary + desktop entry +
   icon + `LICENSE` + `THIRD_PARTY_NOTICES.md`), verifies the archive contents,
@@ -170,4 +188,5 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   only.
 - [ ] Release notes automation + 0.1 tag once `essencia-mobile` is published
   (until then CI/release need `ESSENCIA_MOBILE_REPO` pointed at a reachable sibling).
-- [ ] CI matrix per platform (Windows/macOS) + license audit refresh.
+- [ ] License audit refresh (`THIRD_PARTY_NOTICES.md`) covering the
+  Windows/macOS-native crates the matrix now pulls in.

@@ -483,7 +483,18 @@ pub fn probe_lan_firewall() -> LanFirewallProbe {
 /// Apply the LAN firewall rule via direct-argv `pkexec` (never a shell).
 /// Blocking: callers on async runtimes must use `spawn_blocking`.
 /// Returns a human summary of the helper output on success.
+///
+/// Linux-only: `pkexec`/`ufw`/`firewall-cmd` exist nowhere else, so
+/// non-Linux targets return an honest error instead of trying to spawn a
+/// binary that is absent (mirroring [`probe_lan_firewall`]).
 pub fn apply_lan_firewall(kind: LanFirewallKind, cidr: &str) -> Result<String, String> {
+    if std::env::consts::OS != "linux" {
+        return Err(format!(
+            "LAN firewall rules can only be applied on Linux (running on {}). \
+             Allow Essencia's LAN sync traffic in this system's firewall UI instead.",
+            std::env::consts::OS
+        ));
+    }
     let steps = build_pkexec_argv(kind, cidr)?;
     let cidr = validate_lan_cidr(cidr)?;
     let mut summaries: Vec<String> = Vec::new();
@@ -772,5 +783,23 @@ mod tests {
         probe.command_preview = Some("pkexec ufw …".to_owned());
         probe.kind = LanFirewallKind::Unknown;
         assert!(!probe.can_apply());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_guard_is_silent_on_linux() {
+        // Unsupported kind must fail on the kind, not on the OS guard.
+        let err = apply_lan_firewall(LanFirewallKind::Unknown, "192.168.1.0/24")
+            .expect_err("an unsupported firewall kind must never be applied");
+        assert!(!err.contains("only be applied on Linux"));
+        assert!(err.contains("no supported Linux firewall"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn apply_is_refused_off_linux() {
+        let err = apply_lan_firewall(LanFirewallKind::Ufw, "192.168.1.0/24")
+            .expect_err("LAN firewall helpers (pkexec/ufw) do not exist off Linux");
+        assert!(err.contains("only be applied on Linux"));
     }
 }
