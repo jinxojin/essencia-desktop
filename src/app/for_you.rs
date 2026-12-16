@@ -8,7 +8,9 @@
 //! Past for completed tasks. The structured timestamp is the only authority:
 //! freeform/unparseable dues are never due on any date, so undated pending
 //! tasks ride in the hero count only. Tasks whose source capture sits in the
-//! Trash stay hidden everywhere.
+//! Trash stay hidden everywhere. Within a bucket the rows are ordered by the
+//! *parsed* due datetime — raw `due_at` strings only break ties — because
+//! wire-offset and space-separated forms do not order by their characters.
 //!
 //! Row labels are derived live from `due_at` at `now` (mobile ADR-0069)
 //! rather than the extraction-time `due_label` snapshot, so a task captured
@@ -20,6 +22,7 @@
 //! integrations. Every partition takes an explicit `today`/`now` so unit
 //! tests stay deterministic against a fixed wall clock.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
@@ -167,6 +170,33 @@ pub fn task_is_overdue(task: &SpaceTask, now: NaiveDateTime) -> bool {
     task_due_datetime(task).is_some_and(|due| due < now)
 }
 
+/// Bucket ordering for pending rows: parsed due datetime ascending, undated
+/// tasks last, and the raw `due_at` string only as the tie-breaker between
+/// identical timestamps. Sorting the raw strings alone is wrong — a
+/// space-separated form (`2026-12-07 14:30`) sorts before `T` forms, and an
+/// RFC 3339 wire sorts by its characters rather than by the local instant it
+/// converts to.
+fn compare_due_ascending(a: &SpaceTask, b: &SpaceTask) -> Ordering {
+    match (task_due_datetime(a), task_due_datetime(b)) {
+        (Some(a_due), Some(b_due)) => a_due.cmp(&b_due).then_with(|| a.due_at.cmp(&b.due_at)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.due_at.cmp(&b.due_at),
+    }
+}
+
+/// Bucket ordering for the Past rows: parsed due datetime descending (most
+/// recently due first), undated completions last, raw `due_at` as the
+/// tie-breaker.
+fn compare_due_descending(a: &SpaceTask, b: &SpaceTask) -> Ordering {
+    match (task_due_datetime(a), task_due_datetime(b)) {
+        (Some(a_due), Some(b_due)) => b_due.cmp(&a_due).then_with(|| b.due_at.cmp(&a.due_at)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.due_at.cmp(&a.due_at),
+    }
+}
+
 /// Pending tasks due on `today`, earliest due timestamp first.
 pub fn todays_tasks<'a>(
     tasks: &'a [SpaceTask],
@@ -177,14 +207,14 @@ pub fn todays_tasks<'a>(
         .into_iter()
         .filter(|task| task_due_date(task) == Some(today))
         .collect();
-    bucket.sort_by_key(|task| task.due_at.clone().unwrap_or_default());
+    bucket.sort_by(|a, b| compare_due_ascending(a, b));
     bucket
 }
 
-/// Pending tasks due before `today` (yesterday and earlier), earliest
-/// (most overdue) first. This is the hero's overdue count, so the number and
-/// the section always agree; row redness is the finer-grained
-/// [`task_is_overdue`] at `now`.
+/// Pending tasks due before `today` (yesterday and earlier), earliest parsed
+/// due datetime first (most overdue first). This is the hero's overdue count,
+/// so the number and the section always agree; row redness is the
+/// finer-grained [`task_is_overdue`] at `now`.
 pub fn overdue_tasks<'a>(
     tasks: &'a [SpaceTask],
     today: NaiveDate,
@@ -194,11 +224,12 @@ pub fn overdue_tasks<'a>(
         .into_iter()
         .filter(|task| task_due_date(task).is_some_and(|due| due < today))
         .collect();
-    bucket.sort_by_key(|task| task.due_at.clone().unwrap_or_default());
+    bucket.sort_by(|a, b| compare_due_ascending(a, b));
     bucket
 }
 
-/// Pending tasks due after `today` (tomorrow and later), earliest first.
+/// Pending tasks due after `today` (tomorrow and later), earliest parsed due
+/// datetime first.
 pub fn upcoming_tasks<'a>(
     tasks: &'a [SpaceTask],
     today: NaiveDate,
@@ -208,7 +239,7 @@ pub fn upcoming_tasks<'a>(
         .into_iter()
         .filter(|task| task_due_date(task).is_some_and(|due| due > today))
         .collect();
-    bucket.sort_by_key(|task| task.due_at.clone().unwrap_or_default());
+    bucket.sort_by(|a, b| compare_due_ascending(a, b));
     bucket
 }
 
@@ -237,8 +268,9 @@ pub fn future_tasks<'a>(
     upcoming_tasks(tasks, tomorrow, hidden)
 }
 
-/// The Past pill bucket: completed tasks, most recently due first; undated
-/// completions last. Tasks whose capture is hidden never show.
+/// The Past pill bucket: completed tasks, most recently due (parsed due
+/// datetime) first; undated completions last. Tasks whose capture is hidden
+/// never show.
 pub fn completed_tasks<'a>(
     tasks: &'a [SpaceTask],
     hidden: &HiddenCaptureIds,
@@ -253,10 +285,7 @@ pub fn completed_tasks<'a>(
                     .is_some_and(|id| hidden.contains(id))
         })
         .collect();
-    bucket.sort_by(|a, b| {
-        let key = |task: &SpaceTask| task.due_at.clone().unwrap_or_default();
-        key(b).cmp(&key(a))
-    });
+    bucket.sort_by(|a, b| compare_due_descending(a, b));
     bucket
 }
 
@@ -524,6 +553,18 @@ mod tests {
                 Some("2026-12-06T09:00:00"),
             ),
             task("undated-done", "No due", TaskStatus::Completed, None),
+            task(
+                "done-old",
+                "Completed, due earlier",
+                TaskStatus::Completed,
+                Some("2026-12-02T09:00:00"),
+            ),
+            task(
+                "done-recent",
+                "Completed, due later",
+                TaskStatus::Completed,
+                Some("2026-12-05T09:00:00"),
+            ),
         ];
         let empty = HiddenCaptureIds::new();
         let today = day(2026, 12, 7);
@@ -532,7 +573,154 @@ mod tests {
             ids(&overdue_tasks(&tasks, today, &empty)),
             ["far-past", "near-past"]
         );
-        assert_eq!(ids(&completed_tasks(&tasks, &empty)), ["undated-done"]);
+        assert_eq!(
+            ids(&completed_tasks(&tasks, &empty)),
+            ["done-recent", "done-old", "undated-done"]
+        );
+    }
+
+    #[test]
+    fn buckets_order_by_parsed_due_datetime_not_the_raw_string() {
+        // Raw `due_at` is not an ordering: space-separated forms sort before
+        // `T` forms, and RFC 3339 wires sort by characters rather than by the
+        // local instant they convert to. Both buckets below therefore come out
+        // in the wrong order if the rows are compared as strings.
+        let tasks = vec![
+            task(
+                "space-form",
+                "14:30 today",
+                TaskStatus::Upcoming,
+                Some("2026-12-07 14:30"),
+            ),
+            task(
+                "bare-date",
+                "Midnight today",
+                TaskStatus::Upcoming,
+                Some("2026-12-07"),
+            ),
+            task(
+                "evening",
+                "20:00 today",
+                TaskStatus::Upcoming,
+                Some("2026-12-07T20:00:00"),
+            ),
+            task(
+                "tie-seconds",
+                "09:00 today, full form",
+                TaskStatus::Upcoming,
+                Some("2026-12-07T09:00:00"),
+            ),
+            task(
+                "tie-minutes",
+                "09:00 today, short form",
+                TaskStatus::Upcoming,
+                Some("2026-12-07T09:00"),
+            ),
+            task(
+                "up-space",
+                "Tomorrow 07:00",
+                TaskStatus::Upcoming,
+                Some("2026-12-08 07:00"),
+            ),
+            task(
+                "up-t",
+                "Tomorrow 06:00",
+                TaskStatus::Upcoming,
+                Some("2026-12-08T06:00:00"),
+            ),
+            // Wire dues: `+09:00` at 20:00 is an earlier instant than
+            // `-05:00` at 08:00 on the same date, whichever local zone runs.
+            task(
+                "wire-east",
+                "Overdue, east of UTC",
+                TaskStatus::Overdue,
+                Some("2026-12-03T20:00:00+09:00"),
+            ),
+            task(
+                "wire-west",
+                "Overdue, west of UTC",
+                TaskStatus::Overdue,
+                Some("2026-12-03T08:00:00-05:00"),
+            ),
+            task(
+                "naive-past",
+                "Overdue, floating local",
+                TaskStatus::Overdue,
+                Some("2026-12-04T09:00:00"),
+            ),
+            task(
+                "done-tie-t",
+                "Completed, T form",
+                TaskStatus::Completed,
+                Some("2026-12-05T09:00"),
+            ),
+            task(
+                "done-tie-space",
+                "Completed, space form",
+                TaskStatus::Completed,
+                Some("2026-12-05 09:00:00"),
+            ),
+            task(
+                "done-wire-late-clock",
+                "Completed, looks late",
+                TaskStatus::Completed,
+                Some("2026-12-06T20:00:00+09:00"),
+            ),
+            task(
+                "done-wire-early-clock",
+                "Completed, looks early",
+                TaskStatus::Completed,
+                Some("2026-12-06T08:00:00-05:00"),
+            ),
+            task(
+                "done-older",
+                "Completed, older",
+                TaskStatus::Completed,
+                Some("2026-12-04T09:00:00"),
+            ),
+            task(
+                "done-undated",
+                "Completed, no due",
+                TaskStatus::Completed,
+                None,
+            ),
+        ];
+        let empty = HiddenCaptureIds::new();
+        let today = day(2026, 12, 7);
+
+        assert_eq!(
+            ids(&todays_tasks(&tasks, today, &empty)),
+            [
+                "bare-date",
+                "tie-minutes",
+                "tie-seconds",
+                "space-form",
+                "evening"
+            ],
+            "equal instants tie-break on the raw string"
+        );
+        assert_eq!(
+            ids(&upcoming_tasks(&tasks, today, &empty)),
+            ["up-t", "up-space"]
+        );
+        assert_eq!(
+            ids(&overdue_tasks(&tasks, today, &empty)),
+            ["wire-east", "wire-west", "naive-past"],
+            "wire instants order by instant, not by characters"
+        );
+        assert_eq!(overdue_task_count(&tasks, today, &empty), 3);
+        assert_eq!(
+            ids(&completed_tasks(&tasks, &empty)),
+            [
+                "done-wire-early-clock",
+                "done-wire-late-clock",
+                "done-tie-t",
+                "done-tie-space",
+                "done-older",
+                "done-undated",
+            ],
+            "Past is most recently due first, undated last"
+        );
     }
 
     #[test]
