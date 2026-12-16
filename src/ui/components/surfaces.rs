@@ -16,13 +16,13 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme
 use std::borrow::Cow;
 
 /// Hairline separator in `divider_subtle`.
-pub fn divider_subtle(mode: ThemeMode) -> iced::widget::Rule<'static> {
+pub fn divider_subtle<'a>(mode: ThemeMode) -> iced::widget::Rule<'a> {
     rule::horizontal(1).style(styles::divider_subtle_style(mode))
 }
 
 /// Structural separator in `divider_strong` — a 1px hairline (the design
 /// system ships no 2px rules).
-pub fn divider_strong(mode: ThemeMode) -> iced::widget::Rule<'static> {
+pub fn divider_strong<'a>(mode: ThemeMode) -> iced::widget::Rule<'a> {
     rule::horizontal(1).style(styles::divider_strong_style(mode))
 }
 

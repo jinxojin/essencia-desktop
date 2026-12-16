@@ -614,6 +614,10 @@ pub enum AppMessage {
     AiStartManagedRequested,
     /// Tear down every managed engine now.
     AiStopManagedRequested,
+    /// Expand or collapse the Settings → Local AI "Engine configuration"
+    /// advanced card (Mobile `SettingsLocalAiPage.kt` parity: collapsed by
+    /// default). Pure view state — no effect, nothing is persisted.
+    ToggleAiAdvancedExpanded,
     /// 1-click workspace backup: export every capture (with tags,
     /// transcripts, links, and tasks), tasks, collections, and events to
     /// portable Markdown files plus a lossless `backup.json` inside a
@@ -1457,6 +1461,11 @@ pub struct AppState {
     pub ai_download_active: Option<(String, f32)>,
     /// Recoverable managed-AI operation error banner, if any.
     pub ai_managed_error: Option<String>,
+    /// `true` while the Settings → Local AI "Engine configuration" advanced
+    /// card is open. Collapsed by default (Mobile `SettingsLocalAiPage.kt`):
+    /// the runtime switches and model packs lead the tab, engine tuning stays
+    /// one tap away.
+    pub ai_advanced_expanded: bool,
     /// Monotonic sequence number for dropping stale media capture replies.
     pub media_request_seq: u64,
     /// `true` while a workspace backup export is in flight; re-requests are
@@ -1661,6 +1670,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         managed_ai_status: None,
         ai_download_active: None,
         ai_managed_error: None,
+        ai_advanced_expanded: false,
         media_request_seq: 0,
         export_in_progress: false,
         last_export_result: None,
@@ -3868,6 +3878,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::AiStopManaged {
                 config: Box::new(state.managed_ai.clone()),
             });
+        }
+        AppMessage::ToggleAiAdvancedExpanded => {
+            // View-only disclosure: flipping it must never touch the managed
+            // configuration or dispatch an effect.
+            state.ai_advanced_expanded = !state.ai_advanced_expanded;
         }
         AppMessage::ExportBackupRequested => {
             // Single-flight: a second click while an export is in flight is
@@ -9606,6 +9621,23 @@ mod tests {
             state.ai_managed_error.as_deref(),
             Some("download cancelled")
         );
+    }
+
+    #[test]
+    fn ai_advanced_card_toggle_starts_collapsed_and_is_view_only() {
+        let mut state = boot();
+        // Mobile parity: the Engine configuration card leads collapsed.
+        assert!(!state.ai_advanced_expanded);
+        let config = state.managed_ai.clone();
+
+        let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+        assert!(fx.is_empty(), "disclosing the card must dispatch nothing");
+        assert!(state.ai_advanced_expanded);
+        assert_eq!(state.managed_ai, config, "no config write on toggle");
+
+        let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+        assert!(fx.is_empty());
+        assert!(!state.ai_advanced_expanded);
     }
 
     #[test]

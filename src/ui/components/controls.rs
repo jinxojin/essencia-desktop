@@ -234,6 +234,64 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
         .style(toggle_appearance(mode))
 }
 
+/// Square footprint of the [`expand_collapse_button`] disclosure target: the
+/// desktop equivalent of Mobile's 48dp chevron box, tightened to the icon
+/// metric this shell uses elsewhere.
+pub const EXPAND_COLLAPSE_SIZE: f32 = 32.0;
+
+/// Pure-Iced plus/minus disclosure glyph for collapsible cards: a flat
+/// `text_secondary` bar, crossed by a vertical bar only while `expanded` is
+/// false (`+` = closed, `−` = open). Built from standard containers — no font
+/// glyph (the bundled fonts carry no chevron character) and no rotation, so
+/// Light, Dark, and ExtraDark render it identically.
+pub fn expand_collapse_glyph<'a, Message: 'a>(
+    mode: ThemeMode,
+    expanded: bool,
+) -> Element<'a, Message> {
+    let ink = parse_hex(tokens_for(mode).text_secondary);
+    let bar = |width: f32, height: f32| -> Element<'a, Message> {
+        container(Space::new().width(width).height(height))
+            .style(styles::segment_cell_style(ink))
+            .into()
+    };
+    let glyph: Element<'a, Message> = if expanded {
+        stack![bar(12.0, 1.5)].into()
+    } else {
+        stack![bar(12.0, 1.5), bar(1.5, 12.0)].into()
+    };
+    container(glyph)
+        .width(EXPAND_COLLAPSE_SIZE)
+        .height(EXPAND_COLLAPSE_SIZE)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Ghost disclosure button for a collapsible card header, with the standard
+/// bottom tooltip naming the action (`Show engine configuration` /
+/// `Hide engine configuration`): an icon-only control needs its label where
+/// hover and a screen reader can both reach it.
+pub fn expand_collapse_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    expanded: bool,
+    tooltip_label: &'a str,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let button = button(
+        container(expand_collapse_glyph(mode, expanded))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(EXPAND_COLLAPSE_SIZE)
+    .height(EXPAND_COLLAPSE_SIZE)
+    .padding(0)
+    .style(styles::ghost_button(mode))
+    .on_press(on_press);
+    button_with_tooltip(mode, button.into(), tooltip_label)
+}
+
 /// Auxiliary text rendered under a labeled input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputHint<'a> {
@@ -1248,5 +1306,21 @@ mod tests {
                 trash_icon_button(mode, Some(AppMessage::ToggleTheme));
             let _trash_off: Element<'static, AppMessage> = trash_icon_button(mode, None);
         }
+    }
+
+    #[test]
+    fn expand_collapse_button_constructs_in_both_states_and_every_theme() {
+        for mode in MODES {
+            for expanded in [false, true] {
+                let _glyph: Element<'static, AppMessage> = expand_collapse_glyph(mode, expanded);
+                let _button: Element<'static, AppMessage> = expand_collapse_button(
+                    mode,
+                    expanded,
+                    "Show engine configuration",
+                    AppMessage::ToggleAiAdvancedExpanded,
+                );
+            }
+        }
+        assert_eq!(EXPAND_COLLAPSE_SIZE, 32.0);
     }
 }

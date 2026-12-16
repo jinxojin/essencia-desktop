@@ -16,7 +16,8 @@ use crate::app::{
 };
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, animated_toggle_switch,
-    animated_toggle_switch_inert, clickable_chip, labeled_input_advanced, toggle_switch,
+    animated_toggle_switch_inert, clickable_chip, expand_collapse_button, labeled_input_advanced,
+    toggle_switch,
 };
 use crate::ui::components::feedback::{
     ai_processing_badge, compact_copy_button, copyable_error_banner,
@@ -28,7 +29,7 @@ use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{
-    Column, Row, Space, column, container, pick_list, row, svg, svg::Handle as SvgHandle, text,
+    Column, Row, Space, column, container, row, svg, svg::Handle as SvgHandle, text,
 };
 use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
@@ -727,7 +728,7 @@ fn preset_status_line(summary: &PresetStatusSummary, engine_missing: bool) -> St
     }
 }
 
-/// The four curated package tiers in dropdown order.
+/// The four curated package tiers, in card order.
 const PRESET_TIERS: [ModelPreset; 4] = [
     ModelPreset::Lite,
     ModelPreset::Balanced,
@@ -735,28 +736,21 @@ const PRESET_TIERS: [ModelPreset; 4] = [
     ModelPreset::Custom,
 ];
 
-/// Suffix tagging the tier the hardware VRAM/RAM probe recommends.
-const RECOMMENDED_SUFFIX: &str = " (recommended)";
+/// The three inference targets, in pill order (Mobile's Auto / CPU / GPU).
+const COMPUTE_OPTIONS: [(ComputeTarget, &str); 3] = [
+    (ComputeTarget::Auto, "Auto (Free VRAM)"),
+    (ComputeTarget::CpuRam, "CPU / RAM"),
+    (ComputeTarget::GpuVram, "GPU VRAM"),
+];
 
-/// Option label for the Local AI package dropdown: the preset's plain label,
-/// with ` (recommended)` appended only when `recommended_id` (the hardware
-/// probe's `suggested_preset_id`) matches this preset's catalog id.
-fn preset_option_label(preset: ModelPreset, recommended_id: Option<&str>) -> String {
-    if recommended_id == Some(preset.id()) {
-        format!("{}{}", preset.label(), RECOMMENDED_SUFFIX)
-    } else {
-        preset.label().to_owned()
-    }
-}
-
-/// Reverse map for the dropdown selection callback: strips the recommended
-/// tag and resolves the plain tier label back to a [`ModelPreset`].
-/// Unknown labels return `None` (callers keep the current preset).
-fn preset_for_option_label(label: &str) -> Option<ModelPreset> {
-    let base = label.strip_suffix(RECOMMENDED_SUFFIX).unwrap_or(label);
-    PRESET_TIERS
-        .into_iter()
-        .find(|preset| preset.label() == base)
+/// Hardware-recommendation badge for a pack row: `Some("RECOMMENDED")` only
+/// on the tier the live VRAM/RAM probe suggests (`suggested_preset_id`), so
+/// the badge can never drift from the probe.
+fn preset_recommendation_badge(
+    preset: ModelPreset,
+    recommended_id: Option<&str>,
+) -> Option<&'static str> {
+    (recommended_id == Some(preset.id())).then_some("RECOMMENDED")
 }
 
 /// Clean Essential Yellow streaming-model download bar: a token-styled track
@@ -800,119 +794,92 @@ fn download_progress_bar(mode: ThemeMode, fraction: f32) -> Element<'static, App
         .into()
 }
 
-/// Managed-mode body (Milestone C3; UI polish): live hardware & engine
-/// readout, the 3-way compute target selector (Auto / CPU-RAM / GPU-VRAM),
-/// the Keep warm toggle, the curated package dropdown (Lite / Balanced /
-/// Quality / Custom, hardware-recommended tier tagged) with one clean
-/// details/status/action block carrying the Download / Delete action for
-/// the selected preset, the live Essential Yellow download progress bar,
-/// engine Start / Stop / Test controls, the optional custom binary paths,
-/// and the managed error banner.
-fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
-    let mode = state.theme;
+/// One compact mono caption readout line (hardware and engine summaries).
+fn mono_line<'a>(value: String, mode: ThemeMode) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
-    let managed = &state.managed_ai;
-    let mut body: Vec<Element<'a, AppMessage>> = Vec::new();
+    text(value)
+        .font(MONO_FONT)
+        .size(typography::CAPTION)
+        .color(parse_hex(tokens.text_secondary))
+        .width(Length::Fill)
+        .into()
+}
 
-    // Hardware & Engine Readout.
+/// `ok` / `missing` for a discovered engine binary.
+fn bin_flag(found: bool) -> &'static str {
+    if found { "ok" } else { "missing" }
+}
+
+/// Compact hardware + engine summary bound to `state.managed_ai_status`: one
+/// memory line, the probe's recommended pack, the engine binaries, the live
+/// engine states, and the manual re-probe action. Engine errors get a copy
+/// button because iced text is not selectable; `None` renders the honest
+/// "Probing hardware…" line instead of stale numbers.
+fn hardware_summary<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let mut lines: Vec<Element<'a, AppMessage>> = Vec::new();
     match &state.managed_ai_status {
         Some(status) => {
             let snapshot = &status.snapshot;
-            body.push(
-                meta_pair(
-                    mode,
-                    "RAM".to_owned(),
-                    format!(
-                        "{:.1} / {:.1} GB free",
-                        snapshot.available_ram_mb as f32 / 1024.0,
-                        snapshot.total_ram_mb as f32 / 1024.0
-                    ),
-                )
-                .into(),
-            );
-            let gpu_value = if snapshot.free_vram_mb >= 1024 {
+            let gpu = if snapshot.free_vram_mb >= 1024 {
                 format!(
-                    "{} ({:.1} GB free)",
+                    "{} · {:.1} GB VRAM free",
                     snapshot.gpu_summary,
                     snapshot.free_vram_mb as f32 / 1024.0
                 )
             } else {
                 format!(
-                    "{} ({} MB free)",
+                    "{} · {} MB VRAM free",
                     snapshot.gpu_summary, snapshot.free_vram_mb
                 )
             };
-            body.push(meta_pair(mode, "GPU".to_owned(), gpu_value).into());
-            body.push(
-                meta_pair(
-                    mode,
-                    "RECOMMENDED".to_owned(),
-                    format!(
-                        "{} · {}",
-                        snapshot.suggested_preset_id, snapshot.recommendation_reason
-                    ),
-                )
-                .into(),
-            );
-            body.push(
-                meta_pair(
-                    mode,
-                    "ENGINES".to_owned(),
-                    format!(
-                        "llama: {} · whisper: {}",
-                        if snapshot.llama_bin_found {
-                            "ok"
-                        } else {
-                            "missing"
-                        },
-                        if snapshot.whisper_bin_found {
-                            "ok"
-                        } else {
-                            "missing"
-                        },
-                    ),
-                )
-                .into(),
-            );
+            lines.push(mono_line(
+                format!(
+                    "RAM {:.1} / {:.1} GB free · {}",
+                    snapshot.available_ram_mb as f32 / 1024.0,
+                    snapshot.total_ram_mb as f32 / 1024.0,
+                    gpu
+                ),
+                mode,
+            ));
+            lines.push(mono_line(
+                format!(
+                    "Recommended {} · {}",
+                    ModelPreset::from_id(&snapshot.suggested_preset_id).label(),
+                    snapshot.recommendation_reason
+                ),
+                mode,
+            ));
+            lines.push(mono_line(
+                format!(
+                    "Engines llama: {} · whisper: {}",
+                    bin_flag(snapshot.llama_bin_found),
+                    bin_flag(snapshot.whisper_bin_found)
+                ),
+                mode,
+            ));
             let engine_line = format!(
                 "LLM: {} · Whisper: {}",
                 engine_state_label(&snapshot.llm_state),
                 engine_state_label(&snapshot.whisper_state)
             );
-            let engine_text: Element<'_, AppMessage> = text(engine_line.clone())
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into();
-            // Engine failures (e.g. a llama-server build missing libcudart)
-            // must be liftable in one click — iced text is not selectable.
             let engine_error = matches!(snapshot.llm_state, EngineRunState::Error(_))
                 || matches!(snapshot.whisper_state, EngineRunState::Error(_));
-            let engine_slot: Element<'_, AppMessage> = if engine_error {
+            let engine_slot: Element<'a, AppMessage> = if engine_error {
                 row![
-                    engine_text,
-                    compact_copy_button(mode, AppMessage::CopyToClipboard(engine_line))
+                    mono_line(engine_line.clone(), mode),
+                    compact_copy_button(mode, AppMessage::CopyToClipboard(engine_line)),
                 ]
                 .align_y(Alignment::Center)
                 .into()
             } else {
-                engine_text
+                mono_line(engine_line, mode)
             };
-            body.push(engine_slot);
+            lines.push(engine_slot);
         }
-        None => {
-            body.push(
-                text("Probing hardware…")
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
+        None => lines.push(mono_line("Probing hardware…".to_owned(), mode)),
     }
-    body.push(
+    lines.push(
         action_button(
             mode,
             ButtonVariant::Ghost,
@@ -921,321 +888,234 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         )
         .into(),
     );
-    body.push(divider_subtle(mode).into());
+    Column::with_children(lines).spacing(spacing::XS).into()
+}
 
-    // Compute Target selector.
-    body.push(section_label(mode, "COMPUTE TARGET"));
-    let compute_options: [(ComputeTarget, &'static str); 3] = [
-        (ComputeTarget::Auto, "Auto (Free VRAM)"),
-        (ComputeTarget::CpuRam, "CPU / RAM"),
-        (ComputeTarget::GpuVram, "GPU VRAM"),
-    ];
-    body.push(
-        Row::with_children(
-            compute_options
-                .iter()
-                .map(|(target, label)| {
-                    clickable_chip(
-                        mode,
-                        (*label).to_owned(),
-                        managed.compute_target == *target,
-                        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                            compute_target: *target,
-                            ..managed.clone()
-                        })),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM)
-        .wrap()
-        .into(),
-    );
+/// Card 1 of the Local AI tab (Mobile `SettingsLocalAiPage.kt`'s leading
+/// switch card): the `Managed (Auto-Start)` / `External Server` mode
+/// switcher, the "Keep AI engine always on" switch with Mobile's copy, the
+/// compute-target pills, and the compact hardware summary. Every edit
+/// persists through `AiManagedConfigChanged`; styling stays in `styles::*`.
+fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai;
 
-    // Keep warm toggle.
-    let warm_config = managed.clone();
-    body.push(
-        toggle_switch(
+    let mut mode_chips: Vec<Element<'a, AppMessage>> = Vec::new();
+    for (label, target_mode) in [
+        ("Managed (Auto-Start)", AiRuntimeMode::Managed),
+        ("External Server", AiRuntimeMode::External),
+    ] {
+        let mut next = managed.clone();
+        next.mode = target_mode;
+        mode_chips.push(clickable_chip(
             mode,
-            "Keep warm (skip 2-min idle unload)",
-            managed.keep_warm,
-            move |on| {
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    keep_warm: on,
-                    ..warm_config.clone()
-                }))
-            },
-        )
-        .into(),
-    );
+            label.to_owned(),
+            managed.mode == target_mode,
+            AppMessage::AiManagedConfigChanged(Box::new(next)),
+        ));
+    }
 
-    // Reasoning toggle (default ON for Standard/Quality/Custom; always disabled for Lite).
-    if managed.preset == ModelPreset::Lite {
-        body.push(
-            text("Reasoning: off (disabled for Lite pack)")
+    let warm_config = managed.clone();
+    let compute_config = managed.clone();
+
+    surface_panel(
+        mode,
+        column![
+            Row::with_children(mode_chips)
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .wrap(),
+            divider_subtle(mode),
+            toggle_switch(
+                mode,
+                "Keep AI engine always on",
+                managed.keep_warm,
+                move |on| {
+                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                        keep_warm: on,
+                        ..warm_config.clone()
+                    }))
+                }
+            ),
+            text("Never unload the models while Essencia is open. Off = unload after 120s idle.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+            divider_subtle(mode),
+            section_label(mode, "COMPUTE TARGET"),
+            Row::with_children(
+                COMPUTE_OPTIONS
+                    .iter()
+                    .map(|(target, label)| {
+                        let mut next = compute_config.clone();
+                        next.compute_target = *target;
+                        clickable_chip(
+                            mode,
+                            (*label).to_owned(),
+                            managed.compute_target == *target,
+                            AppMessage::AiManagedConfigChanged(Box::new(next)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .wrap(),
+            divider_subtle(mode),
+            hardware_summary(state),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+/// Whether the advanced card's own controls differ from their defaults — the
+/// desktop mirror of Mobile's `Customised` badge
+/// (`SettingsLocalAiPage.kt`). Its scope is exactly what the card holds: an
+/// explicit engine binary override, Reasoning turned off on a pack that
+/// supports it, or edited external endpoints.
+fn engine_config_is_customised(state: &AppState) -> bool {
+    let managed = &state.managed_ai;
+    if managed.custom_llama_bin.is_some() || managed.custom_whisper_bin.is_some() {
+        return true;
+    }
+    if managed.mode == AiRuntimeMode::External {
+        return state.ai_config != AiConfigData::default();
+    }
+    reasoning_is_editable(managed.preset) && !managed.reasoning
+}
+
+/// Card 2 of the Local AI tab: the collapsed-by-default "Engine
+/// configuration" card (Mobile's advanced dropdown). The header row carries
+/// the title, a mono `Advanced` / `Customised` badge, and the disclosure
+/// toggle; expanding reveals Reasoning plus the engine Start/Stop/Test
+/// controls and the binary overrides (managed mode) or the endpoint panel
+/// with its live health readout (external mode). Collapsed, the card states
+/// what is inside rather than hiding it silently.
+fn engine_configuration_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let expanded = state.ai_advanced_expanded;
+    let external = state.managed_ai.mode == AiRuntimeMode::External;
+
+    let header = Row::with_children(vec![
+        text("Engine configuration")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
+        text(if engine_config_is_customised(state) {
+            "Customised"
+        } else {
+            "Advanced"
+        })
+        .font(MONO_FONT)
+        .size(typography::CAPTION)
+        .color(parse_hex(tokens.text_secondary))
+        .into(),
+        expand_collapse_button(
+            mode,
+            expanded,
+            if expanded {
+                "Hide engine configuration"
+            } else {
+                "Show engine configuration"
+            },
+            AppMessage::ToggleAiAdvancedExpanded,
+        ),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD);
+
+    let mut card: Column<'a, AppMessage> = column![header].spacing(spacing::SM);
+    if expanded {
+        card = card.push(container(divider_subtle(mode)).width(Length::Fill));
+        let body: Element<'a, AppMessage> = if external {
+            external_ai_body(state)
+        } else {
+            Column::with_children(managed_engine_body(state))
+                .spacing(spacing::SM)
+                .into()
+        };
+        card = card.push(body);
+    } else {
+        card = card.push(
+            text(if external {
+                "Collapsed — endpoints, health probe, and Test local AI."
+            } else {
+                "Collapsed — Reasoning, engine controls, and binary overrides."
+            })
+            .font(UI_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill),
+        );
+    }
+    surface_panel(mode, card).width(Length::Fill).into()
+}
+
+/// Read-only Reasoning copy for the Lite pack, verbatim Mobile wording
+/// (`SettingsLocalAiPage.kt`): the 0.8B model never runs a reasoning pass, so
+/// the card shows a statement instead of a disabled toggle.
+const LITE_REASONING_READOUT: &str = "Off — disabled for the Lite (0.8B) pack.";
+
+/// Whether the Reasoning control is live: Standard, Quality, and Custom all
+/// support low-effort reasoning (default ON on desktop); Lite forces it off,
+/// so its line is read-only rather than merely unchecked.
+fn reasoning_is_editable(preset: ModelPreset) -> bool {
+    preset != ModelPreset::Lite
+}
+
+/// Advanced controls revealed inside the Engine configuration card:
+/// Reasoning (default ON for Standard/Quality/Custom, read-only "Off —
+/// disabled for the Lite (0.8B) pack." for Lite), the engine
+/// Start/Stop/Test controls, and the optional explicit engine binary
+/// overrides. The managed error banner stays in the always-visible packs
+/// card so a failure is never hidden behind a collapsed card.
+fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai;
+    let mut body: Vec<Element<'a, AppMessage>> = Vec::new();
+
+    if !reasoning_is_editable(managed.preset) {
+        body.push(section_label(mode, "REASONING"));
+        body.push(
+            text(LITE_REASONING_READOUT)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
                 .into(),
         );
     } else {
         let reasoning_config = managed.clone();
         body.push(
-            toggle_switch(
-                mode,
-                "Reasoning (low effort, 192-token budget)",
-                managed.reasoning,
-                move |on| {
-                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                        reasoning: on,
-                        ..reasoning_config.clone()
-                    }))
-                },
-            )
-            .into(),
-        );
-    }
-    body.push(divider_subtle(mode).into());
-
-    // Curated package dropdown (UI polish): one styled pick_list offering
-    // Lite / Balanced / Quality / Custom, tagging the tier recommended by
-    // the hardware VRAM/RAM probe with " (recommended)". Directly below it,
-    // ONE clean details/status/action block for the SELECTED preset:
-    // install status, description, and the Download / Delete action for the
-    // full model+engine package (Download until BOTH the curated artifacts
-    // and the llama.cpp + Whisper engine binaries are present, then Delete).
-    let llama_bin_found = state
-        .managed_ai_status
-        .as_ref()
-        .is_some_and(|status| status.snapshot.llama_bin_found);
-    let whisper_bin_found = state
-        .managed_ai_status
-        .as_ref()
-        .is_some_and(|status| status.snapshot.whisper_bin_found);
-    body.push(section_label(mode, "MODEL PRESETS"));
-    let recommended_id = state
-        .managed_ai_status
-        .as_ref()
-        .map(|status| status.snapshot.suggested_preset_id.clone());
-    let preset_options: Vec<String> = PRESET_TIERS
-        .iter()
-        .map(|preset| preset_option_label(*preset, recommended_id.as_deref()))
-        .collect();
-    let selected_option_label = preset_option_label(managed.preset, recommended_id.as_deref());
-    let config_base = managed.clone();
-    body.push(
-        pick_list(
-            preset_options,
-            Some(selected_option_label),
-            move |label: String| {
+            toggle_switch(mode, "Reasoning", managed.reasoning, move |on| {
                 AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    preset: preset_for_option_label(&label).unwrap_or(config_base.preset),
-                    ..config_base.clone()
+                    reasoning: on,
+                    ..reasoning_config.clone()
                 }))
-            },
-        )
-        .style(styles::pick_list_style(mode))
-        .menu_style(styles::pick_list_menu_style(mode))
-        .padding([spacing::SM, spacing::MD])
-        .width(Length::Fill)
-        .into(),
-    );
-    let selected_preset = managed.preset;
-    let selected_summary = state.managed_ai_status.as_ref().and_then(|status| {
-        status
-            .snapshot
-            .presets
-            .iter()
-            .find(|entry| entry.preset_id == selected_preset.id())
-    });
-    let engine_missing = preset_includes_whisper(selected_preset) && !whisper_bin_found;
-    let status_line = match selected_summary {
-        Some(entry) => preset_status_line(entry, engine_missing),
-        None => {
-            if selected_preset == ModelPreset::Custom {
-                custom_model_status_line(
-                    managed.custom_llm_model.as_deref(),
-                    custom_model_paths_present(
-                        Path::new(managed.custom_llm_model.as_deref().unwrap_or("")),
-                        managed.custom_mmproj_model.as_deref().map(Path::new),
-                    ),
-                    managed.custom_whisper_model.as_deref(),
-                    managed
-                        .custom_whisper_model
-                        .as_deref()
-                        .is_none_or(|path| Path::new(path).is_file()),
-                )
-            } else {
-                "AWAITING STATUS".to_owned()
-            }
-        }
-    };
-    let mut detail_children: Vec<Element<'a, AppMessage>> = vec![
-        text(status_line)
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    ];
-    if let Some(entry) = selected_summary {
-        let action = if preset_row_needs_download(entry.ready, llama_bin_found, whisper_bin_found) {
-            action_button(
-                mode,
-                ButtonVariant::Execute,
-                "Download",
-                Some(AppMessage::AiDownloadPresetRequested(selected_preset)),
-            )
-        } else {
-            action_button(
-                mode,
-                ButtonVariant::Destructive,
-                "Delete",
-                Some(AppMessage::AiDeletePresetRequested(selected_preset)),
-            )
-        };
-        detail_children.push(action.into());
-    }
-    body.push(
-        Row::with_children(detail_children)
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM)
-            .into(),
-    );
-    body.push(
-        text(selected_preset.description())
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill)
-            .into(),
-    );
-
-    // Custom resolves user-supplied GGUF files instead of curated
-    // downloads: three clean path fields wired through the same
-    // `AiManagedConfigChanged` persist path as the binary overrides.
-    if selected_preset == ModelPreset::Custom {
-        let llm_model_value = managed.custom_llm_model.as_deref().unwrap_or("");
-        body.push(
-            container(labeled_input_advanced(
-                mode,
-                "LLM model (.gguf)",
-                "/home/user/models/model.gguf",
-                llm_model_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                        custom_llm_model: (!path.is_empty()).then_some(path),
-                        ..managed.clone()
-                    }))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill)
+            })
             .into(),
         );
-        if let Some(badge) = custom_gguf_kind_badge(state.custom_llm_gguf_kind, false) {
-            body.push(
-                text(badge)
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        let mmproj_value = managed.custom_mmproj_model.as_deref().unwrap_or("");
         body.push(
-            container(labeled_input_advanced(
-                mode,
-                "Vision projector (.gguf, optional)",
-                "/home/user/models/mmproj.gguf",
-                mmproj_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                        custom_mmproj_model: (!path.is_empty()).then_some(path),
-                        ..managed.clone()
-                    }))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill)
-            .into(),
-        );
-        if let Some(badge) = custom_gguf_kind_badge(state.custom_mmproj_gguf_kind, true) {
-            body.push(
-                text(badge)
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        let stt_value = managed.custom_whisper_model.as_deref().unwrap_or("");
-        body.push(
-            container(labeled_input_advanced(
-                mode,
-                "STT model (.bin, whisper.cpp GGML, optional)",
-                "/home/user/models/whisper.bin",
-                stt_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                        custom_whisper_model: (!path.is_empty()).then_some(path),
-                        ..managed.clone()
-                    }))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-
-    // Active download progress (poll-driven; the shell ticks it per frame).
-    if let Some((label, fraction)) = &state.ai_download_active {
-        body.push(divider_subtle(mode).into());
-        body.push(ai_processing_badge(mode, "DOWNLOADING"));
-        body.push(
-            text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
-                .font(MONO_FONT)
+            text("Low-effort thinking before JSON output. On by default on desktop.")
+                .font(UI_FONT)
                 .size(typography::SMALL)
-                .color(parse_hex(tokens.text_primary))
+                .color(parse_hex(tokens.text_secondary))
                 .width(Length::Fill)
                 .into(),
         );
-        body.push(download_progress_bar(mode, *fraction));
-        body.push(
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Cancel",
-                Some(AppMessage::AiCancelDownloadRequested),
-            )
-            .into(),
-        );
     }
-
-    // Engine controls + optional explicit binary overrides.
     body.push(divider_subtle(mode).into());
+
+    // Engine lifecycle controls + Test: failures (e.g. a llama-server build
+    // missing libcudart) stay liftable and liftable-copyable in one click.
     body.push(
         Row::with_children(vec![
             action_button(
@@ -1265,8 +1145,9 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         .wrap()
         .into(),
     );
-    // The Whisper engine has no separate install action: it builds
-    // automatically inside the preset Download flow when missing.
+    body.push(divider_subtle(mode).into());
+
+    body.push(section_label(mode, "ENGINE BINARY OVERRIDES"));
     let llama_value = managed.custom_llama_bin.as_deref().unwrap_or("");
     body.push(
         container(labeled_input_advanced(
@@ -1276,10 +1157,9 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
             llama_value,
             |value| {
                 let path = value.trim().to_owned();
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    custom_llama_bin: (!path.is_empty()).then_some(path),
-                    ..managed.clone()
-                }))
+                let mut next = managed.clone();
+                next.custom_llama_bin = (!path.is_empty()).then_some(path);
+                AppMessage::AiManagedConfigChanged(Box::new(next))
             },
             InputExtras {
                 hint: None,
@@ -1300,10 +1180,9 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
             whisper_value,
             |value| {
                 let path = value.trim().to_owned();
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    custom_whisper_bin: (!path.is_empty()).then_some(path),
-                    ..managed.clone()
-                }))
+                let mut next = managed.clone();
+                next.custom_whisper_bin = (!path.is_empty()).then_some(path);
+                AppMessage::AiManagedConfigChanged(Box::new(next))
             },
             InputExtras {
                 hint: None,
@@ -1315,14 +1194,284 @@ fn managed_ai_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
         .width(Length::Fill)
         .into(),
     );
+    body
+}
+
+/// Download / Delete action for one pack row: `Download` while any package
+/// part is missing, `Delete` once the pack, `llama-server`, and Whisper are
+/// all present. `None` (no probe yet) renders no action rather than a
+/// promise the tab cannot keep.
+fn preset_action<'a>(
+    mode: ThemeMode,
+    preset: ModelPreset,
+    entry: Option<&PresetStatusSummary>,
+    llama_bin_found: bool,
+    whisper_bin_found: bool,
+) -> Option<Element<'a, AppMessage>> {
+    let entry = entry?;
+    if preset_row_needs_download(entry.ready, llama_bin_found, whisper_bin_found) {
+        Some(
+            action_button(
+                mode,
+                ButtonVariant::Execute,
+                "Download",
+                Some(AppMessage::AiDownloadPresetRequested(preset)),
+            )
+            .into(),
+        )
+    } else {
+        Some(
+            action_button(
+                mode,
+                ButtonVariant::Destructive,
+                "Delete",
+                Some(AppMessage::AiDeletePresetRequested(preset)),
+            )
+            .into(),
+        )
+    }
+}
+
+/// Card 3 of the Local AI tab: the model packs. The active-pack pills pick
+/// what the engines load; below them one row per curated tier carries the
+/// hardware-recommendation badge, its install status/size, and the Download /
+/// Delete package action. Custom resolves user-supplied GGUF files instead of
+/// curated downloads, so its row shows the readiness line and — while it is
+/// the active pack — the path fields with their kind badges. The Essential
+/// Yellow streaming bar rides below the rows while a download is running.
+fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai;
+    let snapshot = state
+        .managed_ai_status
+        .as_ref()
+        .map(|status| &status.snapshot);
+    let recommended_id = snapshot.map(|status| status.suggested_preset_id.as_str());
+    let llama_bin_found = snapshot.is_some_and(|status| status.llama_bin_found);
+    let whisper_bin_found = snapshot.is_some_and(|status| status.whisper_bin_found);
+
+    let active_config = managed.clone();
+    let pack_rows = Column::with_children(
+        PRESET_TIERS
+            .iter()
+            .map(|preset| {
+                let mut next = active_config.clone();
+                next.preset = *preset;
+                let summary = snapshot.and_then(|status| {
+                    status
+                        .presets
+                        .iter()
+                        .find(|entry| entry.preset_id == preset.id())
+                });
+                let engine_missing = preset_includes_whisper(*preset) && !whisper_bin_found;
+                let status_line = match summary {
+                    Some(entry) => preset_status_line(entry, engine_missing),
+                    None if *preset == ModelPreset::Custom => custom_model_status_line(
+                        managed.custom_llm_model.as_deref(),
+                        custom_model_paths_present(
+                            Path::new(managed.custom_llm_model.as_deref().unwrap_or("")),
+                            managed.custom_mmproj_model.as_deref().map(Path::new),
+                        ),
+                        managed.custom_whisper_model.as_deref(),
+                        managed
+                            .custom_whisper_model
+                            .as_deref()
+                            .is_none_or(|path| Path::new(path).is_file()),
+                    ),
+                    None => "AWAITING STATUS".to_owned(),
+                };
+
+                let mut children: Vec<Element<'a, AppMessage>> = vec![
+                    text(preset.label())
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                ];
+                if let Some(badge) = preset_recommendation_badge(*preset, recommended_id) {
+                    children.push(
+                        text(badge)
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_secondary))
+                            .into(),
+                    );
+                }
+                if managed.preset == *preset {
+                    children.push(
+                        text("IN USE")
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .into(),
+                    );
+                }
+                children.push(
+                    text(status_line)
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_secondary))
+                        .into(),
+                );
+                if *preset != ModelPreset::Custom
+                    && let Some(action) =
+                        preset_action(mode, *preset, summary, llama_bin_found, whisper_bin_found)
+                {
+                    children.push(action);
+                }
+
+                column![
+                    Row::with_children(children)
+                        .align_y(Alignment::Center)
+                        .spacing(spacing::SM)
+                        .wrap(),
+                    text(preset.description())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill),
+                ]
+                .spacing(spacing::XS)
+                .into()
+            })
+            .collect::<Vec<Element<'a, AppMessage>>>(),
+    )
+    .spacing(spacing::SMD);
+
+    let mut card = column![
+        section_label(mode, "ACTIVE PACK"),
+        Row::with_children(
+            PRESET_TIERS
+                .iter()
+                .map(|preset| {
+                    let mut next = active_config.clone();
+                    next.preset = *preset;
+                    clickable_chip(
+                        mode,
+                        preset.label().to_owned(),
+                        managed.preset == *preset,
+                        AppMessage::AiManagedConfigChanged(Box::new(next)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .wrap(),
+        divider_subtle(mode),
+        pack_rows,
+    ]
+    .spacing(spacing::SM);
+
+    // Custom ships nothing curated: its paths are the pack. They appear only
+    // while Custom is the active pack, each wired through the same persist
+    // path as every other managed edit.
+    if managed.preset == ModelPreset::Custom {
+        card = card.push(container(divider_subtle(mode)).width(Length::Fill));
+        let llm_value = managed.custom_llm_model.as_deref().unwrap_or("");
+        card = card.push(
+            container(labeled_input_advanced(
+                mode,
+                "LLM model (.gguf)",
+                "/home/user/models/model.gguf",
+                llm_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    let mut next = managed.clone();
+                    next.custom_llm_model = (!path.is_empty()).then_some(path);
+                    AppMessage::AiManagedConfigChanged(Box::new(next))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill),
+        );
+        if let Some(badge) = custom_gguf_kind_badge(state.custom_llm_gguf_kind, false) {
+            card = card.push(mono_line(badge, mode));
+        }
+        let mmproj_value = managed.custom_mmproj_model.as_deref().unwrap_or("");
+        card = card.push(
+            container(labeled_input_advanced(
+                mode,
+                "Vision projector (.gguf, optional)",
+                "/home/user/models/mmproj.gguf",
+                mmproj_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    let mut next = managed.clone();
+                    next.custom_mmproj_model = (!path.is_empty()).then_some(path);
+                    AppMessage::AiManagedConfigChanged(Box::new(next))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill),
+        );
+        if let Some(badge) = custom_gguf_kind_badge(state.custom_mmproj_gguf_kind, true) {
+            card = card.push(mono_line(badge, mode));
+        }
+        let stt_value = managed.custom_whisper_model.as_deref().unwrap_or("");
+        card = card.push(
+            container(labeled_input_advanced(
+                mode,
+                "STT model (.bin, whisper.cpp GGML, optional)",
+                "/home/user/models/whisper.bin",
+                stt_value,
+                |value| {
+                    let path = value.trim().to_owned();
+                    let mut next = managed.clone();
+                    next.custom_whisper_model = (!path.is_empty()).then_some(path);
+                    AppMessage::AiManagedConfigChanged(Box::new(next))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ))
+            .width(Length::Fill),
+        );
+    }
+
+    // Active download progress (poll-driven; the shell ticks it per frame).
+    if let Some((label, fraction)) = &state.ai_download_active {
+        card = card.push(divider_subtle(mode));
+        card = card.push(ai_processing_badge(mode, "DOWNLOADING"));
+        card = card.push(
+            text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        );
+        card = card.push(download_progress_bar(mode, *fraction));
+        card = card.push(action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Cancel",
+            Some(AppMessage::AiCancelDownloadRequested),
+        ));
+    }
     if let Some(err) = &state.ai_managed_error {
-        body.push(copyable_error_banner(
+        card = card.push(copyable_error_banner(
             mode,
             err,
             AppMessage::CopyToClipboard(err.clone()),
         ));
     }
-    body
+
+    surface_panel(mode, card).width(Length::Fill).into()
 }
 
 /// Pure preset-row action predicate for the unified model+engine package
@@ -1610,61 +1759,28 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     Column::with_children(body).spacing(spacing::SM).into()
 }
 
-/// Local AI section embedded inside Settings (Milestone C3): the
-/// `Managed (Auto-Start)` / `External Server` mode switcher over either the
-/// live Hardware & Model Manager (managed) or the editable endpoint panel
-/// (external). Mode switches persist via `AiManagedConfigChanged`; styling
-/// is delegated to `styles::*` — no inline style closures.
+/// Settings → Local AI tab, mirroring Mobile `SettingsLocalAiPage.kt`'s
+/// three-card hierarchy: (1) runtime behaviour — the Managed/External mode
+/// switcher, "Keep AI engine always on", the compute-target pills, and the
+/// compact hardware summary; (2) the collapsed-by-default "Engine
+/// configuration" advanced card; (3) the model packs card with the Essential
+/// Yellow download bar. All status copy binds to `AppState`; styling stays in
+/// Layer-2 primitives and `styles::*` — no inline style closures.
 fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let managed = &state.managed_ai;
-
-    let managed_chip = clickable_chip(
-        mode,
-        "Managed (Auto-Start)",
-        managed.mode == AiRuntimeMode::Managed,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            mode: AiRuntimeMode::Managed,
-            ..managed.clone()
-        })),
-    );
-    let external_chip = clickable_chip(
-        mode,
-        "External Server",
-        managed.mode == AiRuntimeMode::External,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            mode: AiRuntimeMode::External,
-            ..managed.clone()
-        })),
-    );
-
-    let branch: Element<'a, AppMessage> = if managed.mode == AiRuntimeMode::External {
-        external_ai_body(state)
-    } else {
-        Column::with_children(managed_ai_body(state))
-            .spacing(spacing::SM)
-            .into()
-    };
-
-    surface_panel(
-        mode,
-        column![
-            section_label(mode, "LOCAL AI"),
-            text("Local-first capture intelligence: Whisper transcribes, the configured local model extracts tasks and titles. Nothing leaves this machine.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
-            Row::with_children(vec![managed_chip, external_chip])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .wrap(),
-            branch,
-        ]
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fill)
+    column![
+        section_label(mode, "LOCAL AI"),
+        text("Local-first capture intelligence: Whisper transcribes, the configured local model extracts tasks and titles. Nothing leaves this machine.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill),
+        runtime_card(state),
+        engine_configuration_card(state),
+        model_packs_card(state),
+    ]
+    .spacing(spacing::MD)
     .into()
 }
 
@@ -3337,6 +3453,9 @@ mod tests {
                 snapshot: managed_snapshot_fixture(),
             });
             state.ai_download_active = Some(("gemma-4-e2b-it-q4_k_m.gguf".to_owned(), 0.42));
+            // Collapsed advanced card first, then expanded: both render.
+            let _ = settings(&state);
+            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
             let _ = settings(&state);
 
             // The managed error banner renders alongside the readout.
@@ -3407,6 +3526,11 @@ mod tests {
                 })),
             );
             assert_eq!(state.managed_ai.mode, AiRuntimeMode::External);
+            // Collapsed first (the endpoint panel is inside the advanced
+            // card), then expanded so endpoints and Test actually render.
+            let _ = settings(&state);
+            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+            assert!(state.ai_advanced_expanded);
             let _ = settings(&state);
 
             // Badge while probing, health readout after a probe, and the
@@ -3487,45 +3611,121 @@ mod tests {
     }
 
     #[test]
-    fn preset_option_label_tags_only_the_recommended_tier() {
-        // No hardware probe yet: plain tier labels.
-        assert_eq!(preset_option_label(ModelPreset::Lite, None), "Lite");
-        assert_eq!(preset_option_label(ModelPreset::Custom, None), "Custom");
-        // VRAM/RAM probe suggests "balanced": exactly one option is tagged.
+    fn preset_recommendation_badge_marks_only_the_probed_tier() {
+        // No hardware probe yet: no pack row is badged.
+        for preset in PRESET_TIERS {
+            assert_eq!(preset_recommendation_badge(preset, None), None);
+        }
+        // The VRAM/RAM probe suggests "balanced": exactly one row is badged,
+        // keyed on the catalog id rather than the display label.
+        for preset in PRESET_TIERS {
+            let expected = (preset.id() == "balanced").then_some("RECOMMENDED");
+            assert_eq!(
+                preset_recommendation_badge(preset, Some("balanced")),
+                expected,
+                "{preset:?} badge must track the probe, never the label"
+            );
+        }
         assert_eq!(
-            preset_option_label(ModelPreset::Balanced, Some("balanced")),
-            "Balanced (recommended)"
-        );
-        assert_eq!(
-            preset_option_label(ModelPreset::Lite, Some("balanced")),
-            "Lite",
-            "non-recommended tiers stay untagged"
-        );
-        assert_eq!(
-            preset_option_label(ModelPreset::Quality, Some("balanced")),
-            "Quality"
-        );
-        assert_eq!(
-            preset_option_label(ModelPreset::Custom, Some("balanced")),
-            "Custom"
+            preset_recommendation_badge(ModelPreset::Lite, Some("")),
+            None
         );
     }
 
     #[test]
-    fn preset_for_option_label_round_trips_every_tier() {
-        let recommendations: [Option<&str>; 2] = [None, Some("quality")];
-        for preset in PRESET_TIERS {
-            for recommended in recommendations {
-                let label = preset_option_label(preset, recommended);
-                assert_eq!(
-                    preset_for_option_label(&label),
-                    Some(preset),
-                    "dropdown label maps back to {preset:?}"
-                );
-            }
+    fn engine_configuration_card_starts_collapsed_and_toggles_in_place() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            state.settings_tab = Some(SettingsTab::LocalAi);
+            // Mobile parity: the advanced card leads collapsed.
+            assert!(!state.ai_advanced_expanded);
+            let config = state.managed_ai.clone();
+            let _ = settings(&state);
+
+            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+            assert!(state.ai_advanced_expanded);
+            assert_eq!(state.managed_ai, config, "disclosure never edits config");
+            let _ = settings(&state);
+
+            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+            assert!(!state.ai_advanced_expanded);
+            let _ = settings(&state);
         }
-        assert_eq!(preset_for_option_label("Unknown tier"), None);
-        assert_eq!(preset_for_option_label("Lite (recommended) extra"), None);
+    }
+
+    #[test]
+    fn engine_configuration_badge_reports_customised_only_for_off_default_tuning() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        // Managed defaults (Reasoning ON, no binary overrides) read "Advanced".
+        assert!(!engine_config_is_customised(&state));
+
+        // Reasoning off on a pack that supports it is a deliberate change.
+        state.managed_ai.reasoning = false;
+        assert!(engine_config_is_customised(&state));
+
+        // Lite always runs Reasoning off: that is its fixed behaviour, not a
+        // user customisation, so the badge stays "Advanced".
+        state.managed_ai.preset = ModelPreset::Lite;
+        assert!(!engine_config_is_customised(&state));
+
+        state.managed_ai.preset = ModelPreset::Quality;
+        state.managed_ai.reasoning = true;
+        assert!(!engine_config_is_customised(&state));
+
+        // An explicit engine binary override is customised in either mode.
+        state.managed_ai.custom_llama_bin = Some("/opt/llama-server".to_owned());
+        assert!(engine_config_is_customised(&state));
+        state.managed_ai.custom_llama_bin = None;
+        state.managed_ai.custom_whisper_bin = Some("/opt/whisper-server".to_owned());
+        assert!(engine_config_is_customised(&state));
+        state.managed_ai.custom_whisper_bin = None;
+        assert!(!engine_config_is_customised(&state));
+
+        // External mode badges its own endpoint edits.
+        state.managed_ai.mode = AiRuntimeMode::External;
+        assert!(!engine_config_is_customised(&state));
+        state.ai_config.llm_model = "custom-gguf".to_owned();
+        assert!(engine_config_is_customised(&state));
+    }
+
+    #[test]
+    fn reasoning_is_read_only_for_lite_and_editable_for_every_other_pack() {
+        assert!(!reasoning_is_editable(ModelPreset::Lite));
+        assert_eq!(
+            LITE_REASONING_READOUT,
+            "Off — disabled for the Lite (0.8B) pack."
+        );
+        for preset in [
+            ModelPreset::Balanced,
+            ModelPreset::Quality,
+            ModelPreset::Custom,
+        ] {
+            assert!(
+                reasoning_is_editable(preset),
+                "{preset:?} supports reasoning"
+            );
+        }
+
+        // Both branches render in every theme: Standard shows the live toggle
+        // (default ON), Lite shows the read-only line.
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            state.settings_tab = Some(SettingsTab::LocalAi);
+            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+
+            state.managed_ai.preset = ModelPreset::Balanced;
+            state.managed_ai.reasoning = true;
+            assert!(!engine_config_is_customised(&state), "Standard defaults ON");
+            let _ = settings(&state);
+
+            state.managed_ai.preset = ModelPreset::Lite;
+            state.managed_ai.reasoning = false;
+            assert!(
+                !engine_config_is_customised(&state),
+                "Lite's forced-off reasoning is not a customisation"
+            );
+            let _ = settings(&state);
+        }
     }
 
     #[test]
