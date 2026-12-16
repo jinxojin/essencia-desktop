@@ -257,6 +257,7 @@ impl AiRuntime {
             | AppEffect::StoreSaveSidebarMode { .. }
             | AppEffect::StoreSaveReducedMotion { .. }
             | AppEffect::StoreSaveClipboardSuggest { .. }
+            | AppEffect::StoreSaveTaskReminders { .. }
             | AppEffect::StoreSaveHotkeys { .. }
             | AppEffect::StoreSaveGlobalHotkeys { .. }
             | AppEffect::StoreSaveAiConfig { .. }
@@ -298,7 +299,8 @@ impl AiRuntime {
             | AppEffect::McpAcceptSuggestion { .. }
             | AppEffect::McpDeleteTodo { .. }
             | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
+            | AppEffect::ApplyNiriGlobalHotkeys { .. }
+            | AppEffect::NotifyTaskDue { .. } => {
                 unreachable!("checked by EffectFamily::Media")
             }
         }
@@ -447,6 +449,7 @@ impl AiRuntime {
             | AppEffect::StoreSaveSidebarMode { .. }
             | AppEffect::StoreSaveReducedMotion { .. }
             | AppEffect::StoreSaveClipboardSuggest { .. }
+            | AppEffect::StoreSaveTaskReminders { .. }
             | AppEffect::StoreSaveHotkeys { .. }
             | AppEffect::StoreSaveGlobalHotkeys { .. }
             | AppEffect::StoreSaveAiConfig { .. }
@@ -480,7 +483,8 @@ impl AiRuntime {
             | AppEffect::McpAcceptSuggestion { .. }
             | AppEffect::McpDeleteTodo { .. }
             | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
+            | AppEffect::ApplyNiriGlobalHotkeys { .. }
+            | AppEffect::NotifyTaskDue { .. } => {
                 unreachable!("checked by EffectFamily::Ai")
             }
         }

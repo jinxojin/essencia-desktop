@@ -179,7 +179,8 @@ byte-compatible.
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.
 - **Settings** — mobile-style drill-down tabs: **Appearance** (Light/Dark/
-  Extra Dark, motion, clipboard auto-detect), **Local AI** (hardware readout,
+  Extra Dark, motion, clipboard auto-detect, opt-in task due reminders),
+  **Local AI** (hardware readout,
   presets, Download, compute target, custom GGUF kind badges), **Hotkeys**
   (in-app keys + trigger CLI + copyable Niri bind), **Storage** (database
   location, reset/clear, **Export backup** with an `Include media files`

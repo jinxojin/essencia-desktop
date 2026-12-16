@@ -68,6 +68,9 @@ pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
 pub const SETTING_EXTRA_DARK: &str = "extra_dark";
 /// Settings key for the clipboard auto-detect suggestion toggle.
 pub const SETTING_CLIPBOARD_SUGGEST: &str = "clipboard_suggest_enabled";
+/// Settings key for the opt-in task due reminders toggle (`"1"` / `"0"`;
+/// unset rows read as off — mobile ADR-0099 parity, ADR-0010).
+pub const SETTING_TASK_REMINDERS: &str = "task_reminders_enabled";
 /// Settings key for the encoded customisable hotkey table (written by the
 /// app layer's `HotkeyBindings::encode`; unset rows decode to defaults).
 pub const SETTING_HOTKEYS: &str = "hotkey_bindings";
@@ -168,6 +171,11 @@ pub struct WorkspacePreferences {
     /// Snapshots written before this field existed deserialize as `true`.
     #[serde(default = "clipboard_suggest_enabled_default")]
     pub clipboard_suggest_enabled: bool,
+    /// Opt-in task due reminders toggle (mobile ADR-0099 parity, ADR-0010).
+    /// Snapshots written before this field existed deserialize as `false`
+    /// (default OFF — reminders never notify until the user opts in).
+    #[serde(default)]
+    pub task_reminders_enabled: bool,
     /// Encoded customisable hotkey table; unset rows and pre-feature
     /// snapshots deserialize as `""`, which the app layer decodes back to
     /// the bundled default bindings.
@@ -225,6 +233,7 @@ impl Default for WorkspacePreferences {
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
             clipboard_suggest_enabled: true,
+            task_reminders_enabled: false,
             hotkeys: String::new(),
             global_hotkeys: String::new(),
             ai_llm_base_url: ai.llm_base_url,
@@ -2553,6 +2562,14 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist the opt-in task due reminders toggle (mobile ADR-0099
+    /// parity; default OFF lives in the unset-row read of `load_preferences`).
+    pub async fn save_task_reminders(&self, on: bool) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_TASK_REMINDERS, if on { "1" } else { "0" })
+            .await
+    }
+
     /// Persist the encoded customisable hotkey table (opaque settings string
     /// produced by the app layer's `HotkeyBindings::encode`).
     pub async fn save_hotkeys(&self, bindings: &str) -> Result<(), DbError> {
@@ -2665,6 +2682,12 @@ impl SpaceStore {
                 .get_setting(SETTING_CLIPBOARD_SUGGEST)
                 .await?
                 .is_none_or(|value| value != "0"),
+            task_reminders_enabled: self
+                .db
+                .get_setting(SETTING_TASK_REMINDERS)
+                .await?
+                .as_deref()
+                == Some("1"),
             hotkeys: self
                 .db
                 .get_setting(SETTING_HOTKEYS)
@@ -3532,6 +3555,56 @@ mod tests {
                 .await
                 .unwrap()
                 .clipboard_suggest_enabled
+        );
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn task_reminders_toggle_defaults_off_and_persists() {
+        let path = unique_temp_db_path("task-reminders");
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        // Unset rows read back as the default (OFF — opt-in reminders).
+        assert!(
+            !store
+                .load_preferences()
+                .await
+                .unwrap()
+                .task_reminders_enabled,
+            "reminders default off on a fresh database"
+        );
+        store.save_task_reminders(true).await.unwrap();
+        assert!(
+            store
+                .load_preferences()
+                .await
+                .unwrap()
+                .task_reminders_enabled,
+            "enabled toggle reads back before reopen"
+        );
+        store.close().await;
+
+        let reopened = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .load_preferences()
+                .await
+                .unwrap()
+                .task_reminders_enabled,
+            "enabled toggle survives reopen"
+        );
+        reopened.save_task_reminders(false).await.unwrap();
+        assert!(
+            !reopened
+                .load_preferences()
+                .await
+                .unwrap()
+                .task_reminders_enabled,
+            "disabling lands before and after reopen"
         );
         reopened.close().await;
         cleanup_db_files(&path);

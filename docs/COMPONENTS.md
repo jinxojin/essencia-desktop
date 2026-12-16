@@ -190,7 +190,9 @@ and pins the toast until dismissed (`is_pinned`); info tone expires after
 `TOAST_INFO_MS` through the shell's deferred `toast_expire_task`, whose reply
 is matched by `ToastState::id` so a stale expiry can never clear a newer
 toast. One message, one slot — a new toast replaces the previous one, and
-`Esc`/CloseOverlay never clears a pinned error.
+`Esc`/CloseOverlay never clears a pinned error. Task due reminders
+(ADR-0010) reuse this same slot for their info toast, so a fired reminder
+never adds a second floating surface.
 
 ## DrillDownSettings
 

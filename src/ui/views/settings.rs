@@ -2642,6 +2642,17 @@ pub fn settings_with_motion<'a>(
     .width(Length::Fill)
     .into();
 
+    // Opt-in task due reminders (mobile ADR-0099 parity, ADR-0010): off by
+    // default; enabling arms the shell's 30-second reminder timer.
+    let reminders_switch: Element<'_, AppMessage> = toggle_switch(
+        mode,
+        "Task due reminders",
+        state.task_reminders_enabled,
+        AppMessage::SetTaskRemindersEnabled,
+    )
+    .width(Length::Fill)
+    .into();
+
     let appearance = surface_panel(
         mode,
         column![
@@ -2662,6 +2673,7 @@ pub fn settings_with_motion<'a>(
                 |_| AppMessage::ToggleReducedMotion,
             ),
             clipboard_switch,
+            reminders_switch,
             text(format!(
                 "Current theme: {} · {}",
                 match state.theme {
@@ -2715,7 +2727,7 @@ pub fn settings_with_motion<'a>(
                 }
                 let subtitle = match tab {
                     SettingsTab::Appearance => {
-                        "Dark mode, Extra Dark (OLED), reduced motion, and clipboard auto-detect"
+                        "Dark mode, Extra Dark (OLED), reduced motion, clipboard auto-detect, and task due reminders"
                     }
                     SettingsTab::LocalAi => "Hardware probe, model presets, and GPU/CPU offload",
                     SettingsTab::Hotkeys => "Quick Capture tap/hold and workspace shortcuts",
@@ -3045,6 +3057,26 @@ mod tests {
         let _ = settings_with_motion(&state, &MotionState::from_state(&state));
         update(&mut state, AppMessage::SetClipboardSuggestEnabled(true));
         assert!(state.clipboard_suggest_enabled);
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+    }
+
+    #[test]
+    fn task_due_reminders_switch_defaults_off_toggles_and_rebuilds_appearance() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        update(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
+        );
+        assert!(
+            !state.task_reminders_enabled,
+            "reminders are opt-in, so the switch renders off"
+        );
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+        update(&mut state, AppMessage::SetTaskRemindersEnabled(true));
+        assert!(state.task_reminders_enabled);
+        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+        update(&mut state, AppMessage::SetTaskRemindersEnabled(false));
+        assert!(!state.task_reminders_enabled);
         let _ = settings_with_motion(&state, &MotionState::from_state(&state));
     }
 

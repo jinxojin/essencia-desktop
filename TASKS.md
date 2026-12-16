@@ -112,6 +112,11 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   header probe.
 - [x] UI: `radius.medium` 20 (mobile ADR-0095), single global floating toast
   (pinned errors), Peer Sync panel and 7-tab Settings drill-down.
+- [x] Task due reminders (ADR-0010, mobile ADR-0099 parity): opt-in
+  `Settings → Appearance` switch, 30-second timer subscribed only while
+  enabled, T−30 (+15-minute grace) window, `(task_id, due_at)` session dedup,
+  global info toast, and a test-gated `notify-send` on Linux — zero new
+  dependencies, zero migrations.
 
 ## Phase 7 — Accessibility & input polish — ☐
 - [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.

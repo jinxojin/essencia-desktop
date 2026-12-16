@@ -1429,6 +1429,10 @@ pub struct LocalWorkspaceData {
     /// Persisted clipboard auto-detect toggle (`true` = suggest capture on
     /// window focus; unset settings rows load as `true`).
     pub clipboard_suggest_enabled: bool,
+    /// Persisted opt-in task due reminders toggle (mobile ADR-0099 parity,
+    /// ADR-0010; unset settings rows load as `false` — reminders stay off
+    /// until the user opts in).
+    pub task_reminders_enabled: bool,
     /// Persisted customisable hotkey table (an unset settings row decodes
     /// to the bundled defaults).
     pub hotkeys: HotkeyBindings,
@@ -1463,6 +1467,7 @@ impl LocalWorkspaceData {
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
             clipboard_suggest_enabled: data.preferences.clipboard_suggest_enabled,
+            task_reminders_enabled: data.preferences.task_reminders_enabled,
             hotkeys: HotkeyBindings::decode(&data.preferences.hotkeys),
             global_hotkeys: GlobalHotkeyBindings::decode(&data.preferences.global_hotkeys),
             ai_config: AiConfigData {

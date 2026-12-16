@@ -18,9 +18,9 @@ pub use ipc_runtime::{
     voice_recording,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{NaiveDateTime, Timelike};
+use chrono::{Duration, NaiveDateTime, Timelike};
 use essencia_core::derive;
 use tracing::debug;
 use uuid::Uuid;
@@ -356,6 +356,17 @@ pub enum AppMessage {
     /// Turn clipboard auto-detect on/off; persisted via SQLite settings.
     /// Turning it off immediately clears any active suggestion banner.
     SetClipboardSuggestEnabled(bool),
+    /// Turn opt-in task due reminders on/off (mobile ADR-0099 parity,
+    /// ADR-0010); persisted via SQLite settings. Default OFF: nothing ever
+    /// notifies until the user opts in, and turning the toggle off stops
+    /// the shell's 30-second subscription immediately.
+    SetTaskRemindersEnabled(bool),
+    /// Shell timer tick (fires only while `task_reminders_enabled` is on):
+    /// announces newly due tasks inside the T−30 minute window through the
+    /// global info toast plus a best-effort [`AppEffect::NotifyTaskDue`]
+    /// OS notification. `(task_id, due_at)` pairs already announced this
+    /// session are never re-announced.
+    TaskReminderTick,
     /// Click-to-rebind: open rebind capture mode for one customisable
     /// in-app hotkey (Settings → Hotkeys keycap click).
     BeginHotkeyRebind(HotkeyAction),
@@ -1102,6 +1113,22 @@ pub enum AppEffect {
         /// Encoded global binding string (`GlobalHotkeyBindings::encode`).
         bindings: String,
     },
+    /// Persist the opt-in task due reminders toggle.
+    StoreSaveTaskReminders {
+        /// `true` when due reminders are enabled.
+        on: bool,
+    },
+    /// Best-effort OS notification for one fired task reminder (mobile
+    /// ADR-0099 parity, ADR-0010): executed by the Layer-2 shell as a
+    /// direct-argv `notify-send` on Linux, gated out under `cfg(test)` so
+    /// unit tests never spawn real notifications. The in-app info toast is
+    /// the authoritative announcement.
+    NotifyTaskDue {
+        /// Task title.
+        title: String,
+        /// Live relative due label, e.g. `Today 14:00`.
+        due_label: String,
+    },
 }
 
 /// Which async runtime family owns an [`AppEffect`].
@@ -1123,6 +1150,9 @@ pub enum EffectFamily {
     /// Layer-2 hotkey runtime wiring that consumes [`crate::app::ipc_runtime`]
     /// bridge helpers; never routed through the Store/Media/AI runtimes.
     Hotkey,
+    /// Best-effort OS notifications (task due reminders, ADR-0010), executed
+    /// directly by the Layer-2 shell; never routed through any runtime.
+    Notify,
 }
 
 impl AppEffect {
@@ -1163,6 +1193,7 @@ impl AppEffect {
             | Self::StoreSaveSidebarMode { .. }
             | Self::StoreSaveReducedMotion { .. }
             | Self::StoreSaveClipboardSuggest { .. }
+            | Self::StoreSaveTaskReminders { .. }
             | Self::StoreSaveHotkeys { .. }
             | Self::StoreSaveGlobalHotkeys { .. }
             | Self::StoreClearWorkspace
@@ -1203,6 +1234,7 @@ impl AppEffect {
             Self::OpenGlobalShortcutPortal | Self::ApplyNiriGlobalHotkeys { .. } => {
                 EffectFamily::Hotkey
             }
+            Self::NotifyTaskDue { .. } => EffectFamily::Notify,
         }
     }
 
@@ -1230,6 +1262,12 @@ impl AppEffect {
     /// (ADR-0007 OS global hotkey effects, executed via `crate::app::ipc_runtime`).
     pub fn is_hotkey(&self) -> bool {
         self.family() == EffectFamily::Hotkey
+    }
+
+    /// `true` when the effect is a best-effort OS notification executed
+    /// directly by the Layer-2 shell (task due reminders, ADR-0010).
+    pub fn is_notify(&self) -> bool {
+        self.family() == EffectFamily::Notify
     }
 }
 
@@ -1313,6 +1351,15 @@ pub struct AppState {
     /// text-only OS clipboard probe that suggests a capture. Persisted in
     /// SQLite settings (default `true`).
     pub clipboard_suggest_enabled: bool,
+    /// Opt-in task due reminders (mobile ADR-0099 parity, ADR-0010):
+    /// default `false`. While on, the shell subscribes to a 30-second
+    /// timer and every [`AppMessage::TaskReminderTick` announces](
+    /// AppMessage::TaskReminderTick) tasks inside the T−30 minute window.
+    pub task_reminders_enabled: bool,
+    /// `(task_id, due_at)` reminder keys already announced this session:
+    /// the never-re-notify dedup. Session-only (zero migrations); a
+    /// reschedule mints a new key, so the moved task may announce again.
+    pub task_reminders_fired: BTreeSet<String>,
     /// Text of the last dismissed or captured clipboard snippet: the live
     /// probe never re-suggests identical content until the clipboard
     /// actually changes.
@@ -1560,6 +1607,8 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
             .collect(),
         clipboard_preview: Some(ClipboardPreview::from(service.clipboard_preview())),
         clipboard_suggest_enabled: true,
+        task_reminders_enabled: false,
+        task_reminders_fired: BTreeSet::new(),
         clipboard_handled_text: None,
         clipboard_probe_seq: 0,
         quick_capture: QuickCaptureDraft::default(),
@@ -2295,6 +2344,27 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             );
             effects.push(AppEffect::StoreSaveClipboardSuggest { on });
         }
+        AppMessage::SetTaskRemindersEnabled(on) => {
+            state.task_reminders_enabled = on;
+            debug!(task_reminders_enabled = on, "task due reminders toggled");
+            effects.push(AppEffect::StoreSaveTaskReminders { on });
+        }
+        AppMessage::TaskReminderTick => {
+            // Inert while the toggle is off (the shell only subscribes to
+            // the timer while enabled; a racing tick still must never fire).
+            let fired = fire_task_reminders(state, now_local());
+            if fired.is_empty() {
+                return effects;
+            }
+            show_info_toast(state, task_reminders_toast_text(&fired));
+            for reminder in &fired {
+                effects.push(AppEffect::NotifyTaskDue {
+                    title: reminder.title.clone(),
+                    due_label: reminder.due_label.clone(),
+                });
+            }
+            debug!(fired = fired.len(), "task due reminders announced");
+        }
         AppMessage::BeginHotkeyRebind(action) => {
             // Exactly one rebind capture may be live at a time: starting an
             // in-app rebind cancels a pending global rebind and vice versa.
@@ -2853,6 +2923,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.sidebar_mode = SidebarMode::Docked;
                 state.reduced_motion = false;
                 state.clipboard_suggest_enabled = true;
+                state.task_reminders_enabled = false;
+                state.task_reminders_fired.clear();
                 state.db_location = String::new();
             }
             state.selected_collection = None;
@@ -3211,6 +3283,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
                 state.clipboard_suggest_enabled = data.clipboard_suggest_enabled;
+                state.task_reminders_enabled = data.task_reminders_enabled;
                 state.hotkey_bindings = data.hotkeys;
                 state.global_hotkey_bindings = data.global_hotkeys;
                 state.ai_config = data.ai_config;
@@ -4768,6 +4841,119 @@ pub fn visible_tasks(state: &AppState) -> Vec<&SpaceTask> {
         .iter()
         .filter(|t| !task_hidden_by_trash(state, t))
         .collect()
+}
+
+/// Fixed lead time for task due reminders (mobile ADR-0099 parity,
+/// ADR-0010): a qualifying task becomes announceable once `now` reaches
+/// `due_at - 30min`.
+pub const TASK_REMINDER_LEAD_MINUTES: i64 = 30;
+
+/// Past-due grace: a task whose due time already passed stays announceable
+/// up to this many minutes; past that it is never announced as upcoming.
+pub const TASK_REMINDER_GRACE_MINUTES: i64 = 15;
+
+/// Shell timer cadence while [`AppState::task_reminders_enabled`] is on:
+/// one [`AppMessage::TaskReminderTick`] every 30 seconds, zero polling
+/// while the toggle is off.
+pub const TASK_REMINDER_TICK_SECONDS: u64 = 30;
+
+/// One task eligible for a due-reminder announcement right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskReminder {
+    /// Task identifier.
+    pub task_id: String,
+    /// Task title (toast + OS notification copy).
+    pub title: String,
+    /// Live relative due label, e.g. `Today 14:00`.
+    pub due_label: String,
+    /// Dedup key `(task_id, due_at)` — the same shape as the mobile
+    /// persisted `task@due_at` notified marker.
+    pub key: String,
+}
+
+/// Dedup key for a fired `(task_id, due_at)` pair: the raw stored
+/// `due_at` string is part of the key, so a reschedule that changes
+/// `due_at` is a different pair and may announce again.
+pub fn task_reminder_key(task_id: &str, due_at: &str) -> String {
+    format!("{task_id}@{due_at}")
+}
+
+/// Pure eligibility filter, deterministic against an explicit `now`
+/// (same pattern as [`todays_schedule`]). A task qualifies when ALL of:
+/// * `state.task_reminders_enabled` is on (disabled = never notifies);
+/// * the task is open (`TaskStatus::Completed` never notifies);
+/// * it is not hidden by Trash ([`task_hidden_by_trash`]);
+/// * it carries a structured parseable `due_at` (untimed tasks never notify);
+/// * `due_at` lies inside the announce window
+///   `[now - TASK_REMINDER_GRACE_MINUTES, now + TASK_REMINDER_LEAD_MINUTES]`;
+/// * its `(task_id, due_at)` key was not already announced
+///   (`state.task_reminders_fired`).
+pub fn task_reminders_due(state: &AppState, now: NaiveDateTime) -> Vec<TaskReminder> {
+    if !state.task_reminders_enabled {
+        return Vec::new();
+    }
+    let lower = now - Duration::minutes(TASK_REMINDER_GRACE_MINUTES);
+    let upper = now + Duration::minutes(TASK_REMINDER_LEAD_MINUTES);
+    let mut reminders = Vec::new();
+    for task in &state.tasks {
+        if task.status == TaskStatus::Completed || task_hidden_by_trash(state, task) {
+            continue;
+        }
+        let Some(raw) = task.due_at.as_deref() else {
+            continue;
+        };
+        let Some(due) = parse_local_iso(raw) else {
+            continue;
+        };
+        if due < lower || due > upper {
+            continue;
+        }
+        let key = task_reminder_key(&task.id, raw);
+        if state.task_reminders_fired.contains(&key) {
+            continue;
+        }
+        reminders.push(TaskReminder {
+            task_id: task.id.clone(),
+            title: task.title.clone(),
+            due_label: format_relative_label(due, now),
+            key,
+        });
+    }
+    reminders
+}
+
+/// Evaluate [`task_reminders_due`] against `now` and mark every returned
+/// pair as announced, so the next tick never re-announces it.
+pub fn fire_task_reminders(state: &mut AppState, now: NaiveDateTime) -> Vec<TaskReminder> {
+    let fired = task_reminders_due(state, now);
+    for reminder in &fired {
+        state.task_reminders_fired.insert(reminder.key.clone());
+    }
+    fired
+}
+
+/// Global-toast copy for fired reminders: one task reads
+/// `Task due soon: Title (Today 14:00)`; several list up to three titles
+/// and a `+N more` tail.
+pub fn task_reminders_toast_text(reminders: &[TaskReminder]) -> String {
+    const MAX_TITLES: usize = 3;
+    if reminders.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = reminders
+        .iter()
+        .take(MAX_TITLES)
+        .map(|reminder| format!("{} ({})", reminder.title, reminder.due_label))
+        .collect();
+    let extra = reminders.len().saturating_sub(MAX_TITLES);
+    if reminders.len() == 1 {
+        return format!("Task due soon: {}", names[0]);
+    }
+    let mut listed = names.join(", ");
+    if extra > 0 {
+        listed.push_str(&format!(", +{extra} more"));
+    }
+    format!("{} tasks due soon: {listed}", reminders.len())
 }
 
 /// Days remaining before a trashed capture auto-purges (30-day Trash),
@@ -7053,6 +7239,242 @@ mod tests {
         assert!(state.clipboard_suggest_enabled);
     }
 
+    fn reminder_task(id: &str, due_at: Option<&str>, status: TaskStatus) -> SpaceTask {
+        SpaceTask {
+            id: id.to_owned(),
+            title: format!("Remind {id}"),
+            due_label: String::new(),
+            status,
+            capture_id: None,
+            priority: None,
+            updated_at: None,
+            due_at: due_at.map(str::to_owned),
+        }
+    }
+
+    /// Fixed wall clock for reminder tests (same pattern as
+    /// [`todays_schedule`]'s explicit `now`): 2026-12-09 10:00 local.
+    fn reminder_now() -> NaiveDateTime {
+        parse_local_iso("2026-12-09T10:00:00").expect("fixed reminder now")
+    }
+
+    fn reminder_due_minutes(now: NaiveDateTime, minutes: i64) -> String {
+        format_local_iso(now + Duration::minutes(minutes))
+    }
+
+    fn reminder_state(tasks: Vec<SpaceTask>) -> AppState {
+        let mut state = boot();
+        state.tasks = tasks;
+        state.task_reminders_enabled = true;
+        state
+    }
+
+    #[test]
+    fn task_reminders_toggle_defaults_off_and_persists() {
+        let mut state = boot();
+        assert!(!state.task_reminders_enabled, "reminders default off");
+        assert!(state.task_reminders_fired.is_empty());
+        let fx = update_with_effects(&mut state, AppMessage::SetTaskRemindersEnabled(true));
+        assert_eq!(fx, vec![AppEffect::StoreSaveTaskReminders { on: true }]);
+        assert!(state.task_reminders_enabled);
+        let fx = update_with_effects(&mut state, AppMessage::SetTaskRemindersEnabled(false));
+        assert_eq!(fx, vec![AppEffect::StoreSaveTaskReminders { on: false }]);
+        assert!(!state.task_reminders_enabled);
+    }
+
+    #[test]
+    fn disabled_task_reminders_never_notify_even_with_due_task() {
+        let now = reminder_now();
+        let mut state = boot();
+        state.tasks = vec![reminder_task(
+            "t-due",
+            Some(&reminder_due_minutes(now, 10)),
+            TaskStatus::Upcoming,
+        )];
+        assert!(!state.task_reminders_enabled, "opt-in invariant");
+        assert!(task_reminders_due(&state, now).is_empty());
+        let fx = update_with_effects(&mut state, AppMessage::TaskReminderTick);
+        assert!(fx.is_empty(), "disabled tick emits no effect");
+        assert!(state.toast.is_none(), "disabled tick raises no toast");
+        assert!(state.task_reminders_fired.is_empty());
+    }
+
+    #[test]
+    fn task_reminder_window_spans_lead_30_and_grace_15_inclusive() {
+        let now = reminder_now();
+        let state = reminder_state(vec![
+            reminder_task(
+                "t-inside",
+                Some(&reminder_due_minutes(now, 29)),
+                TaskStatus::Upcoming,
+            ),
+            reminder_task(
+                "t-lead-edge",
+                Some(&reminder_due_minutes(now, 30)),
+                TaskStatus::Upcoming,
+            ),
+            reminder_task(
+                "t-too-early",
+                Some(&reminder_due_minutes(now, 31)),
+                TaskStatus::Upcoming,
+            ),
+            reminder_task(
+                "t-grace-edge",
+                Some(&reminder_due_minutes(now, -15)),
+                TaskStatus::Overdue,
+            ),
+            reminder_task(
+                "t-past-grace",
+                Some(&reminder_due_minutes(now, -16)),
+                TaskStatus::Overdue,
+            ),
+        ]);
+        let ids: Vec<String> = task_reminders_due(&state, now)
+            .into_iter()
+            .map(|reminder| reminder.task_id)
+            .collect();
+        assert_eq!(ids, vec!["t-inside", "t-lead-edge", "t-grace-edge"]);
+    }
+
+    #[test]
+    fn task_reminders_never_notify_completed_trashed_untimed_or_unparseable() {
+        let now = reminder_now();
+        let due = reminder_due_minutes(now, 10);
+        let mut linked = reminder_task("t-linked", Some(&due), TaskStatus::Upcoming);
+        linked.capture_id = Some("cap-dead".to_owned());
+        let mut state = reminder_state(vec![
+            reminder_task("t-done", Some(&due), TaskStatus::Completed),
+            linked,
+            reminder_task("t-untimed", None, TaskStatus::Upcoming),
+            reminder_task("t-garbage", Some("someday soon"), TaskStatus::Upcoming),
+            reminder_task("t-ok", Some(&due), TaskStatus::Upcoming),
+        ]);
+        state
+            .trashed_captures
+            .push(capture("cap-dead", "Trashed capture"));
+        let ids: Vec<String> = task_reminders_due(&state, now)
+            .into_iter()
+            .map(|reminder| reminder.task_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["t-ok"],
+            "only the open visible timed task qualifies"
+        );
+    }
+
+    #[test]
+    fn fired_task_reminder_pairs_never_reannounce_but_reschedules_may_fire() {
+        let now = reminder_now();
+        let due = reminder_due_minutes(now, 20);
+        let mut state = reminder_state(vec![reminder_task("t", Some(&due), TaskStatus::Upcoming)]);
+        let first = fire_task_reminders(&mut state, now);
+        assert_eq!(first.len(), 1);
+        assert!(
+            state
+                .task_reminders_fired
+                .contains(&task_reminder_key("t", &due))
+        );
+        assert!(
+            task_reminders_due(&state, now).is_empty(),
+            "the same (task_id, due_at) pair never re-fires"
+        );
+
+        // A toggle round-trip keeps the fired key: re-enabling does not re-notify.
+        update(&mut state, AppMessage::SetTaskRemindersEnabled(false));
+        update(&mut state, AppMessage::SetTaskRemindersEnabled(true));
+        assert!(
+            task_reminders_due(&state, now).is_empty(),
+            "off→on must not resurrect an announced pair"
+        );
+
+        // A reschedule is a new pair and announces again.
+        let new_due = reminder_due_minutes(now, 5);
+        state.tasks[0].due_at = Some(new_due.clone());
+        let second = fire_task_reminders(&mut state, now);
+        assert_eq!(second.len(), 1);
+        assert!(
+            state
+                .task_reminders_fired
+                .contains(&task_reminder_key("t", &new_due))
+        );
+    }
+
+    #[test]
+    fn task_reminder_tick_raises_info_toast_and_one_notify_effect_per_task() {
+        // TaskReminderTick reads the live clock, so dues are placed relative
+        // to `now_local()` — deterministic against any wall clock.
+        let now = now_local();
+        let mut state = reminder_state(vec![
+            reminder_task(
+                "t-a",
+                Some(&reminder_due_minutes(now, 10)),
+                TaskStatus::Upcoming,
+            ),
+            reminder_task(
+                "t-b",
+                Some(&reminder_due_minutes(now, 25)),
+                TaskStatus::Overdue,
+            ),
+        ]);
+        let fx = update_with_effects(&mut state, AppMessage::TaskReminderTick);
+        assert_eq!(fx.len(), 2, "one OS notification effect per fired task");
+        assert!(matches!(
+            &fx[0],
+            AppEffect::NotifyTaskDue { title, .. } if title == "Remind t-a"
+        ));
+        let toast = state.toast.clone().expect("global toast raised");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert!(toast.text.contains("2 tasks due soon"));
+        assert_eq!(state.task_reminders_fired.len(), 2);
+
+        // A second tick with nothing new: no effects and no toast replacement.
+        let toast_id = state.toast.as_ref().expect("toast still up").id;
+        let fx = update_with_effects(&mut state, AppMessage::TaskReminderTick);
+        assert!(fx.is_empty(), "deduplicated tick emits nothing");
+        assert_eq!(state.toast.as_ref().expect("toast unchanged").id, toast_id);
+    }
+
+    #[test]
+    fn task_reminder_toast_copy_reads_single_and_multi() {
+        assert_eq!(task_reminders_toast_text(&[]), "");
+        let one = [TaskReminder {
+            task_id: "t".to_owned(),
+            title: "Pay rent".to_owned(),
+            due_label: "Today 14:00".to_owned(),
+            key: task_reminder_key("t", "2026-12-09T14:00:00"),
+        }];
+        assert_eq!(
+            task_reminders_toast_text(&one),
+            "Task due soon: Pay rent (Today 14:00)"
+        );
+        let many: Vec<TaskReminder> = (0..4)
+            .map(|i| TaskReminder {
+                task_id: format!("t{i}"),
+                title: format!("Task {i}"),
+                due_label: "Today 15:00".to_owned(),
+                key: task_reminder_key(&format!("t{i}"), "2026-12-09T15:00:00"),
+            })
+            .collect();
+        assert_eq!(
+            task_reminders_toast_text(&many),
+            "4 tasks due soon: Task 0 (Today 15:00), Task 1 (Today 15:00), Task 2 (Today 15:00), +1 more"
+        );
+    }
+
+    #[test]
+    fn workspace_loaded_hydrates_task_reminders_toggle() {
+        let mut state = boot();
+        let mut data = sample_local_data();
+        data.task_reminders_enabled = true;
+        let _ = update_with_effects(&mut state, AppMessage::WorkspaceLoaded(Ok(Box::new(data))));
+        assert!(
+            state.task_reminders_enabled,
+            "persisted opt-in lands on load"
+        );
+        assert!(state.store_backed);
+    }
+
     #[test]
     fn collection_draft_submit_creates_and_selects_with_fallback() {
         let mut state = boot();
@@ -7895,6 +8317,7 @@ mod tests {
             sidebar_mode: SidebarMode::Hidden,
             reduced_motion: true,
             clipboard_suggest_enabled: true,
+            task_reminders_enabled: false,
             ai_config: crate::app::AiConfigData::default(),
             managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),

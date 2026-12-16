@@ -532,6 +532,14 @@ pub fn should_probe_clipboard_on_focus(shell: &ShellState) -> bool {
     shell.app.clipboard_suggest_enabled
 }
 
+/// The 30-second task-reminder timer is subscribed ONLY while the persisted
+/// `task_reminders_enabled` toggle is on (mobile ADR-0099 parity, ADR-0010):
+/// a disabled toggle polls nothing. The predicate reads the app state
+/// OUTSIDE the mapping closure so the closure stays zero-sized.
+pub fn should_poll_task_reminders(shell: &ShellState) -> bool {
+    shell.app.task_reminders_enabled
+}
+
 /// Width of the left-edge hot zone that reveals the undocked sidebar.
 pub const SIDEBAR_HOVER_TRIGGER_X: f32 = 14.0;
 
@@ -973,6 +981,15 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     if should_request_frames(shell) {
         subscriptions.push(iced::window::frames().map(UiMessage::Frame));
     }
+    // Task due reminders (ADR-0010): one `TaskReminderTick` every
+    // `TASK_REMINDER_TICK_SECONDS` while the opt-in toggle is on — a
+    // disabled toggle subscribes to nothing and polls zero.
+    if should_poll_task_reminders(shell) {
+        subscriptions.push(
+            iced::time::every(Duration::from_secs(crate::app::TASK_REMINDER_TICK_SECONDS))
+                .map(|_| UiMessage::App(AppMessage::TaskReminderTick)),
+        );
+    }
     // Per-window events (Iced 0.14 multi-window `iced::daemon`): MAIN-window
     // focus tracking + the focus-time clipboard auto-probe (gated on the
     // persisted toggle inside `update_shell`), overlay close-request/close
@@ -1122,6 +1139,26 @@ fn toast_expire_task(id: u64) -> Task<AppMessage> {
         },
         |message| message,
     )
+}
+
+/// Best-effort Linux `notify-send` for one fired task reminder (ADR-0010):
+/// direct argv, never a shell, every failure ignored — the in-app info
+/// toast raised by the core transition is the authoritative announcement.
+/// Gated twice so unit tests can never spawn a real notification: compiled
+/// out under `cfg(test)` (mirroring the pairing transport helper) and
+/// Linux-only, with the non-Linux build doing nothing at all.
+fn os_notify_task_due(title: &str, due_label: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let _ = tokio::process::Command::new("notify-send")
+            .arg("Essencia task reminder")
+            .arg(format!("{title} · due {due_label}"))
+            .spawn();
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        let _ = (title, due_label);
+    }
 }
 
 fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, Vec<AppEffect>) {
@@ -1293,6 +1330,14 @@ fn batch_effects(
         tasks.push(Task::perform(rt.execute_ai(effect.clone()), |opt| {
             opt.map_or(UiMessage::Noop, UiMessage::App)
         }));
+    }
+    // Task due reminders (ADR-0010): each fired reminder also sends a
+    // best-effort OS notification directly here — no runtime owns Notify
+    // effects, and the helper is a compile-time no-op under `cfg(test)`.
+    for effect in effects.iter().filter(|effect| effect.is_notify()) {
+        if let AppEffect::NotifyTaskDue { title, due_label } = effect {
+            os_notify_task_due(title, due_label);
+        }
     }
     Task::batch(tasks)
 }
@@ -2592,6 +2637,7 @@ mod tests {
             sidebar_mode,
             reduced_motion,
             clipboard_suggest_enabled: true,
+            task_reminders_enabled: false,
             ai_config: crate::app::AiConfigData::default(),
             managed_ai: crate::app::ManagedAiConfigData::default(),
             db_location: "in-memory".to_owned(),
@@ -2700,6 +2746,67 @@ mod tests {
         assert!(
             !should_probe_clipboard_on_focus(&shell),
             "off releases the focus subscription on the next rebuild"
+        );
+    }
+
+    #[test]
+    fn task_reminder_timer_subscribed_only_while_reminders_enabled() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        assert!(
+            !shell.app.task_reminders_enabled,
+            "reminders are opt-in, so nothing polls at boot"
+        );
+        assert!(
+            !should_poll_task_reminders(&shell),
+            "a disabled toggle subscribes to zero timers"
+        );
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SetTaskRemindersEnabled(true)),
+        );
+        assert!(
+            should_poll_task_reminders(&shell),
+            "opting in arms the 30-second reminder timer"
+        );
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SetTaskRemindersEnabled(false)),
+        );
+        assert!(
+            !should_poll_task_reminders(&shell),
+            "opting out releases the timer on the next rebuild"
+        );
+    }
+
+    #[test]
+    fn task_reminder_tick_dispatches_notify_effects_without_spawning() {
+        // Under cfg(test) `os_notify_task_due` is compiled out, so the real
+        // shell transition never spawns `notify-send`; the toast is raised.
+        let now = chrono::Local::now().naive_local();
+        let due = (now + chrono::Duration::minutes(12))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.app.task_reminders_enabled = true;
+        shell.app.tasks = vec![app::SpaceTask {
+            id: "t-shell".to_owned(),
+            title: "Ship the release".to_owned(),
+            due_label: String::new(),
+            status: app::TaskStatus::Upcoming,
+            capture_id: None,
+            priority: None,
+            updated_at: None,
+            due_at: Some(due),
+        }];
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::TaskReminderTick));
+        let toast = shell.app.toast.clone().expect("global toast raised");
+        assert!(toast.text.contains("Task due soon: Ship the release"));
+        assert_eq!(shell.app.task_reminders_fired.len(), 1);
+        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::TaskReminderTick));
+        assert_eq!(
+            shell.app.task_reminders_fired.len(),
+            1,
+            "the second tick stays deduplicated"
         );
     }
 

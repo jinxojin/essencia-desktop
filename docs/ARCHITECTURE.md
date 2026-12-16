@@ -210,8 +210,8 @@ DB/MCP/AI/backup/peer-sync work asynchronously (`Task`s) → result messages
 update state → UI re-renders. The UI never learns *how* data was fetched. IPC
 triggers arrive through the Layer 1 runtime as the same `AppMessage`s as
 in-app hotkeys, and the managed AI supervisor sits behind the same
-`EffectFamily` dispatch (Store/Mcp/Media/Ai) as every other service —
-`EffectFamily` is exhaustive, so a future effect cannot fall through a
-silent catch-all. Transient feedback is the single global toast
+`EffectFamily` dispatch (Store/Mcp/Media/Ai/Hotkey/Notify) as every other
+service — `EffectFamily` is exhaustive, so a future effect cannot fall
+through a silent catch-all. Transient feedback is the single global toast
 (`AppState::toast` → `views::toast_overlay`); errors stay pinned until
 dismissed.

@@ -986,6 +986,13 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save clipboard suggest",
             ),
+            AppEffect::StoreSaveTaskReminders { on } => quiet(
+                store
+                    .save_task_reminders(on)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save task reminders",
+            ),
             AppEffect::StoreSaveHotkeys { bindings } => quiet(
                 store
                     .save_hotkeys(&bindings)
@@ -1117,7 +1124,8 @@ impl StoreRuntime {
             | AppEffect::AiStartManaged { .. }
             | AppEffect::AiStopManaged { .. }
             | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. } => {
+            | AppEffect::ApplyNiriGlobalHotkeys { .. }
+            | AppEffect::NotifyTaskDue { .. } => {
                 unreachable!("checked by EffectFamily::Store")
             }
         };
