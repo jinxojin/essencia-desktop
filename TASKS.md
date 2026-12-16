@@ -194,6 +194,21 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   `whisper-server` / `whisper-cli` names out of `build/bin` where cmake
   produces `.exe` outputs — so the 1-click engine install on Windows/macOS
   needs `.zip` support and a suffix-aware Whisper install step next.
+- [x] Headless cross-platform compatibility suite (`tests/platform_compat.rs`,
+  27 tests) for the `ubuntu-latest` / `windows-latest` / `macos-14` matrix:
+  pure cross-OS contracts (engine suffix + shared-library filter, llama.cpp
+  install for all three extract layouts, data-dir and legacy-migration
+  resolution, IPC socket paths and trigger wire format, desktop-session
+  detection, hotkey tier plan, screenshot backend plan/argv, clipboard and
+  WAV/DSP helpers, LAN firewall CIDR + argv builders) that exercise the other
+  two platforms on every runner, `#[cfg(target_os = ...)]` host smoke checks,
+  and two static portability guardrails — every `std::os::unix` / `ashpd::`
+  use in `src/` must sit behind a `#[cfg(unix)]` or Linux gate (the scanner is
+  self-tested so it cannot go vacuous) and Linux-only crates must stay inside
+  a `target.'cfg(target_os = "linux")'` dependency section. Nothing spawns a
+  display, audio device, network or privileged helper, so it runs unchanged on
+  all three CI runners; the Linux host test only ever feeds `apply_lan_firewall`
+  a rejected CIDR so `pkexec` is never reached.
 - [x] Tag-driven `release.yml`: builds the Linux x86_64 release binary,
   packages `essencia-<version>-linux-x86_64.tar.gz` (binary + desktop entry +
   icon + `LICENSE` + `THIRD_PARTY_NOTICES.md`), verifies the archive contents,
