@@ -5,7 +5,10 @@
 //! key/value section (skipping values), then scans tensor *names* only —
 //! text models carry `token_embd.weight`, vision projectors carry
 //! vision-tower tensors (`v.*` / `mm.*` / `mm_in_proj.weight`) and no
-//! embedding. Combined files (both signals) classify as text.
+//! embedding. Combined files (both signals) classify as text. Both accepted
+//! versions share the 64-bit counts/dimensions/offset layout — v2 already
+//! widened them, only v1 reads 32 bits — so probing v2 with 32-bit reads
+//! misaligns the whole walk.
 //!
 //! Every structural surprise (truncated window, bad magic/version, absurd
 //! counts, unknown value type) yields [`GgufProbe::Unknown`] instead of
@@ -136,13 +139,17 @@ pub fn probe_gguf_header(bytes: &[u8]) -> GgufProbe {
         if version != 2 && version != 3 {
             return Some(GgufProbe::Unknown);
         }
-        let v3 = version >= 3;
-        let tensor_count = if v3 {
+        // v2 and v3 share the wide layout: tensor/metadata counts, tensor
+        // dimensions and tensor offsets are all 64-bit, so `wide` keys on
+        // `version >= 2`, not `>= 3`. The 32-bit arms document v1's shape,
+        // which the version gate above already rejects.
+        let wide = version >= 2;
+        let tensor_count = if wide {
             reader.u64()?
         } else {
             reader.u32()? as u64
         };
-        let kv_count = if v3 {
+        let kv_count = if wide {
             reader.u64()?
         } else {
             reader.u32()? as u64
@@ -163,14 +170,14 @@ pub fn probe_gguf_header(bytes: &[u8]) -> GgufProbe {
                 return Some(GgufProbe::Unknown);
             }
             for _ in 0..n_dims {
-                if v3 {
+                if wide {
                     reader.u64()?;
                 } else {
                     reader.u32()?;
                 }
             }
             reader.u32()?; // tensor type
-            if v3 {
+            if wide {
                 reader.u64()?;
             } else {
                 reader.u32()?;
@@ -317,13 +324,16 @@ mod tests {
 
     /// Builds a synthetic GGUF header: magic + version + counts, a string
     /// KV, a u32 KV, and a u32-array KV (exercising `skip_value`), then
-    /// tensor infos for `tensors` (2 dims each).
+    /// tensor infos for `tensors` (2 dims each). Versions 2 and 3 encode
+    /// the counts, dimensions and offsets as `u64` — v2 already widened
+    /// them — while v1 (and any older version) keeps the `u32` shape the
+    /// probe must reject.
     fn synthetic_gguf(version: u32, tensors: &[&str]) -> Vec<u8> {
-        let v3 = version >= 3;
+        let wide = version >= 2;
         let mut out = Vec::new();
         out.extend_from_slice(b"GGUF");
         out.extend_from_slice(&version.to_le_bytes());
-        if v3 {
+        if wide {
             out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
             out.extend_from_slice(&3u64.to_le_bytes());
         } else {
@@ -345,7 +355,7 @@ mod tests {
         for name in tensors {
             push_gguf_string(&mut out, name);
             out.extend_from_slice(&2u32.to_le_bytes()); // n_dims
-            if v3 {
+            if wide {
                 out.extend_from_slice(&4u64.to_le_bytes());
                 out.extend_from_slice(&4u64.to_le_bytes());
             } else {
@@ -353,7 +363,7 @@ mod tests {
                 out.extend_from_slice(&4u32.to_le_bytes());
             }
             out.extend_from_slice(&0u32.to_le_bytes()); // tensor type
-            if v3 {
+            if wide {
                 out.extend_from_slice(&0u64.to_le_bytes());
             } else {
                 out.extend_from_slice(&0u32.to_le_bytes());
@@ -384,13 +394,19 @@ mod tests {
             &["mm.0.weight"][..],
             &["mm_in_proj.weight"][..],
         ] {
-            let bytes = synthetic_gguf(3, tensors);
-            assert_eq!(probe_gguf_header(&bytes), GgufProbe::Vision, "{tensors:?}");
-            assert_eq!(
-                classify_gguf_header(&bytes, "projector.gguf"),
-                GgufKind::Vision,
-                "{tensors:?}"
-            );
+            for version in [2, 3] {
+                let bytes = synthetic_gguf(version, tensors);
+                assert_eq!(
+                    probe_gguf_header(&bytes),
+                    GgufProbe::Vision,
+                    "{tensors:?} v{version}"
+                );
+                assert_eq!(
+                    classify_gguf_header(&bytes, "projector.gguf"),
+                    GgufKind::Vision,
+                    "{tensors:?} v{version}"
+                );
+            }
         }
         assert!(GgufKind::Vision.supports_mmproj());
         assert!(!GgufKind::Vision.supports_text_model());
@@ -399,14 +415,46 @@ mod tests {
     }
 
     #[test]
-    fn combined_text_and_vision_tensors_classify_as_text() {
-        // Mirrors Mobile: the embedding signal wins over vision tensors.
-        let bytes = synthetic_gguf(3, &["v.conv.weight", "token_embd.weight"]);
-        assert_eq!(probe_gguf_header(&bytes), GgufProbe::Text);
+    fn gguf_v2_reads_the_64_bit_counts_dims_and_offsets() {
+        // Regression: a v2 header stores counts, dimensions and offsets as
+        // 64-bit values. Build one whose dims and offset only fit in `u64` —
+        // a 32-bit walk would misalign here and fall off the end instead of
+        // classifying.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes()); // tensor count
+        out.extend_from_slice(&0u64.to_le_bytes()); // kv count
+        push_gguf_string(&mut out, "token_embd.weight");
+        out.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+        out.extend_from_slice(&5_000_000_000u64.to_le_bytes()); // dim beyond u32
+        out.extend_from_slice(&3_000_000_000u64.to_le_bytes()); // dim beyond u32
+        out.extend_from_slice(&0u32.to_le_bytes()); // tensor type
+        out.extend_from_slice(&9_000_000_000u64.to_le_bytes()); // offset beyond u32
+        assert_eq!(probe_gguf_header(&out), GgufProbe::Text);
         assert_eq!(
-            classify_gguf_header(&bytes, "mmproj-model.gguf"),
+            classify_gguf_header(&out, "custom-v2-model.gguf"),
             GgufKind::Text
         );
+        assert_eq!(
+            probe_gguf_header(&out[..out.len() - 1]),
+            GgufProbe::Unknown,
+            "truncated u64 offset is structural nonsense"
+        );
+    }
+
+    #[test]
+    fn combined_text_and_vision_tensors_classify_as_text() {
+        // Mirrors Mobile: the embedding signal wins over vision tensors.
+        for version in [2, 3] {
+            let bytes = synthetic_gguf(version, &["v.conv.weight", "token_embd.weight"]);
+            assert_eq!(probe_gguf_header(&bytes), GgufProbe::Text, "v{version}");
+            assert_eq!(
+                classify_gguf_header(&bytes, "mmproj-model.gguf"),
+                GgufKind::Text,
+                "v{version}"
+            );
+        }
     }
 
     #[test]
@@ -431,16 +479,18 @@ mod tests {
         }
 
         // Truncation at several depths of a valid header never classifies.
-        let full = synthetic_gguf(3, &["token_embd.weight", "v.conv.weight"]);
-        for cut in [4, 8, 12, 20, full.len() / 2, full.len() - 1] {
-            assert_eq!(
-                probe_gguf_header(&full[..cut]),
-                GgufProbe::Unknown,
-                "truncated at {cut} bytes"
-            );
+        for version in [2, 3] {
+            let full = synthetic_gguf(version, &["token_embd.weight", "v.conv.weight"]);
+            for cut in [4, 8, 12, 20, full.len() / 2, full.len() - 1] {
+                assert_eq!(
+                    probe_gguf_header(&full[..cut]),
+                    GgufProbe::Unknown,
+                    "v{version} truncated at {cut} bytes"
+                );
+            }
+            // Sanity: the untruncated original does classify.
+            assert_eq!(probe_gguf_header(&full), GgufProbe::Text, "v{version}");
         }
-        // Sanity: the untruncated original does classify.
-        assert_eq!(probe_gguf_header(&full), GgufProbe::Text);
     }
 
     #[test]
