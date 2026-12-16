@@ -3,8 +3,11 @@
 //! `capture_screen` resolves the destination to an absolute path, ensures
 //! its parent directory exists, then tries the platform's screenshot tools
 //! in priority order (Niri first when its socket is exposed, then Grim,
-//! Spectacle, and GNOME Shell). The backend plan and command lines are pure
-//! functions so they can be unit-tested without a display server.
+//! Spectacle, the XDG Desktop Portal, and GNOME Shell). The portal backend
+//! works on GNOME 42+ — where `gnome-screenshot` no longer ships — and on
+//! any Wayland desktop with `xdg-desktop-portal`. The backend plan and
+//! command lines are pure functions so they can be unit-tested without a
+//! display server.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,10 @@ pub enum ScreenshotBackend {
     Grim,
     /// KDE Spectacle CLI (`spectacle`).
     Spectacle,
+    /// XDG Desktop Portal (`org.freedesktop.portal.Screenshot` via `ashpd`):
+    /// works on GNOME 42+ (no `gnome-screenshot`) and any Wayland DE with
+    /// `xdg-desktop-portal`. No external command is spawned.
+    XdgPortal,
     /// GNOME Shell screenshot tool (`gnome-screenshot`).
     GnomeScreenshot,
     /// macOS `screencapture`.
@@ -68,8 +75,10 @@ impl From<std::io::Error> for ScreenshotError {
 /// Pure, unit-testable backend priority list for one OS.
 ///
 /// On Linux Niri runs first only when `NIRI_SOCKET` is present; otherwise
-/// Grim → Spectacle → GNOME Shell. macOS uses `screencapture`; every other
-/// OS yields an empty plan (unsupported).
+/// Grim → Spectacle → XDG portal → GNOME Shell (the portal comes before
+/// `gnome-screenshot` so modern GNOME 42+ installs capture even though the
+/// tool no longer ships there). macOS uses `screencapture`; every other OS
+/// yields an empty plan (unsupported).
 pub fn backend_plan(os: &str, niri_socket_present: bool) -> Vec<ScreenshotBackend> {
     match os {
         "linux" => {
@@ -80,6 +89,7 @@ pub fn backend_plan(os: &str, niri_socket_present: bool) -> Vec<ScreenshotBacken
             plan.extend([
                 ScreenshotBackend::Grim,
                 ScreenshotBackend::Spectacle,
+                ScreenshotBackend::XdgPortal,
                 ScreenshotBackend::GnomeScreenshot,
             ]);
             plan
@@ -114,6 +124,9 @@ pub fn backend_command(
             "spectacle",
             vec!["-b".to_owned(), "-n".to_owned(), "-o".to_owned(), dest],
         ),
+        // Informational only: the portal backend talks D-Bus directly (see
+        // `capture_via_xdg_portal`) instead of spawning a process.
+        ScreenshotBackend::XdgPortal => ("xdg-desktop-portal", Vec::new()),
         ScreenshotBackend::GnomeScreenshot => ("gnome-screenshot", vec!["-f".to_owned(), dest]),
         ScreenshotBackend::Screencapture => ("screencapture", vec!["-x".to_owned(), dest]),
     }
@@ -143,6 +156,14 @@ pub async fn capture_screen(dest: &Path) -> Result<PathBuf, ScreenshotError> {
 
     let mut last_failure = String::from("no screenshot backend produced a file");
     for backend in plan {
+        #[cfg(target_os = "linux")]
+        if backend == ScreenshotBackend::XdgPortal {
+            match capture_via_xdg_portal(&dest_abs).await {
+                Ok(()) => return Ok(dest_abs),
+                Err(message) => last_failure = message,
+            }
+            continue;
+        }
         let (program, args) = backend_command(&backend, &dest_abs);
         match Command::new(program).args(&args).status().await {
             Ok(status) if status.success() => {
@@ -179,10 +200,68 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
     }
 }
 
+/// Convert a portal screenshot `file://` URI into a local path, decoding
+/// percent-encoded UTF-8 bytes (spaces as `%20`, non-ASCII file names as
+/// multi-byte escapes) and dropping any `file://host/` authority. Returns
+/// `None` for non-`file:` URIs, missing paths, or malformed escapes.
+///
+/// Pure and unit-testable on every platform.
+pub fn screenshot_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        &rest[rest.find('/')?..]
+    };
+    let bytes = path.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+
+/// Capture via the XDG Desktop Portal (`org.freedesktop.portal.Screenshot`),
+/// the fallback that works on GNOME 42+ where `gnome-screenshot` no longer
+/// ships and on any Wayland DE exposing `xdg-desktop-portal`. The request is
+/// non-interactive, so the portal writes a PNG to a temporary `file://` URI
+/// which we copy to `dest`.
+#[cfg(target_os = "linux")]
+async fn capture_via_xdg_portal(dest: &Path) -> Result<(), String> {
+    use ashpd::desktop::screenshot::Screenshot;
+
+    let response = Screenshot::request()
+        .interactive(false)
+        .modal(false)
+        .send()
+        .await
+        .map_err(|err| format!("xdg-desktop-portal screenshot request failed: {err}"))?
+        .response()
+        .map_err(|err| format!("xdg-desktop-portal screenshot failed: {err}"))?;
+
+    let uri = response.uri().as_str();
+    let source = screenshot_uri_to_path(uri)
+        .ok_or_else(|| format!("unsupported portal screenshot URI: {uri}"))?;
+    tokio::fs::copy(&source, dest)
+        .await
+        .map_err(|err| format!("portal screenshot copy to destination failed: {err}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ScreenshotBackend, absolute_dest, backend_command, backend_plan};
-    use std::path::Path;
+    use super::{
+        ScreenshotBackend, absolute_dest, backend_command, backend_plan, screenshot_uri_to_path,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn linux_plan_prefers_niri_only_when_socket_is_set() {
@@ -192,6 +271,7 @@ mod tests {
                 ScreenshotBackend::Niri,
                 ScreenshotBackend::Grim,
                 ScreenshotBackend::Spectacle,
+                ScreenshotBackend::XdgPortal,
                 ScreenshotBackend::GnomeScreenshot,
             ]
         );
@@ -200,6 +280,7 @@ mod tests {
             vec![
                 ScreenshotBackend::Grim,
                 ScreenshotBackend::Spectacle,
+                ScreenshotBackend::XdgPortal,
                 ScreenshotBackend::GnomeScreenshot,
             ]
         );
@@ -240,6 +321,10 @@ mod tests {
         assert_eq!(program, "spectacle");
         assert_eq!(args, vec!["-b", "-n", "-o", "/tmp/essencia/shot.png"]);
 
+        let (program, args) = backend_command(&ScreenshotBackend::XdgPortal, dest);
+        assert_eq!(program, "xdg-desktop-portal");
+        assert!(args.is_empty(), "the portal backend spawns no command");
+
         let (program, args) = backend_command(&ScreenshotBackend::GnomeScreenshot, dest);
         assert_eq!(program, "gnome-screenshot");
         assert_eq!(args, vec!["-f", "/tmp/essencia/shot.png"]);
@@ -260,5 +345,34 @@ mod tests {
             resolved.is_absolute(),
             "relative dest must resolve to absolute"
         );
+    }
+
+    #[test]
+    fn portal_file_uris_decode_to_local_paths() {
+        assert_eq!(
+            screenshot_uri_to_path("file:///home/u/shot.png"),
+            Some(PathBuf::from("/home/u/shot.png"))
+        );
+        assert_eq!(
+            screenshot_uri_to_path("file:///home/u/Pic%20One.png"),
+            Some(PathBuf::from("/home/u/Pic One.png"))
+        );
+        assert_eq!(
+            screenshot_uri_to_path("file:///home/u/%C3%A9.png"),
+            Some(PathBuf::from("/home/u/é.png"))
+        );
+        assert_eq!(
+            screenshot_uri_to_path("file://localhost/tmp/x.png"),
+            Some(PathBuf::from("/tmp/x.png"))
+        );
+    }
+
+    #[test]
+    fn portal_uris_that_are_not_local_files_are_rejected() {
+        assert_eq!(screenshot_uri_to_path("http://example.com/x.png"), None);
+        assert_eq!(screenshot_uri_to_path("file://"), None);
+        assert_eq!(screenshot_uri_to_path("file://no-authority-path"), None);
+        assert_eq!(screenshot_uri_to_path("file:///tmp/%zz.png"), None);
+        assert_eq!(screenshot_uri_to_path("file:///tmp/trailing%"), None);
     }
 }

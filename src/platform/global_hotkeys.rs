@@ -413,10 +413,25 @@ fn upsert_niri_window_rules(content: &str) -> String {
     format!("{}{}{}", &content[..line_start], block, &content[end..])
 }
 
-/// Hyprland snippet: `bind = SUPER ALT, E, exec, ...` per spec.
+/// Hyprland floating+centered rules for the compact overlay popup windows,
+/// matching exactly the popup titles the multi-window daemon sets
+/// (`Essencia Quick Capture` / `Essencia Search`) so the popup floats over
+/// the user's current workspace, centered, instead of being tiled.
+const HYPRLAND_POPUP_WINDOW_RULES: &str = concat!(
+    "windowrulev2 = float, title:^(Essencia (Quick Capture|Search))$\n",
+    "windowrulev2 = center, title:^(Essencia (Quick Capture|Search))$",
+);
+
+/// Sway floating+centered rule for the compact overlay popup windows, same
+/// title match and purpose as `HYPRLAND_POPUP_WINDOW_RULES`.
+const SWAY_POPUP_WINDOW_RULE: &str =
+    "for_window [title=\"^Essencia (Quick Capture|Search)$\"] floating enable, center";
+
+/// Hyprland snippet: `bind = SUPER ALT, E, exec, ...` per spec, followed by
+/// the floating+centered popup `windowrulev2` rules.
 pub fn hyprland_snippet(specs: &[GlobalShortcutSpec]) -> String {
     let bin = active_trigger_binary();
-    specs
+    let mut lines: Vec<String> = specs
         .iter()
         .map(|spec| {
             let mut mods: Vec<&str> = Vec::new();
@@ -436,14 +451,16 @@ pub fn hyprland_snippet(specs: &[GlobalShortcutSpec]) -> String {
                 spec.command.as_wire()
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    lines.push(HYPRLAND_POPUP_WINDOW_RULES.to_owned());
+    lines.join("\n")
 }
 
-/// Sway snippet: `bindsym $mod+Alt+E exec ...` per spec.
+/// Sway snippet: `bindsym $mod+Alt+E exec ...` per spec, followed by the
+/// floating+centered popup `for_window` rule.
 pub fn sway_snippet(specs: &[GlobalShortcutSpec]) -> String {
     let bin = active_trigger_binary();
-    specs
+    let mut lines: Vec<String> = specs
         .iter()
         .map(|spec| {
             let mut parts: Vec<&str> = Vec::new();
@@ -461,8 +478,9 @@ pub fn sway_snippet(specs: &[GlobalShortcutSpec]) -> String {
                 spec.command.as_wire()
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    lines.push(SWAY_POPUP_WINDOW_RULE.to_owned());
+    lines.join("\n")
 }
 
 /// KDE snippet: `kglobalshortcutsrc` entries under an "Essencia"
@@ -1530,6 +1548,32 @@ mod tests {
 
         assert_eq!(compositor_snippet(DesktopSession::Cosmic, &specs), None);
         assert_eq!(compositor_snippet(DesktopSession::Niri, &[]), None);
+    }
+
+    #[test]
+    fn hyprland_and_sway_snippets_float_and_center_popup_windows() {
+        let specs = default_global_shortcuts();
+
+        let hyprland = hyprland_snippet(&specs);
+        assert!(hyprland.contains("bind = SUPER ALT, E, exec, essencia --trigger capture"));
+        assert!(
+            hyprland.contains("windowrulev2 = float, title:^(Essencia (Quick Capture|Search))$")
+        );
+        assert!(
+            hyprland.contains("windowrulev2 = center, title:^(Essencia (Quick Capture|Search))$")
+        );
+
+        let sway = sway_snippet(&specs);
+        assert!(sway.contains("bindsym $mod+Alt+E exec essencia --trigger capture"));
+        assert!(sway.contains(
+            "for_window [title=\"^Essencia (Quick Capture|Search)$\"] floating enable, center"
+        ));
+
+        // The popup rules ride along in the live compositor snippets too.
+        let hyprland_live = compositor_snippet(DesktopSession::Hyprland, &specs).unwrap();
+        assert!(hyprland_live.contains("windowrulev2 = float,"));
+        let sway_live = compositor_snippet(DesktopSession::Sway, &specs).unwrap();
+        assert!(sway_live.contains("floating enable, center"));
     }
 
     #[test]
