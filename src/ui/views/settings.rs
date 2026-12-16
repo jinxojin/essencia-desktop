@@ -1,12 +1,17 @@
 //! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! appearance, local SQLite storage (location, persistence error, Clear
-//! workspace), MCP connection/sync status (bound to `state.sync_status`),
-//! and the about note. Load-state preview controls are showcase-only
-//! (examples/design_showcase.rs), never rendered here. Styling is delegated
-//! to Layer 2 primitives and `styles::*` — no inline style closures.
-//! The Dark mode and nested Extra Dark (OLED) switches and the Reduce motion
-//! switch are spring-animated pills driven by `MotionState::theme_toggle` /
-//! `extra_dark_toggle` / `reduced_motion_toggle`.
+//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
+//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
+//! and one subject per `surface_panel` card — while preserving every
+//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
+//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
+//! SQLite storage with backup/export/import and workspace reset, Peer Sync
+//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
+//! never rendered here. Styling is delegated to Layer 2 primitives and
+//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
+//! motion switches are spring-animated pills driven by
+//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
+//! Light/Dark pill selector that dispatches `ToggleTheme`.
 
 use crate::app::ipc_runtime::global_compositor_snippet;
 use crate::app::{
@@ -31,14 +36,51 @@ use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{
     Column, Row, Space, column, container, row, svg, svg::Handle as SvgHandle, text,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Element, Length};
 use std::path::Path;
 
 use super::{SIDEBAR_NAV_VIEWS, meta_pair, scroll_body, section_label, view_label};
 
-/// Local SQLite + FTS5 storage section embedded inside Settings (Phase 5E):
-/// the active database location plus the persistence error banner (with its
-/// non-destructive dismiss) whenever the store reported a failure.
+/// Detail-card section title (Mobile's `SettingsCardTitle`,
+/// `SettingsParts.kt`): sentence-case, body SemiBold on `text_primary`. Every
+/// Settings card leads with this instead of an ALL-CAPS `section_label`.
+fn card_title<'a>(mode: ThemeMode, title: &'static str) -> Element<'a, AppMessage> {
+    text(title)
+        .font(UI_FONT_SEMIBOLD)
+        .size(typography::BODY)
+        .color(parse_hex(tokens_for(mode).text_primary))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Detail-card supporting copy (Mobile's `SettingsCardDescription`): full
+/// width under the card title in `text_secondary`.
+fn card_description<'a>(mode: ThemeMode, body: &'static str) -> Element<'a, AppMessage> {
+    text(body)
+        .font(UI_FONT)
+        .size(typography::SMALL)
+        .color(parse_hex(tokens_for(mode).text_secondary))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Plain busy readout while a backup request is in flight. Mobile dropped the
+/// yellow pill here (2026-12-15 audit): the disabled controls carry the state,
+/// the line only narrates it, and labels never swap.
+fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage> {
+    text(label)
+        .font(UI_FONT)
+        .size(typography::SMALL)
+        .color(parse_hex(tokens_for(mode).text_secondary))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Settings → Storage tab, mirroring Mobile's `SettingsStoragePage.kt` card
+/// rhythm: a "On this device" card (database location + persistence error),
+/// a "Backup" card (export/import with the media switch), and the Desktop-only
+/// "Workspace" card (reset/clear). Every control keeps its exact app-core
+/// message.
 fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
@@ -48,23 +90,25 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         state.db_location.clone()
     };
 
-    let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "STORAGE"),
-        meta_pair(mode, "DATABASE".to_owned(), location).into(),
-        text("Captures, tasks, and collections persist locally; nothing leaves this machine unless Essential MCP is connected.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
+    // Card 1 — On this device: the active database location plus the
+    // persistence error banner (with its non-destructive dismiss) whenever
+    // the store reported a failure.
+    let mut device_body: Vec<Element<'a, AppMessage>> = vec![
+        card_title(mode, "On this device"),
+        card_description(
+            mode,
+            "Captures, tasks, and collections persist locally; nothing leaves this machine unless Essential MCP is connected.",
+        ),
+        divider_subtle(mode).into(),
+        meta_pair(mode, "Database".to_owned(), location).into(),
     ];
     if let Some(err) = &state.persistence_error {
-        body.push(copyable_error_banner(
+        device_body.push(copyable_error_banner(
             mode,
             err,
             AppMessage::CopyToClipboard(err.clone()),
         ));
-        body.push(
+        device_body.push(
             action_button(
                 mode,
                 ButtonVariant::Ghost,
@@ -74,43 +118,50 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .into(),
         );
     }
+    let device_card = surface_panel(
+        mode,
+        Column::with_children(device_body).spacing(spacing::SM),
+    )
+    .width(Length::Fill);
 
-    body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "BACKUP"));
-    body.push(
-        text("Export every capture (tags, transcripts, links), task, and collection to a timestamped folder with Markdown notes and a lossless backup.json.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
+    // Card 2 — Backup: one title, one description, the media switch, and the
+    // export/import actions with their clean status lines.
+    let mut backup_body: Vec<Element<'a, AppMessage>> = vec![
+        card_title(mode, "Backup"),
+        card_description(
+            mode,
+            "Export every capture (tags, transcripts, links), task, and collection to a timestamped folder with Markdown notes and a lossless backup.json. With media on below, image and voice files ride along under media/ so an import restores them too. Import merges a backup folder back in — newer local changes win, nothing is deleted.",
+        ),
+    ];
     if state.export_in_progress {
-        body.push(ai_processing_badge(mode, "EXPORTING"));
+        backup_body.push(busy_line(mode, "Exporting…"));
     }
-    body.push(
+    if state.import_in_progress {
+        backup_body.push(busy_line(mode, "Importing…"));
+    }
+    backup_body.push(
         toggle_switch(
             mode,
-            "Include media files",
+            "Include images and voice",
             state.backup_include_media,
             AppMessage::BackupIncludeMediaToggled,
         )
         .into(),
     );
-    body.push(
-        text("Also copies verified image and audio blobs into a media/ sidecar folder (named by content hash).")
+    backup_body.push(
+        text("Copy image and voice files into the backup folder under media/, named by content hash. Off exports text only — imported notes keep transcripts and captions but have no pictures or playable audio.")
             .font(UI_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
             .width(Length::Fill)
             .into(),
     );
-    body.push(
+    backup_body.push(
         action_button(
             mode,
             ButtonVariant::Primary,
             "Export backup",
-            if state.export_in_progress {
+            if state.export_in_progress || state.import_in_progress {
                 None
             } else {
                 Some(AppMessage::ExportBackupRequested)
@@ -121,7 +172,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     match &state.last_export_result {
         Some(Ok(outcome)) => {
             let path = outcome.folder.clone();
-            body.push(
+            backup_body.push(
                 Row::with_children(vec![
                     text(path.clone())
                         .font(MONO_FONT)
@@ -135,7 +186,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .spacing(spacing::SM)
                 .into(),
             );
-            body.push(
+            backup_body.push(
                 text(format!(
                     "Media: {} of {} files exported ({} skipped).",
                     outcome.media_exported, outcome.media_referenced, outcome.media_skipped
@@ -148,7 +199,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             );
         }
         Some(Err(err)) => {
-            body.push(copyable_error_banner(
+            backup_body.push(copyable_error_banner(
                 mode,
                 err,
                 AppMessage::CopyToClipboard(err.clone()),
@@ -156,18 +207,8 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         }
         None => {}
     }
-
-    body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "IMPORT BACKUP"));
-    body.push(
-        text("Merge a backup folder (or its backup.json) into this workspace by id. Existing captures, tasks, and collections are kept; a media/ sidecar, when present, is verified by hash before its files are imported.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
-    body.push(
+    backup_body.push(divider_subtle(mode).into());
+    backup_body.push(
         container(labeled_input_advanced(
             mode,
             "BACKUP FOLDER OR backup.json PATH",
@@ -184,15 +225,15 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .width(Length::Fill)
         .into(),
     );
-    if state.import_in_progress {
-        body.push(ai_processing_badge(mode, "IMPORTING"));
-    }
-    body.push(
+    backup_body.push(
         action_button(
             mode,
             ButtonVariant::Secondary,
             "Import backup",
-            if state.import_in_progress || state.backup_import_path.trim().is_empty() {
+            if state.import_in_progress
+                || state.export_in_progress
+                || state.backup_import_path.trim().is_empty()
+            {
                 None
             } else {
                 Some(AppMessage::ImportBackupRequested)
@@ -202,7 +243,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     );
     match &state.last_import_result {
         Some(Ok(outcome)) => {
-            body.push(
+            backup_body.push(
                 text(outcome.summary_line())
                     .font(UI_FONT)
                     .size(typography::SMALL)
@@ -212,7 +253,7 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             );
         }
         Some(Err(err)) => {
-            body.push(copyable_error_banner(
+            backup_body.push(copyable_error_banner(
                 mode,
                 err,
                 AppMessage::CopyToClipboard(err.clone()),
@@ -220,48 +261,55 @@ fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         }
         None => {}
     }
+    let backup_card = surface_panel(
+        mode,
+        Column::with_children(backup_body).spacing(spacing::SM),
+    )
+    .width(Length::Fill);
 
-    body.push(divider_subtle(mode).into());
-    body.push(
-        Row::with_children(vec![
-            action_button(
+    // Card 3 — Workspace (Desktop-only): the reset/clear pair.
+    let workspace_card = surface_panel(
+        mode,
+        column![
+            card_title(mode, "Workspace"),
+            card_description(
                 mode,
-                ButtonVariant::Secondary,
-                "Reset sample data",
-                if state.sync_status.connected {
-                    None
-                } else {
-                    Some(AppMessage::ResetMockData)
-                },
-            )
-            .into(),
-            action_button(
-                mode,
-                ButtonVariant::Destructive,
-                "Clear workspace",
-                if state.sync_status.connected {
-                    None
-                } else {
-                    Some(AppMessage::ClearWorkspace)
-                },
-            )
-            .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM)
-        .into(),
-    );
-    body.push(
-        text("Reset restores the pristine local sample space; Clear empties local captures, tasks, and collections.")
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill)
-            .into(),
-    );
+                "Reset restores the pristine local sample space; Clear empties local captures, tasks, and collections.",
+            ),
+            divider_subtle(mode),
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Reset sample data",
+                    if state.sync_status.connected {
+                        None
+                    } else {
+                        Some(AppMessage::ResetMockData)
+                    },
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Destructive,
+                    "Clear workspace",
+                    if state.sync_status.connected {
+                        None
+                    } else {
+                        Some(AppMessage::ClearWorkspace)
+                    },
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill);
 
-    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
-        .width(Length::Fill)
+    column![device_card, backup_card, workspace_card]
+        .spacing(spacing::MD)
         .into()
 }
 
@@ -341,13 +389,14 @@ fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppM
     ];
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "SHORTCUTS"),
+        card_title(mode, "Shortcuts"),
         text("Click a keycap, then press any Ctrl/Cmd or Alt combo to rebind (on macOS, Cmd in place of Ctrl). Esc cancels; plain keys cannot be bound and Ctrl+1–9 stay reserved for workspace navigation.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
             .width(Length::Fill)
             .into(),
+        divider_subtle(mode).into(),
     ];
     for (idx, (action, detail)) in customisable.into_iter().enumerate() {
         if idx > 0 {
@@ -482,15 +531,16 @@ fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppM
         ),
     ];
     let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "GLOBAL SHORTCUTS"),
+        card_title(mode, "Global shortcuts"),
         text("Click a keycap, then press a Super combo (Super + Alt/Shift + a letter) to rebind; Esc cancels. Ctrl combos are rejected — the OS runtime cannot express them.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
             .width(Length::Fill)
             .into(),
+        divider_subtle(mode).into(),
         Row::with_children(vec![
-            text("BACKEND")
+            text("Backend")
                 .font(UI_FONT_SEMIBOLD)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -1784,25 +1834,25 @@ fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     .into()
 }
 
-/// MCP connection & sync section embedded inside Settings.
-/// Settings -> Peer Sync drill-down (Phase B4a / D11): this device's id,
-/// fingerprint, and copyable `ESSA1:...` pairing code, paste-to-pair input,
-/// and the paired-devices list. Status and errors render from
-/// `state.peer_sync` only — visually and functionally separate from the
-/// Essential MCP connection panel below it in the index.
+/// Settings → Peer Sync drill-down (Phase B4a / D11), mirrored onto Mobile's
+/// `SettingsSyncPage.kt` card rhythm: a "This device" card (device id and
+/// fingerprint, the copyable `ESSA1:...` pairing code and QR, paste-to-pair,
+/// the Desktop LAN listen, and the Linux UFW helper), a "Paired devices" card
+/// (clean list, Sync now, Unpair), and a "Media sync" card carrying Mobile's
+/// exact switch copy. Status and errors render from `state.peer_sync` only —
+/// visually and functionally separate from the Essential MCP connection panel.
 fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
     let peer = &state.peer_sync;
 
+    // Card 1 — This device: identity, pairing, LAN listen, firewall.
     let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(mode, "PEER SYNC"),
-        text("Device-to-device sync for this workspace, separate from Essential MCP. Pairing codes carry this workspace's vault key — share them only with devices you trust.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
+        card_title(mode, "This device"),
+        card_description(
+            mode,
+            "Device-to-device sync for this workspace, separate from Essential MCP. Pairing codes carry this workspace's vault key — share them only with devices you trust.",
+        ),
     ];
 
     if let Some(err) = &peer.error {
@@ -1881,7 +1931,6 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     }
 
     body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "PAIRING CODE"));
     if peer.pairing_code.is_empty() {
         body.push(
             text("Pairing code loads with this device's sync identity.")
@@ -1957,7 +2006,6 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     }
 
     body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "PAIR A DEVICE"));
     body.push(
         container(labeled_input_advanced(
             mode,
@@ -2098,124 +2146,32 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         );
     }
 
+    // LAN listen (Desktop-specific): auto-start while paired, user-pausable.
     body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "SYNC NOW"));
-    body.push(
-        text("Direct device-to-device sync over your local network or iroh — separate from Essential MCP. With a paired device, Desktop listens on LAN automatically while open and quietly syncs a few seconds after you make changes; toggle Listen on LAN off to pause it, or use Sync now anytime.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
-    // Secondary, never Execute: "Pair device" above keeps this screen's
-    // single Execute fill.
-    body.push(
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            if peer.syncing {
-                "Syncing…"
-            } else {
-                "Sync now"
-            },
-            if peer.syncing || peer.paired_devices.is_empty() {
-                None
-            } else {
-                Some(AppMessage::PeerSyncSyncNowRequested)
-            },
-        )
-        .into(),
-    );
     body.push(
         toggle_switch(mode, "Listen on LAN", peer.lan_listening, |_on| {
             AppMessage::PeerSyncListenToggleRequested
         })
         .into(),
     );
-    if peer.lan_listen_pending {
-        body.push(
-            text("Updating the LAN listener…")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
-    } else if peer.lan_listening {
-        body.push(
-            text("Listening for a peer on this network — turn off to pause automatic listening.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
     body.push(
-        toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
-            AppMessage::PeerSyncAllowRelayToggled(on)
-        })
-        .into(),
-    );
-    body.push(
-        text("Off keeps sync on your local network only. On also reaches peers over VPN or 5G through an encrypted relay; flipping this restarts the listener so it takes effect right away.")
+        text("With a paired device, Desktop listens on LAN automatically while open and quietly syncs a few seconds after you make changes; toggling off pauses automatic listening.")
             .font(UI_FONT)
-            .size(typography::SMALL)
+            .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
             .width(Length::Fill)
             .into(),
     );
-    body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "MEDIA SYNC"));
-    body.push(
-        text("Which media kinds travel with peer sync. These preferences are shared with your paired devices and converge automatically; turning one off skips that media in the next sync.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
-    body.push(
-        toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
-            AppMessage::PeerSyncSyncImagesToggled(on)
-        })
-        .into(),
-    );
-    body.push(
-        toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
-            AppMessage::PeerSyncSyncAudioToggled(on)
-        })
-        .into(),
-    );
-    if let Some(last) = &peer.last_sync {
+    if peer.lan_listen_pending {
+        body.push(busy_line(mode, "Updating the LAN listener…"));
+    } else if peer.lan_listening {
         body.push(
-            Row::with_children(vec![
-                Column::with_children(vec![
-                    text(last.summary.clone())
-                        .font(UI_FONT)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary))
-                        .width(Length::Fill)
-                        .into(),
-                    text(format!("Last sync: {}", last.at))
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .spacing(spacing::XS)
+            text("Listening for a peer on this network — turn off to pause automatic listening.")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
                 .width(Length::Fill)
                 .into(),
-                compact_copy_button(
-                    mode,
-                    AppMessage::CopyToClipboard(format!("{} ({})", last.summary, last.at)),
-                ),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .into(),
         );
     }
 
@@ -2337,19 +2293,22 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         );
     }
 
-    body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "PAIRED DEVICES"));
+    let device_card =
+        surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
+
+    // Card 2 — Paired devices: a clean hairline-divided list, the manual
+    // Sync now action, the last-sync readout, and the live status line.
+    let mut paired_body: Vec<Element<'a, AppMessage>> = vec![card_title(mode, "Paired devices")];
     if peer.paired_devices.is_empty() {
-        body.push(
-            text("No paired devices yet.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
+        paired_body.push(card_description(
+            mode,
+            "No paired devices yet. Pair this computer with your phone to sync notes and finished processing.",
+        ));
     } else {
-        for device in &peer.paired_devices {
+        for (idx, device) in peer.paired_devices.iter().enumerate() {
+            if idx > 0 {
+                paired_body.push(divider_subtle(mode).into());
+            }
             let mut detail: Vec<Element<'a, AppMessage>> = vec![
                 text(device.label.clone())
                     .font(UI_FONT_SEMIBOLD)
@@ -2385,7 +2344,7 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 );
             }
             let unpairing = peer.unpairing_device_id.as_deref() == Some(device.device_id.as_str());
-            body.push(
+            paired_body.push(
                 Row::with_children(vec![
                     Column::with_children(detail)
                         .spacing(spacing::XS)
@@ -2411,8 +2370,57 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             );
         }
     }
-
-    body.push(
+    paired_body.push(divider_subtle(mode).into());
+    // Constant label (essencia-design-eng): the busy state is the plain line
+    // below and the disabled control, never a text swap. Secondary, never
+    // Execute: "Pair device" above keeps this screen's single Execute fill.
+    paired_body.push(
+        action_button(
+            mode,
+            ButtonVariant::Secondary,
+            "Sync now",
+            if peer.syncing || peer.paired_devices.is_empty() {
+                None
+            } else {
+                Some(AppMessage::PeerSyncSyncNowRequested)
+            },
+        )
+        .into(),
+    );
+    if peer.syncing {
+        paired_body.push(busy_line(mode, "Syncing…"));
+    }
+    if let Some(last) = &peer.last_sync {
+        paired_body.push(
+            Row::with_children(vec![
+                Column::with_children(vec![
+                    text(last.summary.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                    text(format!("Last sync: {}", last.at))
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .into(),
+                compact_copy_button(
+                    mode,
+                    AppMessage::CopyToClipboard(format!("{} ({})", last.summary, last.at)),
+                ),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        );
+    }
+    paired_body.push(
         text(peer.status.clone())
             .font(UI_FONT)
             .size(typography::SMALL)
@@ -2420,9 +2428,58 @@ fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .width(Length::Fill)
             .into(),
     );
+    let paired_card = surface_panel(
+        mode,
+        Column::with_children(paired_body).spacing(spacing::SM),
+    )
+    .width(Length::Fill);
 
-    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
-        .width(Length::Fill)
+    // Card 3 — Media sync: Mobile's exact switch titles and descriptions,
+    // with Desktop's restart-the-listener note under the relay row.
+    let media_card = surface_panel(
+        mode,
+        column![
+            card_title(mode, "Media sync"),
+            card_description(
+                mode,
+                "Which media kinds travel with peer sync. These preferences are shared with your paired devices and converge automatically; turning one off skips that media in the next sync.",
+            ),
+            divider_subtle(mode),
+            toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
+                AppMessage::PeerSyncSyncImagesToggled(on)
+            }),
+            card_description(
+                mode,
+                "Send and receive picture blobs with paired devices. Turning this off keeps captures and lets synced pictures arrive on the next sync after it is back on.",
+            ),
+            divider_subtle(mode),
+            toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
+                AppMessage::PeerSyncSyncAudioToggled(on)
+            }),
+            card_description(
+                mode,
+                "Send and receive voice memo audio with paired devices. Turning this off keeps recordings local until it is back on.",
+            ),
+            divider_subtle(mode),
+            toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
+                AppMessage::PeerSyncAllowRelayToggled(on)
+            }),
+            card_description(
+                mode,
+                "Reach paired devices over the internet when you are on a VPN or mobile data, not just the same Wi-Fi. Off by default; sync stays encrypted and only paired devices can connect.",
+            ),
+            text("Flipping this restarts the listener so it takes effect right away.")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill);
+
+    column![device_card, paired_card, media_card]
+        .spacing(spacing::MD)
         .into()
 }
 
@@ -2431,13 +2488,13 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
-        section_label(
+        card_title(mode, "Essential MCP"),
+        meta_pair(
             mode,
-            format!(
-                "MCP CONNECTION · {}",
-                state.sync_status.mode_label.to_uppercase()
-            ),
-        ),
+            "MODE".to_owned(),
+            state.sync_status.mode_label.to_owned(),
+        )
+        .into(),
         text(state.sync_status.note.to_owned())
             .font(UI_FONT)
             .size(typography::BODY)
@@ -2493,35 +2550,6 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
                 .into(),
-            );
-            body.push(divider_subtle(mode).into());
-
-            let mut log_children: Vec<Element<'a, AppMessage>> = vec![section_label(
-                mode,
-                format!("PENDING LOCAL CHANGES · {}", state.pending_changes.len()),
-            )];
-            if state.pending_changes.is_empty() {
-                log_children.push(
-                    text("No local changes recorded yet.")
-                        .font(UI_FONT)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_muted))
-                        .into(),
-                );
-            } else {
-                log_children.extend(state.pending_changes.iter().map(|change| {
-                    meta_pair(
-                        mode,
-                        format!("#{} · {}", change.seq, change.kind),
-                        change.summary.clone(),
-                    )
-                    .into()
-                }));
-            }
-            body.push(
-                Column::with_children(log_children)
-                    .spacing(spacing::XS)
-                    .into(),
             );
         }
         McpAuthState::StartingOAuth => {
@@ -2719,9 +2747,57 @@ fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         }
     }
 
-    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
-        .width(Length::Fill)
-        .into()
+    let connection_card =
+        surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
+
+    // Second card (Disconnected only): the pending-changes log, split out of
+    // the connection card so the Mobile rhythm keeps one subject per card.
+    let mut cards: Vec<Element<'a, AppMessage>> = vec![connection_card.into()];
+    if matches!(state.mcp_auth, McpAuthState::Disconnected) {
+        let mut pending_body: Vec<Element<'a, AppMessage>> = vec![
+            Row::with_children(vec![
+                card_title(mode, "Pending local changes"),
+                text(state.pending_changes.len().to_string())
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_secondary))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .into(),
+        ];
+        if state.pending_changes.is_empty() {
+            pending_body.push(
+                text("No local changes recorded yet.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        } else {
+            pending_body.push(divider_subtle(mode).into());
+            pending_body.extend(state.pending_changes.iter().map(|change| {
+                meta_pair(
+                    mode,
+                    format!("#{} · {}", change.seq, change.kind),
+                    change.summary.clone(),
+                )
+                .into()
+            }));
+        }
+        cards.push(
+            surface_panel(
+                mode,
+                Column::with_children(pending_body).spacing(spacing::SM),
+            )
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    Column::with_children(cards).spacing(spacing::MD).into()
 }
 
 /// Settings: appearance, MCP connection/sync, and about note. Settled-form
@@ -2752,11 +2828,13 @@ fn animated_switch_row<'a>(
     .spacing(spacing::MD)
 }
 
-/// Settings with spring-animated appearance switches: the Dark mode pill
-/// tracks `motion.theme_toggle`, the nested Extra Dark (OLED) pill tracks
-/// `motion.extra_dark_toggle` (interactive under Dark mode, dimmed under
-/// Light mode), and the Reduce motion pill tracks `motion.reduced_motion_toggle`,
-/// all dispatching the exact same app-core messages as before.
+/// Settings with spring-animated appearance switches: the Extra dark (OLED)
+/// pill tracks `motion.extra_dark_toggle` (interactive under a dark tier,
+/// dimmed under Light mode) and the Reduce motion pill tracks
+/// `motion.reduced_motion_toggle`, all dispatching the exact same app-core
+/// messages as before. Theme itself is a Light/Dark pill selector that
+/// dispatches `ToggleTheme` (its spring still drives the Extra dark switch's
+/// dark-tier enablement).
 pub fn settings_with_motion<'a>(
     state: &'a AppState,
     motion: &MotionState,
@@ -2764,7 +2842,7 @@ pub fn settings_with_motion<'a>(
     let mode = state.theme;
     let tokens = tokens_for(mode);
 
-    // Nested under Dark mode: interactive while a dark tier is active;
+    // Extra dark (OLED) switch: interactive while a dark tier is active;
     // while Light mode is on the row is inert — the switch renders disabled
     // (0.5 alpha, no press handler) and ToggleExtraDark is never dispatched.
     let extra_switch: Element<'a, AppMessage> = if state.theme.is_dark() {
@@ -2786,32 +2864,62 @@ pub fn settings_with_motion<'a>(
     } else {
         styles::with_alpha(parse_hex(tokens.text_primary), 0.5)
     };
-    let extra_dark_slot: Element<'a, AppMessage> = container(
-        Row::with_children(vec![
-            text("Extra Dark (OLED)")
+    let extra_desc_color = if state.theme.is_dark() {
+        parse_hex(tokens.text_secondary)
+    } else {
+        styles::with_alpha(parse_hex(tokens.text_secondary), 0.5)
+    };
+    // Mobile's `SettingsSwitchSection` anatomy: title and description stacked
+    // in one column, the switch centred against the combined block.
+    let extra_dark_row: Element<'a, AppMessage> = Row::with_children(vec![
+        column![
+            text("Extra dark")
                 .font(UI_FONT_SEMIBOLD)
                 .size(typography::BODY)
                 .color(extra_label_color)
-                .width(Length::Fill)
-                .into(),
-            extra_switch,
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::MD),
-    )
-    .padding(Padding {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: spacing::MD,
-    })
+                .width(Length::Fill),
+            text("Pure-black OLED variant of Dark. Available while Dark is selected.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(extra_desc_color)
+                .width(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .into(),
+        extra_switch,
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD)
     .into();
+
+    // Theme selector pills (Mobile `EssenciaPillRow`). Desktop has no System
+    // tier, so the two fixed themes are the pills: tapping the other pill
+    // dispatches `ToggleTheme`, and tapping the already-selected pill
+    // re-selects the Appearance tab — an idempotent no-op in app-core rather
+    // than an accidental flip.
+    let dark_selected = state.theme.is_dark();
+    let theme_pills: Vec<Element<'a, AppMessage>> = [("Light", false), ("Dark", true)]
+        .into_iter()
+        .map(|(label, wants_dark)| {
+            let selected = dark_selected == wants_dark;
+            clickable_chip(
+                mode,
+                label,
+                selected,
+                if selected {
+                    AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance))
+                } else {
+                    AppMessage::ToggleTheme
+                },
+            )
+        })
+        .collect();
 
     // Bound with an explicit element type: `.into()` inside the column
     // macro cannot infer the target element (E0283).
     let clipboard_switch: Element<'_, AppMessage> = toggle_switch(
         mode,
-        "Auto-detect clipboard",
+        "Clipboard auto-detect",
         state.clipboard_suggest_enabled,
         AppMessage::SetClipboardSuggestEnabled,
     )
@@ -2829,27 +2937,23 @@ pub fn settings_with_motion<'a>(
     .width(Length::Fill)
     .into();
 
-    let appearance = surface_panel(
+    // Card 1 — Theme (Mobile `SettingsAppearancePage.kt`): title, description,
+    // the selector pills, a divider, and the Extra dark switch, with the live
+    // theme/status readout underneath.
+    let theme_card = surface_panel(
         mode,
         column![
-            section_label(mode, "APPEARANCE"),
-            animated_switch_row(
+            card_title(mode, "Theme"),
+            card_description(
                 mode,
-                "Dark mode",
-                state.theme.is_dark(),
-                motion.theme_toggle.clamped(),
-                |_| AppMessage::ToggleTheme,
+                "Choose how Essencia looks. Light and Dark are fixed tiers; Extra dark adds the pure-black OLED variant.",
             ),
-            extra_dark_slot,
-            animated_switch_row(
-                mode,
-                "Reduce motion",
-                state.reduced_motion,
-                motion.reduced_motion_toggle.clamped(),
-                |_| AppMessage::ToggleReducedMotion,
-            ),
-            clipboard_switch,
-            reminders_switch,
+            Row::with_children(theme_pills)
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .wrap(),
+            divider_subtle(mode),
+            extra_dark_row,
             text(format!(
                 "Current theme: {} · {}",
                 match state.theme {
@@ -2868,6 +2972,48 @@ pub fn settings_with_motion<'a>(
     )
     .width(Length::Fill);
 
+    // Card 2 — Behavior: Desktop-only controls Mobile has no page for, kept
+    // functional (Reduce motion stays spring-animated) and grouped into the
+    // same card rhythm.
+    let behavior_card = surface_panel(
+        mode,
+        column![
+            card_title(mode, "Behavior"),
+            card_description(
+                mode,
+                "Motion and workspace habits on this machine.",
+            ),
+            divider_subtle(mode),
+            animated_switch_row(
+                mode,
+                "Reduce motion",
+                state.reduced_motion,
+                motion.reduced_motion_toggle.clamped(),
+                |_| AppMessage::ToggleReducedMotion,
+            ),
+            card_description(
+                mode,
+                "Cuts slide, spring, and press animations across the workspace.",
+            ),
+            divider_subtle(mode),
+            clipboard_switch,
+            card_description(
+                mode,
+                "Suggests a Quick Capture when new clipboard content looks like a note or screenshot.",
+            ),
+            divider_subtle(mode),
+            reminders_switch,
+            card_description(
+                mode,
+                "Opt-in nudges for tasks with a due date; the shell checks every 30 seconds while open.",
+            ),
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill);
+
+    let appearance = column![theme_card, behavior_card].spacing(spacing::MD);
+
     let note: Element<'_, AppMessage> = match &state.load_state {
         ViewLoadState::Error(message) => {
             copyable_error_banner(mode, message, AppMessage::CopyToClipboard(message.clone()))
@@ -2877,17 +3023,16 @@ pub fn settings_with_motion<'a>(
     let about = surface_panel(
         mode,
         column![
-            section_label(mode, "ABOUT"),
-            text("Essencia is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
+            card_title(mode, "Essencia"),
             text(about_version_line(state.app_version, state.core_version))
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_secondary))
                 .width(Length::Fill),
+            card_description(
+                mode,
+                "Essencia is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.",
+            ),
             note,
         ]
         .spacing(spacing::SM),
@@ -2903,7 +3048,7 @@ pub fn settings_with_motion<'a>(
     let licenses = surface_panel(
         mode,
         column![
-            section_label(mode, "OPEN-SOURCE LICENSES"),
+            card_title(mode, "Open-source licenses"),
             text(open_source_headline())
                 .font(UI_FONT)
                 .size(typography::SMALL)
@@ -2933,9 +3078,9 @@ pub fn settings_with_motion<'a>(
                 }
                 let subtitle = match tab {
                     SettingsTab::Appearance => {
-                        "Dark mode, Extra Dark (OLED), reduced motion, clipboard auto-detect, and task due reminders"
+                        "Theme, Extra dark (OLED), reduced motion, clipboard auto-detect, and task due reminders"
                     }
-                    SettingsTab::LocalAi => "Hardware probe, model presets, and GPU/CPU offload",
+                    SettingsTab::LocalAi => "Engine mode, compute target, and model packs",
                     SettingsTab::Hotkeys => "Quick Capture tap/hold and workspace shortcuts",
                     SettingsTab::Storage => {
                         "Local SQLite database, reset sample data, and clear workspace"
@@ -2989,7 +3134,7 @@ pub fn settings_with_motion<'a>(
                     Some(AppMessage::SelectSettingsTab(None)),
                 )
                 .into(),
-                text(tab.label().to_uppercase())
+                text(tab.label())
                     .font(MONO_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_muted))
