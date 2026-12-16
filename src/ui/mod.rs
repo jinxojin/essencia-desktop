@@ -258,6 +258,32 @@ pub fn quick_capture_field_focus_task(field: QuickCaptureField) -> Task<AppMessa
     iced::widget::operation::focus(quick_capture_field_id(field))
 }
 
+/// Keyboard-only fallback for `Tab`/`Shift+Tab` outside Quick Capture:
+/// dispatches Iced's native `focus_next`/`focus_previous` operations, which
+/// wrap around every focusable widget in the tree (Phase 7 audit: Iced 0.14
+/// registers focus only for `text_input`/`text_editor` — buttons and other
+/// controls stay unreachable by keyboard upstream, documented honestly in
+/// `docs/ACCESSIBILITY.md` rather than papered over).
+pub fn focus_cycle_task(reverse: bool) -> Task<AppMessage> {
+    if reverse {
+        iced::widget::operation::focus_previous()
+    } else {
+        iced::widget::operation::focus_next()
+    }
+}
+
+/// Pure routing gate for the `Tab`/`Shift+Tab` keystroke: `Some(reverse)`
+/// when a `QuickCaptureCycleField` message must fall back to native focus
+/// cycling because Quick Capture is CLOSED (previously the keystroke was
+/// dropped, so main views had no keyboard traversal at all), `None` when the
+/// Quick Capture drawer owns the cycle or the message is not a cycle.
+pub fn focus_cycle_fallback(quick_capture_open: bool, message: &AppMessage) -> Option<bool> {
+    match message {
+        AppMessage::QuickCaptureCycleField { reverse } if !quick_capture_open => Some(*reverse),
+        _ => None,
+    }
+}
+
 /// Proportional vertical scroll offset (`0.0` = first row at the top, `1.0` =
 /// last row at the bottom) for the highlighted Spotlight result. Pure and
 /// total-guarded: `total == 0` (no results) or a single row yields `0.0`, and
@@ -949,8 +975,10 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
 /// While Search is open, `↑`/`↓`/`Enter` drive the result cursor
 /// ([`search_nav_message`]); while it is closed those keys flow through
 /// untouched. `Tab`/`Shift+Tab` map to the Quick Capture field cycle
-/// ([`quick_capture_tab_message`]) — dropped in [`update`] unless Quick
-/// Capture is open, so native focus traversal is never hijacked elsewhere.
+/// ([`quick_capture_tab_message`]) — in [`update`] the cycle owns them only
+/// while Quick Capture is open, and everywhere else they fall back to
+/// [`focus_cycle_task`] (`focus_next`/`focus_previous`), so keyboard-only
+/// focus traversal works in the main views without ever being hijacked.
 /// `iced::window::frames()` is batched in ONLY while [`should_request_frames`]
 /// holds (springs animating, voice telemetry live, or an AI-processing pulse),
 /// and `iced::event::listen()` mouse CursorMoved/CursorLeft events are
@@ -1085,9 +1113,10 @@ fn cursor_moved_message(event: iced::Event, status: iced::event::Status) -> Opti
 /// follows the cursor. Ordinary typing never refocuses.
 ///
 /// The Search result cursor and the Quick Capture `Tab` cycle are gated here:
-/// while the matching overlay is closed the mapped messages are dropped before
-/// touching app state — the focused widget still receives its own key event
-/// normally, so nothing is ever swallowed.
+/// while the matching overlay is closed the mapped messages are dropped (or,
+/// for `Tab`/`Shift+Tab`, fall back to [`focus_cycle_task`]) before touching
+/// app state — the focused widget still receives its own key event normally,
+/// so nothing is ever swallowed.
 #[cfg(test)]
 pub(crate) fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessage> {
     update_app(state, message).0
@@ -1207,8 +1236,12 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     {
         return (Task::none(), Vec::new());
     }
-    if !state.quick_capture_open && matches!(message, AppMessage::QuickCaptureCycleField { .. }) {
-        return (Task::none(), Vec::new());
+    if let Some(reverse) = focus_cycle_fallback(state.quick_capture_open, &message) {
+        // Quick Capture CLOSED: the `Tab`/`Shift+Tab` keystroke falls back to
+        // Iced's native focus traversal instead of being dropped, giving the
+        // main views keyboard-only focus cycling (Phase 7). App state is
+        // untouched — only the focus operation is dispatched.
+        return (focus_cycle_task(reverse), Vec::new());
     }
     let open_before = state.search_open;
     let capture_before = state.quick_capture_open;
@@ -2022,6 +2055,70 @@ mod tests {
             focus_target(true, false, "", &state),
             Some(FocusTarget::QuickCapture)
         );
+    }
+
+    #[test]
+    fn tab_falls_back_to_native_focus_cycle_outside_quick_capture() {
+        // Routing gate (pure): closed → fallback with the keystroke's
+        // direction, open → the drawer keeps owning Tab/Shift+Tab.
+        assert_eq!(
+            focus_cycle_fallback(
+                false,
+                &AppMessage::QuickCaptureCycleField { reverse: false }
+            ),
+            Some(false),
+            "Tab while closed must fall forward to focus_next"
+        );
+        assert_eq!(
+            focus_cycle_fallback(false, &AppMessage::QuickCaptureCycleField { reverse: true }),
+            Some(true),
+            "Shift+Tab while closed must fall back to focus_previous"
+        );
+        assert_eq!(
+            focus_cycle_fallback(true, &AppMessage::QuickCaptureCycleField { reverse: false }),
+            None,
+            "the open drawer owns the cycle"
+        );
+        assert_eq!(
+            focus_cycle_fallback(false, &AppMessage::CloseOverlay),
+            None,
+            "only cycle messages trigger the fallback"
+        );
+
+        // Closed drawer: exactly the focus operation is dispatched and app
+        // state stays untouched (the keystroke is never swallowed).
+        let mut state = LaunchOptions::default().boot();
+        let task = update(
+            &mut state,
+            AppMessage::QuickCaptureCycleField { reverse: false },
+        );
+        assert!(task.units() > 0, "Tab while closed dispatches focus_next");
+        assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+        let task = update(
+            &mut state,
+            AppMessage::QuickCaptureCycleField { reverse: true },
+        );
+        assert!(
+            task.units() > 0,
+            "Shift+Tab while closed dispatches focus_previous"
+        );
+        assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+        assert!(!state.quick_capture_open && !state.search_open);
+
+        // Open drawer: unchanged Quick Capture field cycle (Title→Details→Due
+        // forward, reverse rewinds), driven by core state, not Iced ops.
+        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        assert!(state.quick_capture_open);
+        let _ = update(
+            &mut state,
+            AppMessage::QuickCaptureCycleField { reverse: false },
+        );
+        assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
+        let _ = update(
+            &mut state,
+            AppMessage::QuickCaptureCycleField { reverse: true },
+        );
+        assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
     }
 
     #[test]

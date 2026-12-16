@@ -15,8 +15,8 @@ use crate::app::{
     self, AppMessage, AppState, Capture, CaptureKind, TaskStatus, ThemeMode, format_mm_ss,
 };
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, checkbox_glyph_animated, clickable_chip, edit_icon_button,
-    icon_button, labeled_input, toggle_switch, trash_icon_button,
+    ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated, clickable_chip,
+    edit_icon_button, icon_button, labeled_input, toggle_switch, trash_icon_button,
 };
 use crate::ui::components::feedback::ai_processing_badge;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
@@ -348,7 +348,9 @@ pub fn inspector_with_motion<'a>(
         {
             // Slice 2B: the preview is a clean ghost button — clicking it raises
             // the centered image lightbox. Zero inline Style closures: the frame
-            // rides on `media_frame_style`, the button on `ghost_button`.
+            // rides on `media_frame_style`, the button on `ghost_button`, and
+            // Phase 7 adds the standard `View full image` hover tooltip so the
+            // media-only control carries a text label like every icon button.
             let preview = container(
                 image(handle)
                     .width(Length::Fill)
@@ -356,13 +358,16 @@ pub fn inspector_with_motion<'a>(
                     .content_fit(ContentFit::Contain),
             )
             .style(styles::media_frame_style(mode));
-            original = original.push(
+            original = original.push(button_with_tooltip(
+                mode,
                 button(preview)
                     .width(Length::Fill)
                     .padding(0)
                     .style(styles::ghost_button(mode))
-                    .on_press(trigger),
-            );
+                    .on_press(trigger)
+                    .into(),
+                "View full image",
+            ));
         }
         if capture.kind == CaptureKind::Screenshot {
             if capture.image_asset.is_none() {

@@ -27,7 +27,11 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   (SKILL.md + 5 references, synchronized with TOKENS.toml/theme/docs).
 - [x] Component library (buttons, cards, lists) implemented in `src/ui/components`
   (`controls/surfaces/feedback/state.rs`, specs from `docs/COMPONENTS.md`; 45/45 tests).
-- [ ] Light/Dark parity audit against WCAG contrast (see ACCESSIBILITY.md).
+- [x] Light/Dark parity audit against WCAG contrast (2026-12-16): automated
+  WCAG 2.1 AA contrast suite in `src/ui/theme/mod.rs` (body ≥4.5:1, UI/large/
+  focus-ring ≥3.0:1 across Light/Dark/Extra Dark incl. Essential Yellow
+  pairs); verified matrix + recorded marginal findings in ACCESSIBILITY.md;
+  `design/TOKENS.toml` intentionally unchanged.
 
 ## Phase 3 — Design build-out — ✅ done (2026-12-04)
 - [x] Bundle OFL-1.1 fonts (Geist, Geist Mono, Doto, Newsreader) in `assets/`,
@@ -118,8 +122,15 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   global info toast, and a test-gated `notify-send` on Linux — zero new
   dependencies, zero migrations.
 
-## Phase 7 — Accessibility & input polish — ☐
-- [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.
+## Phase 7 — Accessibility & input polish — ✅ done (2026-12-16)
+- [x] Keyboard-only navigation audit: `Tab`/`Shift+Tab` now fall back to
+  `operation::focus_next`/`focus_previous` outside Quick Capture
+  (`ui::focus_cycle_task` + `focus_cycle_fallback`, unit-tested); full key
+  table + icon-only control audit in `docs/ACCESSIBILITY.md`.
+- [x] Icon-only control labels: all glyph buttons already carry hover
+  tooltips; the inspector image-preview lightbox trigger gained
+  `button_with_tooltip("View full image")`. Screen-reader/AccessKit and the
+  Iced 0.14 button-focus gap documented honestly (no TOKENS.toml changes).
 
 ## Phase 8 — Packaging — 🔄 in progress (Linux entry shipped 2026-12-16)
 - [x] Linux desktop entry `packaging/linux/essencia.desktop` (freedesktop

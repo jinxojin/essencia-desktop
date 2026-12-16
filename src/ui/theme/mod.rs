@@ -584,4 +584,254 @@ mod tests {
             theme_for(ThemeMode::ExtraDark).palette()
         );
     }
+
+    // --- WCAG 2.1 AA contrast audit (Phase 2 parity + Phase 7) ----------
+    //
+    // Pure sRGB math over the hex token strings: relative luminance per
+    // WCAG 2.1, then the (L1 + 0.05) / (L2 + 0.05) contrast ratio. Body
+    // text must reach 4.5:1; large text (≥18px bold / ≥24px), UI parts,
+    // and the focus ring must reach 3.0:1. `design/TOKENS.toml` is the
+    // source of truth and is NEVER adjusted here — marginal pairs are
+    // recorded as findings in docs/ACCESSIBILITY.md instead.
+    fn wcag_luminance(hex: &str) -> f64 {
+        let value = u32::from_str_radix(&hex[1..], 16).expect("token is #RRGGBB");
+        let channel = |shift: u32| {
+            let c = ((value >> shift) & 0xFF) as f64 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    /// WCAG 2.1 contrast ratio between two `#RRGGBB` tokens (1.0..21.0).
+    fn contrast_ratio(foreground: &str, background: &str) -> f64 {
+        let mut a = wcag_luminance(foreground);
+        let mut b = wcag_luminance(background);
+        if a < b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        (a + 0.05) / (b + 0.05)
+    }
+
+    fn assert_body_pair(foreground: &str, background: &str, label: &str) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(ratio >= 4.5, "{label}: {ratio:.2}:1 < 4.5:1 (AA body)");
+    }
+
+    fn assert_ui_pair(foreground: &str, background: &str, label: &str) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(ratio >= 3.0, "{label}: {ratio:.2}:1 < 3.0:1 (AA UI/large)");
+    }
+
+    /// (foreground, background) text pairs that must clear 4.5:1 in every
+    /// palette: display/primary/secondary text on the three surface tiers,
+    /// the red signal text tier, status colors, ink-on-yellow, and the
+    /// Essential Yellow label pair.
+    fn body_pairs(tokens: ColorTokens) -> [(&'static str, &'static str, &'static str); 17] {
+        [
+            (tokens.text_display, tokens.background, "display/bg"),
+            (tokens.text_display, tokens.surface, "display/surface"),
+            (tokens.text_primary, tokens.background, "primary/bg"),
+            (tokens.text_primary, tokens.surface, "primary/surface"),
+            (tokens.text_primary, tokens.surface_raised, "primary/raised"),
+            (tokens.text_secondary, tokens.background, "secondary/bg"),
+            (tokens.text_secondary, tokens.surface, "secondary/surface"),
+            (
+                tokens.text_secondary,
+                tokens.surface_raised,
+                "secondary/raised",
+            ),
+            (tokens.accent_text, tokens.background, "accent_text/bg"),
+            (tokens.accent_text, tokens.surface, "accent_text/surface"),
+            (tokens.error, tokens.surface, "error/surface"),
+            (tokens.success, tokens.surface, "success/surface"),
+            (tokens.warning, tokens.surface, "warning/surface"),
+            (
+                tokens.essential_yellow_ink,
+                tokens.essential_yellow,
+                "yi_ink/yellow",
+            ),
+            (
+                tokens.essential_yellow_text,
+                tokens.essential_yellow_surface,
+                "yi_text/yi_surface",
+            ),
+            (
+                tokens.essential_yellow_text,
+                tokens.background,
+                "yi_text/bg",
+            ),
+            (
+                tokens.essential_yellow_text,
+                tokens.surface,
+                "yi_text/surface",
+            ),
+        ]
+    }
+
+    #[test]
+    fn light_body_pairs_meet_wcag_aa() {
+        for (fg, bg, pair) in body_pairs(LIGHT_TOKENS) {
+            assert_body_pair(fg, bg, &format!("Light {pair}"));
+        }
+    }
+
+    #[test]
+    fn dark_body_pairs_meet_wcag_aa() {
+        for (fg, bg, pair) in body_pairs(DARK_TOKENS) {
+            assert_body_pair(fg, bg, &format!("Dark {pair}"));
+        }
+    }
+
+    #[test]
+    fn extra_dark_body_pairs_meet_wcag_aa() {
+        for (fg, bg, pair) in body_pairs(EXTRA_DARK_TOKENS) {
+            assert_body_pair(fg, bg, &format!("ExtraDark {pair}"));
+        }
+    }
+
+    #[test]
+    fn focus_rings_meet_wcag_aa_ui_contrast() {
+        let palettes = [
+            ("Light", LIGHT_TOKENS),
+            ("Dark", DARK_TOKENS),
+            ("ExtraDark", EXTRA_DARK_TOKENS),
+        ];
+        for (name, tokens) in palettes {
+            assert_ui_pair(
+                tokens.focus_ring,
+                tokens.background,
+                &format!("{name} focus/bg"),
+            );
+            assert_ui_pair(
+                tokens.focus_ring,
+                tokens.surface,
+                &format!("{name} focus/surface"),
+            );
+        }
+    }
+
+    #[test]
+    fn ui_parts_and_signal_fills_meet_wcag_aa() {
+        let palettes = [
+            ("Light", LIGHT_TOKENS),
+            ("Dark", DARK_TOKENS),
+            ("ExtraDark", EXTRA_DARK_TOKENS),
+        ];
+        for (name, tokens) in palettes {
+            // Red signal fill as a UI part and its white ink as label text.
+            assert_ui_pair(
+                tokens.accent,
+                tokens.background,
+                &format!("{name} accent/bg"),
+            );
+            assert_ui_pair(
+                tokens.accent,
+                tokens.surface,
+                &format!("{name} accent/surface"),
+            );
+            assert_body_pair(
+                tokens.accent_ink,
+                tokens.accent,
+                &format!("{name} accent_ink/accent"),
+            );
+        }
+        // Essential Yellow as a UI fill on the dark tiers (its ink carries
+        // the label; on the light tier the fill is decorative, see below).
+        assert_body_pair(
+            DARK_TOKENS.essential_yellow,
+            DARK_TOKENS.background,
+            "Dark yellow/bg",
+        );
+        assert_body_pair(
+            DARK_TOKENS.essential_yellow,
+            DARK_TOKENS.surface,
+            "Dark yellow/surface",
+        );
+        assert_body_pair(
+            EXTRA_DARK_TOKENS.essential_yellow,
+            EXTRA_DARK_TOKENS.background,
+            "ExtraDark yellow/bg",
+        );
+        assert_body_pair(
+            EXTRA_DARK_TOKENS.essential_yellow,
+            EXTRA_DARK_TOKENS.surface,
+            "ExtraDark yellow/surface",
+        );
+    }
+
+    #[test]
+    fn essential_yellow_light_label_meets_elevated_target() {
+        // docs/ACCESSIBILITY.md holds the AI-badge label pair to a tighter
+        // 5.5:1 target than plain AA body (measured ≈5.94:1).
+        assert!(
+            contrast_ratio(
+                LIGHT_TOKENS.essential_yellow_text,
+                LIGHT_TOKENS.essential_yellow_surface
+            ) >= 5.5,
+            "Light yi_text/yi_surface must reach the 5.5:1 badge target"
+        );
+    }
+
+    #[test]
+    fn muted_text_passes_as_large_text_on_background_tiers() {
+        // `text_muted` is reserved for large text / UI parts only (3.0:1).
+        let palettes = [
+            ("Light", LIGHT_TOKENS),
+            ("Dark", DARK_TOKENS),
+            ("ExtraDark", EXTRA_DARK_TOKENS),
+        ];
+        for (name, tokens) in palettes {
+            assert_ui_pair(
+                tokens.text_muted,
+                tokens.background,
+                &format!("{name} muted/bg"),
+            );
+        }
+        // Light/Dark muted also clear 3.0:1 on the card surface tier.
+        assert_ui_pair(
+            LIGHT_TOKENS.text_muted,
+            LIGHT_TOKENS.surface,
+            "Light muted/surface",
+        );
+        assert_ui_pair(
+            DARK_TOKENS.text_muted,
+            DARK_TOKENS.surface,
+            "Dark muted/surface",
+        );
+    }
+
+    #[test]
+    fn known_marginal_pairs_are_recorded_findings_not_assertions() {
+        // Honest audit findings pinned so a future token change that FIXES
+        // (or worsens) them fails loudly instead of silently. Recorded in
+        // docs/ACCESSIBILITY.md; TOKENS.toml parity tests forbid editing.
+        // 1. Extra Dark muted on card tiers is under 3.0:1 even for large
+        //    text → muted copy must sit on the OLED background, not on
+        //    #0E0E0E/#171717 surfaces.
+        assert!(
+            contrast_ratio(EXTRA_DARK_TOKENS.text_muted, EXTRA_DARK_TOKENS.surface) < 3.0,
+            "recorded: ExtraDark muted/surface measured ≈2.80:1"
+        );
+        // 2. Dark muted on the raised tier is just under 3.0:1.
+        assert!(
+            contrast_ratio(DARK_TOKENS.text_muted, DARK_TOKENS.surface_raised) < 3.0,
+            "recorded: Dark muted/raised measured ≈2.91:1"
+        );
+        // 3. The Light Essential Yellow fill is decorative on light
+        //    surfaces — text on it rides through `essential_yellow_ink` /
+        //    `essential_yellow_text`, never the fill vs surface itself.
+        assert!(
+            contrast_ratio(LIGHT_TOKENS.essential_yellow, LIGHT_TOKENS.surface) < 3.0,
+            "recorded: Light yellow/surface is decorative-only"
+        );
+        // 4. Light muted on the plain background is razor-thin (≈3.00:1).
+        assert!(
+            contrast_ratio(LIGHT_TOKENS.text_muted, LIGHT_TOKENS.background) < 3.1,
+            "recorded: Light muted/bg measured ≈3.00:1 — zero margin"
+        );
+    }
 }

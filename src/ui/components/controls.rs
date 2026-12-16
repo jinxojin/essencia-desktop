@@ -120,6 +120,26 @@ pub fn icon_button<'a, Message: Clone + 'a>(
     tooltip(button, tip, Position::Bottom).into()
 }
 
+/// Attach the standard bottom hover tooltip to an already-built button —
+/// the accessibility-label escape hatch for icon-only or media-only controls
+/// [`icon_button`] does not cover (e.g. the inspector's image-preview
+/// lightbox trigger). Same tip chrome as [`icon_button`]: `SMALL` semibold
+/// text on the raised surface panel.
+pub fn button_with_tooltip<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    button: Element<'a, Message>,
+    tooltip_label: &'a str,
+) -> Element<'a, Message> {
+    let tip = container(
+        text(tooltip_label)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL),
+    )
+    .padding([spacing::XS, spacing::SMD])
+    .style(surface_raised_panel(mode));
+    tooltip(button, tip, Position::Bottom).into()
+}
+
 /// The container style for a chip pill; `selected` inverts to monochrome.
 pub fn chip_appearance(
     mode: ThemeMode,

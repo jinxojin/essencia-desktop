@@ -49,8 +49,9 @@ pub(super) fn search_nav_message(key: Key<&str>) -> Option<AppMessage> {
 /// `QuickCaptureCycleField { reverse: true }`. Command-modified `Tab` and every
 /// other key map to `None` so the keystroke keeps flowing to the focused
 /// widget. The gate lives in [`update`]: while Quick Capture is CLOSED the
-/// message is dropped there, so plain `Tab` keeps Iced's native focus
-/// traversal everywhere else.
+/// message falls back to the shell's native focus cycle
+/// ([`crate::ui::focus_cycle_task`]), so plain `Tab` traverses focusable
+/// widgets everywhere else.
 pub(super) fn quick_capture_tab_message(
     key: Key<&str>,
     modifiers: Modifiers,
