@@ -8,10 +8,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
-use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::fs::{self, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Maximum automatic resume retries after transient mid-stream disconnects or
+/// 5xx responses (HuggingFace CDN / CloudFront frequently closes long-lived
+/// streams mid-body on multi-GB GGUF downloads).
+const MAX_DOWNLOAD_RETRIES: u32 = 5;
+
+/// Base backoff between retries in milliseconds (doubled per attempt, capped at
+/// 16 s; overridden to 10 ms in unit tests via `download_file_with_backoff`).
+const RETRY_BASE_DELAY_MS: u64 = 1_000;
+const RETRY_MAX_DELAY_MS: u64 = 16_000;
 
 /// Thread-safe progress handle shared between the downloader and the UI.
 #[derive(Debug, Clone)]
@@ -121,16 +134,90 @@ pub fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(part)
 }
 
+/// Parse the total entity size from a `Content-Range: bytes start-end/total`
+/// header (returns `None` for `*` or malformed headers).
+fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let (_, total_part) = header_value.rsplit_once('/')?;
+    total_part.trim().parse::<u64>().ok()
+}
+
+/// True for HTTP errors worth retrying (transport/body-decode/timeout/5xx);
+/// false for permanent 4xx responses (404, 403, 401, etc.).
+fn is_retryable_http_error(err: &reqwest::Error) -> bool {
+    if let Some(status) = err.status() {
+        status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+    } else {
+        true
+    }
+}
+
+/// Sleep up to `delay` while waking every 25 ms to honour cooperative cancel.
+async fn cancellable_sleep(delay: Duration, cancel: &AtomicBool) -> Result<(), DownloadError> {
+    let step = Duration::from_millis(25);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let nap = remaining.min(step);
+        tokio::time::sleep(nap).await;
+        remaining = remaining.saturating_sub(nap);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Stream-hash a completed file on disk in 64 KiB chunks so resumed multi-part
+/// downloads verify their SHA-256 identically to single-shot streams.
+async fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, DownloadError> {
+    let mut file = fs::File::open(path).await.map_err(DownloadError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let n = file.read(&mut buf).await.map_err(DownloadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
 /// Stream `url` into `dest` atomically: bytes go to `<dest>.part`, progress
-/// counters update per chunk, the shared cancel flag aborts mid-stream, an
-/// optional SHA-256 is verified over the streamed bytes, and the part file
-/// is renamed into place only on full success. On cancellation or any error
-/// the part file is removed.
+/// counters update per chunk, the shared cancel flag aborts mid-stream,
+/// transient mid-stream disconnects automatically resume via HTTP `Range`, an
+/// optional SHA-256 is verified over the completed bytes, and the part file
+/// is renamed into place only on full success. On cancellation or any
+/// unrecoverable error the part file is removed.
 pub async fn download_file(
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
     progress: DownloadProgress,
+) -> Result<PathBuf, DownloadError> {
+    download_file_with_backoff(
+        url,
+        dest,
+        expected_sha256,
+        progress,
+        RETRY_BASE_DELAY_MS,
+        RETRY_MAX_DELAY_MS,
+    )
+    .await
+}
+
+async fn download_file_with_backoff(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    progress: DownloadProgress,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
 ) -> Result<PathBuf, DownloadError> {
     let parsed = reqwest::Url::parse(url).map_err(|_| DownloadError::InvalidUrl(url.to_owned()))?;
     let part = part_path(dest);
@@ -139,41 +226,167 @@ pub async fn download_file(
         return Err(DownloadError::Cancelled);
     }
 
-    let client = reqwest::Client::builder()
-        .build()
-        .map_err(DownloadError::Http)?;
-    let response = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(DownloadError::Http)?
-        .error_for_status()
-        .map_err(DownloadError::Http)?;
-
-    if let Some(total) = response.content_length() {
-        progress.total_bytes.store(total, Ordering::Relaxed);
-    }
-
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .await
             .map_err(DownloadError::Io)?;
     }
-    let mut file = fs::File::create(&part).await.map_err(DownloadError::Io)?;
-    let mut hasher = Sha256::new();
-    let mut response = response;
 
-    let streamed = stream_to_file(&mut response, &mut file, &mut hasher, &progress).await;
-    if let Err(err) = streamed {
-        // Best-effort close, then always drop the incomplete part file.
-        let _ = file.shutdown().await;
-        remove_part(&part).await;
-        return Err(err);
+    // HTTP/1.1 + TCP keepalive + bounded read timeout avoids HuggingFace CDN
+    // HTTP/2 mid-stream resets ("error decoding response body") and lets
+    // stalled sockets fail fast into a Range resume.
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent("essencia/0.1")
+        .build()
+        .map_err(DownloadError::Http)?;
+
+    let mut written: u64 = 0;
+    let mut attempt: u32 = 0;
+    // Start fresh so stale leftover .part files from prior crashed runs never
+    // corrupt a new download.
+    remove_part(&part).await;
+
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            remove_part(&part).await;
+            return Err(DownloadError::Cancelled);
+        }
+
+        let mut req = client.get(parsed.clone());
+        if written > 0 {
+            req = req.header(RANGE, format!("bytes={written}-"));
+        }
+
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt < MAX_DOWNLOAD_RETRIES && is_retryable_http_error(&err) {
+                    attempt += 1;
+                    let delay_ms = base_delay_ms
+                        .saturating_mul(1_u64 << (attempt - 1).min(4))
+                        .min(max_delay_ms);
+                    if let Err(cancel_err) =
+                        cancellable_sleep(Duration::from_millis(delay_ms), &progress.cancel).await
+                    {
+                        remove_part(&part).await;
+                        return Err(cancel_err);
+                    }
+                    continue;
+                }
+                remove_part(&part).await;
+                return Err(DownloadError::Http(err));
+            }
+        };
+
+        let status = response.status();
+        // If we asked for a Range past the end because the previous attempt
+        // finished right before a socket close, accept the completed file.
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && written > 0 {
+            let known_total = progress.total_bytes.load(Ordering::Relaxed);
+            if known_total > 0 && written == known_total {
+                break;
+            }
+            // Otherwise restart from byte 0.
+            written = 0;
+            progress.downloaded_bytes.store(0, Ordering::Relaxed);
+            remove_part(&part).await;
+            attempt += 1;
+            if attempt > MAX_DOWNLOAD_RETRIES {
+                return Err(DownloadError::Http(
+                    response.error_for_status().unwrap_err(),
+                ));
+            }
+            continue;
+        }
+
+        let response = match response.error_for_status() {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt < MAX_DOWNLOAD_RETRIES && is_retryable_http_error(&err) {
+                    attempt += 1;
+                    let delay_ms = base_delay_ms
+                        .saturating_mul(1_u64 << (attempt - 1).min(4))
+                        .min(max_delay_ms);
+                    if let Err(cancel_err) =
+                        cancellable_sleep(Duration::from_millis(delay_ms), &progress.cancel).await
+                    {
+                        remove_part(&part).await;
+                        return Err(cancel_err);
+                    }
+                    continue;
+                }
+                remove_part(&part).await;
+                return Err(DownloadError::Http(err));
+            }
+        };
+
+        let resuming = written > 0 && status == StatusCode::PARTIAL_CONTENT;
+        let mut file = if resuming {
+            if let Some(total) = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .or_else(|| response.content_length().map(|rem| written + rem))
+            {
+                progress.total_bytes.store(total, Ordering::Relaxed);
+            }
+            OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .await
+                .map_err(DownloadError::Io)?
+        } else {
+            written = 0;
+            progress.downloaded_bytes.store(0, Ordering::Relaxed);
+            if let Some(total) = response.content_length() {
+                progress.total_bytes.store(total, Ordering::Relaxed);
+            }
+            fs::File::create(&part).await.map_err(DownloadError::Io)?
+        };
+
+        let mut response = response;
+        match stream_to_file(&mut response, &mut file, &progress, &mut written).await {
+            Ok(()) => {
+                file.shutdown().await.map_err(DownloadError::Io)?;
+                break;
+            }
+            Err(DownloadError::Http(err))
+                if attempt < MAX_DOWNLOAD_RETRIES && is_retryable_http_error(&err) =>
+            {
+                let _ = file.flush().await;
+                let _ = file.shutdown().await;
+                attempt += 1;
+                let delay_ms = base_delay_ms
+                    .saturating_mul(1_u64 << (attempt - 1).min(4))
+                    .min(max_delay_ms);
+                if let Err(cancel_err) =
+                    cancellable_sleep(Duration::from_millis(delay_ms), &progress.cancel).await
+                {
+                    remove_part(&part).await;
+                    return Err(cancel_err);
+                }
+            }
+            Err(err) => {
+                let _ = file.shutdown().await;
+                remove_part(&part).await;
+                return Err(err);
+            }
+        }
     }
-    file.shutdown().await.map_err(DownloadError::Io)?;
 
     if let Some(expected) = expected_sha256 {
-        let actual = to_hex(&hasher.finalize());
+        let actual = match sha256_file(&part, &progress.cancel).await {
+            Ok(digest) => digest,
+            Err(err) => {
+                remove_part(&part).await;
+                return Err(err);
+            }
+        };
         if !actual.eq_ignore_ascii_case(expected.trim()) {
             remove_part(&part).await;
             return Err(DownloadError::ChecksumMismatch {
@@ -193,8 +406,8 @@ pub async fn download_file(
 async fn stream_to_file(
     response: &mut reqwest::Response,
     file: &mut fs::File,
-    hasher: &mut Sha256,
     progress: &DownloadProgress,
+    written: &mut u64,
 ) -> Result<(), DownloadError> {
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -202,11 +415,10 @@ async fn stream_to_file(
         }
         let chunk = response.chunk().await.map_err(DownloadError::Http)?;
         let Some(bytes) = chunk else { break };
-        hasher.update(&bytes);
         file.write_all(&bytes).await.map_err(DownloadError::Io)?;
-        progress
-            .downloaded_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let len = bytes.len() as u64;
+        *written += len;
+        progress.downloaded_bytes.fetch_add(len, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -396,5 +608,110 @@ mod tests {
         tokio::fs::write(&present, b"x").await.unwrap();
         delete_file(&present).await.unwrap();
         assert!(!present.exists());
+    }
+
+    /// Server that drops the TCP connection after `cut_at` bytes on the first
+    /// request (triggering `error decoding response body`) and then honors
+    /// `Range: bytes=<offset>-` with `206 Partial Content` on subsequent tries.
+    async fn serve_flaky_range(body: Vec<u8>, cut_at: usize, support_range: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let first_served = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let range_start = req_text
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")
+                            .and_then(|rest| rest.split('-').next())
+                            .and_then(|num| num.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+
+                if !first_served.swap(true, Ordering::SeqCst) {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&body[..cut_at]).await;
+                    let _ = socket.shutdown().await;
+                } else if support_range && range_start > 0 && range_start < body.len() {
+                    let slice = &body[range_start..];
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        range_start,
+                        body.len() - 1,
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                    let _ = socket.shutdown().await;
+                } else {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn mid_stream_disconnect_resumes_via_range_206_and_verifies_sha256() {
+        let body: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let digest = to_hex(&Sha256::digest(&body));
+        let url = serve_flaky_range(body.clone(), 4096, true).await;
+        let dest = temp_dest("resume-206.bin");
+        let _ = tokio::fs::remove_file(&dest).await;
+        let progress = DownloadProgress::new();
+
+        let out = download_file_with_backoff(&url, &dest, Some(&digest), progress.clone(), 5, 20)
+            .await
+            .expect("Range 206 resume must recover from mid-stream EOF");
+        assert_eq!(out, dest);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert_eq!(
+            progress.downloaded_bytes.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert_eq!(
+            progress.total_bytes.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert!(!part_path(&dest).exists());
+        let _ = tokio::fs::remove_file(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn mid_stream_disconnect_restarts_cleanly_when_server_ignores_range() {
+        let body: Vec<u8> = (0..8_192).map(|i| ((i * 7) % 251) as u8).collect();
+        let digest = to_hex(&Sha256::digest(&body));
+        let url = serve_flaky_range(body.clone(), 2048, false).await;
+        let dest = temp_dest("resume-200.bin");
+        let _ = tokio::fs::remove_file(&dest).await;
+        let progress = DownloadProgress::new();
+
+        let out = download_file_with_backoff(&url, &dest, Some(&digest), progress.clone(), 5, 20)
+            .await
+            .expect("200 OK fallback must recover cleanly");
+        assert_eq!(out, dest);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert_eq!(
+            progress.downloaded_bytes.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert!(!part_path(&dest).exists());
+        let _ = tokio::fs::remove_file(&dest).await;
     }
 }
