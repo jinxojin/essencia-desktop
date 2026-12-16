@@ -221,6 +221,38 @@ pub fn keycap_button<'a, Message: Clone + 'a>(
     }
 }
 
+/// Wide selectable card (`width: Fill`, `MD` padding) driven by
+/// [`styles::processing_card_button_style`] while Local AI is enriching the
+/// capture, or [`styles::card_button_style`] at rest; disabled when `on_press`
+/// is `None`.
+pub fn card_button_with_processing(
+    mode: ThemeMode,
+    selected: bool,
+    processing: bool,
+    content: impl Into<Element<'static, AppMessage>>,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    if processing {
+        let btn = button(content)
+            .width(Length::Fill)
+            .padding(spacing::MD)
+            .style(styles::processing_card_button_style(mode, selected));
+        match on_press {
+            Some(message) => btn.on_press(message).into(),
+            None => btn.into(),
+        }
+    } else {
+        let btn = button(content)
+            .width(Length::Fill)
+            .padding(spacing::MD)
+            .style(styles::card_button_style(mode, selected));
+        match on_press {
+            Some(message) => btn.on_press(message).into(),
+            None => btn.into(),
+        }
+    }
+}
+
 /// Wide selectable card (`width: Fill`, `LG` padding) driven by
 /// [`styles::card_button_style`]; disabled (inert) when `on_press` is `None`.
 pub fn card_button(

@@ -27,10 +27,8 @@ use crate::app::{
     WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
-use crate::ui::components::feedback::{
-    ai_processing_badge, copyable_error_banner, empty_state, loading_state,
-};
-use crate::ui::components::surfaces::surface_raised_panel;
+use crate::ui::components::feedback::{copyable_error_banner, empty_state, loading_state};
+use crate::ui::components::surfaces::{card_button_with_processing, surface_raised_panel};
 pub use crate::ui::components::{
     ModalAnchor, card_button, checkbox_glyph, divider_subtle, list_row_button, modal_overlay,
 };
@@ -376,67 +374,100 @@ pub fn section_label<'a>(
 }
 
 /// Full-width capture card; clicking selects it for the inspector.
+/// One-line preview under the title (mirroring mobile `DesktopCaptureCard.kt`
+/// `capturePreview`): AI summary when present and distinct from the title,
+/// else the body/transcript — suppressed when it merely repeats or prefixes
+/// the title.
+pub fn capture_preview(capture: &Capture) -> Option<&str> {
+    let title = capture.title.trim();
+    let summary = capture.summary.trim();
+    if !summary.is_empty() && summary != title {
+        return Some(summary);
+    }
+    let fallback = if !capture.body.trim().is_empty() {
+        capture.body.trim()
+    } else {
+        capture.transcript.as_deref().unwrap_or("").trim()
+    };
+    if fallback.is_empty()
+        || fallback == title
+        || (!title.is_empty() && fallback.starts_with(title))
+    {
+        return None;
+    }
+    Some(fallback)
+}
+
+/// Interactive capture card (1:1 mirror of mobile `DesktopCaptureCard.kt`):
+/// optional 140px image frame first, then the title row with the mono meta
+/// stamp at its right (no kind label and no voice-memo box — form is evident
+/// from the card itself, playback lives in the inspector), and conditional
+/// secondary preview. While Local AI is enriching the capture, the card border
+/// tints Essential Yellow (ADR-0066) instead of adding a heavy text badge.
 pub fn capture_card(
     mode: ThemeMode,
     capture: &Capture,
     selected: bool,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let mut card = column![meta_row(
-        mode,
-        kind_title(capture.kind),
-        capture.created_label.clone()
-    )]
-    .spacing(spacing::XS);
+    let processing = capture.ai_status == AI_PROCESSING_STATUS;
+    let mut card = column![].spacing(spacing::SM);
+
     if let Some(handle) = capture
         .image_asset
         .as_deref()
         .and_then(media::sample_image_handle)
     {
         card = card.push(
-            image(handle)
-                .width(Length::Fill)
-                .height(Length::Fixed(140.0))
-                .content_fit(ContentFit::Cover),
-        );
-    }
-    if capture.kind == CaptureKind::Voice {
-        let duration = capture
-            .audio_duration
-            .clone()
-            .unwrap_or_else(|| "0:00".to_owned());
-        card = card.push(
             container(
-                text(format!("{duration} · voice memo"))
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted)),
+                image(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(140.0))
+                    .content_fit(ContentFit::Cover),
             )
-            .padding([spacing::XS, spacing::SM])
-            .style(styles::surface_raised_panel(mode)),
+            .width(Length::Fill)
+            .clip(true),
         );
     }
-    card = card.push(
-        text(capture.title.clone())
+
+    let title_text = if capture.title.trim().is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        capture.title.clone()
+    };
+    let title_row = Row::with_children(vec![
+        text(title_text)
             .font(UI_FONT_SEMIBOLD)
             .size(typography::BODY)
-            .color(parse_hex(tokens.text_display))
-            .width(Length::Fill),
-    );
-    card = card.push(
-        text(capture.summary.clone())
-            .font(UI_FONT)
-            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
+        text(capture.created_label.clone())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
             .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
-    );
-    if capture.ai_status == AI_PROCESSING_STATUS {
-        card = card.push(ai_processing_badge(mode, "AI PROCESSING"));
+            .into(),
+    ])
+    .align_y(Alignment::Start)
+    .spacing(spacing::SM)
+    .width(Length::Fill);
+    card = card.push(title_row);
+
+    if let Some(preview) = capture_preview(capture) {
+        card = card.push(
+            text(preview.to_owned())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        );
     }
+
     wrap_capture_right_press(
-        card_button(
+        card_button_with_processing(
             mode,
             selected,
+            processing,
             card,
             Some(AppMessage::SelectCapture(capture.id.clone())),
         ),
@@ -481,7 +512,7 @@ pub fn kind_title(kind: CaptureKind) -> &'static str {
     match kind {
         CaptureKind::Note => "Note",
         CaptureKind::Voice => "Voice",
-        CaptureKind::Screenshot => "Screenshot",
+        CaptureKind::Screenshot => "Image",
         CaptureKind::Web => "Web",
     }
 }

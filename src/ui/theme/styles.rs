@@ -699,6 +699,36 @@ pub fn borderless_input_style(
     }
 }
 
+/// Card button style with an Essential Yellow border tint while Local AI is
+/// processing the capture (mirroring mobile `DesktopCaptureCard` ADR-0066).
+pub fn processing_card_button_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, iced::widget::button::Status) -> iced::widget::button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let fill = parse_hex(if selected {
+        tokens.surface_raised
+    } else {
+        tokens.surface
+    });
+    let yellow_border = with_alpha(parse_hex(tokens.essential_yellow), 0.55);
+    let ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        let emphasis = status_emphasis(status);
+        iced::widget::button::Style {
+            background: Some(Background::Color(with_alpha(fill, emphasis))),
+            text_color: ink,
+            border: Border {
+                color: yellow_border,
+                width: 1.5,
+                radius: radius::MEDIUM.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
 /// Token button style for capture cards: `surface` fill (raised tier when
 /// selected), `divider_subtle` hairline (brightening to `divider_strong` on
 /// hover and when selected), radius `MEDIUM`, no shadow.
