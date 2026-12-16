@@ -43,6 +43,15 @@ otherwise record it as unknown and stop.
    access (later phases) must stay in `src/integrations`.
 10. Keep changes focused and minimal ("remaster", not overhaul). Do not
     broaden scope beyond the task; do not commit unless asked.
+11. **Cross-repo parity lockstep (`../essencia-mobile`).** Whenever a change
+    touches a shared contract — `design/TOKENS.toml`, `migrations/`,
+    `essencia-core` / `essencia-transport`, AI extraction `SYSTEM_PROMPT` or
+    model presets, backup schema, task reminders, or user-facing parity
+    features — keep the sibling mobile repo in lockstep: mirror the update
+    in `../essencia-mobile` in the same session when authorized, or record
+    the exact follow-up in `../essencia-mobile/docs/DESIGN_SYNC.md` and
+    `TASKS.md` before closing the task. Never let shared contracts drift
+    silently.
 
 ## 5-layer dependency graph (one direction only)
 
