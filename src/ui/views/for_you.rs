@@ -1,38 +1,42 @@
-//! For-you view: open-task hero, today's schedule, task checklist derived
-//! from captures, and the most recent captures. No dev load-state controls.
+//! For-you workspace: the 1:1 desktop mirror of mobile `ForYouScreen.kt`.
+//!
+//! Pinned filter pills (Overdue / Today / Tomorrow / Future / Past) with
+//! superscript bucket counts sit above a scrollable body that opens with the
+//! pending-task hero, then the pending tasks partitioned by structured due
+//! date — OVERDUE (yesterday and earlier) only when present, TODAY'S TASKS
+//! always with its empty state as the home anchor, UPCOMING (tomorrow and
+//! later) only when present. A selected pill shows just that bucket's section
+//! with its own empty state.
+//!
+//! There is deliberately no in-app capture here, and no schedule, flat task
+//! dump, or recent-captures list: capturing happens through the
+//! shortcut/hotkey surfaces. Every label comes from [`crate::app`] state and
+//! derivations — the view names no timestamp type and no sample copy.
 
-use iced::widget::{Row, column, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
+use iced::widget::{Row, button, column, container, scrollable, text};
+use iced::{Alignment, Element, Length, Padding};
 
-use crate::app::{AppMessage, AppState, ScheduleEntry, TaskStatus};
-use crate::ui::components::controls::{ButtonVariant, checkbox_glyph_animated, icon_button};
+use crate::app::{
+    AppMessage, AppState, ForYouBucket, ForYouSnapshot, SpaceTask, TaskStatus, ThemeMode,
+};
+use crate::ui::components::controls::{checkbox_glyph_animated, clickable_pill_with_count};
 use crate::ui::components::feedback::empty_state;
-use crate::ui::components::surfaces::{divider_subtle, surface_panel, surface_raised_panel};
+use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{
-    capture_card, clipboard_banner, list_row_button, owned_row, scroll_body, section_label,
-};
+use super::{clipboard_banner, list_row_button, owned_row, scroll_body, section_label};
 
-/// Task deletion is a local-store operation: hidden while Essential MCP is
-/// connected, where the app layer rejects `AppMessage::DeleteTask` anyway.
-fn allows_task_delete(state: &AppState) -> bool {
-    !state.sync_status.connected
-}
+/// Heading of the combined tomorrow-and-later section in the unfiltered home
+/// (mobile `ForYouScreen`): the Tomorrow/Future pill buckets split it.
+const UPCOMING_SECTION_TITLE: &str = "UPCOMING TASKS";
 
-/// The schedule delete message for one row: only captured event rows carry
-/// an `event_id`, and the affordance is local-store-only like task deletion.
-fn schedule_delete_message(state: &AppState, entry: &ScheduleEntry) -> Option<AppMessage> {
-    if allows_task_delete(state) {
-        entry.event_id.clone().map(AppMessage::DeleteEvent)
-    } else {
-        None
-    }
-}
+/// Fallback title for a task row whose title is blank (mobile `DueTaskRow`).
+const UNTITLED_TASK_LABEL: &str = "(untitled task)";
 
-/// The For-you workspace body. Settled-form delegation of
+/// The For-you workspace. Settled-form delegation of
 /// [`for_you_with_motion`] — checkbox endpoints render exactly as before.
 pub fn for_you(state: &AppState) -> Element<'static, AppMessage> {
     for_you_with_motion(state, &MotionState::from_state(state))
@@ -43,214 +47,343 @@ pub fn for_you(state: &AppState) -> Element<'static, AppMessage> {
 /// toggling a task fades/fills instead of popping.
 pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'static, AppMessage> {
     let mode = state.theme;
-    let tokens = tokens_for(mode);
-    let can_delete_tasks = allows_task_delete(state);
+    let snapshot = crate::app::for_you_snapshot(state);
 
-    let open_tasks = crate::app::open_task_count(state);
-    let hero = surface_raised_panel(
-        mode,
-        column![
-            section_label(mode, "FOR YOU"),
-            text(if open_tasks == 0 {
-                "Nothing open right now.".to_owned()
-            } else {
-                format!(
-                    "You have {open_tasks} open task{}.",
-                    if open_tasks == 1 { "" } else { "s" }
+    let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
+    if let Some(preview) = &state.clipboard_preview {
+        sections.push(clipboard_banner(mode, preview));
+    }
+    sections.push(pending_tasks_hero(mode, &snapshot));
+    match state.for_you_bucket {
+        // The full partitioned home: overdue and upcoming ride along only
+        // when they actually have tasks; Today is the always-present anchor.
+        None => {
+            if !snapshot.overdue.is_empty() {
+                sections.push(due_tasks_section(
+                    mode,
+                    motion,
+                    &snapshot,
+                    ForYouBucket::Overdue.section_title(),
+                    &snapshot.overdue,
+                    None,
+                ));
+            }
+            sections.push(due_tasks_section(
+                mode,
+                motion,
+                &snapshot,
+                ForYouBucket::Today.section_title(),
+                &snapshot.todays,
+                Some((
+                    ForYouBucket::Today.empty_title(),
+                    ForYouBucket::Today.empty_body(),
+                )),
+            ));
+            if !snapshot.upcoming.is_empty() {
+                sections.push(due_tasks_section(
+                    mode,
+                    motion,
+                    &snapshot,
+                    UPCOMING_SECTION_TITLE,
+                    &snapshot.upcoming,
+                    None,
+                ));
+            }
+        }
+        // One bucket at a time: the selected filter's section, with its own
+        // empty state.
+        Some(bucket) => {
+            sections.push(due_tasks_section(
+                mode,
+                motion,
+                &snapshot,
+                bucket.section_title(),
+                snapshot.bucket_tasks(bucket),
+                Some((bucket.empty_title(), bucket.empty_body())),
+            ));
+        }
+    }
+
+    column![
+        filter_pills(mode, state, &snapshot),
+        scroll_body(column(sections).spacing(spacing::MD))
+    ]
+    .spacing(spacing::SM)
+    .into()
+}
+
+/// The pinned filter-pill row (mobile collapsing section + horizontal scroll):
+/// five compact pills, each carrying its bucket count as a raised superscript,
+/// scrolling sideways instead of wrapping. Re-tapping the selected pill clears
+/// back to the full home — [`AppMessage::ToggleForYouBucket`] owns that rule.
+fn filter_pills(
+    mode: ThemeMode,
+    state: &AppState,
+    snapshot: &ForYouSnapshot<'_>,
+) -> Element<'static, AppMessage> {
+    let pills = Row::with_children(
+        ForYouBucket::PILLS
+            .iter()
+            .map(|bucket| {
+                clickable_pill_with_count(
+                    mode,
+                    bucket.pill_label().to_owned(),
+                    snapshot.bucket_count(*bucket),
+                    state.for_you_bucket == Some(*bucket),
+                    AppMessage::ToggleForYouBucket(*bucket),
                 )
             })
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::XL)
-            .color(parse_hex(tokens.text_display))
-            .width(Length::Fill),
-            text(format!(
-                "{} capture{} in this local space.",
-                state.captures.len(),
-                if state.captures.len() == 1 { "" } else { "s" },
-            ))
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
-        ]
+            .collect::<Vec<Element<AppMessage>>>(),
+    )
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+    let pills_row = container(pills).padding(Padding::ZERO.bottom(spacing::SM));
+    scrollable(pills_row)
+        .direction(ScrollDirection::Horizontal(
+            Scrollbar::new().width(3).scroller_width(3).spacing(0),
+        ))
+        .width(Length::Fill)
+        .height(Length::Shrink)
+        .style(styles::scrollable_style(mode))
+        .into()
+}
+
+/// The pending-task hero (mobile `PendingTasksHero`): deliberately no section
+/// label above it — the count line says it once. A big mono count beside the
+/// pluralised label, `{n} overdue` in the error ink while anything is overdue,
+/// and "Nothing open right now." when nothing is open at all.
+fn pending_tasks_hero(
+    mode: ThemeMode,
+    snapshot: &ForYouSnapshot<'_>,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let count = snapshot.pending.len();
+    let overdue = snapshot.overdue.len();
+
+    let mut detail = column![
+        text(if count == 1 {
+            "pending task"
+        } else {
+            "pending tasks"
+        })
+        .font(UI_FONT_SEMIBOLD)
+        .size(typography::MD)
+        .color(parse_hex(tokens.text_primary))
+        .width(Length::Fill)
+    ]
+    .spacing(spacing::XS);
+    if overdue > 0 {
+        detail = detail.push(
+            text(format!("{overdue} overdue"))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.error))
+                .width(Length::Fill),
+        );
+    } else if count == 0 {
+        detail = detail.push(
+            text("Nothing open right now.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        );
+    }
+
+    surface_panel(
+        mode,
+        owned_row(vec![
+            text(count.to_string())
+                .font(MONO_FONT)
+                .size(typography::DISPLAY)
+                .color(parse_hex(tokens.text_display))
+                .into(),
+            container(detail).width(Length::Fill).into(),
+        ])
         .spacing(spacing::SM),
     )
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .into()
+}
 
-    let schedule_entries = crate::app::todays_schedule_for_state(state);
-    let mut schedule_children: Vec<Element<AppMessage>> =
-        vec![section_label(mode, "TODAY'S SCHEDULE")];
-    if schedule_entries.is_empty() {
-        schedule_children.push(empty_state(
-            mode,
-            "Nothing scheduled today",
-            "Events you capture will line up here in time order.",
-        ));
-    } else {
-        schedule_children.extend(schedule_entries.iter().enumerate().map(|(index, entry)| {
-            // Same `list_row_button` geometry as the Tasks checklist rows
-            // (COMPONENTS DataRow spec): identical horizontal padding.
-            let row = list_row_button(
-                mode,
-                false,
-                Row::with_children(vec![
-                    text(entry.time.clone())
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fixed(116.0))
-                        .into(),
-                    text(entry.title.clone())
-                        .font(UI_FONT)
-                        .size(typography::BODY)
-                        .color(parse_hex(tokens.text_primary))
-                        .width(Length::Fill)
-                        .into(),
-                    text(entry.label.clone())
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::MD),
-                None,
-            );
-            // Ghost × on event rows only; task rows keep their checklist
-            // delete affordance.
-            let row = if let Some(message) = schedule_delete_message(state, entry) {
-                owned_row(vec![
-                    row,
-                    icon_button(
-                        mode,
-                        ButtonVariant::Ghost,
-                        "×",
-                        "Delete event",
-                        Some(message),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-            } else {
-                owned_row(vec![row])
-            };
+/// One due-date section (mobile `DueTasksSection`): section label over a
+/// single card of task rows, or the empty state when the section is empty.
+/// Callers omit a section entirely when it has no tasks and no empty state.
+fn due_tasks_section(
+    mode: ThemeMode,
+    motion: &MotionState,
+    snapshot: &ForYouSnapshot<'_>,
+    title: &'static str,
+    tasks: &[&SpaceTask],
+    empty: Option<(&'static str, &'static str)>,
+) -> Element<'static, AppMessage> {
+    if tasks.is_empty() {
+        return match empty {
+            Some((empty_title, empty_body)) => column![
+                section_label(mode, title),
+                empty_state(mode, empty_title, empty_body)
+            ]
+            .spacing(spacing::SM)
+            .into(),
+            None => section_label(mode, title),
+        };
+    }
+
+    let rows: Vec<Element<AppMessage>> = tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| {
+            let row = due_task_row(mode, motion, snapshot, task);
             if index > 0 {
                 column![divider_subtle(mode), row]
                     .spacing(spacing::XS)
                     .into()
             } else {
-                row.into()
+                row
             }
-        }));
-    }
-    let schedule =
-        surface_panel(mode, column(schedule_children).spacing(spacing::SM)).width(Length::Fill);
+        })
+        .collect();
 
-    let mut checklist_children: Vec<Element<AppMessage>> = vec![section_label(mode, "TASKS")];
-    if state.tasks.is_empty() {
-        checklist_children.push(empty_state(
-            mode,
-            "No tasks yet",
-            "Capture something and turn it into a task when you are ready.",
-        ));
+    column![
+        section_label(mode, title),
+        surface_panel(mode, column(rows).spacing(spacing::XS)).width(Length::Fill)
+    ]
+    .spacing(spacing::SM)
+    .into()
+}
+
+/// Whether one row's due label takes the red error ink: overdue at the
+/// snapshot's clock *and* not completed (mobile `DueTaskRow`) — a Past row is
+/// never red, however long past its due time it is.
+fn due_label_is_red(completed: bool, snapshot: &ForYouSnapshot<'_>, task: &SpaceTask) -> bool {
+    !completed && snapshot.task_is_overdue(task)
+}
+
+/// One task row (mobile `DueTaskRow`): the checkbox toggles completion, the
+/// title taps through to its source capture when the task has one, and the due
+/// label is derived live from the structured `due_at` — never the
+/// extraction-time snapshot — red only while genuinely overdue and open.
+fn due_task_row(
+    mode: ThemeMode,
+    motion: &MotionState,
+    snapshot: &ForYouSnapshot<'_>,
+    task: &SpaceTask,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let completed = task.status == TaskStatus::Completed;
+    let overdue = due_label_is_red(completed, snapshot, task);
+
+    let checkbox: Element<'static, AppMessage> = button(checkbox_glyph_animated(
+        mode,
+        motion.task_check_progress(&task.id),
+    ))
+    .padding(spacing::XS)
+    .style(styles::transparent_button_style())
+    .on_press(AppMessage::ToggleTaskComplete(task.id.clone()))
+    .into();
+
+    let title = if task.title.trim().is_empty() {
+        UNTITLED_TASK_LABEL.to_owned()
     } else {
-        checklist_children.extend(state.tasks.iter().enumerate().map(|(index, task)| {
-            let completed = task.status == TaskStatus::Completed;
-            let ink = parse_hex(if completed {
-                tokens.text_muted
+        task.title.clone()
+    };
+    let title_region: Element<'static, AppMessage> = button(
+        text(title)
+            .font(UI_FONT)
+            .size(typography::BODY)
+            .color(parse_hex(if completed {
+                tokens.text_secondary
             } else {
                 tokens.text_primary
-            });
-            let row = list_row_button(
-                mode,
-                false,
-                Row::with_children(vec![
-                    checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
-                    text(task.title.clone())
-                        .font(UI_FONT)
-                        .size(typography::BODY)
-                        .color(ink)
-                        .width(Length::Fill)
-                        .into(),
-                    text(task.due_label.clone())
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(if task.status == TaskStatus::Overdue {
-                            tokens.error
-                        } else {
-                            tokens.text_muted
-                        }))
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::MD),
-                Some(AppMessage::ToggleTaskComplete(task.id.clone())),
-            );
-            let row = if can_delete_tasks {
-                owned_row(vec![
-                    row,
-                    icon_button(
-                        mode,
-                        ButtonVariant::Ghost,
-                        "×",
-                        "Delete task",
-                        Some(AppMessage::DeleteTask(task.id.clone())),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-            } else {
-                owned_row(vec![row])
-            };
-            if index > 0 {
-                column![divider_subtle(mode), row]
-                    .spacing(spacing::XS)
-                    .into()
-            } else {
-                row.into()
-            }
-        }));
-    }
-    let checklist =
-        surface_panel(mode, column(checklist_children).spacing(spacing::SM)).width(Length::Fill);
+            }))
+            .width(Length::Fill),
+    )
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::transparent_button_style())
+    .on_press_maybe(task.capture_id.clone().map(AppMessage::SelectCapture))
+    .into();
 
-    let mut recent_children: Vec<Element<AppMessage>> =
-        vec![section_label(mode, "RECENT CAPTURES")];
-    if state.captures.is_empty() {
-        recent_children.push(empty_state(
-            mode,
-            "No captures yet",
-            "Quick capture is the fastest way to drop something in.",
-        ));
-    } else {
-        recent_children.extend(state.captures.iter().rev().take(3).map(|capture| {
-            capture_card(
-                mode,
-                capture,
-                state.selected_capture.as_deref() == Some(capture.id.as_str()),
-            )
-        }));
-    }
-    let recent = column(recent_children).spacing(spacing::SM);
+    let due_label: Element<'static, AppMessage> = text(snapshot.task_due_label(task))
+        .font(MONO_FONT)
+        .size(typography::CAPTION)
+        .color(parse_hex(if overdue {
+            tokens.error
+        } else {
+            tokens.text_secondary
+        }))
+        .into();
 
-    let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
-    if let Some(preview) = &state.clipboard_preview {
-        body.push(clipboard_banner(mode, preview));
-    }
-    body.push(hero.into());
-    body.push(schedule.into());
-    body.push(checklist.into());
-    body.push(divider_subtle(mode).into());
-    body.push(recent.into());
-
-    scroll_body(column(body).spacing(spacing::MD))
+    // The row frame itself stays inert: completion belongs to the checkbox and
+    // opening to the title, exactly like mobile — nested press targets still
+    // receive their presses because the outer button has no `on_press`.
+    list_row_button(
+        mode,
+        false,
+        owned_row(vec![
+            checkbox,
+            container(title_region).width(Length::Fill).into(),
+            due_label,
+        ])
+        .spacing(spacing::SM),
+        None,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ThemeMode;
-    use crate::app::{boot_with_theme, update};
+    use crate::app::{boot_with_theme, for_you_snapshot, update};
+
+    // Clock-free fixtures: a due stamp far enough in the past that the live
+    // clock can never catch it, and one far enough ahead that it can never
+    // fall behind — so overdue behaviour stays deterministic while the view
+    // never names a timestamp type.
+    const PAST_DUE: &str = "2020-01-01T09:00:00";
+    const FUTURE_DUE: &str = "2099-01-01T09:00:00";
+
+    fn fixture_task(
+        id: &str,
+        title: &str,
+        status: TaskStatus,
+        due_at: Option<&str>,
+        capture_id: Option<&str>,
+    ) -> SpaceTask {
+        SpaceTask {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            // An extraction-time snapshot the live derivation must override.
+            due_label: "Tomorrow 09:00".to_owned(),
+            status,
+            capture_id: capture_id.map(str::to_owned),
+            priority: None,
+            updated_at: None,
+            due_at: due_at.map(str::to_owned),
+        }
+    }
+
+    fn fixture_state(mode: ThemeMode, tasks: Vec<SpaceTask>) -> AppState {
+        let mut state = boot_with_theme(mode);
+        state.tasks = tasks;
+        state
+    }
+
+    fn bucket_ids<'a>(snapshot: &ForYouSnapshot<'a>, bucket: ForYouBucket) -> Vec<&'a str> {
+        snapshot
+            .bucket_tasks(bucket)
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect()
+    }
+
+    fn task_of<'a>(snapshot: &ForYouSnapshot<'a>, id: &str) -> &'a SpaceTask {
+        snapshot
+            .pending
+            .iter()
+            .chain(snapshot.completed.iter())
+            .find(|task| task.id == id)
+            .copied()
+            .unwrap_or_else(|| panic!("fixture task {id} is in a bucket"))
+    }
 
     #[test]
     fn for_you_constructs_for_both_themes_and_states() {
@@ -266,6 +399,278 @@ mod tests {
             );
             let _element: Element<'static, AppMessage> = for_you(&toggled);
         }
+    }
+
+    #[test]
+    fn every_filter_pill_selects_its_bucket_and_re_tapping_clears() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = boot_with_theme(mode);
+            for bucket in ForYouBucket::PILLS {
+                assert_eq!(state.for_you_bucket, None, "each pill starts unselected");
+                update(&mut state, AppMessage::ToggleForYouBucket(bucket));
+                assert_eq!(state.for_you_bucket, Some(bucket));
+                let _element: Element<'static, AppMessage> = for_you(&state);
+                update(&mut state, AppMessage::ToggleForYouBucket(bucket));
+                assert_eq!(state.for_you_bucket, None, "re-tapping clears the filter");
+                let _element: Element<'static, AppMessage> = for_you(&state);
+            }
+        }
+    }
+
+    #[test]
+    fn pill_counts_track_the_five_bucket_partitions() {
+        let state = fixture_state(
+            ThemeMode::Dark,
+            vec![
+                fixture_task("past", "Overdue", TaskStatus::Overdue, Some(PAST_DUE), None),
+                fixture_task(
+                    "future",
+                    "Coming up",
+                    TaskStatus::Upcoming,
+                    Some(FUTURE_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "done",
+                    "Finished",
+                    TaskStatus::Completed,
+                    Some(PAST_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "undated",
+                    "No structured due",
+                    TaskStatus::Upcoming,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let snapshot = for_you_snapshot(&state);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Overdue), 1);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Today), 0);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Tomorrow), 0);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Future), 1);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Past), 1);
+        // Undated pending tasks count in the hero only, exactly like mobile.
+        assert_eq!(snapshot.pending.len(), 3);
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut filtered = state.clone();
+            filtered.theme = mode;
+            for bucket in ForYouBucket::PILLS {
+                update(&mut filtered, AppMessage::ToggleForYouBucket(bucket));
+                let _element: Element<'static, AppMessage> = for_you(&filtered);
+            }
+        }
+    }
+
+    #[test]
+    fn past_bucket_lists_completed_tasks_newest_due_first() {
+        let mut state = fixture_state(
+            ThemeMode::Dark,
+            vec![
+                fixture_task(
+                    "older",
+                    "Older",
+                    TaskStatus::Completed,
+                    Some(PAST_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "newer",
+                    "Newer",
+                    TaskStatus::Completed,
+                    Some(FUTURE_DUE),
+                    None,
+                ),
+                fixture_task("undated-done", "No due", TaskStatus::Completed, None, None),
+                fixture_task(
+                    "open",
+                    "Still open",
+                    TaskStatus::Upcoming,
+                    Some(PAST_DUE),
+                    None,
+                ),
+            ],
+        );
+        let snapshot = for_you_snapshot(&state);
+        assert_eq!(
+            bucket_ids(&snapshot, ForYouBucket::Past),
+            ["newer", "older", "undated-done"]
+        );
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Overdue), 1);
+        update(
+            &mut state,
+            AppMessage::ToggleForYouBucket(ForYouBucket::Past),
+        );
+        assert_eq!(state.for_you_bucket, Some(ForYouBucket::Past));
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn hero_counts_open_tasks_and_the_cleared_workspace_shows_its_zero_copy() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        let snapshot = for_you_snapshot(&state);
+        assert!(
+            !snapshot.pending.is_empty(),
+            "the sample workspace opens with pending tasks"
+        );
+        assert_eq!(
+            snapshot.pending.len(),
+            state
+                .tasks
+                .iter()
+                .filter(|task| task.status != TaskStatus::Completed)
+                .count()
+        );
+        assert!(snapshot.overdue.is_empty());
+        let _element: Element<'static, AppMessage> = for_you(&state);
+
+        update(&mut state, AppMessage::ClearWorkspace);
+        let empty = for_you_snapshot(&state);
+        assert!(empty.pending.is_empty());
+        assert!(empty.overdue.is_empty());
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn trashed_captures_leave_the_hero_and_every_bucket() {
+        let mut state = boot_with_theme(ThemeMode::Light);
+        let before_pending = for_you_snapshot(&state).pending.len();
+        update(
+            &mut state,
+            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+        );
+        let after = for_you_snapshot(&state);
+        assert!(
+            after.pending.len() < before_pending,
+            "hiding a captured task drops it from the hero count"
+        );
+        assert!(
+            after
+                .pending
+                .iter()
+                .all(|task| task.capture_id.as_deref() != Some("cap-shot-1")),
+            "no hidden-capture task survives in any bucket"
+        );
+        assert!(
+            after
+                .completed
+                .iter()
+                .all(|task| task.capture_id.as_deref() != Some("cap-shot-1")),
+            "the Past bucket hides them too"
+        );
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn row_labels_are_derived_live_from_due_at_not_the_stored_snapshot() {
+        let state = fixture_state(
+            ThemeMode::Dark,
+            vec![fixture_task(
+                "live",
+                "Structured due",
+                TaskStatus::Upcoming,
+                Some(PAST_DUE),
+                Some("cap-note-1"),
+            )],
+        );
+        let snapshot = for_you_snapshot(&state);
+        let task = task_of(&snapshot, "live");
+        // The stored snapshot still claims "Tomorrow 09:00"; the live
+        // derivation stamps the real due date instead.
+        assert_eq!(snapshot.task_due_label(task), "2020-01-01 09:00");
+        assert_ne!(snapshot.task_due_label(task), task.due_label);
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn only_open_overdue_rows_take_the_error_ink() {
+        let state = fixture_state(
+            ThemeMode::Dark,
+            vec![
+                fixture_task(
+                    "late-open",
+                    "Past due, still open",
+                    TaskStatus::Upcoming,
+                    Some(PAST_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "late-done",
+                    "Past due, completed",
+                    TaskStatus::Completed,
+                    Some(PAST_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "ahead",
+                    "Due far ahead",
+                    TaskStatus::Upcoming,
+                    Some(FUTURE_DUE),
+                    None,
+                ),
+                fixture_task(
+                    "undated",
+                    "No structured due",
+                    TaskStatus::Upcoming,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let snapshot = for_you_snapshot(&state);
+        assert!(due_label_is_red(
+            false,
+            &snapshot,
+            task_of(&snapshot, "late-open")
+        ));
+        assert!(
+            !due_label_is_red(true, &snapshot, task_of(&snapshot, "late-done")),
+            "a Past row never renders red"
+        );
+        assert!(!due_label_is_red(
+            false,
+            &snapshot,
+            task_of(&snapshot, "ahead")
+        ));
+        assert!(
+            !due_label_is_red(false, &snapshot, task_of(&snapshot, "undated")),
+            "freeform dues are never overdue"
+        );
+        let _element: Element<'static, AppMessage> = for_you(&state);
+    }
+
+    #[test]
+    fn untitled_task_rows_fall_back_to_the_placeholder_title() {
+        assert_eq!(UNTITLED_TASK_LABEL, "(untitled task)");
+        let mut state = fixture_state(
+            ThemeMode::Dark,
+            vec![
+                fixture_task(
+                    "blank",
+                    "",
+                    TaskStatus::Upcoming,
+                    Some(PAST_DUE),
+                    Some("cap-note-1"),
+                ),
+                fixture_task("spaces", "   ", TaskStatus::Completed, Some(PAST_DUE), None),
+            ],
+        );
+        let snapshot = for_you_snapshot(&state);
+        assert_eq!(
+            snapshot.bucket_count(ForYouBucket::Overdue),
+            1,
+            "the blank-titled open task is still a row"
+        );
+        assert_eq!(snapshot.bucket_count(ForYouBucket::Past), 1);
+        let _element: Element<'static, AppMessage> = for_you(&state);
+        update(
+            &mut state,
+            AppMessage::ToggleForYouBucket(ForYouBucket::Past),
+        );
+        let _element: Element<'static, AppMessage> = for_you(&state);
     }
 
     #[test]
@@ -333,92 +738,10 @@ mod tests {
             update(&mut state, AppMessage::ClearWorkspace);
             assert!(state.events.is_empty() && state.tasks.is_empty() && state.captures.is_empty());
             let _element: Element<'static, AppMessage> = for_you(&state);
+            for bucket in ForYouBucket::PILLS {
+                update(&mut state, AppMessage::ToggleForYouBucket(bucket));
+                let _element: Element<'static, AppMessage> = for_you(&state);
+            }
         }
-    }
-
-    #[test]
-    fn for_you_keeps_due_label_visible_when_task_completed() {
-        let mut state = boot_with_theme(ThemeMode::Dark);
-        let task = state.tasks[0].clone();
-        assert!(
-            !task.due_label.is_empty(),
-            "sample task carries a due label"
-        );
-        update(&mut state, AppMessage::ToggleTaskComplete(task.id.clone()));
-        let stored = state
-            .tasks
-            .iter()
-            .find(|t| t.id == task.id)
-            .expect("completed task is preserved");
-        assert_eq!(stored.due_label, task.due_label);
-        let _element: Element<'static, AppMessage> = for_you(&state);
-    }
-
-    #[test]
-    fn todays_schedule_rows_include_open_tasks_due_today() {
-        let mut state = boot_with_theme(ThemeMode::Dark);
-        state.quick_capture.title = "Standup notes".to_owned();
-        state.quick_capture.due_label = "today 10:00".to_owned();
-        update(&mut state, AppMessage::QuickCaptureSave);
-        let entries = crate::app::todays_schedule_for_state(&state);
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.title == "Standup notes" && entry.label == "Task"),
-            "quick-captured task due today must appear in the schedule"
-        );
-        assert!(entries.iter().all(|entry| !entry.time.is_empty()));
-        let _element: Element<'static, AppMessage> = for_you(&state);
-    }
-
-    #[test]
-    fn for_you_task_delete_affordance_is_local_only() {
-        let mut state = boot_with_theme(ThemeMode::Dark);
-        assert!(allows_task_delete(&state));
-        state.sync_status.connected = true;
-        assert!(!allows_task_delete(&state));
-        let _element: Element<'static, AppMessage> = for_you(&state);
-    }
-
-    #[test]
-    fn for_you_schedule_event_rows_are_deletable_and_task_rows_are_not() {
-        let state = boot_with_theme(ThemeMode::Dark);
-        let entries = crate::app::todays_schedule_for_state(&state);
-        assert!(
-            entries.iter().any(|e| e.event_id.is_some()),
-            "sample events appear in today's schedule with an event id"
-        );
-        assert!(
-            entries
-                .iter()
-                .filter(|e| e.event_id.is_some())
-                .all(|e| schedule_delete_message(&state, e)
-                    == Some(AppMessage::DeleteEvent(e.event_id.clone().unwrap()))),
-            "event rows expose DeleteEvent while local"
-        );
-        assert!(
-            entries
-                .iter()
-                .filter(|e| e.event_id.is_none())
-                .all(|e| schedule_delete_message(&state, e).is_none()),
-            "task rows never expose a schedule delete"
-        );
-        let mut connected = state.clone();
-        connected.sync_status.connected = true;
-        assert!(
-            entries
-                .iter()
-                .all(|e| schedule_delete_message(&connected, e).is_none()),
-            "the affordance is hidden while Essential MCP is connected"
-        );
-        let _element: Element<'static, AppMessage> = for_you(&connected);
-    }
-
-    #[test]
-    fn delete_event_message_removes_event_from_state() {
-        let mut state = boot_with_theme(ThemeMode::Dark);
-        update(&mut state, AppMessage::DeleteEvent("evt-1".to_owned()));
-        assert!(!state.events.iter().any(|e| e.id == "evt-1"));
-        let _element: Element<'static, AppMessage> = for_you(&state);
     }
 }

@@ -466,6 +466,51 @@ pub fn clickable_chip<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Scale of a filter pill's superscript count against its label
+/// (mobile `EssenciaPill`: the count rides exponent-style at 70% of the
+/// pill's font size, raised to a superscript baseline, no parentheses).
+pub const PILL_COUNT_SCALE: f32 = 0.7;
+
+/// Compact clickable filter pill with a raised count after the label —
+/// `Overdue 2`, the `2` smaller and superscript-aligned rather than
+/// parenthesized (mobile official Tasks pill style, 2026-12-14). The whole
+/// pill is the press target and the fill/inversion stays
+/// [`chip_appearance`]; ink always comes from the container's text color, so
+/// a selected pill inverts to monochrome exactly like [`clickable_chip`].
+pub fn clickable_pill_with_count<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    label: impl Into<Cow<'a, str>>,
+    count: usize,
+    selected: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        container(
+            Row::with_children(vec![
+                text(label.into())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL)
+                    .into(),
+                // Superscript: the smaller count rides the row's top edge,
+                // which is the label's cap line.
+                text(count.to_string())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL * PILL_COUNT_SCALE)
+                    .into(),
+            ])
+            .align_y(Alignment::Start)
+            .spacing(spacing::XS),
+        )
+        .align_x(Alignment::Center)
+        .padding([spacing::XS, spacing::MD])
+        .style(chip_appearance(mode, selected)),
+    )
+    .padding(0)
+    .style(styles::transparent_button_style())
+    .on_press(on_press)
+    .into()
+}
+
 /// Companion Search icon button beside `+ Quick capture`: a 36x36 square
 /// hosting [`search_icon`], outlined when idle and raised-filled while the
 /// search modal is open, with a hover `Search` tooltip beneath it.
@@ -980,6 +1025,35 @@ mod tests {
             );
 
             let _chip: Element<'static, AppMessage> = chip(mode, "focus", true);
+        }
+    }
+
+    #[test]
+    fn pill_with_count_reuses_the_chip_appearance_and_stays_clickable() {
+        for mode in MODES {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            // The count pill borrows the chip's fill exactly: unselected is
+            // the raised surface, selected inverts to monochrome — never red.
+            let selected = chip_appearance(mode, true)(&theme);
+            assert_eq!(
+                selected.background,
+                Some(Background::Color(parse_hex(tokens.text_primary)))
+            );
+            assert_ne!(
+                selected.background,
+                Some(Background::Color(parse_hex(tokens.error)))
+            );
+            let _pill: Element<'static, AppMessage> =
+                clickable_pill_with_count(mode, "Overdue", 2, true, AppMessage::ToggleTheme);
+            let _idle: Element<'static, AppMessage> =
+                clickable_pill_with_count(mode, "Past", 0, false, AppMessage::ToggleTheme);
+            // Exponent-style count: strictly smaller than the label, never
+            // equal to a token size on its own.
+            const {
+                assert!(PILL_COUNT_SCALE > 0.0 && PILL_COUNT_SCALE < 1.0);
+                assert!(typography::SMALL * PILL_COUNT_SCALE < typography::SMALL);
+            }
         }
     }
 

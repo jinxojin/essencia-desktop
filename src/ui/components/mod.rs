@@ -23,9 +23,10 @@ pub use controls::{
     ButtonVariant, COMPACT_CLOSE_SIZE, ICON_BUTTON_SIZE, InputExtras, InputHint,
     SEARCH_ACTION_SIZE, SIDEBAR_ICON_BUTTON_SIZE, SIDEBAR_ICON_SIZE, action_button,
     animated_toggle_switch, checkbox_glyph, checkbox_glyph_animated, chip, chip_appearance,
-    clickable_chip, icon_button, label_for_input, labeled_input, labeled_input_advanced,
-    modal_close_control, quiet_text_button, search_icon, search_icon_button, sidebar_dock_button,
-    sidebar_dock_icon, sidebar_icon_button, sidebar_panel_icon, toggle_appearance, toggle_switch,
+    clickable_chip, clickable_pill_with_count, icon_button, label_for_input, labeled_input,
+    labeled_input_advanced, modal_close_control, quiet_text_button, search_icon,
+    search_icon_button, sidebar_dock_button, sidebar_dock_icon, sidebar_icon_button,
+    sidebar_panel_icon, toggle_appearance, toggle_switch,
 };
 pub use feedback::{
     AI_DOT_SIZE, METRIC_SIZE, SegmentState, ai_processing_badge, empty_state, error_banner,

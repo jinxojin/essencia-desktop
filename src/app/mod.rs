@@ -9,6 +9,7 @@
 
 pub mod ai_runtime;
 pub mod domain;
+pub mod for_you;
 pub mod ipc_runtime;
 pub mod mcp_runtime;
 pub mod store_runtime;
@@ -39,6 +40,12 @@ pub use domain::{
     QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget,
     SyncStatus, TaskStatus, ToastState, ToastTone, TodoSuggestion, TranscriptChunkData,
     VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+};
+pub use for_you::{
+    ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
+    future_tasks, hidden_capture_ids, overdue_task_count, overdue_tasks, pending_task_count,
+    pending_tasks, task_due_date, task_due_datetime, task_due_label, task_is_overdue, todays_tasks,
+    tomorrows_tasks, upcoming_tasks,
 };
 pub use mcp_runtime::McpRuntime;
 pub use store_runtime::StoreRuntime;
@@ -279,6 +286,11 @@ pub enum AppMessage {
     DeleteCollection(String),
     /// Narrow the Library grid to a capture kind (`None` = All kinds).
     SelectLibraryFilter(Option<CaptureKind>),
+    /// Toggle one For You filter pill (mobile 2026-12-14 bucket style):
+    /// selecting a bucket shows only that bucket's section, and re-tapping
+    /// the selected pill clears back to the full partitioned home.
+    /// Presentation-only: never records a pending sync change.
+    ToggleForYouBucket(ForYouBucket),
     /// Open or close the Quick Capture modal dialog.
     ToggleQuickCapture,
     /// Cycle the focused Quick Capture input field (Tab forward, Shift+Tab
@@ -1379,6 +1391,9 @@ pub struct AppState {
     pub search_selected_index: usize,
     /// Library kind-filter chip (`None` shows every kind).
     pub library_filter: Option<CaptureKind>,
+    /// For You filter pill (`None` = the full partitioned home: Overdue,
+    /// Today, Upcoming). A selected bucket shows only that bucket's section.
+    pub for_you_bucket: Option<ForYouBucket>,
     /// Whether the Quick Capture modal dialog is open.
     pub quick_capture_open: bool,
     /// Whether the centered Search modal dialog is open.
@@ -1616,6 +1631,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         search_query: String::new(),
         search_selected_index: 0,
         library_filter: None,
+        for_you_bucket: None,
         quick_capture_open: false,
         search_open: false,
         sidebar_mode: SidebarMode::Docked,
@@ -2098,6 +2114,16 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::SelectLibraryFilter(kind) => {
             state.library_filter = kind;
+        }
+        AppMessage::ToggleForYouBucket(bucket) => {
+            // Mobile pill semantics: tapping the selected pill again clears
+            // the filter back to the full partitioned home.
+            state.for_you_bucket = if state.for_you_bucket == Some(bucket) {
+                None
+            } else {
+                Some(bucket)
+            };
+            debug!(bucket = ?bucket, filtered = ?state.for_you_bucket, "for-you filter pill toggled");
         }
         AppMessage::ToggleQuickCapture => {
             state.quick_capture_open = !state.quick_capture_open;
