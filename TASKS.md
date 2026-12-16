@@ -89,6 +89,30 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 - [x] Capability-gated `services` / `app` / Settings / Inspector / Quick Capture UI wiring.
 - [ ] Live end-to-end test against user's Essential Space account + optional offline SQLite mirror integration.
 
+## Phase 6b — Peer sync, backup parity, prompt v5 — ✅ done (2026-12-12 → 2026-12-16)
+Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
+`docs/ARCHITECTURE.md`, ADR-0008/0009.
+
+- [x] Adopted `essencia-core` (ADR-0008) for domain, sync schema/vectors, HLC
+  + dual stamps, crypto, pairing, backup, and `derive`; `CORE_VERSION` shown
+  in Settings → About.
+- [x] Peer Sync (`Settings → Peer Sync`): keyring identity, `ESSA2:` v2
+  payload + scannable QR (v1 decode retained), paste-to-pair, inbound
+  `essencia-pair/v1` Accept/Decline banner, ADR-0090 vault merge / two-step
+  erase, `SyncPrefs` (pictures / voice memos / relay) convergence, tombstone
+  pruning, and BLAKE3 `blobs/<hash>` media.
+- [x] `iroh` QUIC transport on `essencia-sync/v1` + LAN mDNS (ADR-0009),
+  opt-in `N0` relay for VPN/5G, foreground LAN listener with auto-listen /
+  debounced auto-sync, and the previewed `pkexec` UFW/firewalld helper.
+- [x] Backup parity: ADR-0096 `media/<hash>` sidecar (default on) and
+  ADR-0075 import-merge (upsert-by-id, desktop **or** mobile schema, never
+  destructive).
+- [x] AI parity: Prompt v5 + `strip_narrator_prefix` (ADR-0098), Lite preset
+  moved Q4_K_M → Qwen 3.5 0.8B **Q6_K**, and custom-GGUF `TEXT`/`VISION`
+  header probe.
+- [x] UI: `radius.medium` 20 (mobile ADR-0095), single global floating toast
+  (pinned errors), Peer Sync panel and 7-tab Settings drill-down.
+
 ## Phase 7 — Accessibility & input polish — ☐
 - [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.
 

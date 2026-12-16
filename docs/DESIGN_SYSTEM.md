@@ -79,6 +79,13 @@ checkable by grep/inspection alone.
     `typography::SMALL`; `CAPTION` sizes are reserved for MONO data lines
     and section labels.
 
+11. **One global toast.** Transient notices use the single floating toast
+    (`state.toast` → `views::toast_overlay`): one message, one slot, pinned
+    bottom-right above every tab, modal, and lightbox. Info toasts expire on
+    their own (`TOAST_INFO_MS`); **error toasts stay pinned until dismissed**
+    and always carry a Copy action. Views never spawn their own toast, stack
+    two, or replace a pinned error with a newer info line.
+
 ## 1. Color — solid surface tiers, hairlines, no effects
 
 Three full palettes — Light, Dark, Extra Dark (OLED) — share token names;
@@ -154,9 +161,13 @@ and another's with `MONO caption`.
 
 4px-based scale: xs=4, sm=8, smd=12, md=16, mlg=20, lg=24, xl=32, xxl=48,
 xxxl=64. Every gap/padding is a `spacing::*` token — no raw literals
-(§0.4). Radius: `none`=0, `small`=6 (controls), `medium`=8 (cards/panels —
-**the maximum; no 16px cards**), `pill`=9999 (switches, chips, filter tags,
-pills). Dense desktop layouts favor sm/md gutters over generous padding.
+(§0.4). Radius: `none`=0, `small`=6 (controls), `medium`=20 (cards/panels —
+**the maximum**; the earlier 8px card cap is retired), `pill`=9999
+(switches, chips, filter tags, pills). `radius.medium = 20` is the canonical
+both-platform value (mobile ADR-0095 "canonical radius 20"; desktop
+`design/TOKENS.toml` + `src/ui/theme/mod.rs` mirror it): buttons, inputs, and
+keycaps stay at `small`=6, only surfaces take the 20px round. Dense desktop
+layouts favor sm/md gutters over generous padding.
 
 ## 5. Motion
 
@@ -231,5 +242,11 @@ never rely on hue alone.
   For You and Library alike — views never hand-roll their own clipboard
   chrome, and the Library filter pills scroll horizontally in a dedicated
   viewport instead of wrapping.
+- Transient feedback is the single global floating toast (rule 11); Settings
+  → Peer Sync reports direct device-to-device state only (pairing code, QR,
+  paired devices, sync counts, LAN firewall), never Essential MCP status.
+- Mobile-only token `widgetSurface` (#1B1B1B, mobile ADR-0097) is scoped to
+  launcher widgets and has **no desktop token or counterpart**; desktop keeps
+  its three-tier surface scale.
 
 Component specs live in docs/COMPONENTS.md.

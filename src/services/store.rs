@@ -1437,7 +1437,11 @@ impl SpaceStore {
             tx.rollback().await?;
             return Ok(false);
         }
-        let row = existing.expect("tombstoned capture vanished pre-read");
+        let row = existing.ok_or_else(|| {
+            // Row vanished between the pre-read and the tombstone write
+            // (concurrent purge): no payload can be sealed.
+            DbError::from(sqlx::Error::RowNotFound)
+        })?;
         for task in linked_tasks
             .iter()
             .filter(|task| dual_sync_target(source_id, task.task_id.as_str()))
@@ -1505,7 +1509,11 @@ impl SpaceStore {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            let row = existing.unwrap_or_else(|| panic!("trashed capture vanished pre-read"));
+            let row = existing.ok_or_else(|| {
+                // Row vanished between the pre-read and the trash write
+                // (concurrent purge): no payload can be sealed.
+                DbError::from(sqlx::Error::RowNotFound)
+            })?;
             self.db
                 .set_capture_sync_stamp_tx(
                     &mut tx,
@@ -1558,7 +1566,11 @@ impl SpaceStore {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            let row = existing.expect("restored capture vanished pre-read");
+            let row = existing.ok_or_else(|| {
+                // Row vanished between the pre-read and the restore write
+                // (concurrent purge): nothing to re-stamp.
+                DbError::from(sqlx::Error::RowNotFound)
+            })?;
             self.db
                 .set_capture_sync_stamp_tx(
                     &mut tx,
@@ -1692,7 +1704,11 @@ impl SpaceStore {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            let row = existing.expect("edited capture vanished pre-read");
+            let row = existing.ok_or_else(|| {
+                // Row vanished between the pre-read and the edit write
+                // (concurrent purge): nothing to re-stamp.
+                DbError::from(sqlx::Error::RowNotFound)
+            })?;
             self.db
                 .set_capture_sync_stamp_tx(
                     &mut tx,
@@ -2001,7 +2017,11 @@ impl SpaceStore {
                     self.sync.identity_snapshot().device_id().as_str(),
                 )
                 .await?;
-            let row: DbTask = existing.expect("status-changed task vanished pre-read");
+            let row: DbTask = existing.ok_or_else(|| {
+                // Row vanished between the pre-read and the status write
+                // (concurrent purge): no payload can be sealed.
+                DbError::from(sqlx::Error::RowNotFound)
+            })?;
             let payload = self.task_payload(
                 TaskPayload {
                     task_id,
@@ -2061,7 +2081,11 @@ impl SpaceStore {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            let row = existing.expect("tombstoned task vanished pre-read");
+            let row = existing.ok_or_else(|| {
+                // Row vanished between the pre-read and the tombstone write
+                // (concurrent purge): no payload can be sealed.
+                DbError::from(sqlx::Error::RowNotFound)
+            })?;
             let mut payload = self.task_payload(
                 TaskPayload {
                     task_id: row.task_id.as_str(),

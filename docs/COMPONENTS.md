@@ -175,14 +175,29 @@ plain `error_banner` stays for callers/tests without the copy affordance.
 
 Small 11 caption chip, radius pill, hairline outline, semantic text color +
 shape glyph (✓ / ● / !). Attached to rows and headers to show state without
-toast spam. **No toast component**: transient notices are inline badges or
-the footer status line only.
+toast spam. Persistent, region-scoped state stays inline; one-off confirmations
+and failures use the single global toast below.
+
+## GlobalToast (floating toast)
+
+`views::toast_overlay(state, toast)` renders `AppState::toast` — the one
+global transient slot (`ToastState`) — pinned bottom-right above every tab,
+modal, and lightbox (`stack![page, toast_overlay]` in `views::mod`). Anatomy:
+`TOAST_WIDTH` (multiple of 4) panel at radius `medium`=20 on `surface` with a
+1px hairline, message `UI_FONT` body 14 with `width(Length::Fill)`, and a
+Ghost × dismiss. Error tone adds a `Copy` action (`AppMessage::CopyToClipboard`)
+and pins the toast until dismissed (`is_pinned`); info tone expires after
+`TOAST_INFO_MS` through the shell's deferred `toast_expire_task`, whose reply
+is matched by `ToastState::id` so a stale expiry can never clear a newer
+toast. One message, one slot — a new toast replaces the previous one, and
+`Esc`/CloseOverlay never clears a pinned error.
 
 ## DrillDownSettings
 
 Mobile-style drill-down settings: one tab per screen from `SettingsTab::ALL`
-(Appearance, Local AI, Hotkeys, Storage, Integrations, About), never a long
-scroll of stacked sections. Anatomy: back header (Ghost back button + tab
+(Appearance, Local AI, Hotkeys, Storage, Peer Sync, Integrations, About) —
+seven tabs — never a long scroll of stacked sections. Anatomy: back header
+(Ghost back button + tab
 name `UI_FONT_SEMIBOLD` md=18), tab rows body 14 semibold with one-line
 description small `text_secondary`, selected row surface_raised.
 Sub-structure inside a tab uses `section_label` (1–3 plain words, no
@@ -327,11 +342,76 @@ controls, and custom path fields (src/ui/views/settings.rs).
   `-ngl` values appear only in MONO engine/hardware readouts. Preset status
   reads `2 / 3 files · 4074 MB` style. Descriptions are UI_FONT SMALL
   (`CAPTION` stays for MONO lines / section labels).
+- Lite ships **Qwen 3.5 0.8B Q6_K** + Whisper base (ADR-0098 adoption, same
+  upstream record as mobile's catalog v3); Balanced/Quality stay Q4_K_M/Q8.
+- Custom GGUF fields show a kind badge probed from the file header
+  (`TEXT` / `VISION` / `UNKNOWN`, `services::probe_gguf_path`) so a
+  pasted language model and a pasted vision projector are never confused.
 - Actions: exactly one Execute fill per screen — the preset Download
   button; Delete is Destructive-outlined, Start engine Primary, Stop /
   Test / Cancel / Refresh Secondary or Ghost. Download progress =
   DOWNLOADING badge, `· N%` MONO line, 7px yellow pill bar, Ghost Cancel,
   stacked vertically.
+
+## PeerSyncPanel (Settings → Peer Sync)
+
+The device-to-device surface (`views::settings::peer_sync_panel`), rendered
+as one `surface_panel` column of section labels, `meta_pair` rows, and
+toggles. It reports **only** direct sync state — never Essential MCP status
+and never `sync_status.mode_label`.
+
+- Header: `PEER SYNC` label + one SMALL explainer ("pairing codes carry this
+  workspace's vault key"). Errors use `copyable_error_banner` + Ghost
+  `Dismiss error`; loading uses the `LOADING` `ai_processing_badge`.
+- Identity rows: `DEVICE ID` / `FINGERPRINT` / `SEALED EVENTS` as MONO
+  `meta_pair`s (`not loaded yet` until the info load settles).
+- `PAIRING CODE`: MONO caption `ESSA2:…` code plus a 200px
+  `svg(SvgHandle::from_memory(...))` QR (services-rendered dark-on-light
+  modules, >=2.5px/module for phone cameras — never re-tinted) and a
+  Secondary `Copy pairing code`; copied feedback reminds the user to compare
+  fingerprints. `ESSA1:` codes stay decodable for pasted v1 payloads.
+- `PAIR A DEVICE`: MONO paste input (`ESSA2:…` placeholder, Enter submits) +
+  the screen's single `Execute` `Pair device` fill.
+- `VAULT CONFLICT` (ADR-0090, only when pairing hits differing vault keys
+  with local data): peer fingerprint, plain-language merge/erase explainer,
+  `Execute` `Merge & pair` (re-seals this desktop's log under the peer
+  vault, keeps local records), `Destructive` `Erase desktop & pair`
+  (two-step: first click arms an explicit warning line, second confirms),
+  Ghost `Cancel`. At most one Execute fill: `Pair device` demotes to
+  Secondary while the conflict block is open.
+- `SYNC NOW`: SMALL explainer, Secondary `Sync now` (disabled with zero
+  paired devices), `Listen on LAN` toggle + listener status line, and
+  `Allow relay (VPN & 5G)` toggle (off = LAN-only; flipping restarts the
+  listener).
+- `MEDIA SYNC`: `Sync pictures` / `Sync voice memos` toggles bound to the
+  vault-synced `SyncPrefs` singleton (changes converge to paired devices and
+  schedule a debounced silent auto-sync), plus the last session summary
+  (`PeerSyncLastSync`: applied/sent/blob counts) in SMALL body with a MONO
+  `Last sync: …` caption and a `compact_copy_button`.
+- `LAN FIREWALL (LINUX)`: detected backend (UFW / firewalld) + LAN subnet
+  `meta_pair`s, the exact `pkexec` command preview in MONO, a Secondary
+  `Allow LAN sync in firewall` action (direct-argv `pkexec` on
+  `spawn_blocking`, disabled unless a backend + CIDR were detected), and a
+  Ghost `Copy command` fallback for sessions without a Polkit agent; honest
+  feedback line on success, cancel (exit 126), or "no supported firewall".
+- `PAIRED DEVICES`: rows carrying the device label (body 14 semibold),
+  MONO caption device id, optional `node_id` / `server_url` MONO lines, and a
+  Destructive `Unpair`; the empty state is a quiet "No paired devices yet."
+  line, never a hollow header. The panel closes with the honest peer-sync
+  status line.
+
+## BackupPanel (Settings → Storage)
+
+Two stacked sections in one panel: `BACKUP` (SMALL explainer,
+`Include media files` toggle defaulting on — copies verified blobs to the
+`media/<hash>` sidecar — Primary `Export backup`, then the resulting folder
+path in MONO + `compact_copy_button` and a `media: N of M exported (K
+skipped)` line) and `IMPORT BACKUP` (SMALL explainer stating merge-by-id
+semantics, MONO path input for a folder or `backup.json`, Secondary
+`Import backup`, and a merge summary line). Failures render
+`copyable_error_banner`; in-flight states use `EXPORTING` / `IMPORTING`
+badges. Import never replaces the workspace — see
+docs/ARCHITECTURE.md §Backup.
 
 ## Composition notes
 - Every interactive component exposes accessible names and focus order.
@@ -342,6 +422,8 @@ controls, and custom path fields (src/ui/views/settings.rs).
   caption metadata), shared across views.
 - Sync status (`sync_status.mode_label`, `LOCAL · MCP OFFLINE`) is stated in
   exactly two places — the Sidebar brand header and Settings → Integrations.
-  View heroes and sublines (For You included) never duplicate it.
+  View heroes and sublines (For You included) never duplicate it, and
+  Settings → Peer Sync never borrows it (its status line describes direct
+  device-to-device sync only).
 - New components must add specs here + tokens usage before implementation;
   no one-off colors or off-scale sizes.

@@ -98,7 +98,11 @@ fn disk_image_handle(key: &str) -> Option<Handle> {
         return None;
     }
     let cache = DISK_HANDLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().expect("disk image handle cache lock poisoned");
+    // A poisoned cache only means some earlier caller panicked mid-insert;
+    // the handles already cached are still valid, so keep serving them.
+    let mut map = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(handle) = map.get(key) {
         return Some(handle.clone());
     }

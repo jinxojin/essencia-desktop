@@ -177,7 +177,9 @@ fn run_recording(
     drop(stream);
 
     let mono = {
-        let mut guard = buffer.lock().expect("audio sample buffer lock poisoned");
+        let mut guard = buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *guard)
     };
     let resampled = resample_linear(&mono, source_rate, TARGET_SAMPLE_RATE);
@@ -211,7 +213,12 @@ fn input_callback<T: Copy + 'static>(
             frame_rms(&mono).clamp(0.0, 1.0).to_bits(),
             Ordering::Relaxed,
         );
-        let mut guard = buffer.lock().expect("audio sample buffer lock poisoned");
+        // A poisoned lock only means another capture thread panicked; the
+        // samples already in the buffer are still valid, so keep recording
+        // instead of tearing down the callback.
+        let mut guard = buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.extend_from_slice(&mono);
     }
 }

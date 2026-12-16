@@ -7,6 +7,9 @@ local-first **Essential Space** workspace: quick captures (notes, voice
 memos, screenshots, web links), AI-extracted tasks and events, manual and
 rule-based smart collections, tags, instant search, Today's Schedule, and a
 1-click Markdown + JSON backup — all without an account, cloud, or network.
+Device-to-device **Peer Sync** with the Essencia Mobile app is strictly
+opt-in and stays on your own LAN unless you explicitly enable the encrypted
+relay for VPN/5G.
 
 Its visual language uses minimal monochrome surfaces, a single restrained
 red signal color (overdue tasks, destructive actions, errors), calm
@@ -38,10 +41,14 @@ public, documented specifications actually state.
    deterministic `chrono` task parser when AI is off or unavailable.
 4. **Honest status** — the UI always states what is connected (`LOCAL ·
    MCP OFFLINE` until an official or compatible Essential Space MCP server
-   is configured) and surfaces every failure verbatim in copyable error
-   banners.
+   is configured; Peer Sync reports its own device-to-device state and never
+   borrows the MCP label) and surfaces every failure verbatim in a copyable
+   error banner or the pinned error toast.
 5. **Own your data** — one click exports the whole workspace to portable
-   Markdown + JSON; there is no cloud lock-in.
+   Markdown + JSON (plus an optional `media/<hash>` sidecar), a backup can be
+   merged back in by id without ever wiping local records, and two of your
+   own devices can converge directly over the LAN. There is no cloud
+   lock-in.
 
 ## Managed Local AI (Milestone C)
 
@@ -50,11 +57,21 @@ public, documented specifications actually state.
 - **Hardware probe:** total/available RAM plus *live free VRAM*
   (`nvidia-smi` / AMD sysfs) drive a recommendation (preset + GPU offload
   level or CPU/RAM fallback, sequential execution on constrained machines).
-- **Curated presets:** **Lite** (Qwen 3.5 0.8B Q4 + Whisper base, ~590 MB,
-  4 GB machines), **Balanced** (Gemma 4 E2B Q4 + vision + Whisper
+- **Curated presets:** **Lite** (Qwen 3.5 0.8B **Q6_K** + Whisper base,
+  ~904 MB, 4 GB machines — the bench-adopted quant shared with mobile,
+  ADR-0098), **Balanced** (Gemma 4 E2B Q4 + vision + Whisper
   large-v3-turbo, ~4.1 GB — the default), **Quality** (Gemma 4 E2B Q8 +
   vision + Whisper turbo Q8, ~5.5 GB, 8 GB+ VRAM), and **Custom** (bring
   your own model files or URLs).
+- **Prompt v5 + deterministic cleanup:** the capture prompt is mobile's
+  Prompt v5 (ADR-0098 as amended — rules only, no worked examples, plus an
+  abstract positive-voice writing rule), and every title/summary/task title
+  passes through `strip_narrator_prefix` so "User wants to …" narration is
+  removed even when a model emits it. Schema, relevance gate, and due/list
+  hard rules are unchanged from mobile.
+- **GGUF kind probe:** custom `.gguf` paths are probed from the file header
+  and labeled `TEXT` / `VISION` / `UNKNOWN`, so a language model and a vision
+  projector can never be silently swapped.
 - **Automatic install:** the official prebuilt `ggml-org/llama.cpp` GitHub
   release (Vulkan build when a GPU is present, CPU build otherwise) and
   whisper.cpp binaries (official release, cmake fallback build) install
@@ -86,11 +103,57 @@ Super+E { spawn "essencia" "--trigger" "capture"; }
 In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),
 `Ctrl+Shift+R` (long voice), `Ctrl+K` (search).
 
+## Peer Sync (device-to-device, opt-in)
+
+`Settings → Peer Sync` syncs this workspace with your own Essencia Mobile
+devices directly — no account, no server, no Essential Space MCP
+involvement. Shared `essencia-core` domain/derive code and the
+`essencia-transport` wire protocol (ADR-0008, ADR-0009) keep both platforms
+byte-compatible.
+
+- **Pairing:** this desktop shows a copyable `ESSA2:` compact pairing code
+  (shared-core v2 payload, ADR-0091; pasted `ESSA1:` v1 codes still decode)
+  plus a 200px scannable QR beside it. A phone can scan it, or paste the
+  code into `Pair a device`. Inbound `essencia-pair/v1` requests that pass
+  vault authentication and node-id verification appear as a global
+  Accept/Decline banner on any tab.
+- **Vault conflicts (ADR-0090):** pairing two workspaces that both hold data
+  under different vault keys offers **Merge & pair** (re-seal this desktop's
+  sync log under the peer vault, keep every local record) or **Erase desktop
+  & pair** (two-step destructive confirm: wipe this desktop first, then pair
+  under the peer vault). A pristine desktop still adopts the peer vault
+  silently.
+- **Transport:** `iroh` QUIC on ALPN `essencia-sync/v1` over LAN, with
+  `_essencia-sync._tcp.local.` mDNS discovery. **LAN-only by default**;
+  `Allow relay (VPN & 5G)` is an explicit opt-in that binds the iroh `N0`
+  relay preset so peers can be reached across VPNs or mobile data.
+- **Sync model:** sealed, HLC/dual-stamped event batches
+  (`essencia-core::sync`) merged atomically with ADR-0005 ownership rules,
+  per-peer resume cursors, tombstones with unpair-quorum pruning, and
+  BLAKE3 content-addressed media blobs (`blobs/<hex>`) that travel
+  hash-only and are verified on receipt.
+- **Media & preferences:** a vault-synced `SyncPrefs` singleton carries
+  `sync_images`, `sync_audio`, and `allow_relay`, so every paired device
+  converges on the same media policy; toggling one schedules a debounced
+  silent auto-sync.
+- **Automation:** with at least one paired device, the LAN listener
+  auto-starts while the app is open and quietly syncs a few seconds after a
+  change. `Listen on LAN` pauses it, and `Sync now` runs a foreground pass on
+  demand. Opening the Peer Sync tab starts the listener even with zero
+  paired devices, so a phone can scan the QR code immediately.
+- **Linux firewall helper:** a strict incoming firewall blocks mDNS/peer UDP;
+  the panel probes UFW/firewalld and the LAN subnet, previews the exact
+  command, and applies it via direct-argv `pkexec` only after an explicit
+  `Allow LAN sync in firewall` press (with a `Copy command` fallback for
+  sessions without a Polkit agent).
+
 ## Desktop workspace structure
 
-- **Shell** — fixed sidebar with three bordered views (`For you`, `Library`,
-  `Collections`), a geometric Search icon on top, and a bottom `Settings`
-  utility footer; Quick Capture and Search appear as centered modal overlays.
+- **Shell** — fixed sidebar with four bordered destinations (`For you`,
+  `Library`, `Collections`, and `Trash` grouped directly under Collections
+  with a live count badge), a geometric Search icon on top, and a bottom
+  `Settings` utility footer; Quick Capture and Search appear as centered
+  modal overlays, and the global toast floats above them.
 - **For you** — dynamic open-task count, **Today's Schedule** merging open
   tasks due today with calendar events, interactive task checklist
   (overdue dates highlighted in red), and recent captures.
@@ -105,6 +168,10 @@ In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),
   **auto-related** (up to 3 per AI pass); smart collections evaluate rules
   live: `tag:<name>` / `#<name>` (case-insensitive), `voice` / `audio`,
   `image`, `web`.
+- **Trash** — deleting a capture soft-deletes it (`deleted_at`, migration
+  0006) out of lists, search, and linked tasks; Trash shows days remaining
+  with per-row Restore and a confirmed Empty Trash, and peers learn the
+  tombstone rather than a silent disappearance.
 - **Quick Capture** — Essential Key modal (`Ctrl/Cmd+N` tap = screen grab +
   note bar; hold = voice; `Ctrl+Shift+R` = long voice), with relevance-aware
   screen discard and local AI processing.
@@ -112,12 +179,20 @@ In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.
 - **Settings** — mobile-style drill-down tabs: **Appearance** (Light/Dark/
-  Extra Dark, motion), **Local AI** (hardware readout, presets, Download,
-  compute target), **Hotkeys** (in-app keys + trigger CLI + copyable Niri
-  bind), **Storage** (database location, reset/clear, and **1-click Export
-  backup**), **Integrations** (optional MCP; honest `LOCAL · MCP OFFLINE`
-  status, pending local change queue), and **About**. All failures render
-  copyable error banners.
+  Extra Dark, motion, clipboard auto-detect), **Local AI** (hardware readout,
+  presets, Download, compute target, custom GGUF kind badges), **Hotkeys**
+  (in-app keys + trigger CLI + copyable Niri bind), **Storage** (database
+  location, reset/clear, **Export backup** with an `Include media files`
+  toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,
+  paste-to-pair, vault conflict, Sync now, LAN listener, media sync,
+  firewall helper, paired devices), **Integrations** (optional MCP; honest
+  `LOCAL · MCP OFFLINE` status, pending local change queue), and **About**
+  (app version, shared `CORE_VERSION`, and local-first statement). All
+  failures render copyable error banners.
+- **Global toast** — one floating toast above every tab, modal, and
+  lightbox: info toasts expire on their own, error toasts stay pinned until
+  dismissed and always offer Copy. It is the only transient notice surface
+  (status that must persist stays inline).
 
 ## Backup & portability
 
@@ -125,7 +200,19 @@ In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),
 `<data dir>/exports/` containing a lossless `backup.json`, `TASKS.md`,
 `COLLECTIONS.md`, and one Markdown file per capture (`captures/<slug>.md`
 with YAML frontmatter: id, kind, title, created_at, tags — plus summary,
-body, transcript, links, and linked tasks). Pure local filesystem I/O.
+body, transcript, links, and linked tasks). With `Include media files` on
+(the default, ADR-0096) it also copies every referenced image/audio blob into
+a `media/<hash>` sidecar, named by its verified BLAKE3 content address.
+
+`Import backup` (ADR-0075 adoption) reads such a folder — or a bare
+`backup.json` — in either the desktop snapshot schema or the mobile
+`essencia-core::backup` schema, and **merges by id**: new and changed records
+are written, identical ones are skipped, and nothing local is ever wiped. A
+sibling `media/` directory is ingested only after hash verification; corrupt
+or mismatched files are skipped and reported. Imported UUID rows dual-write
+their sealed `sync_events` like any other local edit.
+
+Pure local filesystem I/O — no network.
 
 ## Non-goals
 
@@ -134,3 +221,5 @@ body, transcript, links, and linked tasks). Pure local filesystem I/O.
 - Claiming or assuming unreleased MCP endpoints before they are published.
 - Grabbing global hotkeys from the compositor (triggers arrive via the IPC
   CLI instead).
+- Running a hosted sync service: Peer Sync is device-to-device, and the
+  optional `essencia-node` mailbox remains an undecided, unbuilt idea.

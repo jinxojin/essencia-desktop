@@ -3500,15 +3500,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 }
                 state.audio_playback.clear();
                 state.audio_playback.capture_id = Some(capture_id);
-                state.audio_playback.path = Some(path);
+                state.audio_playback.path = Some(path.clone());
                 state.audio_playback.playing = true;
-                effects.push(AppEffect::MediaAudioPlay {
-                    path: state
-                        .audio_playback
-                        .path
-                        .clone()
-                        .expect("path set immediately above"),
-                });
+                effects.push(AppEffect::MediaAudioPlay { path });
                 debug!("voice memo playback started");
             }
         }

@@ -805,23 +805,23 @@ pub async fn run_session<B: PeerSyncBackend>(
 
     // The peer's first frame must be its Hello (names the cursor key).
     let mut pending: Vec<Message> = Vec::new();
-    let mut peer_device: Option<DeviceId> = None;
-    while peer_device.is_none() {
+    let peer_device: DeviceId = loop {
         let (messages, eof) =
             read_more(&mut inbound_decoder, &mut inbound, &mut inbound_buf).await?;
         if eof {
             return Err(err("peer closed before its Hello"));
         }
+        let mut hello: Option<DeviceId> = None;
         for message in messages {
             match message {
-                Message::Hello { device } if peer_device.is_none() => {
-                    peer_device = Some(device);
-                }
+                Message::Hello { device } if hello.is_none() => hello = Some(device),
                 other => pending.push(other),
             }
         }
-    }
-    let peer_device = peer_device.expect("loop exits only with a Hello");
+        if let Some(device) = hello {
+            break device;
+        }
+    };
 
     // Authenticate before a single batch is applied (ADR-0003).
     let expected = backend.paired_node_id(&peer_device).await;
