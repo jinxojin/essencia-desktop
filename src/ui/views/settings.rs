@@ -2950,7 +2950,13 @@ mod tests {
             &mut state,
             AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
         );
-        assert_eq!(fx, vec![crate::app::AppEffect::StoreLoadPeerSyncInfo]);
+        assert_eq!(
+            fx,
+            vec![
+                crate::app::AppEffect::StoreLoadPeerSyncInfo,
+                crate::app::AppEffect::StoreSetLanListening { on: true }
+            ]
+        );
         assert_eq!(state.settings_tab, Some(SettingsTab::PeerSync));
         assert!(state.peer_sync.loading);
         // Peer-sync load state never bleeds into MCP status.

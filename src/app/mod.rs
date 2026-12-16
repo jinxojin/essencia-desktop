@@ -1516,6 +1516,24 @@ pub fn store_status(db_location: &str) -> String {
     format!("Local SQLite workspace · {db_location} · MCP offline")
 }
 
+/// Starts Peer Sync's LAN listener when it is idle and the user has not
+/// paused it.
+///
+/// Callers decide *when* a listener is wanted: the Peer Sync tab is opened
+/// (so a phone can scan the pairing QR code even with zero paired devices),
+/// or info loaded with paired devices present. Toggling Listen on LAN OFF
+/// sets `lan_paused_by_user`, which wins until the user toggles it back on.
+fn auto_start_lan_listen(state: &mut AppState, effects: &mut Vec<AppEffect>) {
+    if state.peer_sync.lan_listening
+        || state.peer_sync.lan_listen_pending
+        || state.peer_sync.lan_paused_by_user
+    {
+        return;
+    }
+    state.peer_sync.lan_listen_pending = true;
+    effects.push(AppEffect::StoreSetLanListening { on: true });
+}
+
 /// Initial application state (light theme, synthetic sample data loaded).
 pub fn boot() -> AppState {
     boot_with_theme(ThemeMode::Light)
@@ -1662,6 +1680,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             {
                 state.peer_sync.loading = true;
                 effects.push(AppEffect::StoreLoadPeerSyncInfo);
+            }
+            // Opening Peer Sync wants a listener even before the first pair
+            // so a phone can scan the QR code with zero paired devices.
+            if tab == Some(SettingsTab::PeerSync) {
+                auto_start_lan_listen(state, &mut effects);
             }
             debug!(tab = ?tab, "settings tab selected");
         }
@@ -3850,16 +3873,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     state.peer_sync.sync_images = info.sync_images;
                     state.peer_sync.sync_audio = info.sync_audio;
                     state.peer_sync.allow_relay = info.allow_relay;
-                    // Auto-listen: paired devices exist and the user has
-                    // not paused the listener — start it (and keep it
-                    // across sessions; toggling OFF pauses via the flag).
+                    // Auto-listen: paired devices exist, or the Peer Sync tab
+                    // is open (pairing QR scan needs a listener) — start it
+                    // unless the user paused it. Toggling OFF pauses via the
+                    // flag, so it survives later info refreshes.
                     if !state.peer_sync.paired_devices.is_empty()
-                        && !state.peer_sync.lan_listening
-                        && !state.peer_sync.lan_listen_pending
-                        && !state.peer_sync.lan_paused_by_user
+                        || state.settings_tab == Some(SettingsTab::PeerSync)
                     {
-                        state.peer_sync.lan_listen_pending = true;
-                        effects.push(AppEffect::StoreSetLanListening { on: true });
+                        auto_start_lan_listen(state, &mut effects);
                     }
                     if !state.peer_sync.lan_firewall_applying {
                         state.peer_sync.lan_firewall_copied = false;
@@ -5136,17 +5157,124 @@ mod tests {
     }
 
     #[test]
-    fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
+    fn peer_sync_tab_open_auto_starts_lan_listen_with_no_paired_devices() {
         let mut state = boot();
-        let mcp_before = state.sync_status.clone();
+        assert!(state.peer_sync.paired_devices.is_empty());
 
-        // Selecting the tab loads info exactly once.
+        // Opening Settings → Peer Sync with 0 paired devices starts the
+        // listener so a phone can scan the pairing QR code immediately.
         let fx = update_with_effects(
             &mut state,
             AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
         );
-        assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreLoadPeerSyncInfo,
+                AppEffect::StoreSetLanListening { on: true }
+            ]
+        );
+        assert!(state.peer_sync.lan_listen_pending);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+        assert!(!state.peer_sync.lan_listen_pending);
+
+        // A later info refresh with 0 paired devices while on the tab does
+        // not re-emit (already listening).
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        );
+        assert!(fx.is_empty(), "already listening needs no restart: {fx:?}");
+        assert!(state.peer_sync.lan_listening);
+    }
+
+    #[test]
+    fn peer_sync_tab_auto_listen_pause_survives_reopen_and_info_refresh() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+
+        // Toggling Listen on LAN OFF stops the listener and pauses
+        // auto-listen until the user toggles it back ON.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
+        assert!(state.peer_sync.lan_paused_by_user);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+        assert!(!state.peer_sync.lan_listening);
+        assert!(!state.peer_sync.lan_listen_pending);
+
+        // Reopening the tab does not auto-restart a paused listener.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        assert!(
+            fx.is_empty(),
+            "paused listener must not restart on reopen: {fx:?}"
+        );
+        assert!(!state.peer_sync.lan_listen_pending);
+
+        // Refreshing info (even with a paired device) also leaves it paused.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        );
+        assert!(
+            fx.is_empty(),
+            "paused listener must not restart on refresh: {fx:?}"
+        );
+        assert!(!state.peer_sync.lan_listening);
+
+        // Toggling it back ON clears the pause and starts the listener.
+        let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+        assert!(!state.peer_sync.lan_paused_by_user);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+    }
+
+    #[test]
+    fn peer_sync_info_loaded_with_paired_device_still_auto_starts_off_tab() {
+        let mut state = boot();
+        assert_eq!(state.settings_tab, None);
+
+        // Existing boot auto-listen with a paired device stays intact even
+        // when the Peer Sync tab is not open.
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        );
+        assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+        assert!(state.peer_sync.lan_listen_pending);
+        update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+        assert!(state.peer_sync.lan_listening);
+    }
+
+    #[test]
+    fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
+        let mut state = boot();
+        let mcp_before = state.sync_status.clone();
+
+        // Selecting the tab loads info exactly once (and auto-starts the
+        // LAN listener so a phone can scan the pairing QR code right away).
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
+        );
+        assert_eq!(
+            fx,
+            vec![
+                AppEffect::StoreLoadPeerSyncInfo,
+                AppEffect::StoreSetLanListening { on: true }
+            ]
+        );
         assert!(state.peer_sync.loading);
+        assert!(state.peer_sync.lan_listen_pending);
         let fx = update_with_effects(
             &mut state,
             AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
