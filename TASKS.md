@@ -121,8 +121,28 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
 ## Phase 7 — Accessibility & input polish — ☐
 - [ ] Keyboard-only navigation audit, focus rings, screen-reader labels.
 
-## Phase 8 — Packaging — ☐
+## Phase 8 — Packaging — 🔄 in progress (Linux entry shipped 2026-12-16)
+- [x] Linux desktop entry `packaging/linux/essencia.desktop` (freedesktop
+  Desktop Entry: `Exec=essencia`, `Icon=essencia`, `StartupWMClass=essencia`,
+  `Categories=Office;Utility;`) + monochrome dot-matrix app icon
+  `assets/branding/essencia.svg`; both staged at their FHS paths by the
+  release tarball (`share/applications/`, `share/icons/hicolor/scalable/apps/`).
 - [ ] Flatpak, AppImage, Windows, macOS targets (`packaging/`).
 
-## Phase 9 — Release hardening — ☐
-- [ ] CI matrix per platform, release notes, 0.1 tag, license audit refresh.
+## Phase 9 — Release hardening — 🔄 in progress (CI + Linux release shipped 2026-12-16)
+- [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as
+  `open-essential` with the sibling `essencia-mobile` beside it
+  (`vars.ESSENCIA_MOBILE_REPO`, default `<owner>/essencia-mobile`, optional
+  `secrets.ESSENCIA_MOBILE_TOKEN` for a private sibling), Linux build deps
+  (pkg-config, libasound2/libxkbcommon/libwayland/libdbus-dev, cmake, nasm),
+  `AWS_LC_SYS_USE_SYSTEM=0`, then fmt → check → clippy `-D warnings` →
+  `cargo test --test boundaries` → `cargo test`.
+- [x] Tag-driven `release.yml`: builds the Linux x86_64 release binary,
+  packages `essencia-<version>-linux-x86_64.tar.gz` (binary + desktop entry +
+  icon + `LICENSE` + `THIRD_PARTY_NOTICES.md`), verifies the archive contents,
+  emits `SHA256SUMS`, and publishes a GitHub release — full release for stable
+  tags, prerelease for suffixed ones; `workflow_dispatch` uploads an artifact
+  only.
+- [ ] Release notes automation + 0.1 tag once `essencia-mobile` is published
+  (until then CI/release need `ESSENCIA_MOBILE_REPO` pointed at a reachable sibling).
+- [ ] CI matrix per platform (Windows/macOS) + license audit refresh.

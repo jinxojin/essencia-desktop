@@ -1,0 +1,184 @@
+name: Release Linux tarball
+
+# Tag-driven release packaging for the desktop client (Phase 9 — release
+# hardening): push a `v*` tag to build the Linux x86_64 release binary and
+# publish it as a GitHub release — a full release for stable tags, a
+# prerelease for suffixed tags like `v0.1.0-rc.1`. Manual dispatch builds
+# and uploads a workflow artifact only, so the pipeline is exercisable
+# without a tag.
+#
+# Archive layout is a tiny FHS tree (`bin/essencia`,
+# `share/applications/essencia.desktop`,
+# `share/icons/hicolor/scalable/apps/essencia.svg`) plus the license files,
+# so it is extractable straight into a prefix or unpacked for local use:
+#   tar -C /usr/local -xzf essencia-<version>-linux-x86_64.tar.gz
+# Conventions mirror the mobile repo's release.yml (tag version derivation,
+# `dist/` staging, checksum asset, `gh release` idempotent publish).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # aws-lc compiles from source (no system libcrypto on the runner image);
+  # cmake + nasm are installed below. Same flag as CI and README.md.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build + package (linux x86_64) + publish
+    runs-on: ubuntu-latest
+    steps:
+      # A release build of aws-lc + iroh + iced + sqlx fills the runner disk;
+      # same reclaim the mobile repo's release.yml already performs.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          preinstalled-runtimes: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Check out desktop repo
+        uses: actions/checkout@v4
+        with:
+          path: open-essential
+
+      # Sibling path dependencies (ADR-0008/0009), checked out beside the
+      # desktop repo so `../essencia-mobile` resolves. Configurable because
+      # the mobile repo is not published yet; a private sibling needs
+      # secrets.ESSENCIA_MOBILE_TOKEN.
+      - name: Check out sibling essencia-mobile (path deps, ADR-0008)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia-mobile', github.repository_owner) }}
+          path: essencia-mobile
+          token: ${{ secrets.ESSENCIA_MOBILE_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libdbus-1-dev \
+            cmake \
+            nasm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-essential
+
+      - name: Derive version from tag
+        id: version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            # Dispatch dry-run: no tag exists, so mint a dev version that can
+            # never collide with a published one.
+            TAG="v0.1.0-dev.${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        working-directory: open-essential
+        run: cargo build --release
+
+      - name: Package Linux tarball + SHA256SUMS
+        id: package
+        working-directory: open-essential
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          STAGE_NAME="essencia-${VERSION}-linux-x86_64"
+          STAGE="dist/$STAGE_NAME"
+          test -f target/release/essencia
+          rm -rf dist
+          mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps"
+          cp target/release/essencia "$STAGE/bin/essencia"
+          cp LICENSE "$STAGE/LICENSE"
+          cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+          cp packaging/linux/essencia.desktop "$STAGE/share/applications/essencia.desktop"
+          cp assets/branding/essencia.svg "$STAGE/share/icons/hicolor/scalable/apps/essencia.svg"
+          # License notices also ship as a standalone release asset
+          # (same convention as the mobile release workflow, ADR-0100).
+          cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
+          NAME="$STAGE_NAME.tar.gz"
+          # Normalised ownership/timestamps-agnostic tar so the archive is
+          # reproducible and never leaks the runner's user id.
+          tar --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' \
+            -czf "dist/$NAME" -C dist "$STAGE_NAME"
+          # Fail loudly rather than publish a tarball missing a required file.
+          LIST="$(tar -tzf "dist/$NAME")"
+          for entry in \
+            "$STAGE_NAME/bin/essencia" \
+            "$STAGE_NAME/LICENSE" \
+            "$STAGE_NAME/THIRD_PARTY_NOTICES.md" \
+            "$STAGE_NAME/share/applications/essencia.desktop" \
+            "$STAGE_NAME/share/icons/hicolor/scalable/apps/essencia.svg"; do
+            printf '%s\n' "$LIST" | grep -qxF "$entry" || {
+              echo "Missing '$entry' in $NAME"
+              exit 1
+            }
+          done
+          (cd dist && sha256sum "$NAME" THIRD_PARTY_NOTICES.md > SHA256SUMS)
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          cat dist/SHA256SUMS
+          du -h "dist/$NAME"
+
+      # `path` is relative to the workspace root, so the staging dir written
+      # inside `open-essential` is referenced with its checkout prefix.
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: open-essential/dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub prerelease (tag pushes only)
+        if: github.ref_type == 'tag'
+        working-directory: open-essential
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NAME: ${{ steps.package.outputs.name }}
+        run: |
+          NOTES="Essencia Desktop $VERSION ($TAG), Linux x86_64 (Wayland + X11).
+          Archive contents: bin/essencia, share/applications/essencia.desktop, share/icons/hicolor/scalable/apps/essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md.
+          Install: tar -C /usr/local -xzf $NAME (then launch from the Essencia launcher, or \`bin/essencia\` directly).
+          SHA-256: $(head -1 dist/SHA256SUMS | cut -d' ' -f1)
+          Built by the tag-driven release workflow from $(git rev-parse --short HEAD).
+          Source code (GPL-3.0-or-later): ${{ github.server_url }}/${{ github.repository }}/tree/$TAG
+          Third-party notices: see the THIRD_PARTY_NOTICES.md asset and the copy inside the archive."
+          # Stable tags publish as FULL releases; suffixed tags
+          # (v0.2.0-rc.1) stay prereleases — same rule the mobile
+          # release workflow uses.
+          if [[ "$TAG" == *-* ]]; then
+            PRE_FLAG="--prerelease"; IS_PRE="true"
+          else
+            PRE_FLAG=""; IS_PRE="false"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$NAME" dist/SHA256SUMS dist/THIRD_PARTY_NOTICES.md --clobber
+            gh release edit "$TAG" --prerelease="$IS_PRE"
+          else
+            gh release create "$TAG" "dist/$NAME" dist/SHA256SUMS dist/THIRD_PARTY_NOTICES.md \
+              $PRE_FLAG --title "Essencia Desktop $VERSION (linux-x86_64)" --notes "$NOTES"
+          fi

@@ -1,27 +1,108 @@
 name: CI
 
+# Desktop CI (Linux, the primary target in docs/PLATFORM_SUPPORT.md).
+#
+# The Cargo manifest reaches two path dependencies in the sibling mobile
+# repo (ADR-0008/0009): `../essencia-mobile/crates/essencia-core` and
+# `../essencia-mobile/crates/essencia-transport`. CI therefore checks out
+# both repos side by side — desktop into `open-essential`, mobile into
+# `essencia-mobile` — and runs every cargo step with
+# `working-directory: open-essential`, so `../essencia-mobile` resolves
+# exactly as it does on a maintainer's machine.
+#
+# The mobile repo is configurable because it is not published yet:
+# `vars.ESSENCIA_MOBILE_REPO` overrides the default
+# `<github.repository_owner>/essencia-mobile`, and a private sibling needs
+# `secrets.ESSENCIA_MOBILE_TOKEN` (falls back to the built-in token).
+
 on:
   push:
   pull_request:
 
 env:
   CARGO_TERM_COLOR: always
+  # aws-lc must compile from source in CI: the runner image has no
+  # compatible system libcrypto, and `AWS_LC_SYS_USE_SYSTEM=0` is also what
+  # README.md prescribes locally. cmake + nasm are installed below.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
+permissions:
+  contents: read
 
 jobs:
   rust:
-    name: fmt / check / clippy / test
+    name: fmt / clippy / boundaries / test (linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Runner disks are small and this build compiles aws-lc, iroh, iced
+      # and sqlx from source — same reclaim the mobile repo's CI uses.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          preinstalled-runtimes: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Check out desktop repo
+        uses: actions/checkout@v4
+        with:
+          path: open-essential
+
+      - name: Check out sibling essencia-mobile (path deps, ADR-0008)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia-mobile', github.repository_owner) }}
+          path: essencia-mobile
+          token: ${{ secrets.ESSENCIA_MOBILE_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libdbus-1-dev \
+            cmake \
+            nasm
+
+      - name: Verify the sibling path deps resolved
+        working-directory: open-essential
+        run: |
+          test -d ../essencia-mobile/crates/essencia-core
+          test -d ../essencia-mobile/crates/essencia-transport
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-essential
+
       - name: Format check
+        working-directory: open-essential
         run: cargo fmt --check
-      - name: Check
-        run: cargo check
-      - name: Clippy
+
+      - name: Check (all features)
+        working-directory: open-essential
+        run: cargo check --all-features
+
+      - name: Clippy (all features, warnings are failures)
+        working-directory: open-essential
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+      # AGENTS rule 7: the 5-layer boundary suite must stay green.
+      - name: Boundary tests (tests/boundaries.rs)
+        working-directory: open-essential
+        run: cargo test --test boundaries
+
       - name: Test
+        working-directory: open-essential
         run: cargo test

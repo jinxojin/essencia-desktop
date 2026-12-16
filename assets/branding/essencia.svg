@@ -1,0 +1,30 @@
+<!--
+  Essencia app icon — monochrome dot-matrix "E".
+  Ink #111111 / surface #FFFFFF (design/TOKENS.toml colors.light), dot
+  diameter 12 with 12 gaps on a 24 pitch reproduces the `dot_matrix`
+  token ratio (dot_px 2, grid_gap_px 4). Radius 28 ≈ the OLED card
+  surface on a 128 canvas. Ships in the Linux tarball as
+  share/icons/hicolor/scalable/apps/essencia.svg.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Essencia">
+  <title>Essencia</title>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="#111111"/>
+  <g fill="#FFFFFF">
+    <!-- stem -->
+    <circle cx="28" cy="28" r="6"/>
+    <circle cx="28" cy="52" r="6"/>
+    <circle cx="28" cy="76" r="6"/>
+    <circle cx="28" cy="100" r="6"/>
+    <!-- top arm -->
+    <circle cx="52" cy="28" r="6"/>
+    <circle cx="76" cy="28" r="6"/>
+    <circle cx="100" cy="28" r="6"/>
+    <!-- middle arm (shorter) -->
+    <circle cx="52" cy="52" r="6"/>
+    <circle cx="76" cy="52" r="6"/>
+    <!-- bottom arm -->
+    <circle cx="52" cy="100" r="6"/>
+    <circle cx="76" cy="100" r="6"/>
+    <circle cx="100" cy="100" r="6"/>
+  </g>
+</svg>

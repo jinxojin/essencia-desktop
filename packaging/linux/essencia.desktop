@@ -1,0 +1,19 @@
+[Desktop Entry]
+# Essencia — local-first desktop client for Essential Space.
+# Installed by the Linux release tarball as
+# `share/applications/essencia.desktop`, with the icon at
+# `share/icons/hicolor/scalable/apps/essencia.svg` (source:
+# `assets/branding/essencia.svg`). Launches the packaged `essencia`
+# binary; the app focuses an already-running instance over its single-
+# instance IPC socket instead of opening a second window (ADR-0007).
+Type=Application
+Name=Essencia
+GenericName=Notes and tasks
+Comment=Local-first notes, tasks and captures — no accounts, no cloud
+Exec=essencia
+Terminal=false
+Icon=essencia
+StartupNotify=true
+StartupWMClass=essencia
+Categories=Office;Utility;
+Keywords=notes;tasks;reminders;capture;voice;clipboard;local-first;sync;essential space;
