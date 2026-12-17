@@ -1198,6 +1198,10 @@ impl AiSupervisor {
             st.last_used = None;
             st.llm_config = None;
             st.whisper_config = None;
+            // `last_used = None` is the watcher's exit signal, but it only
+            // takes effect on a wake: without this the task keeps sleeping
+            // until its next `IDLE_WATCHER_TICK`, holding the slot.
+            st.watcher_wake.notify_one();
             (st.llm_child.take(), st.whisper_child.take())
         };
         reap_child(llm_child).await;
@@ -2587,6 +2591,48 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
         assert!(
             matches!(st.llm_state, EngineRunState::Running { .. }),
             "the stopped watcher must leave the warm engine loaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_wakes_the_idle_watcher_instead_of_parking_it_for_a_tick() {
+        let supervisor = AiSupervisor::new();
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.keep_warm = false;
+            st.last_used = Some(Instant::now());
+            // Far-off idle window: only an explicit wake can end this tick.
+            st.idle_unload_timeout = Duration::from_secs(3_600);
+        }
+        supervisor.spawn_idle_watcher();
+        assert!(
+            supervisor.inner.lock().unwrap().idle_watcher_running,
+            "the idle watcher is ticking before stop_all"
+        );
+
+        supervisor.stop_all().await;
+
+        let started = Instant::now();
+        while supervisor.inner.lock().unwrap().idle_watcher_running {
+            assert!(
+                started.elapsed() < IDLE_WATCHER_TICK / 2,
+                "stop_all must wake the sleeping watcher at once instead of \
+                 leaving it parked until the next {IDLE_WATCHER_TICK:?} tick"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let st = supervisor.inner.lock().unwrap();
+        assert!(
+            st.last_used.is_none(),
+            "stop_all clears the idle timestamp the watcher reads"
+        );
+        assert!(
+            matches!(st.llm_state, EngineRunState::Idle),
+            "stop_all leaves every engine Idle"
         );
     }
 
