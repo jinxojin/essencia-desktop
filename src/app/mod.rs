@@ -11,6 +11,7 @@ pub mod ai_runtime;
 pub mod domain;
 pub mod for_you;
 pub mod ipc_runtime;
+pub mod lan_listener;
 pub mod mcp_runtime;
 pub mod store_runtime;
 
