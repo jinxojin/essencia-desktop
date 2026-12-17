@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::database::queries::{
-    AiEnrichment, DbCapture, DbTask, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection,
-    NewEvent, NewLink, NewSyncEvent, NewTask, SyncMeta,
+    AiEnrichment, DbCapture, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection, NewEvent,
+    NewLink, NewSyncEvent, NewTask, SyncMeta,
 };
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
@@ -146,6 +146,70 @@ const COLLECTION_SYNC_STATE_SQL: &str =
 const EVENT_SYNC_STATE_SQL: &str =
     "UPDATE events SET sync_state = ? WHERE source_id = ? AND event_id = ?";
 const EVENT_UPDATE_SQL: &str = "UPDATE events SET title = ?, time_label = ?, location = ? WHERE source_id = ? AND event_id = ?";
+const SETTINGS_SELECT_SQL: &str = "SELECT key, value FROM settings";
+
+/// Capture mutation variants handled by the shared synced-mutation pipeline.
+enum SyncedCaptureMutation<'a> {
+    Trash {
+        stamp: &'a str,
+    },
+    Restore,
+    UpdateContent {
+        title: &'a str,
+        body: &'a str,
+    },
+    Tombstone,
+    Save {
+        record: &'a CaptureRecord,
+        sync_state: &'a str,
+    },
+    ToggleMembership {
+        collection_id: &'a str,
+    },
+}
+
+/// Post-mutation payload recipe for [`SyncedCaptureMutation`].
+enum CaptureSyncPayload<'a> {
+    None,
+    Row {
+        trashed_at: Option<String>,
+        title: String,
+        body: String,
+        collection_ids: Vec<String>,
+        deleted: bool,
+        stamp_row: bool,
+    },
+    Record {
+        record: &'a CaptureRecord,
+        audio_asset: Option<String>,
+        image_asset: Option<String>,
+    },
+}
+
+/// Task mutation variants handled by the shared synced-mutation pipeline.
+enum SyncedTaskMutation<'a> {
+    Save {
+        record: &'a TaskRecord,
+        sync_state: &'a str,
+    },
+    SetStatus {
+        status: ServiceTaskStatus,
+    },
+    Delete,
+}
+
+/// Post-mutation payload recipe for [`SyncedTaskMutation`].
+enum TaskSyncPayload<'a> {
+    Record {
+        record: &'a TaskRecord,
+        status: &'static str,
+    },
+    Row {
+        status: Option<String>,
+        deleted: bool,
+        stamp_row: bool,
+    },
+}
 
 /// How a [`SpaceStore`] should be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1046,6 +1110,528 @@ impl SpaceStore {
         )
     }
 
+    /// Shared synced capture-mutation pipeline: pre-read outside the tx,
+    /// tick the persisted HLC, open one transaction, apply the mutation,
+    /// stamp the row, seal/log the upsert event, and commit atomically.
+    async fn mutate_capture_synced(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        mutation: SyncedCaptureMutation<'_>,
+    ) -> Result<bool, DbError> {
+        let dual = match &mutation {
+            SyncedCaptureMutation::ToggleMembership { collection_id } => {
+                dual_sync_target(source_id, capture_id) && EntityId::parse(*collection_id).is_ok()
+            }
+            SyncedCaptureMutation::Save { record, .. } => dual_sync_target(source_id, &record.id),
+            _ => dual_sync_target(source_id, capture_id),
+        };
+        let needs_existing = dual || matches!(&mutation, SyncedCaptureMutation::Save { .. });
+        // Pre-read outside the transaction: the in-memory pool has a single
+        // connection, so a pool read inside an open tx would deadlock.
+        let existing = if needs_existing {
+            self.db.get_capture(source_id, capture_id).await?
+        } else {
+            None
+        };
+        let linked_tasks = if matches!(&mutation, SyncedCaptureMutation::Tombstone) {
+            self.db.tasks_for_capture(source_id, capture_id).await?
+        } else {
+            Vec::new()
+        };
+        let collection_ids = if dual && !matches!(&mutation, SyncedCaptureMutation::Save { .. }) {
+            self.collection_ids_for_capture(capture_id).await?
+        } else {
+            Vec::new()
+        };
+        // D9: ingest existing local media files into the blob store BEFORE
+        // the tx (filesystem reads must not run inside the single-connection
+        // transaction). Only the resulting hashes ride the sealed payload.
+        let blob_pair = match (&mutation, dual) {
+            (SyncedCaptureMutation::Save { record, .. }, true) => self.blob_asset_pair(
+                record.audio_path.as_deref(),
+                existing.as_ref().and_then(|row| row.audio_asset.as_deref()),
+                record.image_asset.as_deref(),
+            ),
+            _ => (None, None),
+        };
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
+        let device = self
+            .sync
+            .identity_snapshot()
+            .device_id()
+            .as_str()
+            .to_owned();
+
+        let mut tx = self.db.pool().begin().await?;
+        let mut changed = true;
+        let payload = match &mutation {
+            SyncedCaptureMutation::Trash { stamp } => {
+                changed = self
+                    .db
+                    .trash_capture_tx(&mut tx, source_id, capture_id, stamp)
+                    .await?;
+                if !changed {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let row = existing.as_ref().ok_or_else(|| {
+                    // Row vanished between the pre-read and the trash write
+                    // (concurrent purge): no payload can be sealed.
+                    DbError::from(sqlx::Error::RowNotFound)
+                })?;
+                CaptureSyncPayload::Row {
+                    trashed_at: Some((*stamp).to_owned()),
+                    title: row.title.clone(),
+                    body: row.body.clone(),
+                    collection_ids,
+                    deleted: false,
+                    stamp_row: true,
+                }
+            }
+            SyncedCaptureMutation::Restore => {
+                changed = self
+                    .db
+                    .restore_capture_tx(&mut tx, source_id, capture_id)
+                    .await?;
+                if !changed {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let row = existing.as_ref().ok_or_else(|| {
+                    // Row vanished between the pre-read and the restore write
+                    // (concurrent purge): nothing to re-stamp.
+                    DbError::from(sqlx::Error::RowNotFound)
+                })?;
+                CaptureSyncPayload::Row {
+                    trashed_at: None,
+                    title: row.title.clone(),
+                    body: row.body.clone(),
+                    collection_ids,
+                    deleted: false,
+                    stamp_row: true,
+                }
+            }
+            SyncedCaptureMutation::UpdateContent { title, body } => {
+                changed = self
+                    .db
+                    .update_capture_content_tx(&mut tx, source_id, capture_id, title, body)
+                    .await?;
+                if !changed {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let row = existing.as_ref().ok_or_else(|| {
+                    // Row vanished between the pre-read and the edit write
+                    // (concurrent purge): nothing to re-stamp.
+                    DbError::from(sqlx::Error::RowNotFound)
+                })?;
+                CaptureSyncPayload::Row {
+                    trashed_at: row.deleted_at.clone(),
+                    title: (*title).to_owned(),
+                    body: (*body).to_owned(),
+                    collection_ids,
+                    deleted: false,
+                    stamp_row: true,
+                }
+            }
+            SyncedCaptureMutation::Tombstone => {
+                let marked = self
+                    .db
+                    .mark_tombstone_tx(&mut tx, "capture", source_id, capture_id, &hlc_enc, &device)
+                    .await?;
+                if !marked {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let row = existing.as_ref().ok_or_else(|| {
+                    // Row vanished between the pre-read and the tombstone write
+                    // (concurrent purge): no payload can be sealed.
+                    DbError::from(sqlx::Error::RowNotFound)
+                })?;
+                for task in linked_tasks
+                    .iter()
+                    .filter(|task| dual_sync_target(source_id, task.task_id.as_str()))
+                {
+                    let task_marked = self
+                        .db
+                        .mark_tombstone_tx(
+                            &mut tx,
+                            "task",
+                            source_id,
+                            task.task_id.as_str(),
+                            &hlc_enc,
+                            &device,
+                        )
+                        .await?;
+                    if !task_marked {
+                        continue;
+                    }
+                    let mut payload = self.task_payload(
+                        TaskPayload {
+                            task_id: task.task_id.as_str(),
+                            title: task.title.as_str(),
+                            due_at: task.due_at.as_deref(),
+                            due_label: task.due_label.as_str(),
+                            status: task.status.as_str(),
+                            capture_id: task.capture_id.as_deref(),
+                        },
+                        &hlc_enc,
+                    )?;
+                    payload.stamp.deleted = true;
+                    let event = self.seal_task_event(&payload)?;
+                    self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+                }
+                CaptureSyncPayload::Row {
+                    trashed_at: row.deleted_at.clone(),
+                    title: row.title.clone(),
+                    body: row.body.clone(),
+                    collection_ids,
+                    deleted: true,
+                    stamp_row: false,
+                }
+            }
+            SyncedCaptureMutation::Save { record, sync_state } => {
+                let capture = new_capture(source_id, record, sync_state);
+                if let Some(row) = existing.as_ref() {
+                    self.db.update_capture_full_tx(&mut tx, &capture).await?;
+                    self.db
+                        .set_capture_sync_meta_tx(
+                            &mut tx,
+                            source_id,
+                            &record.id,
+                            &SyncMeta {
+                                sync_state,
+                                remote_id: row.remote_id.as_deref(),
+                                remote_updated_at: row.remote_updated_at.as_deref(),
+                                raw_payload_json: row.raw_payload_json.as_deref(),
+                            },
+                        )
+                        .await?;
+                    if let Some(created_at) = record.created_at.as_deref() {
+                        self.db
+                            .set_capture_created_at_tx(
+                                &mut tx,
+                                source_id,
+                                &record.id,
+                                Some(created_at),
+                            )
+                            .await?;
+                    }
+                    let current: Vec<String> =
+                        sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
+                            .bind(&record.id)
+                            .fetch_all(&mut *tx)
+                            .await?;
+                    for stale in current
+                        .iter()
+                        .filter(|c| !record.collection_ids.contains(c))
+                    {
+                        self.db
+                            .remove_collection_capture_tx(&mut tx, source_id, stale, &record.id)
+                            .await?;
+                    }
+                    for wanted in &record.collection_ids {
+                        self.db
+                            .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
+                            .await?;
+                    }
+                    let current_relations = self
+                        .db
+                        .list_capture_relations_tx(&mut tx, &record.id)
+                        .await?;
+                    for stale in current_relations
+                        .iter()
+                        .filter(|r| !record.related_ids.contains(r))
+                    {
+                        self.db
+                            .remove_capture_relation_tx(&mut tx, &record.id, stale)
+                            .await?;
+                    }
+                    for related in &record.related_ids {
+                        self.db
+                            .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
+                            .await?;
+                    }
+                } else {
+                    self.db.insert_capture_tx(&mut tx, &capture).await?;
+                    for wanted in &record.collection_ids {
+                        self.db
+                            .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
+                            .await?;
+                    }
+                    for related in &record.related_ids {
+                        self.db
+                            .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
+                            .await?;
+                    }
+                }
+                if dual {
+                    CaptureSyncPayload::Record {
+                        record,
+                        audio_asset: blob_pair.0,
+                        image_asset: blob_pair.1,
+                    }
+                } else {
+                    CaptureSyncPayload::None
+                }
+            }
+            SyncedCaptureMutation::ToggleMembership { collection_id } => {
+                let present = sqlx::query_scalar::<_, i64>(MEMBERSHIP_EXISTS_SQL)
+                    .bind(collection_id)
+                    .bind(capture_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                    > 0;
+                changed = if present {
+                    self.db
+                        .remove_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
+                        .await?
+                } else {
+                    self.db
+                        .add_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
+                        .await?
+                };
+                sqlx::query(COLLECTION_SYNC_STATE_SQL)
+                    .bind(outbox_sync_state(source_id))
+                    .bind(source_id)
+                    .bind(collection_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if dual
+                    && changed
+                    && let Some(row) = existing.as_ref()
+                {
+                    let mut updated = collection_ids;
+                    if present {
+                        updated.retain(|id| id != collection_id);
+                    } else if !updated.iter().any(|id| id == collection_id) {
+                        updated.push((*collection_id).to_owned());
+                    }
+                    CaptureSyncPayload::Row {
+                        trashed_at: row.deleted_at.clone(),
+                        title: row.title.clone(),
+                        body: row.body.clone(),
+                        collection_ids: updated,
+                        deleted: false,
+                        stamp_row: true,
+                    }
+                } else {
+                    CaptureSyncPayload::None
+                }
+            }
+        };
+
+        match payload {
+            CaptureSyncPayload::None => {}
+            CaptureSyncPayload::Row {
+                trashed_at,
+                title,
+                body,
+                collection_ids,
+                deleted,
+                stamp_row,
+            } => {
+                let row = existing.ok_or_else(|| DbError::from(sqlx::Error::RowNotFound))?;
+                if stamp_row {
+                    self.db
+                        .set_capture_sync_stamp_tx(
+                            &mut tx, source_id, capture_id, &hlc_enc, &device,
+                        )
+                        .await?;
+                }
+                let mut payload = self.capture_payload_from_row(
+                    &row,
+                    &collection_ids,
+                    &hlc_enc,
+                    trashed_at,
+                    &title,
+                    &body,
+                )?;
+                if deleted {
+                    payload.stamp.deleted = true;
+                }
+                let event = self.seal_capture_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            }
+            CaptureSyncPayload::Record {
+                record,
+                audio_asset,
+                image_asset,
+            } => {
+                self.db
+                    .set_capture_sync_stamp_tx(&mut tx, source_id, capture_id, &hlc_enc, &device)
+                    .await?;
+                self.db
+                    .set_capture_blob_assets_tx(
+                        &mut tx,
+                        source_id,
+                        capture_id,
+                        audio_asset.as_deref(),
+                        image_asset.as_deref(),
+                    )
+                    .await?;
+                let payload =
+                    self.capture_payload_from_record(record, &hlc_enc, audio_asset, image_asset)?;
+                let event = self.seal_capture_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// Task counterpart of [`Self::mutate_capture_synced`]: one shared
+    /// pre-read -> HLC tick -> transaction -> stamp -> payload seal/log ->
+    /// commit path for synced task mutations.
+    async fn mutate_task_synced(
+        &self,
+        source_id: &str,
+        task_id: &str,
+        mutation: SyncedTaskMutation<'_>,
+    ) -> Result<bool, DbError> {
+        // Pre-read outside the tx (single-connection in-memory pool).
+        let existing = self.db.get_task(source_id, task_id).await?;
+        let hlc_enc = self.tick_sync_hlc();
+        let device = self
+            .sync
+            .identity_snapshot()
+            .device_id()
+            .as_str()
+            .to_owned();
+        let mut tx = self.db.pool().begin().await?;
+        let payload = match &mutation {
+            SyncedTaskMutation::Save { record, sync_state } => {
+                let status = task_status_label(record.status);
+                if existing.is_some() {
+                    self.db
+                        .update_task_tx(
+                            &mut tx,
+                            source_id,
+                            &record.id,
+                            &record.title,
+                            &record.due_label,
+                            status,
+                        )
+                        .await?;
+                    if record.due_at.is_some() {
+                        self.db
+                            .set_task_due_at_tx(
+                                &mut tx,
+                                source_id,
+                                &record.id,
+                                record.due_at.as_deref(),
+                            )
+                            .await?;
+                    }
+                } else {
+                    self.db
+                        .insert_task_tx(&mut tx, &new_task(source_id, record, sync_state))
+                        .await?;
+                }
+                sqlx::query(TASK_SYNC_STATE_SQL)
+                    .bind(sync_state)
+                    .bind(source_id)
+                    .bind(&record.id)
+                    .execute(&mut *tx)
+                    .await?;
+                TaskSyncPayload::Record { record, status }
+            }
+            SyncedTaskMutation::SetStatus { status } => {
+                let status_label = task_status_label(*status);
+                let updated = self
+                    .db
+                    .set_task_status_tx(&mut tx, source_id, task_id, status_label)
+                    .await?;
+                if !updated {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                sqlx::query(TASK_SYNC_STATE_SQL)
+                    .bind(outbox_sync_state(source_id))
+                    .bind(source_id)
+                    .bind(task_id)
+                    .execute(&mut *tx)
+                    .await?;
+                TaskSyncPayload::Row {
+                    status: Some(status_label.to_owned()),
+                    deleted: false,
+                    stamp_row: true,
+                }
+            }
+            SyncedTaskMutation::Delete => {
+                let marked = self
+                    .db
+                    .mark_tombstone_tx(&mut tx, "task", source_id, task_id, &hlc_enc, &device)
+                    .await?;
+                if !marked {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                TaskSyncPayload::Row {
+                    status: None,
+                    deleted: true,
+                    stamp_row: false,
+                }
+            }
+        };
+
+        match payload {
+            TaskSyncPayload::Record { record, status } => {
+                self.db
+                    .set_task_sync_stamp_tx(&mut tx, source_id, &record.id, &hlc_enc, &device)
+                    .await?;
+                let payload = self.task_payload(
+                    TaskPayload {
+                        task_id: &record.id,
+                        title: &record.title,
+                        due_at: record.due_at.as_deref(),
+                        due_label: &record.due_label,
+                        status,
+                        capture_id: record.capture_id.as_deref(),
+                    },
+                    &hlc_enc,
+                )?;
+                let event = self.seal_task_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            }
+            TaskSyncPayload::Row {
+                status,
+                deleted,
+                stamp_row,
+            } => {
+                let row = existing.ok_or_else(|| DbError::from(sqlx::Error::RowNotFound))?;
+                if stamp_row {
+                    self.db
+                        .set_task_sync_stamp_tx(&mut tx, source_id, task_id, &hlc_enc, &device)
+                        .await?;
+                }
+                let mut payload = self.task_payload(
+                    TaskPayload {
+                        task_id: row.task_id.as_str(),
+                        title: row.title.as_str(),
+                        due_at: row.due_at.as_deref(),
+                        due_label: row.due_label.as_str(),
+                        status: status.as_deref().unwrap_or(row.status.as_str()),
+                        capture_id: row.capture_id.as_deref(),
+                    },
+                    &hlc_enc,
+                )?;
+                if deleted {
+                    payload.stamp.deleted = true;
+                }
+                let event = self.seal_task_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Seed the synthetic workspace once; never again once the
     /// `workspace_seeded` setting is `"1"`. Seed rows and the seeded flag
     /// commit in ONE SQLite transaction: a crash mid-seed rolls everything
@@ -1273,128 +1859,12 @@ impl SpaceStore {
         record: &CaptureRecord,
     ) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
-        let capture = new_capture(source_id, record, sync_state);
-        // Pre-read outside the transaction: the in-memory pool has a single
-        // connection, so a pool read inside an open tx would deadlock.
-        let existing = self.db.get_capture(source_id, &record.id).await?;
-        // Local UUID-ID saves dual-write: tick the persisted HLC before the
-        // tx so row stamp, meta write, and sealed event share one commit.
-        let dual = dual_sync_target(source_id, &record.id);
-        // D9: ingest existing local media files into the blob store BEFORE
-        // the tx (filesystem reads must not run inside the single-connection
-        // transaction). Only the resulting hashes ride the sealed payload.
-        let blob_pair = if dual {
-            self.blob_asset_pair(
-                record.audio_path.as_deref(),
-                existing.as_ref().and_then(|row| row.audio_asset.as_deref()),
-                record.image_asset.as_deref(),
-            )
-        } else {
-            (None, None)
-        };
-        let hlc_enc = if dual {
-            self.tick_sync_hlc()
-        } else {
-            String::new()
-        };
-        let mut tx = self.db.pool().begin().await?;
-        if let Some(existing) = existing {
-            self.db.update_capture_full_tx(&mut tx, &capture).await?;
-            self.db
-                .set_capture_sync_meta_tx(
-                    &mut tx,
-                    source_id,
-                    &record.id,
-                    &SyncMeta {
-                        sync_state,
-                        remote_id: existing.remote_id.as_deref(),
-                        remote_updated_at: existing.remote_updated_at.as_deref(),
-                        raw_payload_json: existing.raw_payload_json.as_deref(),
-                    },
-                )
-                .await?;
-            if let Some(created_at) = record.created_at.as_deref() {
-                self.db
-                    .set_capture_created_at_tx(&mut tx, source_id, &record.id, Some(created_at))
-                    .await?;
-            }
-            let current: Vec<String> =
-                sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
-                    .bind(&record.id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            for stale in current
-                .iter()
-                .filter(|c| !record.collection_ids.contains(c))
-            {
-                self.db
-                    .remove_collection_capture_tx(&mut tx, source_id, stale, &record.id)
-                    .await?;
-            }
-            for wanted in &record.collection_ids {
-                self.db
-                    .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
-                    .await?;
-            }
-            let current_relations = self
-                .db
-                .list_capture_relations_tx(&mut tx, &record.id)
-                .await?;
-            for stale in current_relations
-                .iter()
-                .filter(|r| !record.related_ids.contains(r))
-            {
-                self.db
-                    .remove_capture_relation_tx(&mut tx, &record.id, stale)
-                    .await?;
-            }
-            for related in &record.related_ids {
-                self.db
-                    .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
-                    .await?;
-            }
-        } else {
-            self.db.insert_capture_tx(&mut tx, &capture).await?;
-            for wanted in &record.collection_ids {
-                self.db
-                    .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
-                    .await?;
-            }
-            for related in &record.related_ids {
-                self.db
-                    .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
-                    .await?;
-            }
-        }
-        if dual {
-            self.db
-                .set_capture_sync_stamp_tx(
-                    &mut tx,
-                    source_id,
-                    &record.id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
-                )
-                .await?;
-            self.db
-                .set_capture_blob_assets_tx(
-                    &mut tx,
-                    source_id,
-                    &record.id,
-                    blob_pair.0.as_deref(),
-                    blob_pair.1.as_deref(),
-                )
-                .await?;
-            let payload = self.capture_payload_from_record(
-                record,
-                &hlc_enc,
-                blob_pair.0.clone(),
-                blob_pair.1.clone(),
-            )?;
-            let event = self.seal_capture_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-        }
-        tx.commit().await?;
+        self.mutate_capture_synced(
+            source_id,
+            &record.id,
+            SyncedCaptureMutation::Save { record, sync_state },
+        )
+        .await?;
         self.record_outbox(source_id, "capture-save", &format!("capture {}", record.id))
             .await
     }
@@ -1436,72 +1906,8 @@ impl SpaceStore {
     /// tombstones` has seen the delete event acked by every paired peer.
     /// `false` when the capture is missing or already tombstoned.
     async fn tombstone_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
-        let existing = self.db.get_capture(source_id, capture_id).await?;
-        let linked_tasks = self.db.tasks_for_capture(source_id, capture_id).await?;
-        let collection_ids = self.collection_ids_for_capture(capture_id).await?;
-        let hlc_enc = self.tick_sync_hlc();
-        let identity = self.sync.identity_snapshot();
-        let device = identity.device_id().as_str();
-        let mut tx = self.db.pool().begin().await?;
-        let marked = self
-            .db
-            .mark_tombstone_tx(&mut tx, "capture", source_id, capture_id, &hlc_enc, device)
-            .await?;
-        if !marked {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        let row = existing.ok_or_else(|| {
-            // Row vanished between the pre-read and the tombstone write
-            // (concurrent purge): no payload can be sealed.
-            DbError::from(sqlx::Error::RowNotFound)
-        })?;
-        for task in linked_tasks
-            .iter()
-            .filter(|task| dual_sync_target(source_id, task.task_id.as_str()))
-        {
-            let task_marked = self
-                .db
-                .mark_tombstone_tx(
-                    &mut tx,
-                    "task",
-                    source_id,
-                    task.task_id.as_str(),
-                    &hlc_enc,
-                    device,
-                )
-                .await?;
-            if !task_marked {
-                continue;
-            }
-            let mut payload = self.task_payload(
-                TaskPayload {
-                    task_id: task.task_id.as_str(),
-                    title: task.title.as_str(),
-                    due_at: task.due_at.as_deref(),
-                    due_label: task.due_label.as_str(),
-                    status: task.status.as_str(),
-                    capture_id: task.capture_id.as_deref(),
-                },
-                &hlc_enc,
-            )?;
-            payload.stamp.deleted = true;
-            let event = self.seal_task_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-        }
-        let mut payload = self.capture_payload_from_row(
-            &row,
-            &collection_ids,
-            &hlc_enc,
-            row.deleted_at.clone(),
-            &row.title,
-            &row.body,
-        )?;
-        payload.stamp.deleted = true;
-        let event = self.seal_capture_event(&payload)?;
-        self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-        tx.commit().await?;
-        Ok(true)
+        self.mutate_capture_synced(source_id, capture_id, SyncedCaptureMutation::Tombstone)
+            .await
     }
 
     /// Move one capture to Trash: stamps `deleted_at` with the current local
@@ -1510,47 +1916,18 @@ impl SpaceStore {
     pub async fn trash_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         let stamp = datetime::format_local_iso(datetime::now_local());
         if dual_sync_target(source_id, capture_id) {
-            // Pre-read outside the tx (single-connection in-memory pool).
-            let existing = self.db.get_capture(source_id, capture_id).await?;
-            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let mut tx = self.db.pool().begin().await?;
             let trashed = self
-                .db
-                .trash_capture_tx(&mut tx, source_id, capture_id, &stamp)
-                .await?;
-            if !trashed {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            let row = existing.ok_or_else(|| {
-                // Row vanished between the pre-read and the trash write
-                // (concurrent purge): no payload can be sealed.
-                DbError::from(sqlx::Error::RowNotFound)
-            })?;
-            self.db
-                .set_capture_sync_stamp_tx(
-                    &mut tx,
+                .mutate_capture_synced(
                     source_id,
                     capture_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
+                    SyncedCaptureMutation::Trash { stamp: &stamp },
                 )
                 .await?;
-            let payload = self.capture_payload_from_row(
-                &row,
-                &collection_ids,
-                &hlc_enc,
-                Some(stamp.clone()),
-                &row.title,
-                &row.body,
-            )?;
-            let event = self.seal_capture_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
-            self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
-                .await?;
-            return Ok(true);
+            if trashed {
+                self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
+                    .await?;
+            }
+            return Ok(trashed);
         }
         let trashed = self.db.trash_capture(source_id, capture_id, &stamp).await?;
         if trashed {
@@ -1568,50 +1945,18 @@ impl SpaceStore {
         capture_id: &str,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
-            let existing = self.db.get_capture(source_id, capture_id).await?;
-            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let mut tx = self.db.pool().begin().await?;
             let restored = self
-                .db
-                .restore_capture_tx(&mut tx, source_id, capture_id)
+                .mutate_capture_synced(source_id, capture_id, SyncedCaptureMutation::Restore)
                 .await?;
-            if !restored {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            let row = existing.ok_or_else(|| {
-                // Row vanished between the pre-read and the restore write
-                // (concurrent purge): nothing to re-stamp.
-                DbError::from(sqlx::Error::RowNotFound)
-            })?;
-            self.db
-                .set_capture_sync_stamp_tx(
-                    &mut tx,
+            if restored {
+                self.record_outbox(
                     source_id,
-                    capture_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
+                    "capture-restore",
+                    &format!("capture {capture_id}"),
                 )
                 .await?;
-            let payload = self.capture_payload_from_row(
-                &row,
-                &collection_ids,
-                &hlc_enc,
-                None,
-                &row.title,
-                &row.body,
-            )?;
-            let event = self.seal_capture_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
-            self.record_outbox(
-                source_id,
-                "capture-restore",
-                &format!("capture {capture_id}"),
-            )
-            .await?;
-            return Ok(true);
+            }
+            return Ok(restored);
         }
         let restored = self.db.restore_capture(source_id, capture_id).await?;
         if restored {
@@ -1706,46 +2051,18 @@ impl SpaceStore {
         body: &str,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
-            let existing = self.db.get_capture(source_id, capture_id).await?;
-            let collection_ids = self.collection_ids_for_capture(capture_id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let mut tx = self.db.pool().begin().await?;
             let updated = self
-                .db
-                .update_capture_content_tx(&mut tx, source_id, capture_id, title, body)
-                .await?;
-            if !updated {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            let row = existing.ok_or_else(|| {
-                // Row vanished between the pre-read and the edit write
-                // (concurrent purge): nothing to re-stamp.
-                DbError::from(sqlx::Error::RowNotFound)
-            })?;
-            self.db
-                .set_capture_sync_stamp_tx(
-                    &mut tx,
+                .mutate_capture_synced(
                     source_id,
                     capture_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
+                    SyncedCaptureMutation::UpdateContent { title, body },
                 )
                 .await?;
-            let payload = self.capture_payload_from_row(
-                &row,
-                &collection_ids,
-                &hlc_enc,
-                row.deleted_at.clone(),
-                title,
-                body,
-            )?;
-            let event = self.seal_capture_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
-            self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
-                .await?;
-            return Ok(true);
+            if updated {
+                self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
+                    .await?;
+            }
+            return Ok(updated);
         }
         let updated = self
             .db
@@ -1903,65 +2220,12 @@ impl SpaceStore {
     pub async fn save_task(&self, source_id: &str, record: &TaskRecord) -> Result<(), DbError> {
         let sync_state = outbox_sync_state(source_id);
         if dual_sync_target(source_id, &record.id) {
-            let existing = self.db.get_task(source_id, &record.id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let mut tx = self.db.pool().begin().await?;
-            let status = task_status_label(record.status);
-            if existing.is_some() {
-                self.db
-                    .update_task_tx(
-                        &mut tx,
-                        source_id,
-                        &record.id,
-                        &record.title,
-                        &record.due_label,
-                        status,
-                    )
-                    .await?;
-                if record.due_at.is_some() {
-                    self.db
-                        .set_task_due_at_tx(
-                            &mut tx,
-                            source_id,
-                            &record.id,
-                            record.due_at.as_deref(),
-                        )
-                        .await?;
-                }
-            } else {
-                self.db
-                    .insert_task_tx(&mut tx, &new_task(source_id, record, sync_state))
-                    .await?;
-            }
-            sqlx::query(TASK_SYNC_STATE_SQL)
-                .bind(sync_state)
-                .bind(source_id)
-                .bind(&record.id)
-                .execute(&mut *tx)
-                .await?;
-            self.db
-                .set_task_sync_stamp_tx(
-                    &mut tx,
-                    source_id,
-                    &record.id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
-                )
-                .await?;
-            let payload = self.task_payload(
-                TaskPayload {
-                    task_id: &record.id,
-                    title: &record.title,
-                    due_at: record.due_at.as_deref(),
-                    due_label: &record.due_label,
-                    status,
-                    capture_id: record.capture_id.as_deref(),
-                },
-                &hlc_enc,
-            )?;
-            let event = self.seal_task_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
+            self.mutate_task_synced(
+                source_id,
+                &record.id,
+                SyncedTaskMutation::Save { record, sync_state },
+            )
+            .await?;
             return self
                 .record_outbox(source_id, "task-save", &format!("task {}", record.id))
                 .await;
@@ -2004,55 +2268,14 @@ impl SpaceStore {
         status: ServiceTaskStatus,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, task_id) {
-            let existing = self.db.get_task(source_id, task_id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let status_label = task_status_label(status);
-            let mut tx = self.db.pool().begin().await?;
             let updated = self
-                .db
-                .set_task_status_tx(&mut tx, source_id, task_id, status_label)
+                .mutate_task_synced(source_id, task_id, SyncedTaskMutation::SetStatus { status })
                 .await?;
-            if !updated {
-                tx.rollback().await?;
-                return Ok(false);
+            if updated {
+                self.record_outbox(source_id, "task-status", &format!("task {task_id}"))
+                    .await?;
             }
-            sqlx::query(TASK_SYNC_STATE_SQL)
-                .bind(outbox_sync_state(source_id))
-                .bind(source_id)
-                .bind(task_id)
-                .execute(&mut *tx)
-                .await?;
-            self.db
-                .set_task_sync_stamp_tx(
-                    &mut tx,
-                    source_id,
-                    task_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
-                )
-                .await?;
-            let row: DbTask = existing.ok_or_else(|| {
-                // Row vanished between the pre-read and the status write
-                // (concurrent purge): no payload can be sealed.
-                DbError::from(sqlx::Error::RowNotFound)
-            })?;
-            let payload = self.task_payload(
-                TaskPayload {
-                    task_id,
-                    title: &row.title,
-                    due_at: row.due_at.as_deref(),
-                    due_label: &row.due_label,
-                    status: status_label,
-                    capture_id: row.capture_id.as_deref(),
-                },
-                &hlc_enc,
-            )?;
-            let event = self.seal_task_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
-            self.record_outbox(source_id, "task-status", &format!("task {task_id}"))
-                .await?;
-            return Ok(true);
+            return Ok(updated);
         }
         let updated = self
             .db
@@ -2077,47 +2300,14 @@ impl SpaceStore {
     /// before.
     pub async fn delete_task(&self, source_id: &str, task_id: &str) -> Result<bool, DbError> {
         if dual_sync_target(source_id, task_id) {
-            let existing = self.db.get_task(source_id, task_id).await?;
-            let hlc_enc = self.tick_sync_hlc();
-            let mut tx = self.db.pool().begin().await?;
-            let marked = self
-                .db
-                .mark_tombstone_tx(
-                    &mut tx,
-                    "task",
-                    source_id,
-                    task_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
-                )
+            let deleted = self
+                .mutate_task_synced(source_id, task_id, SyncedTaskMutation::Delete)
                 .await?;
-            if !marked {
-                tx.rollback().await?;
-                return Ok(false);
+            if deleted {
+                self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
+                    .await?;
             }
-            let row = existing.ok_or_else(|| {
-                // Row vanished between the pre-read and the tombstone write
-                // (concurrent purge): no payload can be sealed.
-                DbError::from(sqlx::Error::RowNotFound)
-            })?;
-            let mut payload = self.task_payload(
-                TaskPayload {
-                    task_id: row.task_id.as_str(),
-                    title: row.title.as_str(),
-                    due_at: row.due_at.as_deref(),
-                    due_label: row.due_label.as_str(),
-                    status: row.status.as_str(),
-                    capture_id: row.capture_id.as_deref(),
-                },
-                &hlc_enc,
-            )?;
-            payload.stamp.deleted = true;
-            let event = self.seal_task_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-            tx.commit().await?;
-            self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
-                .await?;
-            return Ok(true);
+            return Ok(deleted);
         }
         let deleted = self.db.delete_task(source_id, task_id).await?;
         if deleted {
@@ -2436,78 +2626,13 @@ impl SpaceStore {
         collection_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
-        let dual =
-            dual_sync_target(source_id, capture_id) && EntityId::parse(collection_id).is_ok();
-        // Pre-read outside the tx (single-connection pool): the capture row
-        // and its current memberships seed the sealed payload.
-        let existing = if dual {
-            self.db.get_capture(source_id, capture_id).await?
-        } else {
-            None
-        };
-        let before: Vec<String> = if dual {
-            self.collection_ids_for_capture(capture_id).await?
-        } else {
-            Vec::new()
-        };
-        let hlc_enc = if dual {
-            self.tick_sync_hlc()
-        } else {
-            String::new()
-        };
-        let mut tx = self.db.pool().begin().await?;
-        let present = sqlx::query_scalar::<_, i64>(MEMBERSHIP_EXISTS_SQL)
-            .bind(collection_id)
-            .bind(capture_id)
-            .fetch_one(&mut *tx)
-            .await?
-            > 0;
-        let changed = if present {
-            self.db
-                .remove_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
-                .await?
-        } else {
-            self.db
-                .add_collection_capture_tx(&mut tx, source_id, collection_id, capture_id)
-                .await?
-        };
-        sqlx::query(COLLECTION_SYNC_STATE_SQL)
-            .bind(outbox_sync_state(source_id))
-            .bind(source_id)
-            .bind(collection_id)
-            .execute(&mut *tx)
+        let changed = self
+            .mutate_capture_synced(
+                source_id,
+                capture_id,
+                SyncedCaptureMutation::ToggleMembership { collection_id },
+            )
             .await?;
-        if dual
-            && changed
-            && let Some(row) = existing.as_ref()
-        {
-            let mut updated = before.clone();
-            if present {
-                updated.retain(|id| id != collection_id);
-            } else if !updated.iter().any(|id| id == collection_id) {
-                updated.push(collection_id.to_owned());
-            }
-            self.db
-                .set_capture_sync_stamp_tx(
-                    &mut tx,
-                    source_id,
-                    capture_id,
-                    &hlc_enc,
-                    self.sync.identity_snapshot().device_id().as_str(),
-                )
-                .await?;
-            let payload = self.capture_payload_from_row(
-                row,
-                &updated,
-                &hlc_enc,
-                row.deleted_at.clone(),
-                &row.title,
-                &row.body,
-            )?;
-            let event = self.seal_capture_event(&payload)?;
-            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
-        }
-        tx.commit().await?;
         self.record_outbox(
             source_id,
             "collection-membership",
@@ -2587,195 +2712,147 @@ impl SpaceStore {
         self.db.set_setting(SETTING_GLOBAL_HOTKEYS, bindings).await
     }
 
-    /// Persist all five Local AI settings rows; an unset `whisper-cli` path
-    /// is stored as the empty string and reads back as `None`.
+    /// Write several settings rows inside one SQLite transaction so a
+    /// multi-key preference save commits or rolls back as a unit.
+    async fn save_settings_batch(&self, entries: &[(&str, &str)]) -> Result<(), DbError> {
+        let mut tx = self.db.pool().begin().await?;
+        for (key, value) in entries {
+            self.db.set_setting_tx(&mut tx, key, value).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Persist all five Local AI settings rows atomically; an unset
+    /// `whisper-cli` path is stored as the empty string and reads back as
+    /// `None`.
     pub async fn save_ai_config(&self, config: &AiConfig) -> Result<(), DbError> {
-        self.db
-            .set_setting(SETTING_AI_LLM_BASE_URL, &config.llm_base_url)
-            .await?;
-        self.db
-            .set_setting(SETTING_AI_LLM_MODEL, &config.llm_model)
-            .await?;
-        self.db
-            .set_setting(SETTING_AI_WHISPER_BASE_URL, &config.whisper_base_url)
-            .await?;
-        self.db
-            .set_setting(SETTING_AI_WHISPER_MODEL, &config.whisper_model)
-            .await?;
-        self.db
-            .set_setting(
+        self.save_settings_batch(&[
+            (SETTING_AI_LLM_BASE_URL, config.llm_base_url.as_str()),
+            (SETTING_AI_LLM_MODEL, config.llm_model.as_str()),
+            (
+                SETTING_AI_WHISPER_BASE_URL,
+                config.whisper_base_url.as_str(),
+            ),
+            (SETTING_AI_WHISPER_MODEL, config.whisper_model.as_str()),
+            (
                 SETTING_AI_WHISPER_CLI_PATH,
                 config.whisper_cli_path.as_deref().unwrap_or(""),
-            )
-            .await
+            ),
+        ])
+        .await
     }
 
-    /// Persist the eight managed-AI settings rows (Milestone C2 + Custom
-    /// LLM). Unset custom paths are stored as the empty string and read
-    /// back as `None`; the keep-warm flag persists as `"1"` / `"0"`.
+    /// Persist the ten managed-AI settings rows atomically (Milestone C2 +
+    /// Custom LLM). Unset custom paths are stored as the empty string and
+    /// read back as `None`; the keep-warm flag persists as `"1"` / `"0"`.
     pub async fn save_managed_ai_config(&self, config: &ManagedAiConfig) -> Result<(), DbError> {
-        self.db
-            .set_setting(SETTING_AI_RUNTIME_MODE, config.mode.id())
-            .await?;
-        self.db
-            .set_setting(SETTING_AI_PRESET, config.preset.id())
-            .await?;
-        self.db
-            .set_setting(SETTING_AI_COMPUTE_TARGET, config.compute_target.id())
-            .await?;
-        self.db
-            .set_setting(
+        self.save_settings_batch(&[
+            (SETTING_AI_RUNTIME_MODE, config.mode.id()),
+            (SETTING_AI_PRESET, config.preset.id()),
+            (SETTING_AI_COMPUTE_TARGET, config.compute_target.id()),
+            (
                 SETTING_AI_KEEP_WARM,
                 if config.keep_warm { "1" } else { "0" },
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_REASONING,
                 if config.reasoning { "1" } else { "0" },
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_LLAMA_BIN,
                 config.custom_llama_bin.as_deref().unwrap_or(""),
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_WHISPER_BIN,
                 config.custom_whisper_bin.as_deref().unwrap_or(""),
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_CUSTOM_LLM_MODEL,
                 config.custom_llm_model.as_deref().unwrap_or(""),
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_CUSTOM_MMPROJ_MODEL,
                 config.custom_mmproj_model.as_deref().unwrap_or(""),
-            )
-            .await?;
-        self.db
-            .set_setting(
+            ),
+            (
                 SETTING_AI_CUSTOM_WHISPER_MODEL,
                 config.custom_whisper_model.as_deref().unwrap_or(""),
-            )
-            .await
+            ),
+        ])
+        .await
     }
 
-    /// Read persisted preferences, falling back to Phase 4 defaults.
+    /// Read persisted preferences from one `settings` snapshot, falling back
+    /// to Phase 4 defaults for unset rows.
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, DbError> {
         let defaults = WorkspacePreferences::default();
+        let settings: HashMap<String, String> =
+            sqlx::query_as::<_, (String, String)>(SETTINGS_SELECT_SQL)
+                .fetch_all(self.db.pool())
+                .await?
+                .into_iter()
+                .collect();
+        let value = |key: &str| settings.get(key).map(String::as_str);
         Ok(WorkspacePreferences {
-            theme: self
-                .db
-                .get_setting(SETTING_THEME)
-                .await?
+            theme: value(SETTING_THEME)
+                .map(str::to_owned)
                 .unwrap_or(defaults.theme),
-            extra_dark: self.db.get_setting(SETTING_EXTRA_DARK).await?.as_deref() == Some("1"),
-            sidebar_mode: self
-                .db
-                .get_setting(SETTING_SIDEBAR_MODE)
-                .await?
+            extra_dark: value(SETTING_EXTRA_DARK) == Some("1"),
+            sidebar_mode: value(SETTING_SIDEBAR_MODE)
+                .map(str::to_owned)
                 .unwrap_or(defaults.sidebar_mode),
-            reduced_motion: self
-                .db
-                .get_setting(SETTING_REDUCED_MOTION)
-                .await?
-                .as_deref()
-                == Some("1"),
-            clipboard_suggest_enabled: self
-                .db
-                .get_setting(SETTING_CLIPBOARD_SUGGEST)
-                .await?
-                .is_none_or(|value| value != "0"),
-            task_reminders_enabled: self
-                .db
-                .get_setting(SETTING_TASK_REMINDERS)
-                .await?
-                .as_deref()
-                == Some("1"),
-            hotkeys: self
-                .db
-                .get_setting(SETTING_HOTKEYS)
-                .await?
+            reduced_motion: value(SETTING_REDUCED_MOTION) == Some("1"),
+            clipboard_suggest_enabled: value(SETTING_CLIPBOARD_SUGGEST)
+                .is_none_or(|setting| setting != "0"),
+            task_reminders_enabled: value(SETTING_TASK_REMINDERS) == Some("1"),
+            hotkeys: value(SETTING_HOTKEYS)
+                .map(str::to_owned)
                 .unwrap_or(defaults.hotkeys),
-            global_hotkeys: self
-                .db
-                .get_setting(SETTING_GLOBAL_HOTKEYS)
-                .await?
+            global_hotkeys: value(SETTING_GLOBAL_HOTKEYS)
+                .map(str::to_owned)
                 .unwrap_or(defaults.global_hotkeys),
-            ai_llm_base_url: self
-                .db
-                .get_setting(SETTING_AI_LLM_BASE_URL)
-                .await?
+            ai_llm_base_url: value(SETTING_AI_LLM_BASE_URL)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_llm_base_url),
-            ai_llm_model: self
-                .db
-                .get_setting(SETTING_AI_LLM_MODEL)
-                .await?
+            ai_llm_model: value(SETTING_AI_LLM_MODEL)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_llm_model),
-            ai_whisper_base_url: self
-                .db
-                .get_setting(SETTING_AI_WHISPER_BASE_URL)
-                .await?
+            ai_whisper_base_url: value(SETTING_AI_WHISPER_BASE_URL)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_whisper_base_url),
-            ai_whisper_model: self
-                .db
-                .get_setting(SETTING_AI_WHISPER_MODEL)
-                .await?
+            ai_whisper_model: value(SETTING_AI_WHISPER_MODEL)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_whisper_model),
-            ai_whisper_cli_path: self
-                .db
-                .get_setting(SETTING_AI_WHISPER_CLI_PATH)
-                .await?
-                .filter(|value| !value.is_empty()),
-            ai_runtime_mode: self
-                .db
-                .get_setting(SETTING_AI_RUNTIME_MODE)
-                .await?
+            ai_whisper_cli_path: value(SETTING_AI_WHISPER_CLI_PATH)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_runtime_mode: value(SETTING_AI_RUNTIME_MODE)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_runtime_mode),
-            ai_preset: self
-                .db
-                .get_setting(SETTING_AI_PRESET)
-                .await?
+            ai_preset: value(SETTING_AI_PRESET)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_preset),
-            ai_compute_target: self
-                .db
-                .get_setting(SETTING_AI_COMPUTE_TARGET)
-                .await?
+            ai_compute_target: value(SETTING_AI_COMPUTE_TARGET)
+                .map(str::to_owned)
                 .unwrap_or(defaults.ai_compute_target),
-            ai_keep_warm: self.db.get_setting(SETTING_AI_KEEP_WARM).await?.as_deref() == Some("1"),
-            ai_reasoning: self.db.get_setting(SETTING_AI_REASONING).await?.as_deref() != Some("0"),
-            ai_llama_bin: self
-                .db
-                .get_setting(SETTING_AI_LLAMA_BIN)
-                .await?
-                .filter(|value| !value.is_empty()),
-            ai_whisper_bin: self
-                .db
-                .get_setting(SETTING_AI_WHISPER_BIN)
-                .await?
-                .filter(|value| !value.is_empty()),
-            ai_custom_llm_model: self
-                .db
-                .get_setting(SETTING_AI_CUSTOM_LLM_MODEL)
-                .await?
-                .filter(|value| !value.is_empty()),
-            ai_custom_mmproj_model: self
-                .db
-                .get_setting(SETTING_AI_CUSTOM_MMPROJ_MODEL)
-                .await?
-                .filter(|value| !value.is_empty()),
-            ai_custom_whisper_model: self
-                .db
-                .get_setting(SETTING_AI_CUSTOM_WHISPER_MODEL)
-                .await?
-                .filter(|value| !value.is_empty()),
+            ai_keep_warm: value(SETTING_AI_KEEP_WARM) == Some("1"),
+            ai_reasoning: value(SETTING_AI_REASONING) != Some("0"),
+            ai_llama_bin: value(SETTING_AI_LLAMA_BIN)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_whisper_bin: value(SETTING_AI_WHISPER_BIN)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_custom_llm_model: value(SETTING_AI_CUSTOM_LLM_MODEL)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_custom_mmproj_model: value(SETTING_AI_CUSTOM_MMPROJ_MODEL)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_custom_whisper_model: value(SETTING_AI_CUSTOM_WHISPER_MODEL)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
         })
     }
 
@@ -3748,6 +3825,156 @@ mod tests {
         assert_eq!(cleared.ai_custom_whisper_model, None);
         reopened.close().await;
         cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn load_preferences_reads_single_settings_snapshot() {
+        let store = mem_store().await;
+        store.save_theme("dark").await.unwrap();
+        store.save_sidebar_mode(SIDEBAR_MODE_OVERLAY).await.unwrap();
+        store.save_reduced_motion(true).await.unwrap();
+        store.save_extra_dark(true).await.unwrap();
+        store.save_clipboard_suggest(false).await.unwrap();
+        store.save_task_reminders(true).await.unwrap();
+        store.save_hotkeys("essential=ctrl+space").await.unwrap();
+        store
+            .save_global_hotkeys("capture=super+alt+e")
+            .await
+            .unwrap();
+        let ai = AiConfig {
+            llm_base_url: "http://127.0.0.1:28080/v1".to_owned(),
+            llm_model: "custom-llm".to_owned(),
+            whisper_base_url: "http://127.0.0.1:28178/v1".to_owned(),
+            whisper_model: "custom-whisper".to_owned(),
+            whisper_cli_path: Some("/opt/whisper-cli".to_owned()),
+            enable_thinking: false,
+        };
+        store.save_ai_config(&ai).await.unwrap();
+        let managed = ManagedAiConfig {
+            mode: AiRuntimeMode::External,
+            preset: ModelPreset::Quality,
+            compute_target: ComputeTarget::CpuRam,
+            keep_warm: true,
+            reasoning: false,
+            custom_llama_bin: Some("/opt/llama-server".to_owned()),
+            custom_whisper_bin: Some("/opt/whisper-server".to_owned()),
+            custom_llm_model: Some("/models/llm.gguf".to_owned()),
+            custom_mmproj_model: Some("/models/mmproj.gguf".to_owned()),
+            custom_whisper_model: Some("/models/stt.bin".to_owned()),
+        };
+        store.save_managed_ai_config(&managed).await.unwrap();
+
+        let prefs = store.load_preferences().await.unwrap();
+        assert_eq!(prefs.theme, "dark");
+        assert!(prefs.extra_dark);
+        assert_eq!(prefs.sidebar_mode, SIDEBAR_MODE_HIDDEN);
+        assert!(prefs.reduced_motion);
+        assert!(!prefs.clipboard_suggest_enabled);
+        assert!(prefs.task_reminders_enabled);
+        assert_eq!(prefs.hotkeys, "essential=ctrl+space");
+        assert_eq!(prefs.global_hotkeys, "capture=super+alt+e");
+        assert_eq!(prefs.ai_llm_base_url, ai.llm_base_url);
+        assert_eq!(prefs.ai_llm_model, ai.llm_model);
+        assert_eq!(prefs.ai_whisper_base_url, ai.whisper_base_url);
+        assert_eq!(prefs.ai_whisper_model, ai.whisper_model);
+        assert_eq!(
+            prefs.ai_whisper_cli_path.as_deref(),
+            Some("/opt/whisper-cli")
+        );
+        assert_eq!(prefs.ai_runtime_mode, "external");
+        assert_eq!(prefs.ai_preset, "quality");
+        assert_eq!(prefs.ai_compute_target, "cpu");
+        assert!(prefs.ai_keep_warm);
+        assert!(!prefs.ai_reasoning);
+        assert_eq!(prefs.ai_llama_bin.as_deref(), Some("/opt/llama-server"));
+        assert_eq!(prefs.ai_whisper_bin.as_deref(), Some("/opt/whisper-server"));
+        assert_eq!(
+            prefs.ai_custom_llm_model.as_deref(),
+            Some("/models/llm.gguf")
+        );
+        assert_eq!(
+            prefs.ai_custom_mmproj_model.as_deref(),
+            Some("/models/mmproj.gguf")
+        );
+        assert_eq!(
+            prefs.ai_custom_whisper_model.as_deref(),
+            Some("/models/stt.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_key_preference_save_rolls_back_atomically() {
+        let store = mem_store().await;
+        let baseline = ManagedAiConfig {
+            mode: AiRuntimeMode::External,
+            preset: ModelPreset::Lite,
+            compute_target: ComputeTarget::GpuVram,
+            keep_warm: true,
+            reasoning: false,
+            custom_llama_bin: Some("/opt/llama-server".to_owned()),
+            custom_whisper_bin: Some("/opt/whisper-server".to_owned()),
+            custom_llm_model: Some("/tmp/llm.gguf".to_owned()),
+            custom_mmproj_model: Some("/tmp/mmproj.gguf".to_owned()),
+            custom_whisper_model: Some("/tmp/stt.bin".to_owned()),
+        };
+        store.save_managed_ai_config(&baseline).await.unwrap();
+        let before = store.load_preferences().await.unwrap();
+
+        // Force the final key write to abort so the transaction must roll
+        // back every earlier multi-key update in the batch.
+        let trigger_sql = format!(
+            "CREATE TRIGGER fail_custom_whisper_model BEFORE UPDATE ON settings \
+             WHEN NEW.key = '{SETTING_AI_CUSTOM_WHISPER_MODEL}' \
+             BEGIN SELECT RAISE(ABORT, 'forced preference failure'); END"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(trigger_sql))
+            .execute(store.database().pool())
+            .await
+            .unwrap();
+        let changed = ManagedAiConfig {
+            mode: AiRuntimeMode::Managed,
+            ..ManagedAiConfig::default()
+        };
+        assert!(store.save_managed_ai_config(&changed).await.is_err());
+        assert_eq!(
+            store.load_preferences().await.unwrap(),
+            before,
+            "failed multi-key save rolls back every earlier row"
+        );
+        sqlx::query("DROP TRIGGER fail_custom_whisper_model")
+            .execute(store.database().pool())
+            .await
+            .unwrap();
+
+        let baseline_ai = AiConfig {
+            llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
+            llm_model: "qwen3.5-2b".to_owned(),
+            whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
+            whisper_model: "whisper-small".to_owned(),
+            whisper_cli_path: Some("/opt/whisper-cli".to_owned()),
+            enable_thinking: false,
+        };
+        store.save_ai_config(&baseline_ai).await.unwrap();
+        let before_ai = store.load_preferences().await.unwrap();
+        let trigger_sql = format!(
+            "CREATE TRIGGER fail_ai_whisper_model BEFORE UPDATE ON settings \
+             WHEN NEW.key = '{SETTING_AI_WHISPER_MODEL}' \
+             BEGIN SELECT RAISE(ABORT, 'forced ai preference failure'); END"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(trigger_sql))
+            .execute(store.database().pool())
+            .await
+            .unwrap();
+        let changed_ai = AiConfig {
+            llm_base_url: "http://127.0.0.1:19999/v1".to_owned(),
+            ..baseline_ai
+        };
+        assert!(store.save_ai_config(&changed_ai).await.is_err());
+        assert_eq!(
+            store.load_preferences().await.unwrap(),
+            before_ai,
+            "failed AiConfig save rolls back earlier rows"
+        );
     }
 
     #[tokio::test]
