@@ -343,6 +343,7 @@ impl AiRuntime {
                     }
                 };
                 let pipeline = CapturePipeline::Local(LocalAiProcessor { config: effective });
+                let _in_flight = self.supervisor.begin_inference();
                 let output = pipeline
                     .process(CapturePipelineInput {
                         capture_id,

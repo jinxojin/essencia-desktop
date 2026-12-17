@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 
 use crate::integrations::ai::catalog::{
-    ArtifactKind, ComputeTarget, ModelPreset, artifacts_for_preset, discover_binaries,
-    inspect_preset_install, present_llm_path, with_exe_suffix,
+    ArtifactKind, ComputeTarget, LEGACY_LITE_LLM_FILENAME, ModelPreset, artifacts_for_preset,
+    discover_binaries, inspect_preset_install, present_llm_path, with_exe_suffix,
 };
 use crate::integrations::ai::downloader::{DownloadProgress, delete_file, download_file};
 use crate::platform::hardware::{HardwareTier, SystemHardware, probe_hardware, recommend_hardware};
@@ -468,6 +468,124 @@ fn preset_status(preset: ModelPreset, models_dir: &Path) -> PresetStatusSummary 
     }
 }
 
+/// Curated files to remove from `models_dir` when deleting `preset` (pure,
+/// unit-tested): an artifact shared with another preset that is still
+/// installed on disk (e.g. `mmproj-Qwen3.5-2B-F16.gguf`, bundled by both
+/// Standard and Quality) is preserved, and deleting Lite also sweeps the
+/// retired [`LEGACY_LITE_LLM_FILENAME`] left over from the pre-Q6_K install
+/// (see [`present_llm_path`]).
+pub fn delete_plan(preset: ModelPreset, models_dir: &Path) -> Vec<PathBuf> {
+    let mut plan = Vec::new();
+    for artifact in artifacts_for_preset(preset) {
+        let still_needed = [
+            ModelPreset::Lite,
+            ModelPreset::Balanced,
+            ModelPreset::Quality,
+        ]
+        .into_iter()
+        .any(|other| {
+            other != preset
+                && inspect_preset_install(other, models_dir).ready
+                && artifacts_for_preset(other)
+                    .iter()
+                    .any(|a| a.filename == artifact.filename)
+        });
+        if !still_needed {
+            plan.push(models_dir.join(artifact.filename));
+        }
+    }
+    if preset == ModelPreset::Lite {
+        plan.push(models_dir.join(LEGACY_LITE_LLM_FILENAME));
+    }
+    plan
+}
+
+/// Fingerprint of the configuration the live `llama-server` child was
+/// launched with. A capture whose desired fingerprint differs restarts the
+/// engine instead of reusing a warm-but-wrong server. Live `ngl` is
+/// deliberately excluded: with [`ComputeTarget::Auto`] it fluctuates per
+/// hardware probe, and such drift must never tear down a healthy engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningEngineConfig {
+    /// Preset the engine loaded.
+    pub preset: ModelPreset,
+    /// Resolved `.gguf` model path passed as `-m`.
+    pub llm_model: PathBuf,
+    /// Vision projector `.gguf` passed as `--mmproj` (`None` = text-only).
+    pub mmproj: Option<PathBuf>,
+    /// Compute target the engine was launched with.
+    pub compute_target: ComputeTarget,
+    /// Effective reasoning flag (`--reasoning on/off`).
+    pub reasoning: bool,
+    /// Resolved `llama-server` binary path.
+    pub llama_bin: PathBuf,
+}
+
+/// RAII guard marking exactly one in-flight inference request. While any
+/// guard is alive the idle watcher must not unload engines — a mid-inference
+/// kill would abort the request. Dropping the guard decrements the count and
+/// restarts the idle timer via [`IDLE_UNLOAD_TIMEOUT`].
+pub struct InFlightGuard {
+    inner: Arc<Mutex<SupervisorState>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.in_flight_requests = st.in_flight_requests.saturating_sub(1);
+        st.last_used = Some(Instant::now());
+    }
+}
+
+/// RAII guard owning the single `download_preset` slot; releasing it on every
+/// exit path lets a later call claim the slot again.
+struct DownloadSlotGuard {
+    inner: Arc<Mutex<SupervisorState>>,
+}
+
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.download_active = false;
+    }
+}
+
+/// One-tick idle-watcher decision (pure, unit-tested).
+#[derive(Debug, PartialEq, Eq)]
+enum WatcherAction {
+    /// `last_used` was cleared (engines stopped) or `keep_warm` was enabled:
+    /// exit the watcher loop without killing anything.
+    Exit,
+    /// Idle timeout elapsed with no in-flight requests: unload the engines.
+    Expire,
+    /// Still within the idle window, or a request is in flight: keep waiting.
+    Continue,
+}
+
+/// Pure decision behind [`AiSupervisor::spawn_idle_watcher`] for one tick:
+/// `idle_for` is how long the engines have been unused (`None` after
+/// [`AiSupervisor::stop_all`]), `keep_warm` mirrors the live config flag, and
+/// `in_flight_requests` counts requests holding the engines open.
+fn watcher_action(
+    idle_for: Option<Duration>,
+    keep_warm: bool,
+    in_flight_requests: usize,
+) -> WatcherAction {
+    match idle_for {
+        None => WatcherAction::Exit,
+        Some(_) if keep_warm => WatcherAction::Exit,
+        Some(_) if in_flight_requests > 0 => WatcherAction::Continue,
+        Some(elapsed) if elapsed >= IDLE_UNLOAD_TIMEOUT => WatcherAction::Expire,
+        Some(_) => WatcherAction::Continue,
+    }
+}
+
 /// Mutable supervisor state behind one `Arc<Mutex<_>>` shared by all clones.
 #[derive(Default)]
 struct SupervisorState {
@@ -475,7 +593,18 @@ struct SupervisorState {
     whisper_state: EngineRunState,
     llm_child: Option<Child>,
     whisper_child: Option<Child>,
+    /// Fingerprint the warm LLM engine was launched with (see [`RunningEngineConfig`]).
+    llm_config: Option<RunningEngineConfig>,
     last_used: Option<Instant>,
+    /// Mirror of the latest [`ManagedAiConfig::keep_warm`]; lets a running
+    /// idle watcher exit when the user flips the flag on mid-timer.
+    keep_warm: bool,
+    /// `true` while exactly one idle-watcher task is alive (no duplicate spawns).
+    idle_watcher_running: bool,
+    /// In-flight inference requests; engines are never killed while > 0.
+    in_flight_requests: usize,
+    /// `true` while `download_preset` owns the download slot (no concurrent installs).
+    download_active: bool,
     download: Option<(String, DownloadProgress)>,
 }
 
@@ -528,6 +657,98 @@ impl AiSupervisor {
 
     fn whisper_running(&self) -> bool {
         matches!(self.engine_states().1, EngineRunState::Running { .. })
+    }
+
+    /// Mark the start of one inference request (an `llm::extract_capture` or
+    /// STT call). The returned [`InFlightGuard`] decrements the count and
+    /// re-arms the idle timer when dropped; while any guard is alive the idle
+    /// watcher never unloads the engines.
+    pub fn begin_inference(&self) -> InFlightGuard {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.in_flight_requests += 1;
+        st.last_used = Some(Instant::now());
+        InFlightGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Live count of in-flight inference requests.
+    pub fn in_flight_requests(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|st| st.in_flight_requests)
+            .unwrap_or(0)
+    }
+
+    /// Claim the single idle-watcher slot: `true` only when the caller must
+    /// spawn the watcher task, so repeated captures never leak watcher tasks.
+    fn claim_watcher_slot(&self) -> bool {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.idle_watcher_running {
+            false
+        } else {
+            st.idle_watcher_running = true;
+            true
+        }
+    }
+
+    /// Claim the single download slot (see [`AiSupervisor::download_preset`]);
+    /// `None` when another download or engine install already owns it.
+    fn try_claim_download_slot(&self) -> Option<DownloadSlotGuard> {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.download_active {
+            return None;
+        }
+        st.download_active = true;
+        Some(DownloadSlotGuard {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// `true` when the warm LLM engine must be torn down before launching:
+    /// its child already exited (`child.try_wait()` says so) or the stored
+    /// [`RunningEngineConfig`] fingerprint differs from `desired`.
+    fn llm_needs_restart(&self, desired: &RunningEngineConfig) -> bool {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(st.llm_state, EngineRunState::Running { .. }) {
+            return false;
+        }
+        match st.llm_child.as_mut() {
+            None => true,
+            Some(child) => match child.try_wait() {
+                Ok(None) => st
+                    .llm_config
+                    .as_ref()
+                    .is_none_or(|running| running != desired),
+                Ok(Some(_)) | Err(_) => true,
+            },
+        }
+    }
+
+    /// Tear down only the LLM engine (config-change restart).
+    async fn stop_llm(&self) {
+        let child = {
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.llm_state = EngineRunState::Idle;
+            st.llm_config = None;
+            st.llm_child.take()
+        };
+        reap_child(child).await;
     }
 
     /// Probe live hardware, discover engine binaries, inspect all three
@@ -646,6 +867,25 @@ impl AiSupervisor {
 
         let enable_reasoning = effective_reasoning(cfg.preset, cfg.reasoning);
 
+        // Restart a warm engine whose child process has already exited or
+        // whose launch fingerprint no longer matches the desired config
+        // (preset/model, mmproj, compute target, reasoning, custom binary).
+        let desired = RunningEngineConfig {
+            preset: cfg.preset,
+            llm_model: llm_path.clone(),
+            mmproj: mmproj_path.clone(),
+            compute_target: cfg.compute_target,
+            reasoning: enable_reasoning,
+            llama_bin: llama_bin.clone(),
+        };
+        if self.llm_needs_restart(&desired) {
+            tracing::info!(
+                preset = cfg.preset.id(),
+                "restarting warm llama-server: child exited or config changed"
+            );
+            self.stop_llm().await;
+        }
+
         if !self.llm_running() {
             let port = port_from_base_url(&base_ai_cfg.llm_base_url, DEFAULT_LLM_PORT);
             let args = llama_server_args_with_reasoning(
@@ -661,7 +901,7 @@ impl AiSupervisor {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| llm_path.display().to_string());
             if let Err(err) = self
-                .launch_llm(&llama_bin, &args, &label, ngl, base_ai_cfg)
+                .launch_llm(&llama_bin, &args, &label, ngl, base_ai_cfg, &desired)
                 .await
             {
                 if ngl > 0 && is_gpu_oom_error(&err) {
@@ -677,7 +917,7 @@ impl AiSupervisor {
                         DEFAULT_CTX_SIZE,
                         enable_reasoning,
                     );
-                    self.launch_llm(&llama_bin, &cpu_args, &label, 0, base_ai_cfg)
+                    self.launch_llm(&llama_bin, &cpu_args, &label, 0, base_ai_cfg, &desired)
                         .await?;
                 } else {
                     return Err(err);
@@ -741,6 +981,15 @@ impl AiSupervisor {
         }
 
         self.touch_last_used();
+        {
+            // Mirror the live keep_warm flag so an already-running idle
+            // watcher exits on its next tick when the user enables warmth.
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.keep_warm = cfg.keep_warm;
+        }
         if !cfg.keep_warm {
             self.spawn_idle_watcher();
         }
@@ -757,6 +1006,7 @@ impl AiSupervisor {
             st.llm_state = EngineRunState::Idle;
             st.whisper_state = EngineRunState::Idle;
             st.last_used = None;
+            st.llm_config = None;
             (st.llm_child.take(), st.whisper_child.take())
         };
         reap_child(llm_child).await;
@@ -794,6 +1044,11 @@ impl AiSupervisor {
         custom_llama_bin: Option<&str>,
         custom_whisper_bin: Option<&str>,
     ) -> Result<(), String> {
+        // Reject concurrent invocations: two overlapping package installs
+        // would fight over the shared download slot and the engine installs.
+        let _slot = self.try_claim_download_slot().ok_or_else(|| {
+            "a preset download or engine install is already in progress".to_owned()
+        })?;
         let models_dir = default_models_dir();
         std::fs::create_dir_all(&models_dir).map_err(|err| err.to_string())?;
         for artifact in artifacts_for_preset(preset) {
@@ -860,13 +1115,13 @@ impl AiSupervisor {
         }
     }
 
-    /// Delete every file belonging to `preset` from the models directory.
+    /// Delete every file belonging to `preset` from the models directory,
+    /// keeping artifacts still needed by another installed preset (see
+    /// [`delete_plan`]).
     pub async fn delete_preset(&self, preset: ModelPreset) -> Result<(), String> {
         let models_dir = default_models_dir();
-        for artifact in artifacts_for_preset(preset) {
-            delete_file(&models_dir.join(artifact.filename))
-                .await
-                .map_err(|err| err.to_string())?;
+        for path in delete_plan(preset, &models_dir) {
+            delete_file(&path).await.map_err(|err| err.to_string())?;
         }
         Ok(())
     }
@@ -1005,6 +1260,12 @@ impl AiSupervisor {
         download_file(&asset.download_url, &archive, None, progress.clone())
             .await
             .map_err(|err| err.to_string())?;
+        // The archive download overwrote the counters with live byte counts;
+        // switch back to step semantics before reporting the extract step so
+        // the shared progress bar never drops from ~100% to ~0% mid-extract.
+        progress
+            .total_bytes
+            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
         self.report_llama_step(progress, 2);
         llama_step_cancelled(progress)?;
         let unique = std::time::SystemTime::now()
@@ -1076,30 +1337,46 @@ impl AiSupervisor {
     }
 
     /// Lightweight background watcher: unloads engines once
-    /// [`IDLE_UNLOAD_TIMEOUT`] has elapsed without another capture.
+    /// [`IDLE_UNLOAD_TIMEOUT`] has elapsed without another capture. Spawns at
+    /// most one task at a time ([`AiSupervisor::claim_watcher_slot`]) and
+    /// exits without killing whenever `last_used` is cleared (engines were
+    /// stopped) or `keep_warm` is enabled; a tick with in-flight requests
+    /// merely postpones the unload.
     fn spawn_idle_watcher(&self) {
+        if !self.claim_watcher_slot() {
+            return;
+        }
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_WATCHER_TICK).await;
-                let expired = {
-                    let mut st = inner.lock().unwrap_or_else(|p| p.into_inner());
-                    match st.last_used {
-                        Some(last) if last.elapsed() >= IDLE_UNLOAD_TIMEOUT => {
-                            st.llm_state = EngineRunState::Idle;
-                            st.whisper_state = EngineRunState::Idle;
-                            st.last_used = None;
-                            // Dropping the children kills them (kill_on_drop).
-                            st.llm_child = None;
-                            st.whisper_child = None;
-                            true
-                        }
-                        _ => false,
-                    }
+                let action = {
+                    let st = inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    watcher_action(
+                        st.last_used.map(|last| last.elapsed()),
+                        st.keep_warm,
+                        st.in_flight_requests,
+                    )
                 };
-                if expired {
-                    break;
+                if action == WatcherAction::Continue {
+                    continue;
                 }
+                let mut st = inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.idle_watcher_running = false;
+                if action == WatcherAction::Expire {
+                    st.llm_state = EngineRunState::Idle;
+                    st.whisper_state = EngineRunState::Idle;
+                    st.last_used = None;
+                    st.llm_config = None;
+                    // Dropping the children kills them (kill_on_drop).
+                    st.llm_child = None;
+                    st.whisper_child = None;
+                }
+                break;
             }
         });
     }
@@ -1111,6 +1388,7 @@ impl AiSupervisor {
         model_label: &str,
         ngl: u32,
         base_ai_cfg: &AiConfig,
+        fingerprint: &RunningEngineConfig,
     ) -> Result<(), String> {
         {
             let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1130,6 +1408,7 @@ impl AiSupervisor {
                     label: format!("{model_label} ({detail})"),
                     ngl,
                 };
+                st.llm_config = Some(fingerprint.clone());
                 if let Some(old) = st.llm_child.replace(child) {
                     drop(old);
                 }
@@ -2586,5 +2865,269 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
         assert!(!is_gpu_oom_error(
             "error loading model: file not found '/tmp/missing.gguf'"
         ));
+    }
+
+    #[test]
+    fn idle_watcher_action_exits_on_stop_and_keep_warm_and_holds_for_in_flight() {
+        // Engines stopped (`last_used` cleared) or warmth enabled: exit.
+        assert_eq!(watcher_action(None, false, 0), WatcherAction::Exit);
+        assert_eq!(
+            watcher_action(Some(Duration::from_secs(300)), true, 0),
+            WatcherAction::Exit
+        );
+        // Mid-inference must never be killed, even past the idle timeout.
+        assert_eq!(
+            watcher_action(Some(Duration::from_secs(300)), false, 1),
+            WatcherAction::Continue
+        );
+        // Expire only once the idle window elapsed with nothing in flight.
+        assert_eq!(
+            watcher_action(Some(IDLE_UNLOAD_TIMEOUT), false, 0),
+            WatcherAction::Expire
+        );
+        assert_eq!(
+            watcher_action(Some(Duration::from_secs(60)), false, 0),
+            WatcherAction::Continue
+        );
+    }
+
+    #[test]
+    fn in_flight_guard_counts_requests_and_rearms_the_idle_timer() {
+        let supervisor = AiSupervisor::new();
+        assert_eq!(supervisor.in_flight_requests(), 0);
+        let first = supervisor.begin_inference();
+        let second = supervisor.begin_inference();
+        assert_eq!(supervisor.in_flight_requests(), 2);
+        {
+            let st = supervisor.inner.lock().unwrap();
+            assert!(
+                st.last_used.is_some(),
+                "in-flight request touches last_used"
+            );
+        }
+        drop(first);
+        assert_eq!(supervisor.in_flight_requests(), 1);
+        drop(second);
+        assert_eq!(supervisor.in_flight_requests(), 0);
+    }
+
+    #[test]
+    fn idle_watcher_slot_is_claimed_only_once() {
+        let supervisor = AiSupervisor::new();
+        assert!(
+            supervisor.claim_watcher_slot(),
+            "first spawn claims the slot"
+        );
+        assert!(
+            !supervisor.claim_watcher_slot(),
+            "a second capture must not spawn a duplicate watcher"
+        );
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.idle_watcher_running = false; // the watcher releases the slot on exit
+        }
+        assert!(supervisor.claim_watcher_slot());
+    }
+
+    #[tokio::test]
+    async fn download_slot_rejects_concurrent_calls_and_releases_on_exit() {
+        let supervisor = AiSupervisor::new();
+        let slot = supervisor
+            .try_claim_download_slot()
+            .expect("first download claims the slot");
+        assert!(
+            supervisor.try_claim_download_slot().is_none(),
+            "a concurrent download_preset must be rejected"
+        );
+        drop(slot);
+        assert!(
+            supervisor.try_claim_download_slot().is_some(),
+            "the slot is released when the download returns"
+        );
+    }
+
+    fn sample_engine_config() -> RunningEngineConfig {
+        RunningEngineConfig {
+            preset: ModelPreset::Balanced,
+            llm_model: PathBuf::from("/models/Qwen3.5-2B-Q4_K_M.gguf"),
+            mmproj: Some(PathBuf::from("/models/mmproj-Qwen3.5-2B-F16.gguf")),
+            compute_target: ComputeTarget::Auto,
+            reasoning: true,
+            llama_bin: PathBuf::from("/bin/llama-server"),
+        }
+    }
+
+    #[test]
+    fn running_engine_config_fingerprint_detects_config_changes() {
+        let base = sample_engine_config();
+        assert_eq!(base, base.clone());
+        assert_ne!(
+            base,
+            RunningEngineConfig {
+                preset: ModelPreset::Quality,
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            RunningEngineConfig {
+                llm_model: PathBuf::from("/models/Qwen3.5-2B-Q8_0.gguf"),
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            RunningEngineConfig {
+                mmproj: None,
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            RunningEngineConfig {
+                compute_target: ComputeTarget::CpuRam,
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            RunningEngineConfig {
+                reasoning: false,
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base.clone(),
+            RunningEngineConfig {
+                llama_bin: PathBuf::from("/opt/custom/llama-server"),
+                ..base
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_llm_survives_while_child_lives_and_fingerprint_matches() {
+        let supervisor = AiSupervisor::new();
+        let desired = sample_engine_config();
+        assert!(
+            !supervisor.llm_needs_restart(&desired),
+            "an idle supervisor never restarts"
+        );
+
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("spawn live fake engine");
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.llm_config = Some(desired.clone());
+            st.llm_child = Some(child);
+        }
+        assert!(
+            !supervisor.llm_needs_restart(&desired),
+            "a live child with the matching fingerprint stays warm"
+        );
+        let changed = RunningEngineConfig {
+            compute_target: ComputeTarget::CpuRam,
+            ..desired.clone()
+        };
+        assert!(
+            supervisor.llm_needs_restart(&changed),
+            "a config change must restart the warm engine"
+        );
+        supervisor.stop_llm().await;
+    }
+
+    #[tokio::test]
+    async fn warm_llm_restarts_once_its_child_has_exited() {
+        let supervisor = AiSupervisor::new();
+        let desired = sample_engine_config();
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn exiting fake engine");
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.llm_config = Some(desired.clone());
+            st.llm_child = Some(child);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            supervisor.llm_needs_restart(&desired),
+            "a dead child must restart even with the same fingerprint"
+        );
+        supervisor.stop_llm().await;
+    }
+
+    #[test]
+    fn delete_plan_preserves_shared_mmproj_and_sweeps_legacy_lite_file() {
+        let dir = temp_test_dir("delete-plan");
+        std::fs::write(dir.join("Qwen3.5-2B-Q4_K_M.gguf"), b"fake").expect("write q4");
+        std::fs::write(dir.join("mmproj-Qwen3.5-2B-F16.gguf"), b"fake").expect("write mmproj");
+        std::fs::write(dir.join("ggml-small-q5_1.bin"), b"fake").expect("write whisper small");
+        std::fs::write(dir.join("Qwen3.5-2B-Q8_0.gguf"), b"fake").expect("write q8");
+        std::fs::write(dir.join("ggml-large-v3-turbo-q8_0.bin"), b"fake")
+            .expect("write whisper turbo");
+
+        // Quality still installed: the shared 2B mmproj survives Balanced deletion.
+        let plan = delete_plan(ModelPreset::Balanced, &dir);
+        assert!(
+            !plan.contains(&dir.join("mmproj-Qwen3.5-2B-F16.gguf")),
+            "shared mmproj must survive while Quality is installed"
+        );
+        assert!(plan.contains(&dir.join("Qwen3.5-2B-Q4_K_M.gguf")));
+        assert!(plan.contains(&dir.join("ggml-small-q5_1.bin")));
+
+        // Quality removed: nothing else needs the mmproj, so Balanced deletion takes it.
+        std::fs::remove_file(dir.join("Qwen3.5-2B-Q8_0.gguf")).expect("remove q8");
+        std::fs::remove_file(dir.join("ggml-large-v3-turbo-q8_0.bin")).expect("remove turbo");
+        let plan = delete_plan(ModelPreset::Balanced, &dir);
+        assert!(plan.contains(&dir.join("mmproj-Qwen3.5-2B-F16.gguf")));
+
+        // Lite deletion also sweeps the retired legacy Q4_K_M file.
+        std::fs::write(dir.join("Qwen3.5-0.8B-Q6_K.gguf"), b"fake").expect("write q6");
+        std::fs::write(dir.join("mmproj-Qwen3.5-0.8B-F16.gguf"), b"fake")
+            .expect("write 0.8b mmproj");
+        std::fs::write(dir.join("ggml-base-q5_1.bin"), b"fake").expect("write whisper base");
+        std::fs::write(dir.join(LEGACY_LITE_LLM_FILENAME), b"legacy").expect("write legacy");
+        let plan = delete_plan(ModelPreset::Lite, &dir);
+        assert!(plan.contains(&dir.join(LEGACY_LITE_LLM_FILENAME)));
+        assert!(plan.contains(&dir.join("Qwen3.5-0.8B-Q6_K.gguf")));
+        assert!(plan.contains(&dir.join("mmproj-Qwen3.5-0.8B-F16.gguf")));
+
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn llama_extract_step_restores_step_progress_after_byte_counters() {
+        // Mirror install_llama_binaries: the archive download overwrites the
+        // counters with multi-GB byte counts; the extract step must reset the
+        // total so the shared bar never drops from ~100% to ~0%.
+        let supervisor = AiSupervisor::new();
+        let progress = llama_step_progress();
+        progress.total_bytes.store(4_000_000_000, Ordering::Relaxed);
+        progress
+            .downloaded_bytes
+            .store(4_000_000_000, Ordering::Relaxed);
+        assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
+
+        progress
+            .total_bytes
+            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
+        supervisor.report_llama_step(&progress, 2);
+        assert!((progress.fraction() - 2.0 / 3.0).abs() < 1e-6);
+
+        progress
+            .downloaded_bytes
+            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
+        assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
     }
 }
