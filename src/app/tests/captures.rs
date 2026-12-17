@@ -1,0 +1,2060 @@
+use super::*;
+
+#[test]
+fn quick_capture_save_creates_note_and_records_change() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Sample idea".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureBodyChanged("Generic synthetic body".to_owned()),
+    );
+    update(&mut state, AppMessage::QuickCaptureSave);
+    assert_eq!(state.captures.len(), 29);
+    let saved = state.captures.last().expect("saved capture");
+    assert_eq!(saved.kind, CaptureKind::Note);
+    assert_eq!(saved.title, "Sample idea");
+    assert_eq!(saved.created_label, "just now");
+    assert!(
+        saved.created_at.is_some(),
+        "capture must carry the real structured created_at stamp"
+    );
+    assert_eq!(state.quick_capture, QuickCaptureDraft::default());
+    assert_eq!(state.pending_changes.len(), 1);
+    assert_eq!(state.pending_changes[0].kind, "quick-capture");
+}
+
+#[test]
+fn quick_capture_save_ignores_empty_draft() {
+    let mut state = boot();
+    let before = state.captures.len();
+    update(&mut state, AppMessage::QuickCaptureSave);
+    assert_eq!(state.captures.len(), before);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn copy_to_clipboard_is_inert_in_the_core_transition() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::CopyToClipboard("boom".to_owned()));
+    assert!(fx.is_empty());
+    assert!(state.pending_changes.is_empty());
+    // The shell raises the "Copied" toast around the write; the pure
+    // core transition itself never shows one.
+    assert!(state.toast.is_none());
+}
+
+/// Attach a local WAV path to the boot voice memo.
+fn attach_memo(state: &mut AppState, path: &str) {
+    let capture = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "cap-voice-1")
+        .expect("boot has cap-voice-1");
+    capture.audio_path = Some(path.to_owned());
+}
+
+#[test]
+fn audio_toggle_play_resume_seek_stop_state_machine() {
+    let mut state = boot();
+    attach_memo(&mut state, "/tmp/media/memo.wav");
+
+    // First play: loads the take and emits exactly one play effect.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::MediaAudioPlay {
+            path: "/tmp/media/memo.wav".to_owned(),
+        }]
+    );
+    assert!(state.audio_playback.is_active());
+    assert!(state.audio_playback.is_playing());
+    assert_eq!(
+        state.audio_playback.capture_id.as_deref(),
+        Some("cap-voice-1")
+    );
+
+    // Ready result adopts the decoded duration.
+    update(&mut state, AppMessage::AudioPlaybackReady(Ok(12_000)));
+    assert_eq!(state.audio_playback.duration_ms, 12_000);
+    assert!((state.audio_playback.position_fraction() - 0.0).abs() < 1e-6);
+
+    // Toggle while playing pauses the same take.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    assert_eq!(fx, vec![AppEffect::MediaAudioPause]);
+    assert!(state.audio_playback.is_active());
+    assert!(!state.audio_playback.is_playing());
+
+    // Toggle again on the same path resumes without reloading.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    assert_eq!(fx, vec![AppEffect::MediaAudioResume]);
+    assert!(state.audio_playback.is_playing());
+
+    // Seek clamps and mirrors the position without touching play state.
+    let fx = update_with_effects(&mut state, AppMessage::AudioSeek { fraction: 1.75 });
+    assert_eq!(fx, vec![AppEffect::MediaAudioSeek { fraction: 1.0 }]);
+    assert_eq!(state.audio_playback.position_ms, 12_000);
+
+    // Seek while idle (nothing loaded) is inert.
+    update(&mut state, AppMessage::AudioStop);
+    assert!(!state.audio_playback.is_active());
+    let fx = update_with_effects(&mut state, AppMessage::AudioSeek { fraction: 0.5 });
+    assert!(fx.is_empty());
+}
+
+#[test]
+fn audio_failed_open_surfaces_honest_status_and_clears() {
+    let mut state = boot();
+    attach_memo(&mut state, "/tmp/media/broken.wav");
+    update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/broken.wav".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AudioPlaybackReady(Err("no output device".to_owned())),
+    );
+    assert!(!state.audio_playback.is_active());
+    assert!(state.status.contains("no output device"));
+}
+
+#[test]
+fn playback_auto_stops_on_capture_switch_close_and_delete() {
+    let mut state = boot();
+    attach_memo(&mut state, "/tmp/media/memo.wav");
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-voice-1".to_owned()),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    assert!(state.audio_playback.is_active());
+
+    // Re-selecting the same capture must NOT stop playback.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::SelectCapture("cap-voice-1".to_owned()),
+    );
+    assert!(!fx.contains(&AppEffect::MediaAudioStop));
+    assert!(state.audio_playback.is_active());
+
+    // Switching to another capture stops the take.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::SelectCapture("cap-note-1".to_owned()),
+    );
+    assert!(fx.contains(&AppEffect::MediaAudioStop));
+    assert!(!state.audio_playback.is_active());
+
+    // Deselect stops even when a take is loaded.
+    update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-note-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    // cap-note-1 has no audio_path, but the loaded take still belongs to
+    // note-1's selection; deselect must release it.
+    let fx = update_with_effects(&mut state, AppMessage::DeselectCapture);
+    assert!(fx.contains(&AppEffect::MediaAudioStop));
+    assert!(!state.audio_playback.is_active());
+
+    // DeleteCapture on the owning capture stops; on others it is inert.
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-voice-1".to_owned()),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::AudioTogglePlay {
+            capture_id: "cap-voice-1".to_owned(),
+            path: "/tmp/media/memo.wav".to_owned(),
+        },
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::DeleteCapture("cap-note-1".to_owned()),
+    );
+    assert!(!fx.contains(&AppEffect::MediaAudioStop));
+    assert!(state.audio_playback.is_active());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::DeleteCapture("cap-voice-1".to_owned()),
+    );
+    assert!(fx.contains(&AppEffect::MediaAudioStop));
+    assert!(!state.audio_playback.is_active());
+}
+
+#[test]
+fn clipboard_capture_consumes_preview() {
+    let mut state = boot();
+    update(&mut state, AppMessage::CaptureClipboard);
+    assert_eq!(state.captures.len(), 29);
+    assert_eq!(
+        state.captures.last().unwrap().title,
+        CLIPBOARD_CAPTURE_TITLE
+    );
+    assert!(state.clipboard_preview.is_none());
+    update(&mut state, AppMessage::CaptureClipboard);
+    assert_eq!(state.captures.len(), 29);
+    assert_eq!(state.pending_changes.len(), 1);
+    assert_eq!(state.pending_changes[0].kind, "clipboard-capture");
+}
+
+#[test]
+fn select_capture_sets_inspector_target() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-web-1".to_owned()),
+    );
+    assert_eq!(
+        selected_capture(&state).map(|c| c.id.as_str()),
+        Some("cap-web-1")
+    );
+    update(
+        &mut state,
+        AppMessage::SelectCapture("nonexistent".to_owned()),
+    );
+    assert_eq!(
+        selected_capture(&state).map(|c| c.id.as_str()),
+        Some("cap-web-1")
+    );
+    update(&mut state, AppMessage::DeselectCapture);
+    assert!(selected_capture(&state).is_none());
+}
+
+#[test]
+fn task_toggle_flips_completion_and_counts_open_tasks() {
+    let mut state = boot();
+    assert_eq!(open_task_count(&state), 8);
+    update(
+        &mut state,
+        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+    );
+    assert_eq!(state.tasks[0].status, TaskStatus::Completed);
+    assert_eq!(open_task_count(&state), 7);
+    update(
+        &mut state,
+        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+    );
+    assert_eq!(state.tasks[0].status, TaskStatus::Upcoming);
+    assert_eq!(open_task_count(&state), 8);
+    assert_eq!(state.pending_changes.len(), 2);
+    assert_eq!(state.pending_changes[0].kind, "task-toggle");
+}
+
+#[test]
+fn collection_create_and_membership_toggle_round_trip() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::CreateCollection("Sample pile".to_owned()),
+    );
+    let created_id = state.collections.last().unwrap().id.clone();
+    assert!(!state.collections.last().unwrap().smart);
+    update(
+        &mut state,
+        AppMessage::ToggleCollectionMembership {
+            capture_id: "cap-note-1".to_owned(),
+            collection_id: created_id.clone(),
+        },
+    );
+    assert!(
+        captures_in_collection(&state, &created_id)
+            .iter()
+            .any(|c| c.id == "cap-note-1")
+    );
+    update(
+        &mut state,
+        AppMessage::ToggleCollectionMembership {
+            capture_id: "cap-note-1".to_owned(),
+            collection_id: created_id.clone(),
+        },
+    );
+    assert!(captures_in_collection(&state, &created_id).is_empty());
+    update(
+        &mut state,
+        AppMessage::ToggleCollectionMembership {
+            capture_id: "cap-note-1".to_owned(),
+            collection_id: "no-such-collection".to_owned(),
+        },
+    );
+    assert_eq!(
+        state
+            .pending_changes
+            .iter()
+            .filter(|p| p.kind == "collection-membership")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn empty_collection_name_is_ignored() {
+    let mut state = boot();
+    update(&mut state, AppMessage::CreateCollection("   ".to_owned()));
+    assert_eq!(state.collections.len(), 5);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn search_queries_match_captures_and_tasks() {
+    let state = boot();
+    assert_eq!(search_captures(&state, "example").len(), 7);
+    assert_eq!(search_captures(&state, "VOICE").len(), 6);
+    assert_eq!(search_captures(&state, "").len(), 0);
+    assert_eq!(search_tasks(&state, "sample").len(), 10);
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("screenshot".to_owned()),
+    );
+    assert_eq!(filtered_captures(&state).len(), 7);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn delete_capture_cleans_all_references() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::DeleteCapture("cap-shot-1".to_owned()),
+    );
+    assert_eq!(state.captures.len(), 27);
+    assert!(state.selected_capture.is_none());
+    assert!(
+        !state
+            .captures
+            .iter()
+            .any(|c| c.related_ids.iter().any(|r| r == "cap-shot-1"))
+    );
+    for collection in &state.collections {
+        assert!(!collection.capture_ids.iter().any(|id| id == "cap-shot-1"));
+    }
+    for task in &state.tasks {
+        assert_ne!(task.capture_id.as_deref(), Some("cap-shot-1"));
+    }
+    // Deleting `cap-shot-1` also removes its two linked tasks (`task-1`, `task-4`).
+    assert_eq!(state.tasks.len(), 10);
+    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-delete");
+}
+
+#[test]
+fn delete_unknown_capture_is_noop() {
+    let mut state = boot();
+    let before = state.clone();
+    update(&mut state, AppMessage::DeleteCapture("nope".to_owned()));
+    assert_eq!(state, before);
+}
+
+#[test]
+fn capture_related_and_task_queries_resolve() {
+    let state = boot();
+    assert_eq!(related_captures(&state, "cap-note-1").len(), 2);
+    assert!(related_captures(&state, "nonexistent").is_empty());
+    assert_eq!(tasks_for_capture(&state, "cap-shot-1").len(), 2);
+    assert_eq!(captures_in_collection(&state, "col-manual-1").len(), 3);
+    assert!(captures_in_collection(&state, "nope").is_empty());
+}
+
+#[test]
+fn library_source_counts_cover_all_kinds() {
+    let state = boot();
+    let counts = library_source_counts(&state);
+    assert_eq!(counts.len(), 4);
+    assert_eq!(counts.iter().map(|(_, n)| n).sum::<usize>(), 28);
+    assert!(
+        counts
+            .iter()
+            .any(|(k, n)| *k == CaptureKind::Web && *n == 7)
+    );
+}
+
+#[test]
+fn search_typing_records_no_pending_changes() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("voice".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchQueryChanged(String::new()));
+    assert!(state.pending_changes.is_empty());
+    assert!(!state.sync_status.connected);
+}
+
+#[test]
+fn library_filter_narrows_the_grid_with_live_counts() {
+    let mut state = boot();
+    assert_eq!(
+        library_filtered_captures(&state).len(),
+        state.captures.len()
+    );
+    update(
+        &mut state,
+        AppMessage::SelectLibraryFilter(Some(CaptureKind::Voice)),
+    );
+    let voices = library_filtered_captures(&state);
+    assert_eq!(voices.len(), 6);
+    assert!(voices.iter().all(|c| c.kind == CaptureKind::Voice));
+    update(&mut state, AppMessage::SelectLibraryFilter(None));
+    assert_eq!(
+        library_filtered_captures(&state).len(),
+        state.captures.len()
+    );
+}
+
+#[test]
+fn quick_capture_drawer_toggles_without_mutating() {
+    let mut state = boot();
+    assert!(!state.quick_capture_open);
+    assert!(!state.search_open);
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    assert!(state.quick_capture_open);
+    assert!(!state.search_open);
+    update(&mut state, AppMessage::ToggleSearch);
+    assert!(state.search_open);
+    assert!(!state.quick_capture_open);
+    update(&mut state, AppMessage::CloseOverlay);
+    assert!(!state.quick_capture_open);
+    assert!(!state.search_open);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn quick_capture_with_due_creates_linked_task_and_closes_overlay() {
+    let mut state = boot();
+    let tasks_before = state.tasks.len();
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Sample task title".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureDueChanged("Tomorrow 14:00".to_owned()),
+    );
+    update(&mut state, AppMessage::QuickCaptureSave);
+    assert!(!state.quick_capture_open);
+    assert_eq!(state.tasks.len(), tasks_before + 1);
+    // The linked task appends (matching the store's rowid order) instead
+    // of jumping to the front.
+    let linked = state.tasks.last().expect("linked task");
+    assert_eq!(linked.title, "Sample task title");
+    assert_eq!(linked.due_label, "Tomorrow 14:00");
+    assert!(linked.capture_id.is_some());
+}
+
+#[test]
+fn open_search_result_selects_capture_and_closes_search_overlay() {
+    let mut state = boot();
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::Settings));
+    update(&mut state, AppMessage::ToggleSearch);
+    assert!(state.search_open);
+    update(
+        &mut state,
+        AppMessage::OpenSearchResult("cap-note-1".to_owned()),
+    );
+    assert!(!state.search_open);
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(state.view, WorkspaceView::Library);
+}
+
+#[test]
+fn clipboard_banner_can_be_dismissed_without_capturing() {
+    let mut state = boot();
+    assert!(state.clipboard_preview.is_some());
+    update(&mut state, AppMessage::DismissClipboardBanner);
+    assert!(state.clipboard_preview.is_none());
+    assert!(state.pending_changes.is_empty());
+    assert_eq!(state.captures.len(), 28);
+}
+
+#[test]
+fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
+    let mut state = boot();
+    state.clipboard_preview = None;
+    let fx = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+    assert_eq!(fx, vec![AppEffect::ProbeClipboard { seq: 1 }]);
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 1,
+            result: Ok("  copied snippet \n".to_owned()),
+        },
+    );
+    let preview = state.clipboard_preview.clone().expect("live banner");
+    assert_eq!(preview.text, "copied snippet");
+    assert_eq!(preview.source_label, "Clipboard");
+
+    // Dismissed text stays gone while the clipboard content is unchanged.
+    update(&mut state, AppMessage::DismissClipboardBanner);
+    assert!(state.clipboard_preview.is_none());
+    let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 2,
+            result: Ok("copied snippet".to_owned()),
+        },
+    );
+    assert!(state.clipboard_preview.is_none(), "dismissed text dedups");
+
+    // Changed clipboard content suggests again.
+    let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 3,
+            result: Ok("new snippet".to_owned()),
+        },
+    );
+    assert_eq!(
+        state.clipboard_preview.as_ref().expect("new banner").text,
+        "new snippet"
+    );
+
+    // Captured text dedups the same way.
+    update(&mut state, AppMessage::CaptureClipboard);
+    assert_eq!(state.clipboard_handled_text.as_deref(), Some("new snippet"));
+    let _ = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 4,
+            result: Ok("new snippet".to_owned()),
+        },
+    );
+    assert!(state.clipboard_preview.is_none(), "captured text dedups");
+}
+
+#[test]
+fn stale_and_failed_clipboard_probe_replies_are_dropped() {
+    let mut state = boot();
+    state.clipboard_preview = None;
+    state.clipboard_probe_seq = 5;
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 4,
+            result: Ok("stale".to_owned()),
+        },
+    );
+    assert!(state.clipboard_preview.is_none(), "stale seq dropped");
+    update(
+        &mut state,
+        AppMessage::ClipboardProbeReady {
+            seq: 5,
+            result: Err("no clipboard backend".to_owned()),
+        },
+    );
+    assert!(
+        state.clipboard_preview.is_none(),
+        "probe failure stays quiet"
+    );
+}
+
+#[test]
+fn focus_probe_is_skipped_while_auto_detect_is_off() {
+    let mut state = boot();
+    state.clipboard_suggest_enabled = false;
+    let fx = update_with_effects(&mut state, AppMessage::ClipboardProbeRequested);
+    assert!(fx.is_empty(), "no probe effect while disabled");
+    assert_eq!(
+        state.clipboard_probe_seq, 0,
+        "disabled probe never advances seq"
+    );
+}
+
+#[test]
+fn clipboard_auto_detect_toggle_persists_and_off_clears_banner() {
+    let mut state = boot();
+    assert!(state.clipboard_suggest_enabled, "toggle defaults on");
+    let fx = update_with_effects(&mut state, AppMessage::SetClipboardSuggestEnabled(false));
+    assert_eq!(fx, vec![AppEffect::StoreSaveClipboardSuggest { on: false }]);
+    assert!(
+        state.clipboard_preview.is_none(),
+        "turning auto-detect off clears the banner"
+    );
+    let fx = update_with_effects(&mut state, AppMessage::SetClipboardSuggestEnabled(true));
+    assert_eq!(fx, vec![AppEffect::StoreSaveClipboardSuggest { on: true }]);
+    assert!(state.clipboard_suggest_enabled);
+}
+
+#[test]
+fn collection_draft_submit_creates_and_selects_with_fallback() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::CollectionDraftChanged("  Sample pile  ".to_owned()),
+    );
+    update(&mut state, AppMessage::SubmitCollectionDraft);
+    let created = state.collections.last().unwrap().clone();
+    assert_eq!(created.name, "Sample pile");
+    assert_eq!(
+        state.selected_collection.as_deref(),
+        Some(created.id.as_str())
+    );
+    assert_eq!(state.collection_draft, "");
+    assert_eq!(
+        state.pending_changes.last().unwrap().kind,
+        "collection-create"
+    );
+
+    update(
+        &mut state,
+        AppMessage::CollectionDraftChanged("   ".to_owned()),
+    );
+    update(&mut state, AppMessage::SubmitCollectionDraft);
+    assert_eq!(
+        state.collections.last().unwrap().name,
+        NEW_COLLECTION_FALLBACK
+    );
+
+    update(
+        &mut state,
+        AppMessage::SelectCollection(Some("missing".to_owned())),
+    );
+    assert_eq!(state.selected_collection.as_deref(), None);
+    update(
+        &mut state,
+        AppMessage::SelectCollection(Some(created.id.clone())),
+    );
+    assert_eq!(
+        state.selected_collection.as_deref(),
+        Some(created.id.as_str())
+    );
+}
+
+#[test]
+fn search_selection_starts_at_zero_and_resets_on_refresh() {
+    let mut state = boot();
+    assert_eq!(state.search_selected_index, 0);
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchMoveSelection(2));
+    assert_eq!(state.search_selected_index, 2);
+    // Re-running the result list (typing) resets the highlight.
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sampl".to_owned()),
+    );
+    assert_eq!(state.search_selected_index, 0);
+    // Toggling Search resets the highlight on both open and close.
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    assert_eq!(state.search_selected_index, 1);
+    update(&mut state, AppMessage::ToggleSearch);
+    assert_eq!(state.search_selected_index, 0);
+    // CloseOverlay and ResetMockData reset the highlight too.
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchMoveSelection(3));
+    update(&mut state, AppMessage::CloseOverlay);
+    assert_eq!(state.search_selected_index, 0);
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchMoveSelection(3));
+    update(&mut state, AppMessage::ResetMockData);
+    assert_eq!(state.search_selected_index, 0);
+    assert_eq!(state, boot());
+}
+
+#[test]
+fn search_close_paths_reset_query_selection_and_cached_hits() {
+    let mut state = boot();
+
+    // Seed an open Search with a query, a highlight, and cached hits.
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchMoveSelection(2));
+    state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+    state.local_search_task_ids = Some(vec!["task-1".to_owned()]);
+    state.mcp_search_captures = Some(Vec::new());
+    state.mcp_search_tasks = Some(Vec::new());
+
+    // ToggleSearch (close) wipes everything back to the idle state.
+    update(&mut state, AppMessage::ToggleSearch);
+    assert!(!state.search_open);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.search_selected_index, 0);
+    assert!(state.local_search_capture_ids.is_none());
+    assert!(state.local_search_task_ids.is_none());
+    assert!(state.mcp_search_captures.is_none());
+    assert!(state.mcp_search_tasks.is_none());
+
+    // CloseOverlay wipes the same state.
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+    update(&mut state, AppMessage::CloseOverlay);
+    assert!(!state.search_open);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.search_selected_index, 0);
+    assert!(state.local_search_capture_ids.is_none());
+
+    // OpenSearchResult wipes it too, while still materialising the
+    // remote hit into the library before the cache clears.
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    let remote = state.captures[0].clone();
+    state.mcp_search_captures = Some(vec![remote.clone()]);
+    update(&mut state, AppMessage::OpenSearchResult(remote.id.clone()));
+    assert!(!state.search_open);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.search_selected_index, 0);
+    assert!(state.mcp_search_captures.is_none());
+    assert!(state.captures.iter().any(|c| c.id == remote.id));
+
+    // SearchActivateSelected (Enter on the highlighted row) wipes it too.
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(&mut state, AppMessage::SearchActivateSelected);
+    assert!(!state.search_open);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.search_selected_index, 0);
+}
+
+#[test]
+fn search_move_selection_clamps_at_top_and_bottom() {
+    let mut state = boot();
+    let query = "sample";
+    let capture_count = search_captures(&state, query).len();
+    let task_count = search_tasks(&state, query).len();
+    assert!(capture_count > 0 && task_count > 0);
+    let total = capture_count + task_count;
+    update(&mut state, AppMessage::ToggleSearch);
+    update(&mut state, AppMessage::SearchQueryChanged(query.to_owned()));
+    // Up at the first row stays at the first row (no wraparound).
+    update(&mut state, AppMessage::SearchMoveSelection(-1));
+    assert_eq!(state.search_selected_index, 0);
+    update(&mut state, AppMessage::SearchMoveSelection(-5));
+    assert_eq!(state.search_selected_index, 0);
+    // Down past the last row clamps at the last row (no wraparound).
+    update(&mut state, AppMessage::SearchMoveSelection(total as i32));
+    assert_eq!(state.search_selected_index, total - 1);
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    assert_eq!(state.search_selected_index, total - 1);
+    update(&mut state, AppMessage::SearchMoveSelection(-1));
+    assert_eq!(state.search_selected_index, total - 2);
+    // In-range multi-step moves still land exactly (captures then tasks).
+    update(
+        &mut state,
+        AppMessage::SearchMoveSelection(-((total - 2) as i32)),
+    );
+    assert_eq!(state.search_selected_index, 0);
+    update(
+        &mut state,
+        AppMessage::SearchMoveSelection(capture_count as i32),
+    );
+    assert_eq!(state.search_selected_index, capture_count);
+    // Overshooting forward from mid-list clamps at the bottom instead of
+    // wrapping across captures and tasks.
+    update(
+        &mut state,
+        AppMessage::SearchMoveSelection(total as i32 + 2),
+    );
+    assert_eq!(state.search_selected_index, total - 1);
+    // Navigation never records a pending sync change.
+    assert!(state.pending_changes.is_empty());
+    assert!(!state.sync_status.connected);
+}
+
+#[test]
+fn quick_capture_cycle_field_walks_fields_forward_and_back() {
+    let mut state = boot();
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    // Closed modal: cycling is a no-op with zero recorded changes.
+    let before = state.clone();
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state, before);
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
+    // Forward cycle wraps back to the first field.
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    // Shift+Tab walks backwards: Title -> Due -> Details -> Title.
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: true },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: true },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: true },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    // Tab cycling never records a pending sync change.
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn quick_capture_field_syncs_with_text_changes_and_resets() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
+    // Typing in an input syncs the tracked field to that input.
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Idea".to_owned()),
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureBodyChanged("Body".to_owned()),
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureDueChanged("Tomorrow".to_owned()),
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
+    // Saving resets to Title and closes the modal.
+    update(&mut state, AppMessage::QuickCaptureSave);
+    assert!(!state.quick_capture_open);
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    // CloseOverlay resets to Title.
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: true },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
+    update(&mut state, AppMessage::CloseOverlay);
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    // ResetMockData resets to Title and the pristine sample state.
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureCycleField { reverse: false },
+    );
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
+    update(&mut state, AppMessage::ResetMockData);
+    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
+    assert_eq!(state, boot());
+}
+
+#[test]
+fn search_move_selection_is_noop_outside_the_overlay() {
+    let mut state = boot();
+    let before = state.clone();
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    assert_eq!(state, before);
+    update(&mut state, AppMessage::ToggleSearch);
+    // Open but empty query: still a no-op with zero recorded changes.
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    assert_eq!(state.search_selected_index, 0);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn search_activate_selected_opens_highlighted_capture() {
+    let mut state = boot();
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::Settings));
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("voice".to_owned()),
+    );
+    let captures = search_captures(&state, "voice");
+    assert!(captures.len() >= 2);
+    let wanted = captures[1].id.clone();
+    drop(captures);
+    update(&mut state, AppMessage::SearchMoveSelection(1));
+    update(&mut state, AppMessage::SearchActivateSelected);
+    assert!(!state.search_open);
+    assert_eq!(state.selected_capture.as_deref(), Some(wanted.as_str()));
+    assert_eq!(state.view, WorkspaceView::Library);
+    assert_eq!(state.search_selected_index, 0);
+    // Opening a search result is presentation-only: nothing queued to sync.
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn search_activate_selected_toggles_highlighted_task() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    let capture_count = search_captures(&state, "sample").len();
+    let tasks = search_tasks(&state, "sample");
+    assert!(!tasks.is_empty());
+    let wanted = tasks[0].id.clone();
+    let status_before = tasks[0].status;
+    assert_ne!(status_before, TaskStatus::Completed);
+    drop(tasks);
+    update(
+        &mut state,
+        AppMessage::SearchMoveSelection(capture_count as i32),
+    );
+    assert_eq!(state.search_selected_index, capture_count);
+    update(&mut state, AppMessage::SearchActivateSelected);
+    assert!(!state.search_open);
+    assert_eq!(state.search_selected_index, 0);
+    let toggled = state
+        .tasks
+        .iter()
+        .find(|t| t.id == wanted)
+        .expect("highlighted task");
+    assert_eq!(toggled.status, TaskStatus::Completed);
+    assert_eq!(state.pending_changes.len(), 1);
+    assert_eq!(state.pending_changes[0].kind, "task-toggle");
+}
+
+#[test]
+fn search_activate_selected_is_noop_when_out_of_range_or_closed() {
+    let mut state = boot();
+    let before = state.clone();
+    update(&mut state, AppMessage::SearchActivateSelected);
+    assert_eq!(state, before);
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("example".to_owned()),
+    );
+    let total = search_captures(&state, "example").len() + search_tasks(&state, "example").len();
+    assert!(total > 0);
+    // Move always keeps the highlight in range, so activation resolves a
+    // capture; verify the out-of-range path by moving beyond the total
+    // repeatedly and checking the highlight stays valid.
+    update(&mut state, AppMessage::SearchMoveSelection(total as i32));
+    assert!(state.search_selected_index < total);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn image_lightbox_open_and_close_are_presentation_only() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::OpenImageLightbox {
+            path: "desk_blueprint".to_owned(),
+            title: "Sample screenshot".to_owned(),
+            caption: Some("Desk setup".to_owned()),
+        },
+    );
+    let lightbox = state.image_lightbox.clone().expect("lightbox open");
+    assert_eq!(lightbox.path, "desk_blueprint");
+    assert_eq!(lightbox.title, "Sample screenshot");
+    assert_eq!(lightbox.caption.as_deref(), Some("Desk setup"));
+    // Presentation-only: raising the viewer queues no sync change.
+    assert!(state.pending_changes.is_empty());
+    update(&mut state, AppMessage::CloseImageLightbox);
+    assert!(state.image_lightbox.is_none());
+    // Closing the lightbox keeps the inspector selection intact.
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-shot-1"));
+    assert!(!state.sync_status.connected);
+}
+
+#[test]
+fn close_overlay_closes_image_lightbox_before_every_other_tier() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-shot-1".to_owned()),
+    );
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    state.sidebar_mode = SidebarMode::Overlay;
+    update(
+        &mut state,
+        AppMessage::OpenImageLightbox {
+            path: "benchmark_chart".to_owned(),
+            title: "Sample screenshot".to_owned(),
+            caption: None,
+        },
+    );
+    // Top tier: Esc closes ONLY the lightbox — modal, sidebar, and
+    // inspector selection all survive.
+    update(&mut state, AppMessage::CloseOverlay);
+    assert!(state.image_lightbox.is_none());
+    assert!(state.quick_capture_open);
+    assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-shot-1"));
+    // Second tier: the modal goes next.
+    update(&mut state, AppMessage::CloseOverlay);
+    assert!(!state.quick_capture_open);
+    assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
+    // Third tier: the sidebar overlay collapses.
+    update(&mut state, AppMessage::CloseOverlay);
+    assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
+    // Fourth tier: the inspector is dismissed last.
+    update(&mut state, AppMessage::CloseOverlay);
+    assert_eq!(state.selected_capture, None);
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn deselect_capture_clears_the_image_lightbox() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::OpenImageLightbox {
+            path: "desk_blueprint".to_owned(),
+            title: "Sample screenshot".to_owned(),
+            caption: Some("Desk setup".to_owned()),
+        },
+    );
+    assert!(state.image_lightbox.is_some());
+    update(&mut state, AppMessage::DeselectCapture);
+    assert!(state.image_lightbox.is_none());
+    assert_eq!(state.selected_capture, None);
+}
+
+#[test]
+fn quick_capture_with_due_persists_capture_and_task() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Due note".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureDueChanged("Tomorrow 14:00".to_owned()),
+    );
+    let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+    assert_eq!(fx.len(), 2);
+    assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { .. }));
+    assert!(
+        matches!(&fx[1], AppEffect::StoreSaveTask { task } if task.due_label == "Tomorrow 14:00")
+    );
+}
+
+#[test]
+fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleSearch);
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sampl".to_owned()),
+    );
+    assert_eq!(state.search_seq, 2);
+    // Stale seq=1 reply (and mismatched query) must be ignored.
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::SearchResultsReady {
+            seq: 1,
+            query: "sample".to_owned(),
+            result: Ok(Box::new(LocalSearchHits {
+                capture_ids: vec!["cap-note-1".to_owned()],
+                task_ids: Vec::new(),
+            })),
+        },
+    );
+    assert!(state.local_search_capture_ids.is_none());
+    // Matching seq + query is accepted and reorders by BM25 ids.
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::SearchResultsReady {
+            seq: 2,
+            query: "sampl".to_owned(),
+            result: Ok(Box::new(LocalSearchHits {
+                capture_ids: vec!["cap-web-1".to_owned(), "cap-note-1".to_owned()],
+                task_ids: vec!["task-1".to_owned()],
+            })),
+        },
+    );
+    let capture_ids: Vec<&str> = search_captures(&state, "sampl")
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(capture_ids, vec!["cap-web-1", "cap-note-1"]);
+    let task_ids: Vec<&str> = search_tasks(&state, "sampl")
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(task_ids, vec!["task-1"]);
+    // Unknown ids in the hit list resolve to nothing.
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::SearchResultsReady {
+            seq: 2,
+            query: "sampl".to_owned(),
+            result: Ok(Box::new(LocalSearchHits {
+                capture_ids: vec!["cap-ghost-9".to_owned()],
+                task_ids: Vec::new(),
+            })),
+        },
+    );
+    assert!(search_captures(&state, "sampl").is_empty());
+    // Typing a fresh query drops the ordering back to the substring
+    // filter and records no pending sync change.
+    update(
+        &mut state,
+        AppMessage::SearchQueryChanged("sample".to_owned()),
+    );
+    assert!(state.local_search_capture_ids.is_none());
+    assert!(!search_captures(&state, "sample").is_empty());
+    assert!(state.pending_changes.is_empty());
+}
+
+#[test]
+fn quick_capture_sets_real_created_at_and_structured_due() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Due both orders".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureDueChanged("Tomorrow 16:00".to_owned()),
+    );
+    update(&mut state, AppMessage::QuickCaptureSave);
+    let capture = state.captures.last().expect("saved capture");
+    assert!(capture.created_at.is_some());
+    assert_eq!(capture.created_label, "just now");
+    let task = state.tasks.last().expect("linked task");
+    assert_eq!(task.status, TaskStatus::Upcoming);
+    assert_eq!(task.due_label, "Tomorrow 16:00");
+    let due_at = task.due_at.as_deref().expect("structured due timestamp");
+    assert_eq!(due_at.len(), 19, "expected YYYY-MM-DDTHH:MM:SS: {due_at}");
+}
+
+#[test]
+fn past_due_opens_immediately_overdue_in_both_word_orders() {
+    for input in ["Yesterday 09:00", "09:00 yesterday", "2026-01-02T08:00:00"] {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::QuickCaptureTitleChanged("Late work".to_owned()),
+        );
+        update(
+            &mut state,
+            AppMessage::QuickCaptureDueChanged(input.to_owned()),
+        );
+        update(&mut state, AppMessage::QuickCaptureSave);
+        let task = state.tasks.last().expect("linked task");
+        assert_eq!(task.status, TaskStatus::Overdue, "due input: {input}");
+        assert!(task.due_at.is_some(), "structured due for: {input}");
+    }
+}
+
+#[test]
+fn toggle_never_overwrites_due_label_and_recomputes_overdue_on_uncheck() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Late task".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureDueChanged("Yesterday 09:00".to_owned()),
+    );
+    update(&mut state, AppMessage::QuickCaptureSave);
+    let id = state.tasks.last().expect("linked task").id.clone();
+    let label_before = state.tasks.last().unwrap().due_label.clone();
+    update(&mut state, AppMessage::ToggleTaskComplete(id.clone()));
+    let task = state.tasks.iter().find(|t| t.id == id).expect("task");
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(
+        task.due_label, label_before,
+        "completion must not rewrite the label"
+    );
+    // Unchecking a past-due task recomputes Overdue from due_at.
+    update(&mut state, AppMessage::ToggleTaskComplete(id.clone()));
+    let task = state.tasks.iter().find(|t| t.id == id).expect("task");
+    assert_eq!(task.status, TaskStatus::Overdue);
+    assert_eq!(task.due_label, label_before);
+    // A task without a structured due reopens as Upcoming, label intact.
+    update(
+        &mut state,
+        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+    );
+    let plain = state
+        .tasks
+        .iter()
+        .find(|t| t.id == "task-1")
+        .expect("task-1");
+    assert_eq!(plain.status, TaskStatus::Upcoming);
+    assert_eq!(plain.due_label, "Today 17:00");
+}
+
+#[test]
+fn delete_task_and_collection_are_wired_end_to_end() {
+    let mut state = boot();
+    state.selected_collection = Some("col-manual-1".to_owned());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::DeleteCollection("col-manual-1".to_owned()),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::StoreDeleteCollection {
+            collection_id: "col-manual-1".to_owned()
+        }]
+    );
+    assert!(!state.collections.iter().any(|c| c.id == "col-manual-1"));
+    assert!(
+        state
+            .captures
+            .iter()
+            .all(|c| !c.collection_ids.iter().any(|cid| cid == "col-manual-1")),
+        "memberships must be cleaned from every capture"
+    );
+    assert!(state.selected_collection.is_none());
+    let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-2".to_owned()));
+    assert_eq!(
+        fx,
+        vec![AppEffect::StoreDeleteTask {
+            task_id: "task-2".to_owned()
+        }]
+    );
+    assert!(!state.tasks.iter().any(|t| t.id == "task-2"));
+    // Unknown ids are honest no-ops.
+    assert!(update_with_effects(&mut state, AppMessage::DeleteTask("nope".to_owned())).is_empty());
+    assert!(
+        update_with_effects(&mut state, AppMessage::DeleteCollection("nope".to_owned())).is_empty()
+    );
+    // Connected refusal: honest banner, no destructive local effect.
+    state.sync_status.connected = true;
+    let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-1".to_owned()));
+    assert!(fx.is_empty());
+    assert!(state.mcp_error.is_some());
+}
+
+#[test]
+fn smart_collections_refuse_manual_toggles_and_evaluate_rules_live() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::ToggleCollectionMembership {
+            capture_id: "cap-note-1".to_owned(),
+            collection_id: "col-smart-1".to_owned(),
+        },
+    );
+    assert!(
+        fx.is_empty(),
+        "manual toggles on smart collections are refused"
+    );
+    let web_total = state
+        .captures
+        .iter()
+        .filter(|c| c.kind == CaptureKind::Web)
+        .count();
+    assert!(web_total > 0);
+    let smart_web = captures_in_collection(&state, "col-smart-1");
+    assert_eq!(
+        smart_web
+            .iter()
+            .filter(|c| c.kind == CaptureKind::Web)
+            .count(),
+        web_total,
+        "the web rule must match every current web capture"
+    );
+    let img_total = state
+        .captures
+        .iter()
+        .filter(|c| c.image_asset.is_some())
+        .count();
+    assert!(img_total > 0);
+    assert_eq!(
+        captures_in_collection(&state, "col-smart-2").len(),
+        img_total,
+        "the image rule must match every current image capture"
+    );
+}
+
+#[test]
+fn essential_key_tap_opens_quick_capture_with_screen_capture() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::EssentialKeyTapText);
+    assert!(state.quick_capture_open);
+    assert!(state.quick_capture.screen_capturing);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::MediaCaptureScreen { seq: 1, .. }]
+    ));
+}
+
+#[test]
+fn essential_key_hold_starts_and_releases_hold_recording() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+    assert_eq!(
+        state.quick_capture.voice_mode,
+        VoiceCaptureMode::HoldRecording
+    );
+    assert!(state.quick_capture.screen_capturing);
+    assert_eq!(fx.len(), 2, "screen capture + voice start");
+    assert!(matches!(fx[1], AppEffect::MediaStartVoice { .. }));
+    let fx = update_with_effects(&mut state, AppMessage::EssentialKeyHoldVoiceRelease);
+    assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::MediaStopVoice { discard: false }]
+    ));
+}
+
+#[test]
+fn toggle_long_voice_toggles_between_start_and_stop() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+    assert_eq!(
+        state.quick_capture.voice_mode,
+        VoiceCaptureMode::LongRecording
+    );
+    assert!(matches!(fx.as_slice(), [AppEffect::MediaStartVoice { .. }]));
+    let fx = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+    assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::MediaStopVoice { discard: false }]
+    ));
+}
+
+#[test]
+fn stale_media_replies_are_dropped_by_sequence_gate() {
+    let mut state = boot();
+    update(&mut state, AppMessage::EssentialKeyTapText);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::QuickCaptureScreenReady {
+            seq: 1,
+            result: Ok("/tmp/capture-1.png".to_owned()),
+        },
+    );
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.quick_capture.attached_image.as_deref(),
+        Some("/tmp/capture-1.png")
+    );
+    // A second request supersedes the first; its stale reply is ignored.
+    update(&mut state, AppMessage::QuickCapturePasteClipboard);
+    update_with_effects(
+        &mut state,
+        AppMessage::QuickCaptureScreenReady {
+            seq: 1,
+            result: Ok("/tmp/stale.png".to_owned()),
+        },
+    );
+    assert_eq!(
+        state.quick_capture.attached_image.as_deref(),
+        Some("/tmp/capture-1.png"),
+        "stale media replies must never overwrite the newest attachment"
+    );
+}
+
+#[test]
+fn clipboard_text_pastes_into_quick_capture_body() {
+    let mut state = boot();
+    update(&mut state, AppMessage::EssentialKeyTapText);
+    update_with_effects(
+        &mut state,
+        AppMessage::QuickCaptureClipboardReady {
+            seq: 1,
+            result: Ok(ClipboardAttach::Text("pasted note".to_owned())),
+        },
+    );
+    assert_eq!(state.quick_capture.body, "pasted note");
+}
+
+#[test]
+fn quick_capture_submit_creates_processing_capture_and_ai_effect() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTextChanged("buy coffee".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTitleChanged("Coffee run".to_owned()),
+    );
+    let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    assert_eq!(state.captures.len(), 29);
+    let saved = state.captures.last().expect("submitted capture");
+    assert_eq!(saved.title, "Coffee run");
+    assert_eq!(saved.ai_status, AI_STATUS_PROCESSING);
+    assert_eq!(saved.audio_path, None);
+    assert!(!state.quick_capture_open);
+    assert_eq!(state.selected_capture.as_deref(), Some(saved.id.as_str()));
+    assert!(matches!(
+        fx.as_slice(),
+        [
+            AppEffect::StoreSaveCapture { .. },
+            AppEffect::AiProcessCapture { .. }
+        ]
+    ));
+    assert!(
+        state
+            .pending_changes
+            .iter()
+            .any(|c| c.kind == "quick-capture")
+    );
+}
+
+#[test]
+fn quick_capture_submit_ignores_empty_draft() {
+    let mut state = boot();
+    let before = state.captures.len();
+    let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    assert_eq!(state.captures.len(), before);
+    assert!(fx.is_empty());
+}
+
+#[test]
+fn voice_stop_creates_voice_capture_and_queues_ai_processing() {
+    let mut state = boot();
+    update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::VoiceRecordingStopped {
+            result: Ok(Box::new(RecordedVoiceClip {
+                path: "/tmp/voice-1.wav".to_owned(),
+                duration_ms: 65_400,
+            })),
+            discard: false,
+        },
+    );
+    let saved = state.captures.last().expect("voice capture");
+    assert_eq!(saved.kind, CaptureKind::Voice);
+    assert_eq!(saved.title, VOICE_CAPTURE_TITLE);
+    assert_eq!(saved.audio_duration.as_deref(), Some("01:05"));
+    assert_eq!(saved.audio_path.as_deref(), Some("/tmp/voice-1.wav"));
+    assert_eq!(saved.ai_status, AI_STATUS_PROCESSING);
+    assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+    assert!(!state.quick_capture_open);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, AppEffect::StoreSaveCapture { .. }))
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, AppEffect::AiProcessCapture { .. }))
+    );
+}
+
+#[test]
+fn discarded_voice_creates_no_capture() {
+    let mut state = boot();
+    update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+    let before = state.captures.len();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::VoiceRecordingStopped {
+            result: Ok(Box::new(RecordedVoiceClip {
+                path: "/tmp/voice-discard.wav".to_owned(),
+                duration_ms: 1_000,
+            })),
+            discard: true,
+        },
+    );
+    assert_eq!(state.captures.len(), before);
+    assert!(fx.is_empty());
+}
+
+#[test]
+fn failed_voice_stop_creates_no_capture() {
+    let mut state = boot();
+    update(&mut state, AppMessage::EssentialKeyHoldVoiceStart);
+    let before = state.captures.len();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::VoiceRecordingStopped {
+            result: Err("recorder died".to_owned()),
+            discard: false,
+        },
+    );
+    assert_eq!(state.captures.len(), before);
+    assert!(fx.is_empty());
+    assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
+}
+
+#[test]
+fn smart_collections_match_tag_hash_and_voice_rules_case_insensitively() {
+    let mut state = boot();
+    for (id, tags) in [
+        ("cap-note-1", vec!["Design".to_owned()]),
+        ("cap-shot-1", vec!["meeting".to_owned()]),
+    ] {
+        if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
+            capture.tags = tags;
+        }
+    }
+    let mut audio = capture("cap-audio-x", "Voice memo with a recording path");
+    audio.audio_path = Some("/tmp/voice-2.wav".to_owned());
+    state.captures.push(audio);
+    state.collections.push(Collection {
+        id: "col-design".to_owned(),
+        name: "Design".to_owned(),
+        smart: true,
+        rule: Some("tag:DESIGN".to_owned()),
+        capture_ids: Vec::new(),
+    });
+    state.collections.push(Collection {
+        id: "col-meet".to_owned(),
+        name: "Meetings".to_owned(),
+        smart: true,
+        rule: Some("#meeting".to_owned()),
+        capture_ids: Vec::new(),
+    });
+    state.collections.push(Collection {
+        id: "col-voice".to_owned(),
+        name: "Voice".to_owned(),
+        smart: true,
+        rule: Some("voice memos".to_owned()),
+        capture_ids: Vec::new(),
+    });
+    let ids = |collection_id: &str| {
+        captures_in_collection(&state, collection_id)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(ids("col-design").contains(&"cap-note-1".to_owned()));
+    assert!(ids("col-meet").contains(&"cap-shot-1".to_owned()));
+    assert!(!ids("col-meet").contains(&"cap-note-1".to_owned()));
+    let voice = ids("col-voice");
+    assert!(voice.contains(&"cap-voice-1".to_owned()));
+    assert!(voice.contains(&"cap-audio-x".to_owned()));
+}
+
+#[test]
+fn search_captures_matches_tag_substrings_case_insensitively() {
+    let mut state = boot();
+    if let Some(note) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+        note.tags = vec!["gyrate".to_owned()];
+    }
+    let hits = search_captures(&state, "GYRAT");
+    assert!(hits.iter().any(|c| c.id == "cap-note-1"));
+    assert!(
+        !search_captures(&state, "gyratnope")
+            .iter()
+            .any(|c| c.id == "cap-note-1")
+    );
+}
+
+#[test]
+fn search_by_tag_opens_the_overlay_and_prefills_the_query() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::SearchByTag("design".to_owned()));
+    assert!(state.search_open);
+    assert_eq!(state.search_query, "design");
+    assert_eq!(state.search_selected_index, 0);
+    assert!(matches!(&fx[0], AppEffect::StoreSearch { query, .. } if query == "design"));
+    // Already open: the chip prefills without closing or toggling.
+    let fx = update_with_effects(&mut state, AppMessage::SearchByTag("meeting".to_owned()));
+    assert!(state.search_open);
+    assert_eq!(state.search_query, "meeting");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, AppEffect::StoreSearch { .. }))
+    );
+}
+
+#[test]
+fn trash_capture_hides_capture_and_linked_task_visibility() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::SelectCapture("cap-shot-1".to_owned()),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::TrashCapture("cap-shot-1".to_owned()),
+    );
+    assert!(fx.contains(&AppEffect::StoreTrashCapture {
+        capture_id: "cap-shot-1".to_owned()
+    }));
+    assert_eq!(state.captures.len(), 27);
+    assert_eq!(state.trashed_captures.len(), 1);
+    assert_eq!(state.trashed_captures[0].id, "cap-shot-1");
+    assert!(state.trashed_captures[0].deleted_at.is_some());
+    assert!(state.selected_capture.is_none());
+    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-trash");
+    // Linked tasks stay in state.tasks but are hidden until restore.
+    assert_eq!(state.tasks.len(), 12);
+    assert_eq!(visible_tasks(&state).len(), 10);
+    assert!(
+        tasks_for_capture(&state, "cap-shot-1")
+            .iter()
+            .all(|t| task_hidden_by_trash(&state, t))
+    );
+    // Trash keeps memberships/related edges; only visibility drops out.
+    assert!(
+        state
+            .collections
+            .iter()
+            .find(|c| c.id == "col-manual-1")
+            .unwrap()
+            .capture_ids
+            .contains(&"cap-shot-1".to_owned())
+    );
+    assert_eq!(captures_in_collection(&state, "col-manual-1").len(), 2);
+}
+
+#[test]
+fn trash_unknown_capture_is_noop() {
+    let mut state = boot();
+    let before = state.clone();
+    update(&mut state, AppMessage::TrashCapture("nope".to_owned()));
+    assert_eq!(state, before);
+}
+
+#[test]
+fn restore_capture_reveals_capture_and_linked_tasks_again() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::TrashCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::RestoreCapture("cap-shot-1".to_owned()),
+    );
+    assert_eq!(state.captures.len(), 28);
+    assert!(state.trashed_captures.is_empty());
+    assert!(state.captures.iter().any(|c| c.id == "cap-shot-1"));
+    assert!(
+        state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-shot-1")
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
+    assert_eq!(visible_tasks(&state).len(), 12);
+    let fx = update_with_effects(&mut state, AppMessage::RestoreCapture("nope".to_owned()));
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.pending_changes.last().unwrap().kind,
+        "capture-restore"
+    );
+}
+
+#[test]
+fn permanently_delete_capture_purges_trashed_capture_everywhere() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::TrashCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::PermanentlyDeleteCapture("cap-shot-1".to_owned()),
+    );
+    assert!(state.trashed_captures.is_empty());
+    assert!(!state.captures.iter().any(|c| c.id == "cap-shot-1"));
+    assert_eq!(state.tasks.len(), 10);
+    for collection in &state.collections {
+        assert!(!collection.capture_ids.iter().any(|id| id == "cap-shot-1"));
+    }
+    assert!(
+        !state
+            .captures
+            .iter()
+            .any(|c| c.related_ids.iter().any(|r| r == "cap-shot-1"))
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PermanentlyDeleteCapture("cap-shot-1".to_owned()),
+    );
+    assert!(fx.is_empty(), "unknown purge stays quiet");
+    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-purge");
+}
+
+#[test]
+fn empty_trash_requires_confirmation() {
+    let mut state = boot();
+    update(&mut state, AppMessage::RequestEmptyTrash);
+    assert!(
+        !state.confirming_empty_trash,
+        "empty Trash cannot raise the dialog"
+    );
+    update(
+        &mut state,
+        AppMessage::TrashCapture("cap-shot-1".to_owned()),
+    );
+    update(&mut state, AppMessage::TrashCapture("cap-web-1".to_owned()));
+    assert_eq!(state.trashed_captures.len(), 2);
+    update(&mut state, AppMessage::RequestEmptyTrash);
+    assert!(state.confirming_empty_trash);
+    update(&mut state, AppMessage::CancelEmptyTrash);
+    assert!(!state.confirming_empty_trash);
+    assert_eq!(state.trashed_captures.len(), 2, "cancel keeps Trash rows");
+    update(&mut state, AppMessage::RequestEmptyTrash);
+    let fx = update_with_effects(&mut state, AppMessage::ConfirmEmptyTrash);
+    assert!(fx.contains(&AppEffect::StoreEmptyTrash));
+    assert!(!state.confirming_empty_trash);
+    assert!(state.trashed_captures.is_empty());
+    assert_eq!(state.pending_changes.last().unwrap().kind, "trash-empty");
+}
+
+#[test]
+fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
+    let mut state = boot();
+    let original = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-note-1")
+        .unwrap()
+        .title
+        .clone();
+    assert!(state.selected_capture.is_none());
+    update(
+        &mut state,
+        AppMessage::StartEditCapture("cap-note-1".to_owned()),
+    );
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(state.editing_capture_id.as_deref(), Some("cap-note-1"));
+    assert!(state.edit_title_draft == original);
+    update(&mut state, AppMessage::EditTitleChanged(String::new()));
+    update(
+        &mut state,
+        AppMessage::EditBodyChanged("Draft only".to_owned()),
+    );
+    let fx = update_with_effects(&mut state, AppMessage::SaveCaptureEdit);
+    // An empty title draft keeps the stored title.
+    assert!(fx.contains(&AppEffect::StoreUpdateCaptureContent {
+        capture_id: "cap-note-1".to_owned(),
+        title: String::new(),
+        body: "Draft only".to_owned(),
+    }));
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-note-1")
+        .unwrap();
+    assert_eq!(capture.title, original);
+    assert_eq!(capture.body, "Draft only");
+    assert!(state.editing_capture_id.is_none());
+    assert!(state.edit_title_draft.is_empty() && state.edit_body_draft.is_empty());
+
+    update(
+        &mut state,
+        AppMessage::StartEditCapture("cap-note-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::EditTitleChanged("Renamed note".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::EditBodyChanged("Edited body".to_owned()),
+    );
+    update(&mut state, AppMessage::SaveCaptureEdit);
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-note-1")
+        .unwrap();
+    assert_eq!(capture.title, "Renamed note");
+    assert_eq!(capture.body, "Edited body");
+    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-edit");
+}
+
+#[test]
+fn cancel_capture_edit_discards_drafts_and_unknown_start_is_noop() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::StartEditCapture("cap-note-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::EditTitleChanged("Never saved".to_owned()),
+    );
+    update(&mut state, AppMessage::CancelCaptureEdit);
+    assert!(state.editing_capture_id.is_none());
+    assert!(state.edit_title_draft.is_empty());
+    assert!(
+        state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-note-1")
+            .unwrap()
+            .title
+            != "Never saved"
+    );
+    let before = state.clone();
+    update(&mut state, AppMessage::StartEditCapture("nope".to_owned()));
+    assert_eq!(state, before);
+    update(
+        &mut state,
+        AppMessage::EditTitleChanged("ignored".to_owned()),
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
+fn context_menu_lifecycle_anchors_at_cursor_and_toggles_share() {
+    let mut state = boot();
+    update(&mut state, AppMessage::CursorMoved { x: 120.0, y: 80.0 });
+    assert_eq!(state.cursor_position, (120.0, 80.0));
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+    );
+    let menu = state.context_menu.clone().expect("menu opened");
+    assert_eq!(menu.anchor, (120.0, 80.0));
+    assert!(!menu.share_expanded);
+    update(&mut state, AppMessage::ToggleContextShareSubmenu);
+    assert!(state.context_menu.as_ref().unwrap().share_expanded);
+    update(&mut state, AppMessage::CloseContextMenu);
+    assert!(state.context_menu.is_none());
+    let before = state.clone();
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Collection("nope".to_owned())),
+    );
+    assert_eq!(state, before, "unknown collection target ignored");
+    update(&mut state, AppMessage::ToggleContextShareSubmenu);
+    assert_eq!(state, before, "share toggle is a no-op with no menu");
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+    );
+    assert!(state.context_menu.is_some());
+    // A trashed capture can still be targeted (restore/purge menu).
+    update(
+        &mut state,
+        AppMessage::TrashCapture("cap-shot-1".to_owned()),
+    );
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-shot-1".to_owned())),
+    );
+    assert!(state.context_menu.is_some());
+    // Trashing a targeted capture closes its menu.
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-web-1".to_owned())),
+    );
+    update(&mut state, AppMessage::TrashCapture("cap-web-1".to_owned()));
+    assert!(state.context_menu.is_none());
+}
+
+#[test]
+fn copy_capture_and_collection_as_close_the_menu_and_report_status() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+    );
+    update(
+        &mut state,
+        AppMessage::CopyCaptureAs {
+            capture_id: "cap-note-1".to_owned(),
+            format: ShareFormat::Markdown,
+        },
+    );
+    assert!(state.context_menu.is_none());
+    assert!(state.status.contains("Markdown"));
+    update(
+        &mut state,
+        AppMessage::OpenContextMenu(ContextMenuTarget::Collection("col-manual-1".to_owned())),
+    );
+    update(
+        &mut state,
+        AppMessage::CopyCollectionAs {
+            collection_id: "col-manual-1".to_owned(),
+            format: ShareFormat::Plaintext,
+        },
+    );
+    assert!(state.context_menu.is_none());
+    assert!(state.status.contains("Plain Text"));
+    let before = state.clone();
+    update(
+        &mut state,
+        AppMessage::CopyCaptureAs {
+            capture_id: "nope".to_owned(),
+            format: ShareFormat::Plaintext,
+        },
+    );
+    assert_eq!(state, before, "unknown copy target is a noop");
+}
+
+fn share_capture() -> Capture {
+    Capture {
+        id: "cap-share".to_owned(),
+        kind: CaptureKind::Web,
+        title: "Launch checklist".to_owned(),
+        summary: "Ship checklist".to_owned(),
+        body: "Step 1\nStep 2".to_owned(),
+        audio_duration: None,
+        image_caption: None,
+        image_asset: None,
+        audio_path: None,
+        transcript: None,
+        ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+        ai_discarded_image: false,
+        tags: vec!["launch".to_owned(), "ghoul".to_owned()],
+        links: vec![ExtractedLink {
+            url: "https://example.com/x".to_owned(),
+            title: "Doc".to_owned(),
+            domain: "example.com".to_owned(),
+        }],
+        collection_ids: Vec::new(),
+        related_ids: Vec::new(),
+        created_label: "2 hours ago".to_owned(),
+        created_at: None,
+        deleted_at: None,
+    }
+}
+
+#[test]
+fn share_formatters_render_plaintext_and_markdown_for_captures() {
+    let capture = share_capture();
+    let plaintext = format_capture_share_text(&capture, ShareFormat::Plaintext);
+    assert!(plaintext.starts_with("Launch checklist\nweb · 2 hours ago\n\nStep 1\nStep 2"));
+    assert!(plaintext.contains("\n\nTags: launch, ghoul"));
+    assert!(plaintext.contains("- https://example.com/x (Doc)"));
+    let markdown = format_capture_share_text(&capture, ShareFormat::Markdown);
+    assert!(markdown.starts_with("# Launch checklist\n\n*web · 2 hours ago*\n\nStep 1\nStep 2"));
+    assert!(markdown.contains("**Tags**: `launch`, `ghoul`"));
+    assert!(markdown.contains("- [Doc](https://example.com/x)"));
+
+    // Empty body falls back to the summary; missing tags/links stay out.
+    let bare = Capture {
+        body: String::new(),
+        tags: Vec::new(),
+        links: Vec::new(),
+        ..share_capture()
+    };
+    let plain_bare = format_capture_share_text(&bare, ShareFormat::Plaintext);
+    assert!(plain_bare.contains("Ship checklist"));
+    assert!(!plain_bare.contains("Tags:"));
+    assert!(!plain_bare.contains("Links:"));
+    assert!(!format_capture_share_text(&bare, ShareFormat::Markdown).contains("**Tags**"));
+}
+
+#[test]
+fn share_formatters_render_plaintext_and_markdown_for_collections() {
+    let collection = Collection {
+        id: "col-share".to_owned(),
+        name: "Ghoul plans".to_owned(),
+        smart: false,
+        rule: None,
+        capture_ids: vec!["cap-share".to_owned()],
+    };
+    let members = vec![share_capture()];
+    let plaintext = format_collection_share_text(&collection, &members, ShareFormat::Plaintext);
+    assert!(plaintext.starts_with("Ghoul plans\n1 captures\n"));
+    assert!(plaintext.contains("- Launch checklist (web): Ship checklist"));
+    let markdown = format_collection_share_text(&collection, &members, ShareFormat::Markdown);
+    assert!(markdown.starts_with("# Ghoul plans\n\n1 captures\n"));
+    assert!(markdown.contains("- **Launch checklist** — web · Ship checklist"));
+    let empty = format_collection_share_text(&collection, &[], ShareFormat::Markdown);
+    assert!(empty.contains("0 captures"));
+    assert!(!empty.contains("- **"));
+}
+
+#[test]
+fn trash_days_remaining_counts_down_the_30_day_window() {
+    let now = parse_local_iso("2026-12-09T10:00:00").expect("parse now");
+    assert_eq!(
+        trash_days_remaining(Some("2026-12-01T10:00:00"), now),
+        Some(22)
+    );
+    assert_eq!(
+        trash_days_remaining(Some("2026-12-09T16:00:00"), now),
+        Some(30)
+    );
+    assert_eq!(
+        trash_days_remaining(Some("2026-11-08T10:00:00"), now),
+        Some(0)
+    );
+    assert_eq!(trash_days_remaining(None, now), None);
+    assert_eq!(trash_days_remaining(Some("garbage"), now), None);
+}

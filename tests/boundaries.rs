@@ -101,6 +101,13 @@ fn app_layer_stays_pure_rust() {
         "src/app/ai_runtime.rs",
         "src/app/ipc_runtime.rs",
         "src/app/lan_listener.rs",
+        "src/app/queries.rs",
+        "src/app/reminders.rs",
+        "src/app/tests/mod.rs",
+        "src/app/tests/captures.rs",
+        "src/app/tests/ai.rs",
+        "src/app/tests/peer_sync.rs",
+        "src/app/tests/settings.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(

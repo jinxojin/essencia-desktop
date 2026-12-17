@@ -1,0 +1,947 @@
+use super::*;
+
+/// Minimal synthetic GGUF v3 header with the given tensor names (no KV
+/// section) for on-disk probe tests through the app transition.
+fn synthetic_gguf_header(tensors: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    for name in tensors {
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn managed_config_change_reprobes_custom_gguf_kinds_into_state() {
+    let dir = std::env::temp_dir().join(format!("essencia-app-gguf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create gguf probe temp dir");
+    let llm_path = dir.join("model.gguf");
+    let mmproj_path = dir.join("mmproj.gguf");
+    std::fs::write(&llm_path, synthetic_gguf_header(&["token_embd.weight"]))
+        .expect("write text gguf fixture");
+    std::fs::write(&mmproj_path, synthetic_gguf_header(&["v.conv.weight"]))
+        .expect("write vision gguf fixture");
+
+    let mut state = boot();
+    assert_eq!(state.custom_llm_gguf_kind, None);
+    assert_eq!(state.custom_mmproj_gguf_kind, None);
+    let llm = llm_path.to_string_lossy().into_owned();
+    let mmproj = mmproj_path.to_string_lossy().into_owned();
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            custom_llm_model: Some(llm.clone()),
+            custom_mmproj_model: Some(mmproj.clone()),
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
+    assert_eq!(state.custom_mmproj_gguf_kind, Some(GgufKindData::Vision));
+
+    // A missing configured file probes Unknown; clearing the path
+    // clears the verdict entirely.
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            custom_llm_model: Some(dir.join("gone.gguf").to_string_lossy().into_owned()),
+            custom_mmproj_model: None,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Unknown));
+    assert_eq!(state.custom_mmproj_gguf_kind, None);
+
+    let _ = (llm, mmproj);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn managed_custom_path_draft_buffers_spaces_without_persisting_or_probing() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            preset: ModelPreset::Custom,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    // Per-keystroke typing of a path containing spaces: every edit only
+    // buffers raw text — zero SQLite saves, zero engine mirrors, zero
+    // disk probes while typing.
+    let typed = "/home/user/My Models/model.gguf";
+    let mut partial = String::new();
+    for ch in typed.chars() {
+        partial.push(ch);
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlmModel,
+                value: partial.clone(),
+            },
+        );
+        assert!(effects.is_empty(), "keystroke must not persist or probe");
+    }
+    assert_eq!(
+        state
+            .ai_path_drafts
+            .get(&AiCustomPathField::CustomLlmModel)
+            .map(String::as_str),
+        Some(typed)
+    );
+    assert_eq!(state.managed_ai.custom_llm_model, None);
+    assert_eq!(state.custom_llm_gguf_kind, None);
+
+    // Leading/trailing spaces are buffered verbatim too — no mid-edit
+    // trim blocks typing or erases in-progress text.
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomLlamaBin,
+            value: " /opt/oe bin/llama-server  ".to_owned(),
+        },
+    );
+    assert_eq!(
+        state
+            .ai_path_drafts
+            .get(&AiCustomPathField::CustomLlamaBin)
+            .map(String::as_str),
+        Some(" /opt/oe bin/llama-server  ")
+    );
+}
+
+#[test]
+fn managed_custom_path_draft_applies_trims_persists_and_probes_on_submit() {
+    let dir = std::env::temp_dir().join(format!("essencia-app-draft-{}", std::process::id()));
+    let spaced = dir.join("My Models");
+    std::fs::create_dir_all(&spaced).expect("create spaced temp dir");
+    let model = spaced.join("model.gguf");
+    std::fs::write(&model, synthetic_gguf_header(&["token_embd.weight"]))
+        .expect("write text gguf fixture");
+    let path = model.to_string_lossy().into_owned();
+
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            preset: ModelPreset::Custom,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    let draft = format!("  {path}  ");
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomLlmModel,
+            value: draft,
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state.custom_llm_gguf_kind, None);
+
+    // Enter/Apply on the field: trim, persist, and probe in one pass.
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+    );
+    assert_eq!(
+        state.managed_ai.custom_llm_model.as_deref(),
+        Some(path.as_str())
+    );
+    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
+    assert!(
+        !state
+            .ai_path_drafts
+            .contains_key(&AiCustomPathField::CustomLlmModel)
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { .. }))
+    );
+
+    // An all-whitespace draft clears the field and its badge on apply.
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomLlmModel,
+            value: "   ".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+    );
+    assert_eq!(state.managed_ai.custom_llm_model, None);
+    assert_eq!(state.custom_llm_gguf_kind, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn managed_custom_path_drafts_apply_all_persists_once_and_clears_drafts() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            preset: ModelPreset::Custom,
+            custom_llm_model: Some("/keep/old.gguf".to_owned()),
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomLlmModel,
+            value: "/home/user/My Models/new model.gguf ".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomWhisperModel,
+            value: " /home/user/My Models/whisper.bin".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomLlamaBin,
+            value: "/opt/oe bin/llama-server".to_owned(),
+        },
+    );
+    let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+    assert_eq!(
+        state.managed_ai.custom_llm_model.as_deref(),
+        Some("/home/user/My Models/new model.gguf")
+    );
+    assert_eq!(
+        state.managed_ai.custom_whisper_model.as_deref(),
+        Some("/home/user/My Models/whisper.bin")
+    );
+    assert_eq!(
+        state.managed_ai.custom_llama_bin.as_deref(),
+        Some("/opt/oe bin/llama-server")
+    );
+    assert!(state.ai_path_drafts.is_empty());
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+            .count(),
+        1,
+        "Apply commits exactly one persistence save for all drafts"
+    );
+}
+
+#[test]
+fn managed_external_config_change_drops_pending_custom_path_drafts() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomWhisperBin,
+            value: "/typed/partial path".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            keep_warm: true,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    assert!(state.ai_path_drafts.is_empty());
+    assert_eq!(state.managed_ai.custom_whisper_bin, None);
+}
+
+#[test]
+fn external_whisper_cli_path_draft_buffers_spaces_and_persists_on_apply() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            mode: crate::services::AiRuntimeMode::External,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    let managed_before = state.managed_ai.clone();
+
+    // Per-keystroke typing of a spaced path (trailing spaces included):
+    // the draft is buffered verbatim with zero effects — no trim, no
+    // `AiConfigChanged`, no SQLite save, and the managed config is
+    // untouched.
+    let typed = " /opt/oe bin/whisper cli  ";
+    let mut partial = String::new();
+    for ch in typed.chars() {
+        partial.push(ch);
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::ExternalWhisperCli,
+                value: partial.clone(),
+            },
+        );
+        assert!(effects.is_empty(), "keystroke must not persist or trim");
+    }
+    assert_eq!(
+        state
+            .ai_path_drafts
+            .get(&AiCustomPathField::ExternalWhisperCli)
+            .map(String::as_str),
+        Some(typed)
+    );
+    assert_eq!(state.ai_config.whisper_cli_path, None);
+    assert_eq!(state.managed_ai, managed_before);
+
+    // Enter-submit on the field: trim into `state.ai_config` and save the
+    // external configuration only — no managed save, no keep-warm mirror.
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::ExternalWhisperCli),
+    );
+    assert_eq!(
+        state.ai_config.whisper_cli_path.as_deref(),
+        Some("/opt/oe bin/whisper cli")
+    );
+    assert!(state.ai_path_drafts.is_empty());
+    assert_eq!(
+        effects.len(),
+        1,
+        "the external path applies exactly one save, no managed effects"
+    );
+    assert!(matches!(effects[0], AppEffect::StoreSaveAiConfig { .. }));
+
+    // An all-whitespace draft clears the field on Apply.
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::ExternalWhisperCli,
+            value: "   ".to_owned(),
+        },
+    );
+    update(&mut state, AppMessage::AiCustomPathDraftsApplied);
+    assert_eq!(state.ai_config.whisper_cli_path, None);
+    assert!(state.ai_path_drafts.is_empty());
+}
+
+#[test]
+fn path_drafts_apply_all_saves_external_and_managed_configs_once_each() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::ExternalWhisperCli,
+            value: "/opt/oe bin/whisper cli ".to_owned(),
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomWhisperBin,
+            value: " /opt/oe bin/whisper server".to_owned(),
+        },
+    );
+    let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+    assert_eq!(
+        state.ai_config.whisper_cli_path.as_deref(),
+        Some("/opt/oe bin/whisper cli")
+    );
+    assert_eq!(
+        state.managed_ai.custom_whisper_bin.as_deref(),
+        Some("/opt/oe bin/whisper server")
+    );
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, AppEffect::StoreSaveAiConfig { .. }))
+            .count(),
+        1,
+        "one external save for the whisper-cli draft"
+    );
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+            .count(),
+        1,
+        "one managed save for the custom binary draft"
+    );
+}
+
+#[test]
+fn ai_processed_updates_capture_and_persists_extracted_tasks() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTextChanged("raw text".to_owned()),
+    );
+    update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    let capture_id = state.captures.last().unwrap().id.clone();
+    let processed = AiProcessedCapture {
+        capture_id: capture_id.clone(),
+        title: "Buy coffee".to_owned(),
+        summary: "Buy coffee tomorrow".to_owned(),
+        body: "Buy coffee tomorrow".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: vec![AiExtractedTask {
+            title: "Buy coffee".to_owned(),
+            due_label: "tomorrow".to_owned(),
+            due_at: None,
+            status: TaskStatus::Upcoming,
+        }],
+        tags: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiCaptureProcessed(Box::new(processed)),
+    );
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == capture_id)
+        .expect("processed capture");
+    assert_eq!(capture.title, "Buy coffee");
+    assert_eq!(capture.ai_status, "completed");
+    let task = state
+        .tasks
+        .iter()
+        .find(|t| t.capture_id.as_deref() == Some(capture_id.as_str()))
+        .expect("extracted task");
+    assert_eq!(task.title, "Buy coffee");
+    assert_eq!(task.due_label, "tomorrow");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, AppEffect::StoreSaveCapture { .. }))
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, AppEffect::StoreSaveTask { .. }))
+    );
+    // Offline MCP: no todo push.
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+    );
+}
+
+#[test]
+fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
+    let mut state = boot();
+    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::QuickCaptureTextChanged("raw".to_owned()),
+    );
+    let sub_fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    assert!(
+        sub_fx
+            .iter()
+            .any(|e| matches!(e, AppEffect::AiProcessCapture { .. })),
+        "submit queues the AI pipeline"
+    );
+    let capture_id = state.captures.last().unwrap().id.clone();
+    // A live MCP connection with `todos_write` (as established by a
+    // successful workspace sync) makes the processed todos auto-push.
+    state.sync_status = SyncStatus {
+        connected: true,
+        mode_label: crate::app::MCP_CONNECTED_MODE_LABEL,
+        note: crate::app::MCP_CONNECTED_NOTE,
+        capabilities: WorkspaceCapabilities {
+            local_full: false,
+            read_only: false,
+            can_search_remote: true,
+            can_read_records: true,
+            can_read_notes: false,
+            can_read_todos: true,
+            can_write_todos: true,
+            can_delete_todos: false,
+            can_create_capture: false,
+            can_delete_capture: false,
+        },
+    };
+    let processed = AiProcessedCapture {
+        capture_id,
+        title: "File receipt".to_owned(),
+        summary: "File receipt".to_owned(),
+        body: "File receipt".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: vec![
+            AiExtractedTask {
+                title: "File receipt".to_owned(),
+                due_label: "No due date".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            },
+            AiExtractedTask {
+                title: "Pay invoice".to_owned(),
+                due_label: "friday".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            },
+        ],
+        tags: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiCaptureProcessed(Box::new(processed)),
+    );
+    let todos: Vec<&AppEffect> = fx
+        .iter()
+        .filter(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+        .collect();
+    assert_eq!(todos.len(), 2, "every extracted task pushes an MCP todo");
+    assert!(
+        matches!(
+            todos[0],
+            AppEffect::McpCreateTodo { content, due_hint: None }
+                if content == "File receipt"
+        ),
+        "no-due label must not leak into the due hint"
+    );
+    assert!(
+        matches!(
+            todos[1],
+            AppEffect::McpCreateTodo { due_hint: Some(hint), .. } if hint == "friday"
+        ),
+        "real due hints ride along"
+    );
+}
+
+#[test]
+fn ai_config_change_persists_through_store_effect() {
+    let mut state = boot();
+    let config = AiConfigData {
+        llm_base_url: "http://127.0.0.1:9999/v1".to_owned(),
+        llm_model: "gemma-4-e2b-it".to_owned(),
+        whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
+        whisper_model: "whisper-large-v3-turbo".to_owned(),
+        whisper_cli_path: Some("/usr/local/bin/whisper-cli".to_owned()),
+    };
+    let fx = update_with_effects(&mut state, AppMessage::AiConfigChanged(config.clone()));
+    assert_eq!(state.ai_config, config);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::StoreSaveAiConfig { .. }]
+    ));
+}
+
+#[test]
+fn package_download_request_forwards_custom_engine_bins() {
+    let mut state = boot();
+    state.managed_ai.custom_llama_bin = Some("/opt/oe-bin/llama-server".to_owned());
+    state.managed_ai.custom_whisper_bin = Some("/opt/oe-bin/whisper-cli".to_owned());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Balanced),
+    );
+    assert!(state.ai_download_active.is_some());
+    assert!(state.ai_managed_error.is_none());
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::AiDownloadPreset {
+            preset: crate::services::ModelPreset::Balanced,
+            custom_llama_bin: Some(llama_path),
+            custom_whisper_bin: Some(path),
+        }] if llama_path == "/opt/oe-bin/llama-server" && path == "/opt/oe-bin/whisper-cli"
+    ));
+    let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
+    assert_eq!(state.ai_download_active, None);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::AiRefreshManagedStatus { .. }]
+    ));
+}
+
+#[test]
+fn package_download_failure_surfaces_actionable_error() {
+    let mut state = boot();
+    update_with_effects(
+        &mut state,
+        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiDownloadCompleted(Err("cmake is not installed".to_owned())),
+    );
+    assert_eq!(state.ai_download_active, None);
+    assert_eq!(
+        state.ai_managed_error.as_deref(),
+        Some("cmake is not installed")
+    );
+    assert!(fx.is_empty());
+}
+
+#[test]
+fn managed_runtime_defaults_to_managed_balanced_auto() {
+    let state = boot();
+    assert_eq!(state.managed_ai, ManagedAiConfigData::default());
+    assert_eq!(
+        state.managed_ai.mode,
+        crate::services::AiRuntimeMode::Managed
+    );
+    assert_eq!(
+        state.managed_ai.preset,
+        crate::services::ModelPreset::Balanced
+    );
+    assert_eq!(
+        state.managed_ai.compute_target,
+        crate::services::ComputeTarget::Auto
+    );
+    assert!(!state.managed_ai.keep_warm);
+    assert_eq!(state.managed_ai_status, None);
+    assert_eq!(state.ai_download_active, None);
+    assert_eq!(state.ai_managed_error, None);
+}
+
+#[test]
+fn managed_config_change_persists_through_store_effect() {
+    let mut state = boot();
+    let config = ManagedAiConfigData {
+        mode: crate::services::AiRuntimeMode::External,
+        preset: crate::services::ModelPreset::Quality,
+        keep_warm: true,
+        custom_llama_bin: Some("/opt/llama-server".to_owned()),
+        custom_whisper_model: Some("/home/user/models/whisper.ggml.bin".to_owned()),
+        ..ManagedAiConfigData::default()
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(config.clone())),
+    );
+    assert_eq!(state.managed_ai, config);
+    assert_eq!(
+        crate::services::ManagedAiConfig::from(&state.managed_ai)
+            .custom_whisper_model
+            .as_deref(),
+        Some("/home/user/models/whisper.ggml.bin"),
+        "custom STT path reaches the supervisor config"
+    );
+    assert!(matches!(
+        fx.as_slice(),
+        [
+            AppEffect::StoreSaveManagedAiConfig { .. },
+            AppEffect::AiSetKeepWarm { .. }
+        ]
+    ));
+}
+
+#[test]
+fn managed_keep_warm_toggle_reaches_the_live_supervisor_without_a_capture() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+            keep_warm: true,
+            ..ManagedAiConfigData::default()
+        })),
+    );
+    assert!(state.managed_ai.keep_warm);
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { enabled: true })),
+        "the Settings keep_warm toggle must mirror into the supervisor immediately, \
+         so a ticking idle watcher stops before the next capture"
+    );
+}
+
+#[test]
+fn managed_download_cancel_and_completion_lifecycle() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+    );
+    assert_eq!(
+        state
+            .ai_download_active
+            .as_ref()
+            .map(|(label, _)| label.as_str()),
+        Some("Lite")
+    );
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::AiDownloadPreset { .. }]
+    ));
+    let fx = update_with_effects(&mut state, AppMessage::AiCancelDownloadRequested);
+    assert!(matches!(fx.as_slice(), [AppEffect::AiCancelDownload]));
+    let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
+    assert_eq!(state.ai_download_active, None);
+    assert_eq!(state.ai_managed_error, None);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::AiRefreshManagedStatus { .. }]
+    ));
+    update_with_effects(
+        &mut state,
+        AppMessage::AiDownloadCompleted(Err("download cancelled".to_owned())),
+    );
+    assert_eq!(state.ai_download_active, None);
+    assert_eq!(
+        state.ai_managed_error.as_deref(),
+        Some("download cancelled")
+    );
+}
+
+#[test]
+fn ai_advanced_card_toggle_starts_collapsed_and_is_view_only() {
+    let mut state = boot();
+    // Mobile parity: the Engine configuration card leads collapsed.
+    assert!(!state.ai_advanced_expanded);
+    let config = state.managed_ai.clone();
+
+    let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+    assert!(fx.is_empty(), "disclosing the card must dispatch nothing");
+    assert!(state.ai_advanced_expanded);
+    assert_eq!(state.managed_ai, config, "no config write on toggle");
+
+    let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+    assert!(fx.is_empty());
+    assert!(!state.ai_advanced_expanded);
+}
+
+#[test]
+fn managed_start_stop_and_delete_emit_ai_effects() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::AiStartManagedRequested);
+    assert!(matches!(fx.as_slice(), [AppEffect::AiStartManaged { .. }]));
+    let fx = update_with_effects(&mut state, AppMessage::AiStopManagedRequested);
+    assert!(matches!(fx.as_slice(), [AppEffect::AiStopManaged { .. }]));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiDeletePresetRequested(crate::services::ModelPreset::Lite),
+    );
+    assert!(matches!(fx.as_slice(), [AppEffect::AiDeletePreset { .. }]));
+    assert_eq!(
+        state
+            .ai_download_active
+            .as_ref()
+            .map(|(label, _)| label.as_str()),
+        Some("Deleting Lite")
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::AiManagedStatusLoaded(Box::new(ManagedAiStatusData::from(
+            crate::services::ManagedAiSnapshot {
+                total_ram_mb: 16_000,
+                available_ram_mb: 9_000,
+                gpu_summary: "no GPU detected".to_owned(),
+                free_vram_mb: 0,
+                tier_label: "Constrained".to_owned(),
+                suggested_preset_id: "balanced".to_owned(),
+                recommendation_reason: "no usable GPU VRAM".to_owned(),
+                llama_bin_found: false,
+                whisper_bin_found: false,
+                llm_state: crate::services::EngineRunState::Idle,
+                whisper_state: crate::services::EngineRunState::Idle,
+                presets: Vec::new(),
+                custom_ready: false,
+            },
+        ))),
+    );
+    assert_eq!(
+        state
+            .managed_ai_status
+            .as_ref()
+            .map(|s| s.snapshot.tier_label.as_str()),
+        Some("Constrained")
+    );
+}
+
+#[test]
+fn ai_health_check_request_is_single_flight_and_clears_on_reply() {
+    let mut state = boot();
+    assert!(!state.ai_health_checking);
+    let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
+    assert!(state.ai_health_checking);
+    assert!(matches!(fx.as_slice(), [AppEffect::AiCheckHealth { .. }]));
+    // Second request while in flight is ignored.
+    let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
+    assert!(fx.is_empty());
+    update_with_effects(
+        &mut state,
+        AppMessage::AiHealthChecked(Ok(Box::new(AiHealthData {
+            llm_ok: true,
+            llm_detail: "reachable".to_owned(),
+            whisper_ok: false,
+            whisper_detail: "connection refused".to_owned(),
+        }))),
+    );
+    assert!(!state.ai_health_checking);
+    let health = state.ai_health.as_ref().expect("health recorded");
+    assert!(health.llm_ok);
+    assert!(!health.whisper_ok);
+}
+
+#[test]
+fn effect_family_routes_media_and_ai_effects() {
+    assert_eq!(
+        AppEffect::MediaCaptureScreen {
+            seq: 1,
+            stem: "s".into()
+        }
+        .family(),
+        EffectFamily::Media
+    );
+    assert_eq!(
+        AppEffect::MediaStopVoice { discard: false }.family(),
+        EffectFamily::Media
+    );
+    assert_eq!(
+        AppEffect::AiProcessCapture {
+            capture_id: "c".into(),
+            text: String::new(),
+            image_path: None,
+            audio_path: None,
+            config: Box::new(AiConfigData::default()),
+            managed: Box::new(ManagedAiConfigData::default()),
+        }
+        .family(),
+        EffectFamily::Ai
+    );
+    assert_eq!(
+        AppEffect::AiRefreshManagedStatus {
+            config: Box::new(ManagedAiConfigData::default())
+        }
+        .family(),
+        EffectFamily::Ai
+    );
+    assert_eq!(AppEffect::AiCancelDownload.family(), EffectFamily::Ai);
+    assert_eq!(
+        AppEffect::AiStartManaged {
+            managed: Box::new(ManagedAiConfigData::default()),
+            base: Box::new(AiConfigData::default()),
+        }
+        .family(),
+        EffectFamily::Ai
+    );
+    assert_eq!(
+        AppEffect::StoreSaveManagedAiConfig {
+            config: Box::new(ManagedAiConfigData::default())
+        }
+        .family(),
+        EffectFamily::Store
+    );
+    assert_eq!(
+        AppEffect::AiCheckHealth {
+            config: Box::new(AiConfigData::default())
+        }
+        .family(),
+        EffectFamily::Ai
+    );
+    assert_eq!(AppEffect::StoreClearWorkspace.family(), EffectFamily::Store);
+    assert_eq!(AppEffect::McpSyncWorkspace.family(), EffectFamily::Mcp);
+}
+
+#[test]
+fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
+    let mut state = boot();
+    // Deterministic fixture: one double-tag candidate, two single-tag
+    // candidates (id tie-broken into the top-3 slots), a third single-tag
+    // candidate beyond the cap, an untagged distractor, and the target.
+    let mut zeta = capture("cap-zeta", "Zeta");
+    zeta.tags = vec!["design".to_owned(), "meeting".to_owned()];
+    let mut alpha = capture("cap-alpha", "Alpha");
+    alpha.tags = vec!["meeting".to_owned()];
+    let mut beta = capture("cap-beta", "Beta");
+    beta.tags = vec!["design".to_owned()];
+    let mut gamma = capture("cap-gamma", "Gamma");
+    gamma.tags = vec!["meeting".to_owned()];
+    let untagged = capture("cap-delta", "Delta");
+    let mut target = capture("cap-target", "Target");
+    target.tags = vec!["stale".to_owned()];
+    target.related_ids = vec!["cap-note-1".to_owned()];
+    for candidate in [zeta, alpha, beta, gamma, untagged, target.clone()] {
+        state.captures.push(candidate);
+    }
+    let processed = AiProcessedCapture {
+        capture_id: "cap-target".to_owned(),
+        title: "Design sync recap".to_owned(),
+        summary: "Recap of the design sync.".to_owned(),
+        body: "Recap of the design sync.".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: vec!["design".to_owned(), "meeting".to_owned()],
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::AiCaptureProcessed(Box::new(processed)),
+    );
+    let target = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-target")
+        .expect("target capture");
+    assert_eq!(target.tags, vec!["design".to_owned(), "meeting".to_owned()]);
+    // Ranking: cap-zeta (2 shared tags) first, then cap-alpha < cap-beta
+    // by id; cap-gamma falls out of the cap, cap-delta never shares a tag,
+    // and the pre-existing relation survives the merge.
+    assert_eq!(
+        target.related_ids,
+        vec![
+            "cap-note-1".to_owned(),
+            "cap-zeta".to_owned(),
+            "cap-alpha".to_owned(),
+            "cap-beta".to_owned(),
+        ]
+    );
+    // The store update carries tags + merged relations so capture_tags
+    // and capture_relations persist exactly what the core decided.
+    assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { capture }
+            if capture.tags == target.tags && capture.related_ids == target.related_ids));
+}
+
+#[test]
+fn ai_capture_fallback_tags_keep_existing_tags_and_add_no_links() {
+    let mut state = boot();
+    let mut keeper = capture("cap-keeper", "Keeper");
+    keeper.tags = vec!["design".to_owned()];
+    state.captures.push(keeper);
+    let mut target = capture("cap-target", "Target");
+    target.tags = vec!["meeting".to_owned()];
+    state.captures.push(target);
+    let processed = AiProcessedCapture {
+        capture_id: "cap-target".to_owned(),
+        title: "T".to_owned(),
+        summary: "s".to_owned(),
+        body: "b".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: true,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+    };
+    update_with_effects(
+        &mut state,
+        AppMessage::AiCaptureProcessed(Box::new(processed)),
+    );
+    let target = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-target")
+        .expect("target capture");
+    assert_eq!(target.tags, vec!["meeting".to_owned()]);
+    assert_eq!(target.related_ids, Vec::<String>::new());
+}
