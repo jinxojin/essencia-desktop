@@ -12,7 +12,7 @@ use crate::services::{McpWorkspaceService, ServiceCaptureKind};
 use super::domain::{
     Capture, CaptureDetailData, CaptureKind, McpSyncData, SpaceTask, TranscriptChunkData,
 };
-use super::{AppEffect, AppMessage};
+use super::{AppEffect, AppMessage, McpEffect, McpMessage};
 
 /// Opaque async handle bridging [`AppEffect`]s to [`McpWorkspaceService`].
 #[derive(Debug, Clone)]
@@ -41,7 +41,7 @@ impl McpRuntime {
             .sync_workspace()
             .await
             .map(|snap| Box::new(McpSyncData::from(snap)));
-        Some(AppMessage::McpWorkspaceSynced(result))
+        Some(AppMessage::Mcp(McpMessage::McpWorkspaceSynced(result)))
     }
 
     /// Wait on the stashed desktop loopback callback listener (if active) and complete sign-in.
@@ -55,7 +55,7 @@ impl McpRuntime {
             .finish_loopback_oauth(listener)
             .await
             .map(|snap| Box::new(McpSyncData::from(snap)));
-        Some(AppMessage::McpWorkspaceSynced(result))
+        Some(AppMessage::Mcp(McpMessage::McpWorkspaceSynced(result)))
     }
 
     /// Execute one [`AppEffect`] asynchronously and map to [`AppMessage`].
@@ -65,25 +65,25 @@ impl McpRuntime {
     /// no-op so a shell that forwards every effect through this runtime
     /// keeps compiling and never misroutes a store effect into MCP state.
     pub async fn execute(self, effect: AppEffect) -> AppMessage {
-        if effect.is_store() {
+        let AppEffect::Mcp(effect) = effect else {
             return AppMessage::DismissPersistenceError;
-        }
+        };
         match effect {
-            AppEffect::McpStartOAuth { open_browser } => {
+            McpEffect::McpStartOAuth { open_browser } => {
                 match self.service.start_oauth(open_browser).await {
                     Ok((prompt, listener)) => {
                         let mut guard = self.loopback_listener.lock().await;
                         *guard = listener;
-                        AppMessage::McpOAuthStarted {
+                        AppMessage::Mcp(McpMessage::McpOAuthStarted {
                             auth_url: prompt.auth_url,
                             redirect_uri: prompt.redirect_uri,
                             loopback_active: prompt.loopback_active,
-                        }
+                        })
                     }
-                    Err(err) => AppMessage::McpOAuthFailed(err),
+                    Err(err) => AppMessage::Mcp(McpMessage::McpOAuthFailed(err)),
                 }
             }
-            AppEffect::McpCompleteManualCallback(callback_input) => {
+            McpEffect::McpCompleteManualCallback(callback_input) => {
                 {
                     let mut guard = self.loopback_listener.lock().await;
                     *guard = None;
@@ -93,35 +93,35 @@ impl McpRuntime {
                     .complete_oauth_callback(&callback_input)
                     .await
                     .map(|snap| Box::new(McpSyncData::from(snap)));
-                AppMessage::McpWorkspaceSynced(result)
+                AppMessage::Mcp(McpMessage::McpWorkspaceSynced(result))
             }
-            AppEffect::McpCancelOAuth => {
+            McpEffect::McpCancelOAuth => {
                 {
                     let mut guard = self.loopback_listener.lock().await;
                     *guard = None;
                 }
                 self.service.cancel_pending_oauth().await;
-                AppMessage::McpDismissError
+                AppMessage::Mcp(McpMessage::McpDismissError)
             }
-            AppEffect::McpSyncWorkspace => {
+            McpEffect::McpSyncWorkspace => {
                 let result = self
                     .service
                     .sync_workspace()
                     .await
                     .map(|snap| Box::new(McpSyncData::from(snap)));
-                AppMessage::McpWorkspaceSynced(result)
+                AppMessage::Mcp(McpMessage::McpWorkspaceSynced(result))
             }
-            AppEffect::McpCheckHealth => {
-                AppMessage::McpHealthResult(self.service.check_health().await)
-            }
-            AppEffect::McpDisconnect => {
+            McpEffect::McpCheckHealth => AppMessage::Mcp(McpMessage::McpHealthResult(
+                self.service.check_health().await,
+            )),
+            McpEffect::McpDisconnect => {
                 {
                     let mut guard = self.loopback_listener.lock().await;
                     *guard = None;
                 }
-                AppMessage::McpDisconnected(self.service.disconnect().await)
+                AppMessage::Mcp(McpMessage::McpDisconnected(self.service.disconnect().await))
             }
-            AppEffect::McpFetchDetail { capture_id, kind } => {
+            McpEffect::McpFetchDetail { capture_id, kind } => {
                 let service_kind = match kind {
                     CaptureKind::Note => ServiceCaptureKind::Note,
                     CaptureKind::Voice => ServiceCaptureKind::Voice,
@@ -133,34 +133,34 @@ impl McpRuntime {
                     .fetch_capture_detail(&capture_id, service_kind)
                     .await
                     .map(|d| Box::new(CaptureDetailData::from(d)));
-                AppMessage::McpDetailLoaded { capture_id, result }
+                AppMessage::Mcp(McpMessage::McpDetailLoaded { capture_id, result })
             }
-            AppEffect::McpFetchTranscript { capture_id, offset } => {
+            McpEffect::McpFetchTranscript { capture_id, offset } => {
                 let result = self
                     .service
                     .fetch_transcript(&capture_id, offset)
                     .await
                     .map(TranscriptChunkData::from);
-                AppMessage::McpTranscriptLoaded { capture_id, result }
+                AppMessage::Mcp(McpMessage::McpTranscriptLoaded { capture_id, result })
             }
-            AppEffect::McpSearchRemote { seq, query } => {
+            McpEffect::McpSearchRemote { seq, query } => {
                 let result = self.service.search_remote(&query).await.map(|payload| {
                     (
                         payload.captures.into_iter().map(Capture::from).collect(),
                         payload.tasks.into_iter().map(SpaceTask::from).collect(),
                     )
                 });
-                AppMessage::McpSearchCompleted { seq, query, result }
+                AppMessage::Mcp(McpMessage::McpSearchCompleted { seq, query, result })
             }
-            AppEffect::McpCreateTodo { content, due_hint } => {
+            McpEffect::McpCreateTodo { content, due_hint } => {
                 let result = self
                     .service
                     .create_todo(content, None, due_hint, None)
                     .await
                     .map(|task| Box::new(SpaceTask::from(task)));
-                AppMessage::McpTodoMutated(result)
+                AppMessage::Mcp(McpMessage::McpTodoMutated(result))
             }
-            AppEffect::McpToggleTodo {
+            McpEffect::McpToggleTodo {
                 todo_id,
                 currently_completed,
                 expected_updated_at,
@@ -170,9 +170,9 @@ impl McpRuntime {
                     .toggle_todo(&todo_id, currently_completed, expected_updated_at)
                     .await
                     .map(|task| Box::new(SpaceTask::from(task)));
-                AppMessage::McpTodoMutated(result)
+                AppMessage::Mcp(McpMessage::McpTodoMutated(result))
             }
-            AppEffect::McpAcceptSuggestion {
+            McpEffect::McpAcceptSuggestion {
                 record_id,
                 suggestion_id,
             } => {
@@ -181,13 +181,13 @@ impl McpRuntime {
                     .accept_todo_suggestion(&record_id, &suggestion_id)
                     .await
                     .map(|task| Box::new(SpaceTask::from(task)));
-                AppMessage::McpSuggestionAccepted {
+                AppMessage::Mcp(McpMessage::McpSuggestionAccepted {
                     record_id,
                     suggestion_id,
                     result,
-                }
+                })
             }
-            AppEffect::McpDeleteTodo {
+            McpEffect::McpDeleteTodo {
                 todo_id,
                 expected_updated_at,
             } => {
@@ -195,10 +195,8 @@ impl McpRuntime {
                     .service
                     .delete_todo(&todo_id, expected_updated_at)
                     .await;
-                AppMessage::McpTodoDeleted { todo_id, result }
+                AppMessage::Mcp(McpMessage::McpTodoDeleted { todo_id, result })
             }
-            // Store* effects are filtered by `is_store()` above; unreachable.
-            _ => AppMessage::DismissPersistenceError,
         }
     }
 }

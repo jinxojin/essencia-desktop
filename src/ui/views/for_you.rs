@@ -18,7 +18,8 @@ use iced::widget::{Row, button, column, container, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, ForYouBucket, ForYouSnapshot, SpaceTask, TaskStatus, ThemeMode,
+    AppMessage, AppState, CaptureMessage, ForYouBucket, ForYouSnapshot, SpaceTask, TaskStatus,
+    ThemeMode,
 };
 use crate::ui::components::controls::{checkbox_glyph_animated, clickable_pill_with_count};
 use crate::ui::components::feedback::empty_state;
@@ -279,7 +280,9 @@ fn due_task_row(
     ))
     .padding(spacing::XS)
     .style(styles::transparent_button_style())
-    .on_press(AppMessage::ToggleTaskComplete(task.id.clone()))
+    .on_press(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+        task.id.clone(),
+    )))
     .into();
 
     let title = if task.title.trim().is_empty() {
@@ -300,7 +303,11 @@ fn due_task_row(
     )
     .padding([spacing::XS, spacing::SM])
     .style(styles::transparent_button_style())
-    .on_press_maybe(task.capture_id.clone().map(AppMessage::SelectCapture))
+    .on_press_maybe(
+        task.capture_id
+            .clone()
+            .map(|id| AppMessage::Capture(CaptureMessage::SelectCapture(id))),
+    )
     .into();
 
     let due_label: Element<'static, AppMessage> = text(snapshot.task_due_label(task))
@@ -392,10 +399,13 @@ mod tests {
             let _element: Element<'static, AppMessage> = for_you(&state);
             let mut toggled = boot_with_theme(mode);
             let task_id = toggled.tasks[0].id.clone();
-            update(&mut toggled, AppMessage::ToggleTaskComplete(task_id));
             update(
                 &mut toggled,
-                AppMessage::SelectCapture("cap-note-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+            );
+            update(
+                &mut toggled,
+                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
             );
             let _element: Element<'static, AppMessage> = for_you(&toggled);
         }
@@ -540,7 +550,7 @@ mod tests {
         let before_pending = for_you_snapshot(&state).pending.len();
         update(
             &mut state,
-            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::TrashCapture("cap-shot-1".to_owned())),
         );
         let after = for_you_snapshot(&state);
         assert!(
@@ -681,17 +691,23 @@ mod tests {
             "boot preview renders the shared banner on For You"
         );
         let _element: Element<'static, AppMessage> = for_you(&state);
-        update(&mut state, AppMessage::DismissClipboardBanner);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
+        );
         assert!(state.clipboard_preview.is_none());
         let _element: Element<'static, AppMessage> = for_you(&state);
         // Live probe text re-shows the banner branch on the next build.
-        update(&mut state, AppMessage::ClipboardProbeRequested);
         update(
             &mut state,
-            AppMessage::ClipboardProbeReady {
+            AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
                 seq: 1,
                 result: Ok("fresh copy".to_owned()),
-            },
+            }),
         );
         let _element: Element<'static, AppMessage> = for_you(&state);
         assert_eq!(
@@ -712,7 +728,10 @@ mod tests {
             let task_id = state.tasks[0].id.clone();
 
             // Mid-draw-in: the check spring is animating, tree still builds.
-            update(&mut state, AppMessage::ToggleTaskComplete(task_id.clone()));
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id.clone())),
+            );
             motion.sync_targets(&state);
             motion.tick_dt(1.0 / 60.0);
             assert!(motion.task_check_progress(&task_id) > 0.0);

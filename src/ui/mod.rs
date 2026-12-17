@@ -14,9 +14,10 @@ use crate::app::ipc_runtime::{
     start_global_hotkey_runtime,
 };
 use crate::app::{
-    self, APP_TITLE, AiRuntime, AppEffect, AppMessage, AppState, GlobalHotkeyBackend,
-    GlobalHotkeyBindings, HotkeyCombo, IpcServer, McpRuntime, QuickCaptureField, SidebarMode,
-    StoreOpenTarget, StoreRuntime, ThemeMode, TriggerCommand, VoiceCaptureMode, WorkspaceView,
+    self, APP_TITLE, AiMessage, AiRuntime, AppEffect, AppMessage, AppState, CaptureMessage,
+    GlobalHotkeyBackend, GlobalHotkeyBindings, HotkeyCombo, HotkeyEffect, HotkeyMessage, IpcServer,
+    McpMessage, McpRuntime, PeerSyncMessage, QuickCaptureField, SidebarMode, StoreOpenTarget,
+    StoreRuntime, ThemeMode, TriggerCommand, VoiceCaptureMode, WorkspaceView,
     default_ipc_socket_path, trigger_to_app_message,
 };
 use crate::ui::keyboard::{keyboard_event_to_message, sidebar_nav_shortcut};
@@ -200,13 +201,16 @@ impl LaunchOptions {
         match self.overlay {
             LaunchOverlay::None => {}
             LaunchOverlay::QuickCapture => state.quick_capture_open = true,
-            LaunchOverlay::Search => state.search_open = true,
+            LaunchOverlay::Search => state.search_overlay.search_open = true,
         }
         if !self.query.is_empty() {
-            state.search_query = self.query.clone();
+            state.search_overlay.search_query = self.query.clone();
         }
         if let Some(capture_id) = &self.selected_capture {
-            app::update(&mut state, AppMessage::SelectCapture(capture_id.clone()));
+            app::update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.clone())),
+            );
         }
         state
     }
@@ -279,7 +283,11 @@ pub fn focus_cycle_task(reverse: bool) -> Task<AppMessage> {
 /// Quick Capture drawer owns the cycle or the message is not a cycle.
 pub fn focus_cycle_fallback(quick_capture_open: bool, message: &AppMessage) -> Option<bool> {
     match message {
-        AppMessage::QuickCaptureCycleField { reverse } if !quick_capture_open => Some(*reverse),
+        AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse })
+            if !quick_capture_open =>
+        {
+            Some(*reverse)
+        }
         _ => None,
     }
 }
@@ -318,7 +326,8 @@ pub fn search_scroll_follow_needed(
     query_changed: bool,
     state_after: &AppState,
 ) -> bool {
-    state_after.search_open && (query_changed || index_before != state_after.search_selected_index)
+    state_after.search_overlay.search_open
+        && (query_changed || index_before != state_after.search_overlay.search_selected_index)
 }
 
 /// Whether a transition must (re-)dispatch focus to the Spotlight input:
@@ -330,12 +339,12 @@ pub fn search_should_refocus(
     query_before: &str,
     state_after: &AppState,
 ) -> bool {
-    if !state_after.search_open {
+    if !state_after.search_overlay.search_open {
         return false;
     }
     let opened = !open_before;
-    let cleared_to_empty =
-        !query_before.trim().is_empty() && state_after.search_query.trim().is_empty();
+    let cleared_to_empty = !query_before.trim().is_empty()
+        && state_after.search_overlay.search_query.trim().is_empty();
     opened || cleared_to_empty
 }
 
@@ -589,7 +598,7 @@ pub fn sidebar_hover_transition(state: &AppState, cursor_x: f32) -> Option<AppMe
     }
     if cursor_x <= SIDEBAR_HOVER_TRIGGER_X {
         if state.sidebar_mode == SidebarMode::Hidden
-            && !state.search_open
+            && !state.search_overlay.search_open
             && !state.quick_capture_open
         {
             Some(AppMessage::OpenSidebarOverlay)
@@ -668,14 +677,20 @@ fn essential_release(shell: &mut ShellState) -> Task<UiMessage> {
     shell.essential_key_down = false;
     if shell.essential_promoted_to_hold {
         shell.essential_promoted_to_hold = false;
-        dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+        dispatch_app(
+            shell,
+            AppMessage::Capture(CaptureMessage::EssentialKeyHoldVoiceRelease),
+        )
     } else if shell.app.quick_capture_open
         && shell.app.quick_capture.voice_mode == VoiceCaptureMode::Idle
     {
         // Tap toggle: a second tap closes an open Idle text bar.
         dispatch_app(shell, AppMessage::CloseOverlay)
     } else {
-        dispatch_app(shell, AppMessage::EssentialKeyTapText)
+        dispatch_app(
+            shell,
+            AppMessage::Capture(CaptureMessage::EssentialKeyTapText),
+        )
     }
 }
 
@@ -686,23 +701,23 @@ fn essential_release(shell: &mut ShellState) -> Task<UiMessage> {
 /// the fixed dynamic `Ctrl+1..=N` sidebar navigation, and finally the four
 /// remaining workspace shortcuts. Unbound combos touch nothing.
 fn route_hotkey_candidate(shell: &mut ShellState, combo: &HotkeyCombo) -> Task<UiMessage> {
-    if shell.app.rebinding_global_hotkey.is_some() {
+    if shell.app.hotkey_rebind.rebinding_global_hotkey.is_some() {
         // Global rebind capture outranks live dispatch: the captured combo
         // (Super combos included) commits through app-core validation, which
         // owns the conflict feedback copy.
         return dispatch_app(
             shell,
-            AppMessage::CommitGlobalHotkeyRebind {
+            AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
                 combo: combo.clone(),
-            },
+            }),
         );
     }
-    if shell.app.rebinding_hotkey.is_some() {
+    if shell.app.hotkey_rebind.rebinding_hotkey.is_some() {
         return dispatch_app(
             shell,
-            AppMessage::HotkeyCandidate {
+            AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: combo.clone(),
-            },
+            }),
         );
     }
     if *combo == shell.app.hotkey_bindings.essential_key {
@@ -710,7 +725,10 @@ fn route_hotkey_candidate(shell: &mut ShellState, combo: &HotkeyCombo) -> Task<U
     }
     if *combo == shell.app.hotkey_bindings.paste {
         return if shell.app.quick_capture_open {
-            dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
+            dispatch_app(
+                shell,
+                AppMessage::Capture(CaptureMessage::QuickCapturePasteClipboard),
+            )
         } else {
             Task::none()
         };
@@ -723,7 +741,7 @@ fn route_hotkey_candidate(shell: &mut ShellState, combo: &HotkeyCombo) -> Task<U
         return dispatch_app(shell, AppMessage::SelectNav(view));
     }
     let target = if *combo == shell.app.hotkey_bindings.long_voice {
-        AppMessage::ToggleLongVoice
+        AppMessage::Capture(CaptureMessage::ToggleLongVoice)
     } else if *combo == shell.app.hotkey_bindings.search {
         AppMessage::ToggleSearch
     } else if *combo == shell.app.hotkey_bindings.sidebar {
@@ -742,7 +760,7 @@ fn route_hotkey_candidate(shell: &mut ShellState, combo: &HotkeyCombo) -> Task<U
 /// managed-AI status snapshot is still unknown. Pure and testable.
 pub fn should_probe_managed_status(message: &AppMessage, state: &AppState) -> bool {
     matches!(message, AppMessage::SelectNav(WorkspaceView::Settings))
-        && state.managed_ai_status.is_none()
+        && state.managed_ai.managed_ai_status.is_none()
 }
 
 /// True exactly when the shell boots the Layer-4 global hotkey runtime
@@ -776,23 +794,25 @@ pub fn should_reapply_global_hotkeys(
 pub fn niri_apply_followup(encoded: &str) -> AppMessage {
     let bindings = GlobalHotkeyBindings::decode(encoded);
     match rebind_global_hotkeys(&bindings) {
-        Some(Ok(RebindOutcome::Snippets { applied, .. })) => AppMessage::NiriConfigApplied {
-            applied: applied.is_some(),
-            detail: applied
-                .map(|outcome| format!("Niri global hotkey block applied ({outcome:?}).")),
-        },
-        Some(Ok(_)) => AppMessage::NiriConfigApplied {
+        Some(Ok(RebindOutcome::Snippets { applied, .. })) => {
+            AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
+                applied: applied.is_some(),
+                detail: applied
+                    .map(|outcome| format!("Niri global hotkey block applied ({outcome:?}).")),
+            })
+        }
+        Some(Ok(_)) => AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
             applied: false,
             detail: Some("this backend does not write the Niri config".to_owned()),
-        },
-        Some(Err(err)) => AppMessage::NiriConfigApplied {
+        }),
+        Some(Err(err)) => AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
             applied: false,
             detail: Some(err),
-        },
-        None => AppMessage::NiriConfigApplied {
+        }),
+        None => AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
             applied: false,
             detail: Some("global hotkey runtime is not running in this window".to_owned()),
-        },
+        }),
     }
 }
 
@@ -874,7 +894,7 @@ pub fn main_window_settings() -> WindowSettings {
 /// True once both modal dialogs are closed: the floating popup's reason to
 /// exist is gone, so the shell closes the overlay window itself.
 pub fn overlay_should_close(app: &AppState) -> bool {
-    !app.quick_capture_open && !app.search_open
+    !app.quick_capture_open && !app.search_overlay.search_open
 }
 
 /// Per-window daemon title: the main window keeps [`APP_TITLE`], the
@@ -883,7 +903,7 @@ pub fn overlay_should_close(app: &AppState) -> bool {
 /// (`^Essencia (Quick Capture|Search)$`).
 pub fn window_title(shell: &ShellState, window: WindowId) -> String {
     if shell.overlay_window == Some(window) {
-        if shell.app.search_open {
+        if shell.app.search_overlay.search_open {
             "Essencia Search".to_owned()
         } else {
             "Essencia Quick Capture".to_owned()
@@ -1130,16 +1150,16 @@ pub(crate) fn update(state: &mut AppState, message: AppMessage) -> Task<AppMessa
 /// no-op, so a stale menu never writes garbage.
 fn share_clipboard_text(state: &AppState, message: &AppMessage) -> Option<String> {
     match message {
-        AppMessage::CopyCaptureAs { capture_id, format } => state
+        AppMessage::Capture(CaptureMessage::CopyCaptureAs { capture_id, format }) => state
             .captures
             .iter()
             .chain(state.trashed_captures.iter())
             .find(|capture| capture.id == *capture_id)
             .map(|capture| app::format_capture_share_text(capture, *format)),
-        AppMessage::CopyCollectionAs {
+        AppMessage::Capture(CaptureMessage::CopyCollectionAs {
             collection_id,
             format,
-        } => {
+        }) => {
             let collection = state
                 .collections
                 .iter()
@@ -1209,8 +1229,10 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     let share_copy = share_clipboard_text(state, &message);
     // Peer-sync pairing-code copy (Phase B4a): the pure core records the
     // copied feedback; the shell performs the clipboard write here.
-    let peer_copy = if matches!(message, AppMessage::PeerSyncCopyCodeRequested)
-        && !state.peer_sync.pairing_code.is_empty()
+    let peer_copy = if matches!(
+        message,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyCodeRequested)
+    ) && !state.peer_sync.pairing_code.is_empty()
     {
         Some(state.peer_sync.pairing_code.clone())
     } else {
@@ -1218,7 +1240,10 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     };
     // LAN firewall Copy command fallback: capture the exact previewed
     // command before the core transition records the copied feedback.
-    let firewall_copy = if matches!(message, AppMessage::PeerSyncCopyLanFirewallCommandRequested) {
+    let firewall_copy = if matches!(
+        message,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested)
+    ) {
         state
             .peer_sync
             .lan_firewall
@@ -1228,7 +1253,7 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
     } else {
         None
     };
-    if !state.search_open
+    if !state.search_overlay.search_open
         && matches!(
             message,
             AppMessage::SearchMoveSelection(_) | AppMessage::SearchActivateSelected
@@ -1243,17 +1268,20 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
         // untouched — only the focus operation is dispatched.
         return (focus_cycle_task(reverse), Vec::new());
     }
-    let open_before = state.search_open;
+    let open_before = state.search_overlay.search_open;
     let capture_before = state.quick_capture_open;
-    let query_before = state.search_query.clone();
-    let index_before = state.search_selected_index;
+    let query_before = state.search_overlay.search_query.clone();
+    let index_before = state.search_overlay.search_selected_index;
     // Global toast: remember the showing toast id so a transition that
     // raises a fresh info toast arms exactly one deferred expiry for it
     // (pinned error toasts never expire; a replaced toast's stale expiry
     // is dropped by the core id match).
     let toast_before = state.toast.as_ref().map(|toast| toast.id);
     let query_changed = matches!(message, AppMessage::SearchQueryChanged(_));
-    let field_cycled = matches!(message, AppMessage::QuickCaptureCycleField { .. });
+    let field_cycled = matches!(
+        message,
+        AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { .. })
+    );
     let effects = crate::app::update_with_effects(state, message);
 
     let mut tasks: Vec<Task<AppMessage>> = Vec::new();
@@ -1279,11 +1307,11 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
         tasks.push(quick_capture_field_focus_task(state.quick_capture_field));
     }
     if search_scroll_follow_needed(index_before, query_changed, state) {
-        let query = state.search_query.trim();
+        let query = state.search_overlay.search_query.trim();
         let total =
             app::search_captures(state, query).len() + app::search_tasks(state, query).len();
         tasks.push(search_scroll_snap_task(search_scroll_ratio(
-            state.search_selected_index,
+            state.search_overlay.search_selected_index,
             total,
         )));
     }
@@ -1384,7 +1412,10 @@ fn abort_capture_hold(shell: &mut ShellState) -> Task<UiMessage> {
     {
         shell.essential_key_down = false;
         shell.essential_promoted_to_hold = false;
-        dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceRelease)
+        dispatch_app(
+            shell,
+            AppMessage::Capture(CaptureMessage::EssentialKeyHoldVoiceRelease),
+        )
     } else {
         Task::none()
     }
@@ -1453,10 +1484,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // Essential Yellow progress bar animates smoothly every frame
             // (`live_download_progress` is `None` while the supervisor lock
             // is momentarily held, so a miss keeps the last known value).
-            if shell.app.ai_download_active.is_some()
+            if shell.app.managed_ai.ai_download_active.is_some()
                 && let Some((label, fraction)) = shell.ai_runtime.live_download_progress()
             {
-                shell.app.ai_download_active = Some((label, fraction));
+                shell.app.managed_ai.ai_download_active = Some((label, fraction));
             }
             // Poll the inline voice memo player while playback is active so
             // the Detail Inspector scrub bar and MM:SS time advance every
@@ -1488,7 +1519,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 && !shell.essential_promoted_to_hold
             {
                 shell.essential_promoted_to_hold = true;
-                dispatch_app(shell, AppMessage::EssentialKeyHoldVoiceStart)
+                dispatch_app(
+                    shell,
+                    AppMessage::Capture(CaptureMessage::EssentialKeyHoldVoiceStart),
+                )
             } else {
                 Task::none()
             }
@@ -1503,7 +1537,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                     // MAIN window gains focus (never the floating popup), and
                     // stays gated by the persisted toggle.
                     if should_probe_clipboard_on_focus(shell) {
-                        dispatch_app(shell, AppMessage::ClipboardProbeRequested)
+                        dispatch_app(
+                            shell,
+                            AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+                        )
                     } else {
                         Task::none()
                     }
@@ -1550,12 +1587,15 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         },
         UiMessage::ClipboardPasteHotkey => {
             if shell.app.quick_capture_open {
-                dispatch_app(shell, AppMessage::QuickCapturePasteClipboard)
+                dispatch_app(
+                    shell,
+                    AppMessage::Capture(CaptureMessage::QuickCapturePasteClipboard),
+                )
             } else {
                 Task::none()
             }
         }
-        UiMessage::App(AppMessage::HotkeyCandidate { combo }) => {
+        UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo })) => {
             route_hotkey_candidate(shell, &combo)
         }
         UiMessage::KeyReleaseLabel(label) => {
@@ -1570,10 +1610,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         UiMessage::App(message) => {
             let start_loopback = matches!(
                 message,
-                AppMessage::McpOAuthStarted {
+                AppMessage::Mcp(McpMessage::McpOAuthStarted {
                     loopback_active: true,
                     ..
-                }
+                })
             );
             // Edge-triggered like the loopback await: a LAN listener that
             // just started gets its await task, and every lane event the
@@ -1583,17 +1623,20 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // finished session the re-armed await resolves to `None`.
             let start_lan_listen = matches!(
                 message,
-                AppMessage::PeerSyncListenFinished(Ok(true))
-                    | AppMessage::PeerSyncPairRequestReceived(_)
-                    | AppMessage::PeerSyncPairRequestAccepted(_)
-                    | AppMessage::PeerSyncPairRequestCleared(_)
-                    | AppMessage::PeerSyncListenSessionFinished(_)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true)))
+                    | AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(_))
+                    | AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestAccepted(_))
+                    | AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestCleared(_))
+                    | AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenSessionFinished(_))
             );
             let workspace_loaded_ok = matches!(message, AppMessage::WorkspaceLoaded(Ok(_)));
             // Silent auto-sync await arms at boot (first workspace load)
             // and re-arms on every finished debounced sync.
-            let start_auto_sync =
-                workspace_loaded_ok || matches!(message, AppMessage::PeerSyncAutoSyncFinished(_));
+            let start_auto_sync = workspace_loaded_ok
+                || matches!(
+                    message,
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncAutoSyncFinished(_))
+                );
             // Captured BEFORE the message moves into the core update: opening
             // Settings with an unknown managed status probes hardware & preset
             // installs immediately instead of waiting for a manual Refresh.
@@ -1642,14 +1685,19 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 tasks.push(window::gain_focus::<UiMessage>(main));
             }
             for effect in effects.iter().filter(|effect| effect.is_hotkey()) {
-                if matches!(effect, AppEffect::OpenGlobalShortcutPortal) {
+                if matches!(
+                    effect,
+                    AppEffect::Hotkey(HotkeyEffect::OpenGlobalShortcutPortal)
+                ) {
                     tasks.push(Task::perform(open_global_shortcut_portal(), |outcome| {
                         if let Err(err) = outcome {
                             tracing::warn!(%err, "global shortcut portal request failed");
                         }
                         UiMessage::Noop
                     }));
-                } else if let AppEffect::ApplyNiriGlobalHotkeys { bindings } = effect {
+                } else if let AppEffect::Hotkey(HotkeyEffect::ApplyNiriGlobalHotkeys { bindings }) =
+                    effect
+                {
                     tasks.push(dispatch_app(shell, niri_apply_followup(bindings)));
                 }
             }
@@ -1669,7 +1717,11 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 shell.global_hotkey_runtime_started = true;
                 tasks.push(Task::perform(
                     start_global_hotkey_runtime(shell.app.global_hotkey_bindings.clone()),
-                    |status| UiMessage::App(AppMessage::GlobalHotkeyStatusUpdated(status)),
+                    |status| {
+                        UiMessage::App(AppMessage::Hotkey(
+                            HotkeyMessage::GlobalHotkeyStatusUpdated(status),
+                        ))
+                    },
                 ));
             }
             tasks.push(batch_effects(
@@ -1683,7 +1735,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 start_auto_sync,
             ));
             if probe_managed_status {
-                tasks.push(dispatch_app(shell, AppMessage::AiRefreshManagedStatus));
+                tasks.push(dispatch_app(
+                    shell,
+                    AppMessage::Ai(AiMessage::AiRefreshManagedStatus),
+                ));
             }
             Task::batch(tasks)
         }
@@ -1758,11 +1813,14 @@ mod tests {
     fn ipc_trigger_search_opens_spotlight_but_leaves_it_open_when_already_open() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
-        assert!(shell.app.search_open);
-        shell.app.search_query = "held".to_owned();
+        assert!(shell.app.search_overlay.search_open);
+        shell.app.search_overlay.search_query = "held".to_owned();
         let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
-        assert!(shell.app.search_open, "an open Spotlight stays untouched");
-        assert_eq!(shell.app.search_query, "held");
+        assert!(
+            shell.app.search_overlay.search_open,
+            "an open Spotlight stays untouched"
+        );
+        assert_eq!(shell.app.search_overlay.search_query, "held");
     }
 
     #[test]
@@ -1770,7 +1828,7 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Focus));
         assert!(!shell.app.quick_capture_open);
-        assert!(!shell.app.search_open);
+        assert!(!shell.app.search_overlay.search_open);
         assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
     }
 
@@ -1829,13 +1887,13 @@ mod tests {
         let qc = LaunchOptions::parse(args(&["--overlay", "quick-capture"]));
         assert_eq!(qc.overlay, LaunchOverlay::QuickCapture);
         assert!(qc.boot().quick_capture_open);
-        assert!(!qc.boot().search_open);
+        assert!(!qc.boot().search_overlay.search_open);
 
         let search = LaunchOptions::parse(args(&["--dark", "--overlay", "search"]));
         assert_eq!(search.overlay, LaunchOverlay::Search);
-        assert!(search.boot().search_open);
+        assert!(search.boot().search_overlay.search_open);
         assert!(!search.boot().quick_capture_open);
-        assert!(search.boot().search_query.is_empty());
+        assert!(search.boot().search_overlay.search_query.is_empty());
     }
 
     #[test]
@@ -1843,15 +1901,15 @@ mod tests {
         let expanded = LaunchOptions::parse(args(&["--overlay", "search", "--query", "launch"]));
         assert_eq!(expanded.query, "launch");
         let state = expanded.boot();
-        assert!(state.search_open);
-        assert_eq!(state.search_query, "launch");
+        assert!(state.search_overlay.search_open);
+        assert_eq!(state.search_overlay.search_query, "launch");
     }
 
     #[test]
     fn query_flag_without_value_or_unknown_args_keep_defaults() {
         let missing = LaunchOptions::parse(args(&["--query"]));
         assert_eq!(missing, LaunchOptions::default());
-        assert!(missing.boot().search_query.is_empty());
+        assert!(missing.boot().search_overlay.search_query.is_empty());
 
         let combined = LaunchOptions::parse(args(&["--dark", "--query", "voice", "--wat"]));
         assert!(combined.dark);
@@ -1927,25 +1985,25 @@ mod tests {
     fn refocus_dispatches_on_open_and_clear_but_never_on_typing() {
         // Sidebar Search button / Ctrl+K: closed → open refocuses.
         let mut state = LaunchOptions::default().boot();
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(&mut state, AppMessage::ToggleSearch);
-        assert!(state.search_open);
+        assert!(state.search_overlay.search_open);
         assert!(search_should_refocus(open_before, &query_before, &state));
 
         // Ordinary typing while open never refocuses (caret stays put).
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(
             &mut state,
             AppMessage::SearchQueryChanged("launch".to_owned()),
         );
-        assert!(state.search_open);
+        assert!(state.search_overlay.search_open);
         assert!(!search_should_refocus(open_before, &query_before, &state));
 
         // More typing ("launch" → "launch pad") also never refocuses.
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(
             &mut state,
             AppMessage::SearchQueryChanged("launch pad".to_owned()),
@@ -1953,17 +2011,17 @@ mod tests {
         assert!(!search_should_refocus(open_before, &query_before, &state));
 
         // Clear inside Search (query → empty while open) refocuses.
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(&mut state, AppMessage::SearchQueryChanged(String::new()));
-        assert!(state.search_open);
+        assert!(state.search_overlay.search_open);
         assert!(search_should_refocus(open_before, &query_before, &state));
 
         // Closing paths never refocus: ToggleSearch close, ESC, result open.
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(&mut state, AppMessage::ToggleSearch);
-        assert!(!state.search_open);
+        assert!(!state.search_overlay.search_open);
         assert!(!search_should_refocus(open_before, &query_before, &state));
 
         let _ = update(&mut state, AppMessage::ToggleSearch);
@@ -1971,8 +2029,8 @@ mod tests {
             &mut state,
             AppMessage::SearchQueryChanged("note".to_owned()),
         );
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let _ = update(&mut state, AppMessage::CloseOverlay);
         assert!(!search_should_refocus(open_before, &query_before, &state));
 
@@ -1981,8 +2039,8 @@ mod tests {
             &mut state,
             AppMessage::SearchQueryChanged("note".to_owned()),
         );
-        let open_before = state.search_open;
-        let query_before = state.search_query.clone();
+        let open_before = state.search_overlay.search_open;
+        let query_before = state.search_overlay.search_query.clone();
         let first_capture = state.captures[0].id.clone();
         let _ = update(&mut state, AppMessage::OpenSearchResult(first_capture));
         assert!(!search_should_refocus(open_before, &query_before, &state));
@@ -2022,7 +2080,10 @@ mod tests {
         assert_eq!(focus_target(false, false, "", &state), None);
 
         // Ctrl+N / sidebar button: closed → open dispatches the TITLE focus.
-        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        let _ = update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
         assert!(state.quick_capture_open);
         assert_eq!(
             focus_target(false, false, "", &state),
@@ -2033,7 +2094,7 @@ mod tests {
         // Typing inside the drawer never refocuses (caret stays put).
         let _ = update(
             &mut state,
-            AppMessage::QuickCaptureTitleChanged("Idea".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged("Idea".to_owned())),
         );
         assert_eq!(
             focus_target(false, true, "", &state),
@@ -2042,15 +2103,21 @@ mod tests {
         );
 
         // Closing dispatches nothing.
-        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        let _ = update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
         assert!(!state.quick_capture_open);
         assert_eq!(focus_target(false, true, "", &state), None);
 
         // Switching from Search to Quick Capture refocuses onto TITLE.
         let mut state = LaunchOptions::default().boot();
         let _ = update(&mut state, AppMessage::ToggleSearch);
-        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
-        assert!(state.quick_capture_open && !state.search_open);
+        let _ = update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
+        assert!(state.quick_capture_open && !state.search_overlay.search_open);
         assert_eq!(
             focus_target(true, false, "", &state),
             Some(FocusTarget::QuickCapture)
@@ -2064,18 +2131,24 @@ mod tests {
         assert_eq!(
             focus_cycle_fallback(
                 false,
-                &AppMessage::QuickCaptureCycleField { reverse: false }
+                &AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: false })
             ),
             Some(false),
             "Tab while closed must fall forward to focus_next"
         );
         assert_eq!(
-            focus_cycle_fallback(false, &AppMessage::QuickCaptureCycleField { reverse: true }),
+            focus_cycle_fallback(
+                false,
+                &AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: true })
+            ),
             Some(true),
             "Shift+Tab while closed must fall back to focus_previous"
         );
         assert_eq!(
-            focus_cycle_fallback(true, &AppMessage::QuickCaptureCycleField { reverse: false }),
+            focus_cycle_fallback(
+                true,
+                &AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: false })
+            ),
             None,
             "the open drawer owns the cycle"
         );
@@ -2090,33 +2163,36 @@ mod tests {
         let mut state = LaunchOptions::default().boot();
         let task = update(
             &mut state,
-            AppMessage::QuickCaptureCycleField { reverse: false },
+            AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: false }),
         );
         assert!(task.units() > 0, "Tab while closed dispatches focus_next");
         assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
         let task = update(
             &mut state,
-            AppMessage::QuickCaptureCycleField { reverse: true },
+            AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: true }),
         );
         assert!(
             task.units() > 0,
             "Shift+Tab while closed dispatches focus_previous"
         );
         assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
-        assert!(!state.quick_capture_open && !state.search_open);
+        assert!(!state.quick_capture_open && !state.search_overlay.search_open);
 
         // Open drawer: unchanged Quick Capture field cycle (Title→Details→Due
         // forward, reverse rewinds), driven by core state, not Iced ops.
-        let _ = update(&mut state, AppMessage::ToggleQuickCapture);
+        let _ = update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
         assert!(state.quick_capture_open);
         let _ = update(
             &mut state,
-            AppMessage::QuickCaptureCycleField { reverse: false },
+            AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: false }),
         );
         assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
         let _ = update(
             &mut state,
-            AppMessage::QuickCaptureCycleField { reverse: true },
+            AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: true }),
         );
         assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
     }
@@ -2207,8 +2283,8 @@ mod tests {
         let state = combined.boot();
         assert!(state.reduced_motion);
         assert_eq!(state.theme, ThemeMode::Dark);
-        assert!(state.search_open);
-        assert_eq!(state.search_query, "voice");
+        assert!(state.search_overlay.search_open);
+        assert_eq!(state.search_overlay.search_query, "voice");
         assert!(state.pending_changes.is_empty());
     }
 
@@ -2308,7 +2384,7 @@ mod tests {
     fn update_shell_forwards_app_messages_and_syncs_every_spring() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleSearch));
-        assert!(shell.app.search_open);
+        assert!(shell.app.search_overlay.search_open);
         assert!(
             shell.motion.search_modal.is_animating(),
             "opening Search retargets the modal spring"
@@ -2324,7 +2400,9 @@ mod tests {
         let task_id = shell.app.tasks[0].id.clone();
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::ToggleTaskComplete(task_id.clone())),
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                task_id.clone(),
+            ))),
         );
         assert_eq!(shell.app.tasks[0].status, app::TaskStatus::Completed);
         assert_eq!(
@@ -2380,7 +2458,10 @@ mod tests {
         // So does an open Quick Capture drawer.
         let mut capturing = LaunchOptions::default().boot();
         let _ = update(&mut capturing, AppMessage::ToggleSidebar);
-        let _ = update(&mut capturing, AppMessage::ToggleQuickCapture);
+        let _ = update(
+            &mut capturing,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
         assert_eq!(sidebar_hover_transition(&capturing, 0.0), None);
     }
 
@@ -2603,13 +2684,19 @@ mod tests {
     #[test]
     fn long_voice_toggle_alternates_through_the_shell() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
-        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
+        );
         assert_eq!(
             shell.app.quick_capture.voice_mode,
             VoiceCaptureMode::LongRecording
         );
         assert!(shell.app.quick_capture_open);
-        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
+        );
         assert_eq!(shell.app.quick_capture.voice_mode, VoiceCaptureMode::Idle);
     }
 
@@ -2621,10 +2708,16 @@ mod tests {
             "settled boot with no pulse subscribes no frames"
         );
         // Voice recording keeps the frame stream alive for telemetry polling.
-        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
+        );
         assert!(is_active_pulse(&shell.app));
         assert!(should_request_frames(&shell));
-        let _ = update_shell(&mut shell, UiMessage::App(AppMessage::ToggleLongVoice));
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
+        );
         assert!(!is_active_pulse(&shell.app));
         // An AI-processing capture drives the Essential Yellow pulse cue.
         let original = shell.app.captures[0].ai_status.clone();
@@ -2656,7 +2749,7 @@ mod tests {
     fn active_download_keeps_frames_alive_and_polls_live_progress() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         assert!(!is_active_pulse(&shell.app));
-        shell.app.ai_download_active = Some(("gemma-4-e2b-q4.gguf".to_owned(), 0.0));
+        shell.app.managed_ai.ai_download_active = Some(("gemma-4-e2b-q4.gguf".to_owned(), 0.0));
         assert!(is_active_pulse(&shell.app));
         assert!(should_request_frames(&shell));
         // A frame polls the live download headlessly: the supervisor is not
@@ -2664,11 +2757,11 @@ mod tests {
         // `(label, fraction)` pair survives the tick.
         let _ = update_shell(&mut shell, UiMessage::Frame(Instant::now()));
         assert_eq!(
-            shell.app.ai_download_active,
+            shell.app.managed_ai.ai_download_active,
             Some(("gemma-4-e2b-q4.gguf".to_owned(), 0.0))
         );
         // Once the download finishes the pulse self-releases to 0% idle CPU.
-        shell.app.ai_download_active = None;
+        shell.app.managed_ai.ai_download_active = None;
         for _ in 0..600 {
             shell.motion.tick_dt(1.0 / 60.0);
         }
@@ -2683,7 +2776,7 @@ mod tests {
     #[test]
     fn opening_settings_probes_managed_status_exactly_when_unknown() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
-        assert!(shell.app.managed_ai_status.is_none());
+        assert!(shell.app.managed_ai.managed_ai_status.is_none());
         assert!(
             should_probe_managed_status(
                 &AppMessage::SelectNav(WorkspaceView::Settings),
@@ -2707,7 +2800,7 @@ mod tests {
         );
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::AiRefreshManagedStatus),
+            UiMessage::App(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
         );
         assert_eq!(shell.app.view, WorkspaceView::Settings);
     }
@@ -2814,7 +2907,9 @@ mod tests {
         let task_id = plain.app.tasks[0].id.clone();
         let _ = update_shell(
             &mut plain,
-            UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                task_id,
+            ))),
         );
         assert_eq!(plain.app.tasks[0].status, app::TaskStatus::Completed);
 
@@ -2826,7 +2921,9 @@ mod tests {
         let task_id = live.app.tasks[0].id.clone();
         let _ = update_shell(
             &mut live,
-            UiMessage::App(AppMessage::ToggleTaskComplete(task_id)),
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                task_id,
+            ))),
         );
         assert_eq!(live.app.tasks[0].status, app::TaskStatus::Completed);
     }
@@ -2914,7 +3011,7 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let task = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::ClipboardProbeRequested),
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ClipboardProbeRequested)),
         );
         assert_eq!(shell.app.clipboard_probe_seq, 1);
         assert!(task.units() > 0, "probe effect produced a runtime task");
@@ -2924,7 +3021,7 @@ mod tests {
         off.app.clipboard_suggest_enabled = false;
         let task = update_shell(
             &mut off,
-            UiMessage::App(AppMessage::ClipboardProbeRequested),
+            UiMessage::App(AppMessage::Capture(CaptureMessage::ClipboardProbeRequested)),
         );
         assert_eq!(off.app.clipboard_probe_seq, 0);
         assert_eq!(task.units(), 0, "disabled probe produces no task");
@@ -2971,10 +3068,10 @@ mod tests {
         assert_eq!(
             share_clipboard_text(
                 &state,
-                &AppMessage::CopyCaptureAs {
+                &AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                     capture_id: "cap-note-1".to_owned(),
                     format: app::ShareFormat::Markdown,
-                },
+                }),
             ),
             Some(app::format_capture_share_text(
                 capture,
@@ -2993,10 +3090,10 @@ mod tests {
         assert_eq!(
             share_clipboard_text(
                 &state,
-                &AppMessage::CopyCollectionAs {
+                &AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                     collection_id: "col-manual-1".to_owned(),
                     format: app::ShareFormat::Plaintext,
-                },
+                }),
             ),
             Some(app::format_collection_share_text(
                 collection,
@@ -3008,33 +3105,36 @@ mod tests {
         assert_eq!(
             share_clipboard_text(
                 &state,
-                &AppMessage::CopyCaptureAs {
+                &AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                     capture_id: "nope".to_owned(),
                     format: app::ShareFormat::Plaintext,
-                },
+                }),
             ),
             None
         );
         assert_eq!(
             share_clipboard_text(
                 &state,
-                &AppMessage::CopyCollectionAs {
+                &AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                     collection_id: "nope".to_owned(),
                     format: app::ShareFormat::Markdown,
-                },
+                }),
             ),
             None
         );
         // Trashed captures copy too (the menu stays available inside Trash).
         let mut trashed = app::boot();
         let id = trashed.captures[0].id.clone();
-        app::update(&mut trashed, AppMessage::TrashCapture(id.clone()));
+        app::update(
+            &mut trashed,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id.clone())),
+        );
         let body = share_clipboard_text(
             &trashed,
-            &AppMessage::CopyCaptureAs {
+            &AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                 capture_id: id,
                 format: app::ShareFormat::Plaintext,
-            },
+            }),
         );
         assert!(body.is_some_and(|text| text.contains(&trashed.trashed_captures[0].title)));
     }
@@ -3049,10 +3149,10 @@ mod tests {
         });
         let task = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::CopyCaptureAs {
+            UiMessage::App(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                 capture_id: "cap-note-1".to_owned(),
                 format: app::ShareFormat::Markdown,
-            }),
+            })),
         );
         assert!(shell.app.context_menu.is_none(), "menu closes after copy");
         assert!(
@@ -3067,13 +3167,13 @@ mod tests {
         // Rebind Search to Ctrl+J through the shell routing itself.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::BeginHotkeyRebind(
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
                 crate::app::HotkeyAction::Search,
-            )),
+            ))),
         );
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: true,
                     alt: false,
@@ -3081,13 +3181,13 @@ mod tests {
                     shift: false,
                     key: "j".to_owned(),
                 },
-            }),
+            })),
         );
         assert_eq!(shell.app.hotkey_bindings.search.key, "j");
         // The new combo opens Search; the old default is inert.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: true,
                     alt: false,
@@ -3095,12 +3195,12 @@ mod tests {
                     shift: false,
                     key: "j".to_owned(),
                 },
-            }),
+            })),
         );
-        assert!(shell.app.search_open);
+        assert!(shell.app.search_overlay.search_open);
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: true,
                     alt: false,
@@ -3108,10 +3208,10 @@ mod tests {
                     shift: false,
                     key: "k".to_owned(),
                 },
-            }),
+            })),
         );
         assert!(
-            shell.app.search_open,
+            shell.app.search_overlay.search_open,
             "Ctrl+K is no longer bound — toggle must not fire"
         );
         // A lift label that does not match the Essential Key binding is inert.
@@ -3151,11 +3251,11 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::GlobalHotkeyStatusUpdated(
-                crate::app::GlobalHotkeyStatus {
+            UiMessage::App(AppMessage::Hotkey(
+                HotkeyMessage::GlobalHotkeyStatusUpdated(crate::app::GlobalHotkeyStatus {
                     backend: crate::app::GlobalHotkeyBackend::CompositorConfig,
                     detail: Some("niri".to_owned()),
-                },
+                }),
             )),
         );
         assert_eq!(
@@ -3169,7 +3269,7 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let task = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::OpenGlobalShortcutPortal),
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
         );
         assert!(task.units() > 0, "portal effect dispatches a runtime task");
         assert_eq!(
@@ -3180,10 +3280,11 @@ mod tests {
         // app-core state — never a silent no-op, never a config write.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::ApplyNiriGlobalHotkeys),
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
         );
         let feedback = shell
             .app
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .clone()
             .expect("apply feedback");
@@ -3250,7 +3351,10 @@ mod tests {
         let task = update_shell(&mut shell, UiMessage::IpcTrigger(TriggerCommand::Search));
         assert!(task.units() > 0, "resize + gain_focus + ToggleSearch tasks");
         assert_eq!(shell.overlay_window, Some(overlay), "popup reused");
-        assert!(shell.app.search_open, "Spotlight card active");
+        assert!(
+            shell.app.search_overlay.search_open,
+            "Spotlight card active"
+        );
         assert_eq!(window_title(&shell, overlay), "Essencia Search");
     }
 
@@ -3317,7 +3421,7 @@ mod tests {
         // Esc (CloseOverlay) closes the Spotlight card → the popup closes
         // with it and overlay state clears WITHOUT exiting the daemon.
         let task = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));
-        assert!(!shell.app.search_open);
+        assert!(!shell.app.search_overlay.search_open);
         assert!(task.units() > 0, "popup close task emitted");
         assert!(shell.overlay_window.is_none(), "overlay state cleared");
         assert!(overlay_should_close(&shell.app));
@@ -3335,7 +3439,10 @@ mod tests {
             &mut shell,
             UiMessage::App(AppMessage::OpenSearchResult("hit-1".to_owned())),
         );
-        assert!(!shell.app.search_open, "hit activation closes Spotlight");
+        assert!(
+            !shell.app.search_overlay.search_open,
+            "hit activation closes Spotlight"
+        );
         assert!(
             shell.overlay_window.is_none(),
             "popup closed with the modal"
@@ -3442,9 +3549,9 @@ mod tests {
         shell.app.quick_capture_open = true;
         assert!(!overlay_should_close(&shell.app));
         shell.app.quick_capture_open = false;
-        shell.app.search_open = true;
+        shell.app.search_overlay.search_open = true;
         assert!(!overlay_should_close(&shell.app));
-        shell.app.search_open = false;
+        shell.app.search_overlay.search_open = false;
         assert!(overlay_should_close(&shell.app));
     }
 }

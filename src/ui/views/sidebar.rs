@@ -16,7 +16,7 @@
 use iced::widget::{Column, Row, Space, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
-use crate::app::{AppMessage, AppState, SidebarMode, ThemeMode, WorkspaceView};
+use crate::app::{AppMessage, AppState, CaptureMessage, SidebarMode, ThemeMode, WorkspaceView};
 use crate::ui::components::controls::{
     ButtonVariant, action_button, search_icon_button, sidebar_dock_button,
 };
@@ -121,7 +121,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
         mode,
         ButtonVariant::Execute,
         "+ Quick capture",
-        Some(AppMessage::EssentialKeyTapText),
+        Some(AppMessage::Capture(CaptureMessage::EssentialKeyTapText)),
     )
     .width(Length::Fill)
     .height(ACTION_ROW_HEIGHT);
@@ -130,7 +130,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
         capture_button,
         search_icon_button(
             mode,
-            state.search_open || state.view == WorkspaceView::Search
+            state.search_overlay.search_open || state.view == WorkspaceView::Search
         ),
     ]
     .spacing(spacing::SM)
@@ -206,7 +206,10 @@ mod tests {
             let _element: Element<'static, AppMessage> = sidebar(&state).into();
             let mut switched = boot_with_theme(mode);
             update(&mut switched, AppMessage::SelectNav(WorkspaceView::Search));
-            update(&mut switched, AppMessage::CaptureClipboard);
+            update(
+                &mut switched,
+                AppMessage::Capture(CaptureMessage::CaptureClipboard),
+            );
             let _element: Element<'static, AppMessage> = sidebar(&switched).into();
             update(
                 &mut switched,
@@ -246,7 +249,10 @@ mod tests {
         let mut memory = boot_with_theme(ThemeMode::Dark);
         assert_eq!(footer_note(&memory), "no pending changes");
         let task_id = memory.tasks[0].id.clone();
-        update(&mut memory, AppMessage::ToggleTaskComplete(task_id));
+        update(
+            &mut memory,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+        );
         assert!(!memory.pending_changes.is_empty());
         assert!(footer_note(&memory).contains("pending local change"));
         let _element: Element<'static, AppMessage> = sidebar(&memory).into();
@@ -257,7 +263,10 @@ mod tests {
         store.store_backed = true;
         assert_eq!(footer_note(&store), "changes saved to local SQLite");
         let task_id = store.tasks[0].id.clone();
-        update(&mut store, AppMessage::ToggleTaskComplete(task_id));
+        update(
+            &mut store,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+        );
         assert!(
             store.pending_changes.is_empty(),
             "store-backed mutations must not queue a phantom change"
@@ -282,7 +291,10 @@ mod tests {
         let _element: Element<'static, AppMessage> = sidebar(&state).into();
 
         let id = state.captures[0].id.clone();
-        update(&mut state, AppMessage::TrashCapture(id));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id)),
+        );
         assert_eq!(state.trashed_captures.len(), 1);
         let _element: Element<'static, AppMessage> = sidebar(&state).into();
 

@@ -4,9 +4,9 @@
 //! Essential Space mock flows work end-to-end.
 
 use essencia::app::{
-    self, AppMessage, AppState, CaptureKind, ThemeMode, ViewLoadState, WorkspaceView, boot,
-    boot_with_theme, captures_in_collection, library_filtered_captures, open_task_count,
-    search_captures, search_tasks, selected_capture, update,
+    self, AppMessage, AppState, CaptureKind, CaptureMessage, ThemeMode, ViewLoadState,
+    WorkspaceView, boot, boot_with_theme, captures_in_collection, library_filtered_captures,
+    open_task_count, search_captures, search_tasks, selected_capture, update,
 };
 use essencia::database::DatabaseConfig;
 use essencia::integrations::{IntegrationRegistry, sample_captures, sync_info};
@@ -103,6 +103,13 @@ fn app_layer_stays_pure_rust() {
         "src/app/lan_listener.rs",
         "src/app/queries.rs",
         "src/app/reminders.rs",
+        "src/app/handlers/mod.rs",
+        "src/app/handlers/captures.rs",
+        "src/app/handlers/ai.rs",
+        "src/app/handlers/peer_sync.rs",
+        "src/app/handlers/mcp.rs",
+        "src/app/handlers/hotkeys.rs",
+        "src/app/handlers/backup.rs",
         "src/app/tests/mod.rs",
         "src/app/tests/captures.rs",
         "src/app/tests/ai.rs",
@@ -456,40 +463,50 @@ fn end_to_end_essential_space_flow() {
     update(&mut state, AppMessage::SelectNav(WorkspaceView::ForYou));
     update(
         &mut state,
-        AppMessage::QuickCaptureTitleChanged("Sample idea".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged(
+            "Sample idea".to_owned(),
+        )),
     );
     update(
         &mut state,
-        AppMessage::QuickCaptureBodyChanged("Generic synthetic body".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureBodyChanged(
+            "Generic synthetic body".to_owned(),
+        )),
     );
-    update(&mut state, AppMessage::QuickCaptureSave);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     assert_eq!(state.captures.len(), 29);
     assert_eq!(state.captures.last().unwrap().kind, CaptureKind::Note);
 
     // Clipboard capture.
-    update(&mut state, AppMessage::CaptureClipboard);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
     assert_eq!(state.captures.len(), 30);
     assert!(state.clipboard_preview.is_none());
 
     // Task toggle.
     update(
         &mut state,
-        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::ToggleTaskComplete("task-1".to_owned())),
     );
     assert_eq!(open_task_count(&state), 7);
 
     // Collection create + membership toggle.
     update(
         &mut state,
-        AppMessage::CreateCollection("Sample pile".to_owned()),
+        AppMessage::Capture(CaptureMessage::CreateCollection("Sample pile".to_owned())),
     );
     let collection_id = state.collections.last().unwrap().id.clone();
     update(
         &mut state,
-        AppMessage::ToggleCollectionMembership {
+        AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
             capture_id: "cap-note-1".to_owned(),
             collection_id: collection_id.clone(),
-        },
+        }),
     );
     assert!(
         captures_in_collection(&state, &collection_id)
@@ -506,7 +523,7 @@ fn end_to_end_essential_space_flow() {
     assert!(!search_tasks(&state, "sample").is_empty());
     update(
         &mut state,
-        AppMessage::SelectCapture("cap-web-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-web-1".to_owned())),
     );
     assert_eq!(
         selected_capture(&state).map(|c| c.id.as_str()),
@@ -516,7 +533,7 @@ fn end_to_end_essential_space_flow() {
     // Delete a capture.
     update(
         &mut state,
-        AppMessage::DeleteCapture("cap-shot-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::DeleteCapture("cap-shot-1".to_owned())),
     );
     assert_eq!(state.captures.len(), 29);
 
@@ -590,7 +607,9 @@ fn library_filter_helper_narrows_grid_from_pure_state() {
     );
     update(
         &mut state,
-        AppMessage::SelectLibraryFilter(Some(CaptureKind::Screenshot)),
+        AppMessage::Capture(CaptureMessage::SelectLibraryFilter(Some(
+            CaptureKind::Screenshot,
+        ))),
     );
     let shots = library_filtered_captures(&state);
     assert_eq!(shots.len(), 7);

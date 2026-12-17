@@ -13,7 +13,7 @@
 //! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
-use crate::app::{AppMessage, AppState};
+use crate::app::{AppMessage, AppState, BackupMessage};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced, toggle_switch,
 };
@@ -84,18 +84,18 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             "Export every capture (tags, transcripts, links), task, and collection to a timestamped folder with Markdown notes and a lossless backup.json. With media on below, image and voice files ride along under media/ so an import restores them too. Import merges a backup folder back in — newer local changes win, nothing is deleted.",
         ),
     ];
-    if state.export_in_progress {
+    if state.backup.export_in_progress {
         backup_body.push(busy_line(mode, "Exporting…"));
     }
-    if state.import_in_progress {
+    if state.backup.import_in_progress {
         backup_body.push(busy_line(mode, "Importing…"));
     }
     backup_body.push(
         toggle_switch(
             mode,
             "Include images and voice",
-            state.backup_include_media,
-            AppMessage::BackupIncludeMediaToggled,
+            state.backup.backup_include_media,
+            |on| AppMessage::Backup(BackupMessage::BackupIncludeMediaToggled(on)),
         )
         .into(),
     );
@@ -112,15 +112,15 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             mode,
             ButtonVariant::Primary,
             "Export backup",
-            if state.export_in_progress || state.import_in_progress {
+            if state.backup.export_in_progress || state.backup.import_in_progress {
                 None
             } else {
-                Some(AppMessage::ExportBackupRequested)
+                Some(AppMessage::Backup(BackupMessage::ExportBackupRequested))
             },
         )
         .into(),
     );
-    match &state.last_export_result {
+    match &state.backup.last_export_result {
         Some(Ok(outcome)) => {
             let path = outcome.folder.clone();
             backup_body.push(
@@ -164,8 +164,8 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             mode,
             "BACKUP FOLDER OR backup.json PATH",
             "/home/user/exports/essencia-backup-20261212-093000",
-            state.backup_import_path.as_str(),
-            AppMessage::BackupImportPathChanged,
+            state.backup.backup_import_path.as_str(),
+            |path| AppMessage::Backup(BackupMessage::BackupImportPathChanged(path)),
             InputExtras {
                 hint: None,
                 mono: true,
@@ -181,18 +181,18 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             mode,
             ButtonVariant::Secondary,
             "Import backup",
-            if state.import_in_progress
-                || state.export_in_progress
-                || state.backup_import_path.trim().is_empty()
+            if state.backup.import_in_progress
+                || state.backup.export_in_progress
+                || state.backup.backup_import_path.trim().is_empty()
             {
                 None
             } else {
-                Some(AppMessage::ImportBackupRequested)
+                Some(AppMessage::Backup(BackupMessage::ImportBackupRequested))
             },
         )
         .into(),
     );
-    match &state.last_import_result {
+    match &state.backup.last_import_result {
         Some(Ok(outcome)) => {
             backup_body.push(
                 text(outcome.summary_line())
@@ -319,36 +319,42 @@ mod tests {
                 AppMessage::SelectSettingsTab(Some(SettingsTab::Storage)),
             );
             // Idle: no request yet, button enabled.
-            assert!(!state.export_in_progress);
-            assert!(state.last_export_result.is_none());
+            assert!(!state.backup.export_in_progress);
+            assert!(state.backup.last_export_result.is_none());
             let _ = settings(&state);
             // Exporting: badge renders and the button goes inert.
-            update_with_effects(&mut state, AppMessage::ExportBackupRequested);
-            assert!(state.export_in_progress);
+            update_with_effects(
+                &mut state,
+                AppMessage::Backup(BackupMessage::ExportBackupRequested),
+            );
+            assert!(state.backup.export_in_progress);
             let _ = settings(&state);
             // Succeeded: exported path row + copy button.
             update(
                 &mut state,
-                AppMessage::ExportBackupFinished(Ok(crate::app::BackupExportOutcome {
+                AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(crate::app::BackupExportOutcome {
                     folder:
                         "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
                             .to_owned(),
                     media_referenced: 2,
                     media_exported: 2,
                     media_skipped: 0,
-                })),
+                }))),
             );
             // Import block renders in its idle state too.
             let _ = settings(&state);
-            assert!(!state.export_in_progress);
+            assert!(!state.backup.export_in_progress);
             let _ = settings(&state);
             // Failed: copyable error banner instead of a path row.
-            update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+            update_with_effects(
+                &mut state,
+                AppMessage::Backup(BackupMessage::ExportBackupRequested),
+            );
             update(
                 &mut state,
-                AppMessage::ExportBackupFinished(Err(
+                AppMessage::Backup(BackupMessage::ExportBackupFinished(Err(
                     "create export folder failed: permission denied".to_owned(),
-                )),
+                ))),
             );
             let _ = settings(&state);
         }

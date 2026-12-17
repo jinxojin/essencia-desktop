@@ -27,7 +27,10 @@ use super::domain::{
     PeerSyncVaultResolveOutcome, StoreOpenTarget,
 };
 use super::lan_listener::{LanCancelToken, PendingPairDecision, is_local_write_effect};
-use super::{AppEffect, AppMessage, EffectFamily};
+use super::{
+    AiEffect, AppEffect, AppMessage, BackupEffect, BackupMessage, CaptureEffect, HotkeyEffect,
+    PeerSyncEffect, PeerSyncMessage,
+};
 
 /// FTS5 hit cap applied to local BM25 searches.
 const SEARCH_LIMIT: i64 = 50;
@@ -154,21 +157,21 @@ impl StoreRuntime {
     /// Sync now, and listen toggles run ungated so a minutes-long
     /// network session can never freeze workspace writes (the session
     /// applies through its own service transactions.
-    async fn execute_peer_sync(self, effect: AppEffect) -> Option<AppMessage> {
+    async fn execute_peer_sync(self, effect: PeerSyncEffect) -> Option<AppMessage> {
         // Pair decisions need no store access: hand the answer straight
         // to the waiting transport task (persistence on accept happens
         // in `LanPairHandler::on_pair_accepted` before the reply).
-        if let AppEffect::StoreRespondPairRequest { accepted } = effect {
+        if let PeerSyncEffect::StoreRespondPairRequest { accepted } = effect {
             self.respond_pending_pair(accepted).await;
             return None;
         }
         let gated = matches!(
             effect,
-            AppEffect::StorePairFromCode { .. }
-                | AppEffect::StoreMergeAndPairFromCode { .. }
-                | AppEffect::StoreEraseAndPairFromCode { .. }
-                | AppEffect::StoreUnpairDevice { .. }
-                | AppEffect::StoreSaveSyncPrefs { .. }
+            PeerSyncEffect::StorePairFromCode { .. }
+                | PeerSyncEffect::StoreMergeAndPairFromCode { .. }
+                | PeerSyncEffect::StoreEraseAndPairFromCode { .. }
+                | PeerSyncEffect::StoreUnpairDevice { .. }
+                | PeerSyncEffect::StoreSaveSyncPrefs { .. }
         );
         let _write_guard = if gated {
             Some(self.write_gate.lock().await)
@@ -179,44 +182,50 @@ impl StoreRuntime {
             Ok(store) => PeerSyncService::new(store),
             Err(msg) => {
                 return Some(match effect {
-                    AppEffect::StoreLoadPeerSyncInfo => AppMessage::PeerSyncInfoLoaded(Err(msg)),
-                    AppEffect::StorePairFromCode { .. } => {
-                        AppMessage::PeerSyncPairFinished(Err(msg))
+                    PeerSyncEffect::StoreLoadPeerSyncInfo => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Err(msg)))
                     }
-                    AppEffect::StoreMergeAndPairFromCode { .. }
-                    | AppEffect::StoreEraseAndPairFromCode { .. } => {
-                        AppMessage::PeerSyncVaultResolveFinished(Err(msg))
+                    PeerSyncEffect::StorePairFromCode { .. } => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Err(msg)))
                     }
-                    AppEffect::StoreUnpairDevice { .. } => {
-                        AppMessage::PeerSyncUnpairFinished(Err(msg))
+                    PeerSyncEffect::StoreMergeAndPairFromCode { .. }
+                    | PeerSyncEffect::StoreEraseAndPairFromCode { .. } => AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncVaultResolveFinished(Err(msg)),
+                    ),
+                    PeerSyncEffect::StoreUnpairDevice { .. } => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairFinished(Err(msg)))
                     }
-                    AppEffect::StoreSyncPeersNow => AppMessage::PeerSyncSyncFinished(Err(msg)),
-                    AppEffect::StoreSetLanListening { .. } => {
-                        AppMessage::PeerSyncListenFinished(Err(msg))
+                    PeerSyncEffect::StoreSyncPeersNow => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Err(msg)))
                     }
-                    AppEffect::StoreApplyLanFirewall { .. } => {
-                        AppMessage::PeerSyncApplyLanFirewallFinished(Err(msg))
+                    PeerSyncEffect::StoreSetLanListening { .. } => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Err(msg)))
                     }
-                    AppEffect::StoreSaveSyncPrefs { .. } => {
-                        AppMessage::PeerSyncSyncPrefsSaved(Err(msg))
+                    PeerSyncEffect::StoreApplyLanFirewall { .. } => AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncApplyLanFirewallFinished(Err(msg)),
+                    ),
+                    PeerSyncEffect::StoreSaveSyncPrefs { .. } => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(Err(msg)))
                     }
-                    _ => unreachable!("checked by execute_peer_sync dispatch"),
+                    PeerSyncEffect::StoreRespondPairRequest { .. } => return None,
                 });
             }
         };
         Some(match effect {
-            AppEffect::StoreLoadPeerSyncInfo => AppMessage::PeerSyncInfoLoaded(
-                service
-                    .load_info()
-                    .await
-                    .map(|info| Box::new(peer_info_data(info)))
-                    .map_err(|err| err.to_string()),
-            ),
-            AppEffect::StorePairFromCode { code } => {
+            PeerSyncEffect::StoreLoadPeerSyncInfo => {
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(
+                    service
+                        .load_info()
+                        .await
+                        .map(|info| Box::new(peer_info_data(info)))
+                        .map_err(|err| err.to_string()),
+                ))
+            }
+            PeerSyncEffect::StorePairFromCode { code } => {
                 let vault_before = service.identity().vault().as_bytes().to_owned();
                 match service.pair_from_pairing_code(&code).await {
-                    Ok(PairFromCodeOutcome::Paired(row)) => {
-                        AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
+                    Ok(PairFromCodeOutcome::Paired(row)) => AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
                             vault_adopted: service.identity().vault().as_bytes()
                                 != vault_before.as_slice(),
                             device: PairedDeviceSummary {
@@ -225,18 +234,20 @@ impl StoreRuntime {
                                 node_id: row.node_id,
                                 server_url: row.server_url,
                             },
-                        })))
-                    }
+                        }))),
+                    ),
                     // ADR-0090: both sides hold data under different
                     // vaults — raise the resolution panel, not an error.
-                    Ok(PairFromCodeOutcome::VaultConflict(conflict)) => {
-                        AppMessage::PeerSyncVaultConflictDetected(conflict.into())
-                    }
-                    Err(err) => AppMessage::PeerSyncPairFinished(Err(err.to_string())),
+                    Ok(PairFromCodeOutcome::VaultConflict(conflict)) => AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncVaultConflictDetected(conflict.into()),
+                    ),
+                    Err(err) => AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Err(
+                        err.to_string(),
+                    ))),
                 }
             }
-            AppEffect::StoreMergeAndPairFromCode { code } => {
-                AppMessage::PeerSyncVaultResolveFinished(
+            PeerSyncEffect::StoreMergeAndPairFromCode { code } => {
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(
                     service
                         .merge_and_pair_from_code(&code)
                         .await
@@ -252,10 +263,10 @@ impl StoreRuntime {
                             })
                         })
                         .map_err(|err| err.to_string()),
-                )
+                ))
             }
-            AppEffect::StoreEraseAndPairFromCode { code } => {
-                AppMessage::PeerSyncVaultResolveFinished(
+            PeerSyncEffect::StoreEraseAndPairFromCode { code } => {
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(
                     service
                         .erase_and_pair_from_code(&code)
                         .await
@@ -271,9 +282,9 @@ impl StoreRuntime {
                             })
                         })
                         .map_err(|err| err.to_string()),
-                )
+                ))
             }
-            AppEffect::StoreUnpairDevice { device_id } => {
+            PeerSyncEffect::StoreUnpairDevice { device_id } => {
                 let result = match service.unpair_device(&device_id).await {
                     Ok(_) => service
                         .prune_acked_tombstones()
@@ -282,9 +293,9 @@ impl StoreRuntime {
                         .map_err(|err| err.to_string()),
                     Err(err) => Err(err.to_string()),
                 };
-                AppMessage::PeerSyncUnpairFinished(result)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairFinished(result))
             }
-            AppEffect::StoreSaveSyncPrefs {
+            PeerSyncEffect::StoreSaveSyncPrefs {
                 sync_images,
                 sync_audio,
                 allow_relay,
@@ -299,15 +310,15 @@ impl StoreRuntime {
                     // silent sync carries it (and any backfilled blobs).
                     self.schedule_auto_sync().await;
                 }
-                AppMessage::PeerSyncSyncPrefsSaved(result)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(result))
             }
-            AppEffect::StoreSyncPeersNow => {
-                AppMessage::PeerSyncSyncFinished(sync_peers_now(&service).await.map(Box::new))
-            }
-            AppEffect::StoreSetLanListening { on } => {
-                AppMessage::PeerSyncListenFinished(self.set_lan_listening(&service, on).await)
-            }
-            AppEffect::StoreApplyLanFirewall { kind, lan_cidr } => {
+            PeerSyncEffect::StoreSyncPeersNow => AppMessage::PeerSync(
+                PeerSyncMessage::PeerSyncSyncFinished(sync_peers_now(&service).await.map(Box::new)),
+            ),
+            PeerSyncEffect::StoreSetLanListening { on } => AppMessage::PeerSync(
+                PeerSyncMessage::PeerSyncListenFinished(self.set_lan_listening(&service, on).await),
+            ),
+            PeerSyncEffect::StoreApplyLanFirewall { kind, lan_cidr } => {
                 // `pkexec` blocks on the Polkit prompt: keep it off the
                 // async runtime. Layer 4 re-validates the CIDR and runs
                 // direct argv only — never a shell.
@@ -321,9 +332,9 @@ impl StoreRuntime {
                     Ok(result) => result,
                     Err(err) => Err(format!("firewall apply task failed: {err}")),
                 };
-                AppMessage::PeerSyncApplyLanFirewallFinished(result)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallFinished(result))
             }
-            _ => unreachable!("checked by execute_peer_sync dispatch"),
+            PeerSyncEffect::StoreRespondPairRequest { .. } => return None,
         })
     }
 
@@ -359,26 +370,43 @@ impl StoreRuntime {
     /// [`super::McpRuntime`]) and for successful mutations that need no UI
     /// feedback; failures surface as [`AppMessage::PersistenceFailed`].
     pub async fn execute(self, effect: AppEffect) -> Option<AppMessage> {
-        if effect.family() != EffectFamily::Store {
-            return None;
-        }
         // Peer-sync effects reply on their own channel (never the MCP or
         // generic persistence banners) and need an owned store handle.
-        if matches!(
-            effect,
-            AppEffect::StoreLoadPeerSyncInfo
-                | AppEffect::StorePairFromCode { .. }
-                | AppEffect::StoreMergeAndPairFromCode { .. }
-                | AppEffect::StoreEraseAndPairFromCode { .. }
-                | AppEffect::StoreUnpairDevice { .. }
-                | AppEffect::StoreSyncPeersNow
-                | AppEffect::StoreApplyLanFirewall { .. }
-                | AppEffect::StoreSaveSyncPrefs { .. }
-                | AppEffect::StoreRespondPairRequest { .. }
-                | AppEffect::StoreSetLanListening { .. }
-        ) {
-            return self.execute_peer_sync(effect).await;
-        }
+        let effect = match effect {
+            AppEffect::PeerSync(effect) => return self.execute_peer_sync(effect).await,
+            AppEffect::Mcp(_) | AppEffect::NotifyTaskDue { .. } => return None,
+            AppEffect::Capture(effect) => match effect {
+                CaptureEffect::MediaCaptureScreen { .. }
+                | CaptureEffect::MediaPasteClipboard { .. }
+                | CaptureEffect::ProbeClipboard { .. }
+                | CaptureEffect::MediaStartVoice { .. }
+                | CaptureEffect::MediaStopVoice { .. }
+                | CaptureEffect::MediaAudioPlay { .. }
+                | CaptureEffect::MediaAudioPause
+                | CaptureEffect::MediaAudioResume
+                | CaptureEffect::MediaAudioSeek { .. }
+                | CaptureEffect::MediaAudioStop => return None,
+                effect => AppEffect::Capture(effect),
+            },
+            AppEffect::Ai(effect) => match effect {
+                AiEffect::AiProcessCapture { .. }
+                | AiEffect::AiCheckHealth { .. }
+                | AiEffect::AiRefreshManagedStatus { .. }
+                | AiEffect::AiDownloadPreset { .. }
+                | AiEffect::AiCancelDownload
+                | AiEffect::AiDeletePreset { .. }
+                | AiEffect::AiStartManaged { .. }
+                | AiEffect::AiStopManaged { .. }
+                | AiEffect::AiSetKeepWarm { .. } => return None,
+                effect => AppEffect::Ai(effect),
+            },
+            AppEffect::Hotkey(effect) => match effect {
+                HotkeyEffect::OpenGlobalShortcutPortal
+                | HotkeyEffect::ApplyNiriGlobalHotkeys { .. } => return None,
+                effect => AppEffect::Hotkey(effect),
+            },
+            effect => effect,
+        };
         let is_read_only = matches!(
             effect,
             AppEffect::StoreSearch { .. } | AppEffect::StoreReloadWorkspace
@@ -408,21 +436,21 @@ impl StoreRuntime {
                     }),
                 }
             }
-            AppEffect::StoreSaveCapture { capture } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreSaveCapture { capture }) => quiet(
                 store
                     .save_capture(LOCAL_SOURCE_ID, &CaptureRecord::from(&*capture))
                     .await
                     .map_err(|err| err.to_string()),
                 "save capture",
             ),
-            AppEffect::StoreSaveTask { task } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreSaveTask { task }) => quiet(
                 store
                     .save_task(LOCAL_SOURCE_ID, &TaskRecord::from(&*task))
                     .await
                     .map_err(|err| err.to_string()),
                 "save task",
             ),
-            AppEffect::StoreToggleTask { task_id, status } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreToggleTask { task_id, status }) => quiet(
                 store
                     .set_task_status(LOCAL_SOURCE_ID, &task_id, ServiceTaskStatus::from(status))
                     .await
@@ -430,7 +458,7 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "toggle task",
             ),
-            AppEffect::StoreDeleteCapture { capture_id } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreDeleteCapture { capture_id }) => quiet(
                 store
                     .delete_capture(LOCAL_SOURCE_ID, &capture_id)
                     .await
@@ -441,7 +469,7 @@ impl StoreRuntime {
             // Slice 2 Trash lifecycle: trash/restore/purge/empty reply with a
             // full workspace reload so linked tasks leave and re-enter the
             // active lists cleanly and `trashed_captures` stays authoritative.
-            AppEffect::StoreTrashCapture { capture_id } => match store
+            AppEffect::Capture(CaptureEffect::StoreTrashCapture { capture_id }) => match store
                 .trash_capture(LOCAL_SOURCE_ID, &capture_id)
                 .await
                 .map_err(|err| err.to_string())
@@ -455,7 +483,7 @@ impl StoreRuntime {
                     "trash capture failed: {err}"
                 ))),
             },
-            AppEffect::StoreRestoreCapture { capture_id } => match store
+            AppEffect::Capture(CaptureEffect::StoreRestoreCapture { capture_id }) => match store
                 .restore_capture(LOCAL_SOURCE_ID, &capture_id)
                 .await
                 .map_err(|err| err.to_string())
@@ -469,24 +497,26 @@ impl StoreRuntime {
                     "restore capture failed: {err}"
                 ))),
             },
-            AppEffect::StorePermanentlyDeleteCapture { capture_id } => match store
-                .permanently_delete_capture(LOCAL_SOURCE_ID, &capture_id)
-                .await
-                .map_err(|err| err.to_string())
-            {
-                Ok(true) => Some(self.reload_unlocked().await),
-                Ok(false) => {
-                    debug!(
-                        capture_id,
-                        "permanent delete on unknown capture id; ignored"
-                    );
-                    None
+            AppEffect::Capture(CaptureEffect::StorePermanentlyDeleteCapture { capture_id }) => {
+                match store
+                    .permanently_delete_capture(LOCAL_SOURCE_ID, &capture_id)
+                    .await
+                    .map_err(|err| err.to_string())
+                {
+                    Ok(true) => Some(self.reload_unlocked().await),
+                    Ok(false) => {
+                        debug!(
+                            capture_id,
+                            "permanent delete on unknown capture id; ignored"
+                        );
+                        None
+                    }
+                    Err(err) => Some(AppMessage::PersistenceFailed(format!(
+                        "permanently delete capture failed: {err}"
+                    ))),
                 }
-                Err(err) => Some(AppMessage::PersistenceFailed(format!(
-                    "permanently delete capture failed: {err}"
-                ))),
-            },
-            AppEffect::StoreEmptyTrash => match store
+            }
+            AppEffect::Capture(CaptureEffect::StoreEmptyTrash) => match store
                 .empty_trash(LOCAL_SOURCE_ID)
                 .await
                 .map_err(|err| err.to_string())
@@ -499,11 +529,11 @@ impl StoreRuntime {
                     "empty trash failed: {err}"
                 ))),
             },
-            AppEffect::StoreUpdateCaptureContent {
+            AppEffect::Capture(CaptureEffect::StoreUpdateCaptureContent {
                 capture_id,
                 title,
                 body,
-            } => quiet(
+            }) => quiet(
                 store
                     .update_capture_content(LOCAL_SOURCE_ID, &capture_id, &title, &body)
                     .await
@@ -511,7 +541,7 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "update capture content",
             ),
-            AppEffect::StoreDeleteTask { task_id } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreDeleteTask { task_id }) => quiet(
                 store
                     .delete_task(LOCAL_SOURCE_ID, &task_id)
                     .await
@@ -519,7 +549,7 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "delete task",
             ),
-            AppEffect::StoreDeleteEvent { event_id } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreDeleteEvent { event_id }) => quiet(
                 store
                     .delete_event(LOCAL_SOURCE_ID, &event_id)
                     .await
@@ -527,17 +557,17 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "delete event",
             ),
-            AppEffect::StoreSaveCollection { collection } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreSaveCollection { collection }) => quiet(
                 store
                     .save_collection(LOCAL_SOURCE_ID, &CollectionRecord::from(&*collection))
                     .await
                     .map_err(|err| err.to_string()),
                 "save collection",
             ),
-            AppEffect::StoreToggleCollectionMembership {
+            AppEffect::Capture(CaptureEffect::StoreToggleCollectionMembership {
                 capture_id,
                 collection_id,
-            } => quiet(
+            }) => quiet(
                 store
                     .toggle_collection_membership(LOCAL_SOURCE_ID, &collection_id, &capture_id)
                     .await
@@ -545,7 +575,7 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "toggle collection membership",
             ),
-            AppEffect::StoreDeleteCollection { collection_id } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreDeleteCollection { collection_id }) => quiet(
                 store
                     .delete_collection(LOCAL_SOURCE_ID, &collection_id)
                     .await
@@ -581,7 +611,7 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save reduced motion",
             ),
-            AppEffect::StoreSaveClipboardSuggest { on } => quiet(
+            AppEffect::Capture(CaptureEffect::StoreSaveClipboardSuggest { on }) => quiet(
                 store
                     .save_clipboard_suggest(on)
                     .await
@@ -595,28 +625,28 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save task reminders",
             ),
-            AppEffect::StoreSaveHotkeys { bindings } => quiet(
+            AppEffect::Hotkey(HotkeyEffect::StoreSaveHotkeys { bindings }) => quiet(
                 store
                     .save_hotkeys(&bindings)
                     .await
                     .map_err(|err| err.to_string()),
                 "save hotkeys",
             ),
-            AppEffect::StoreSaveGlobalHotkeys { bindings } => quiet(
+            AppEffect::Hotkey(HotkeyEffect::StoreSaveGlobalHotkeys { bindings }) => quiet(
                 store
                     .save_global_hotkeys(&bindings)
                     .await
                     .map_err(|err| err.to_string()),
                 "save global hotkeys",
             ),
-            AppEffect::StoreSaveAiConfig { config } => quiet(
+            AppEffect::Ai(AiEffect::StoreSaveAiConfig { config }) => quiet(
                 store
                     .save_ai_config(&AiConfig::from(&*config))
                     .await
                     .map_err(|err| err.to_string()),
                 "save local AI config",
             ),
-            AppEffect::StoreSaveManagedAiConfig { config } => quiet(
+            AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { config }) => quiet(
                 store
                     .save_managed_ai_config(&ManagedAiConfig::from(&*config))
                     .await
@@ -644,10 +674,10 @@ impl StoreRuntime {
                 }
             }
             AppEffect::StoreReloadWorkspace => Some(self.reload_message().await),
-            AppEffect::StoreExportBackup {
+            AppEffect::Backup(BackupEffect::StoreExportBackup {
                 exports_root,
                 include_media,
-            } => {
+            }) => {
                 let root = exports_root
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(default_exports_dir);
@@ -660,9 +690,11 @@ impl StoreRuntime {
                             media_exported: summary.media_exported,
                             media_skipped: summary.media_skipped,
                         });
-                Some(AppMessage::ExportBackupFinished(result))
+                Some(AppMessage::Backup(BackupMessage::ExportBackupFinished(
+                    result,
+                )))
             }
-            AppEffect::StoreImportBackup { path } => {
+            AppEffect::Backup(BackupEffect::StoreImportBackup { path }) => {
                 let result = import_backup_merge(store, std::path::Path::new(&path))
                     .await
                     .map(|summary| BackupImportOutcome {
@@ -675,62 +707,39 @@ impl StoreRuntime {
                         media_imported: summary.media_imported,
                         media_skipped: summary.media_skipped,
                     });
-                Some(AppMessage::ImportBackupFinished(result))
+                Some(AppMessage::Backup(BackupMessage::ImportBackupFinished(
+                    result,
+                )))
             }
-            // Peer-sync effects were dispatched to `execute_peer_sync`
-            // above; they can never reach this match.
-            AppEffect::StoreLoadPeerSyncInfo
-            | AppEffect::StorePairFromCode { .. }
-            | AppEffect::StoreMergeAndPairFromCode { .. }
-            | AppEffect::StoreEraseAndPairFromCode { .. }
-            | AppEffect::StoreUnpairDevice { .. }
-            | AppEffect::StoreSyncPeersNow
-            | AppEffect::StoreApplyLanFirewall { .. }
-            | AppEffect::StoreSaveSyncPrefs { .. }
-            | AppEffect::StoreRespondPairRequest { .. }
-            | AppEffect::StoreSetLanListening { .. } => {
-                unreachable!("dispatched to execute_peer_sync above")
-            }
-            // MCP effects were filtered by the `EffectFamily::Store` gate
-            // above; an exhaustive match with NO `_ =>` catch-all keeps a
-            // future Media/AI variant a compile error until it is routed.
-            AppEffect::McpStartOAuth { .. }
-            | AppEffect::McpCompleteManualCallback(_)
-            | AppEffect::McpCancelOAuth
-            | AppEffect::McpSyncWorkspace
-            | AppEffect::McpCheckHealth
-            | AppEffect::McpDisconnect
-            | AppEffect::McpFetchDetail { .. }
-            | AppEffect::McpFetchTranscript { .. }
-            | AppEffect::McpSearchRemote { .. }
-            | AppEffect::McpCreateTodo { .. }
-            | AppEffect::McpToggleTodo { .. }
-            | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. }
-            | AppEffect::MediaCaptureScreen { .. }
-            | AppEffect::MediaPasteClipboard { .. }
-            | AppEffect::ProbeClipboard { .. }
-            | AppEffect::MediaStartVoice { .. }
-            | AppEffect::MediaStopVoice { .. }
-            | AppEffect::MediaAudioPlay { .. }
-            | AppEffect::MediaAudioPause
-            | AppEffect::MediaAudioResume
-            | AppEffect::MediaAudioSeek { .. }
-            | AppEffect::MediaAudioStop
-            | AppEffect::AiProcessCapture { .. }
-            | AppEffect::AiCheckHealth { .. }
-            | AppEffect::AiRefreshManagedStatus { .. }
-            | AppEffect::AiDownloadPreset { .. }
-            | AppEffect::AiCancelDownload
-            | AppEffect::AiDeletePreset { .. }
-            | AppEffect::AiStartManaged { .. }
-            | AppEffect::AiStopManaged { .. }
-            | AppEffect::AiSetKeepWarm { .. }
-            | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. }
-            | AppEffect::NotifyTaskDue { .. } => {
-                unreachable!("checked by EffectFamily::Store")
-            }
+
+            AppEffect::PeerSync(_) | AppEffect::Mcp(_) | AppEffect::NotifyTaskDue { .. } => None,
+            AppEffect::Capture(
+                CaptureEffect::MediaCaptureScreen { .. }
+                | CaptureEffect::MediaPasteClipboard { .. }
+                | CaptureEffect::ProbeClipboard { .. }
+                | CaptureEffect::MediaStartVoice { .. }
+                | CaptureEffect::MediaStopVoice { .. }
+                | CaptureEffect::MediaAudioPlay { .. }
+                | CaptureEffect::MediaAudioPause
+                | CaptureEffect::MediaAudioResume
+                | CaptureEffect::MediaAudioSeek { .. }
+                | CaptureEffect::MediaAudioStop,
+            )
+            | AppEffect::Ai(
+                AiEffect::AiProcessCapture { .. }
+                | AiEffect::AiCheckHealth { .. }
+                | AiEffect::AiRefreshManagedStatus { .. }
+                | AiEffect::AiDownloadPreset { .. }
+                | AiEffect::AiCancelDownload
+                | AiEffect::AiDeletePreset { .. }
+                | AiEffect::AiStartManaged { .. }
+                | AiEffect::AiStopManaged { .. }
+                | AiEffect::AiSetKeepWarm { .. },
+            )
+            | AppEffect::Hotkey(
+                HotkeyEffect::OpenGlobalShortcutPortal
+                | HotkeyEffect::ApplyNiriGlobalHotkeys { .. },
+            ) => None,
         };
         // Debounced silent auto-sync after successful local writes
         // (`None` = quiet success; a workspace reload = landed write).
@@ -872,8 +881,8 @@ fn quiet(result: Result<(), String>, action: &str) -> Option<AppMessage> {
 mod tests {
     use super::*;
     use crate::app::{
-        AppMessage, Capture, CaptureKind, GlobalHotkeyBindings, LocalWorkspaceData, SidebarMode,
-        StoreOpenTarget, ThemeMode,
+        AppMessage, Capture, CaptureKind, CaptureMessage, GlobalHotkeyBindings, LocalWorkspaceData,
+        McpEffect, SidebarMode, StoreOpenTarget, ThemeMode,
     };
 
     fn sample_capture(id: &str, title: &str) -> Capture {
@@ -959,9 +968,9 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreSaveCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                     capture: Box::new(sample_capture("cap-rt-1", "Round trip note")),
-                })
+                }))
                 .await,
             None
         );
@@ -978,9 +987,9 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreDeleteCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
                     capture_id: "cap-rt-1".to_owned(),
-                })
+                }))
                 .await,
             None
         );
@@ -992,10 +1001,10 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreToggleTask {
+                .execute(AppEffect::Capture(CaptureEffect::StoreToggleTask {
                     task_id: "task-1".to_owned(),
                     status: crate::app::TaskStatus::Completed,
-                })
+                }))
                 .await,
             None
         );
@@ -1013,10 +1022,12 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreToggleCollectionMembership {
-                    capture_id: "cap-web-1".to_owned(),
-                    collection_id: "col-manual-1".to_owned(),
-                })
+                .execute(AppEffect::Capture(
+                    CaptureEffect::StoreToggleCollectionMembership {
+                        capture_id: "cap-web-1".to_owned(),
+                        collection_id: "col-manual-1".to_owned(),
+                    }
+                ))
                 .await,
             None
         );
@@ -1035,18 +1046,18 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreToggleTask {
+                .execute(AppEffect::Capture(CaptureEffect::StoreToggleTask {
                     task_id: "no-such-task".to_owned(),
                     status: crate::app::TaskStatus::Completed,
-                })
+                }))
                 .await,
             None
         );
         assert_eq!(
             runtime
-                .execute(AppEffect::StoreDeleteCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
                     capture_id: "no-such-capture".to_owned(),
-                })
+                }))
                 .await,
             None
         );
@@ -1126,9 +1137,9 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreSaveGlobalHotkeys {
+                .execute(AppEffect::Hotkey(HotkeyEffect::StoreSaveGlobalHotkeys {
                     bindings: encoded.to_owned()
-                })
+                }))
                 .await,
             None,
             "silent success for a persisted global hotkey row"
@@ -1138,9 +1149,9 @@ mod tests {
         // Re-saving (e.g. Reset to defaults) replaces the row.
         runtime
             .clone()
-            .execute(AppEffect::StoreSaveGlobalHotkeys {
+            .execute(AppEffect::Hotkey(HotkeyEffect::StoreSaveGlobalHotkeys {
                 bindings: GlobalHotkeyBindings::default().encode(),
-            })
+            }))
             .await;
         let data = loaded(runtime.boot_load().await);
         assert_eq!(data.global_hotkeys, GlobalHotkeyBindings::default());
@@ -1225,9 +1236,9 @@ mod tests {
         assert_eq!(
             desktop
                 .clone()
-                .execute(AppEffect::StoreSaveCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                     capture: Box::new(sample_capture(&capture_id, "Desktop mine")),
-                })
+                }))
                 .await,
             None
         );
@@ -1236,10 +1247,14 @@ mod tests {
         // Plain pairing surfaces the typed conflict, not an error.
         match desktop
             .clone()
-            .execute(AppEffect::StorePairFromCode { code: code.clone() })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
+                code: code.clone(),
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncVaultConflictDetected(conflict)) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultConflictDetected(
+                conflict,
+            ))) => {
                 assert_eq!(conflict.device_id, "b1b2b3b4b5b6b7b8");
                 assert_eq!(conflict.fingerprint, fingerprint);
             }
@@ -1249,10 +1264,14 @@ mod tests {
         // Merge resolves it and pairs the phone.
         match desktop
             .clone()
-            .execute(AppEffect::StoreMergeAndPairFromCode { code: code.clone() })
+            .execute(AppEffect::PeerSync(
+                PeerSyncEffect::StoreMergeAndPairFromCode { code: code.clone() },
+            ))
             .await
         {
-            Some(AppMessage::PeerSyncVaultResolveFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(Ok(
+                outcome,
+            )))) => {
                 assert!(!outcome.erased);
                 assert_eq!(outcome.device.device_id, "b1b2b3b4b5b6b7b8");
             }
@@ -1263,10 +1282,12 @@ mod tests {
         // pairs directly, and the local capture survived the merge.
         match desktop
             .clone()
-            .execute(AppEffect::StorePairFromCode { code })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
+                code,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(outcome)))) => {
                 assert!(!outcome.vault_adopted);
             }
             other => panic!("expected direct pairing after merge, got {other:?}"),
@@ -1284,9 +1305,9 @@ mod tests {
         assert_eq!(
             desktop
                 .clone()
-                .execute(AppEffect::StoreSaveCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                     capture: Box::new(sample_capture(&capture_id, "Desktop mine")),
-                })
+                }))
                 .await,
             None
         );
@@ -1294,10 +1315,14 @@ mod tests {
 
         match desktop
             .clone()
-            .execute(AppEffect::StoreEraseAndPairFromCode { code: code.clone() })
+            .execute(AppEffect::PeerSync(
+                PeerSyncEffect::StoreEraseAndPairFromCode { code: code.clone() },
+            ))
             .await
         {
-            Some(AppMessage::PeerSyncVaultResolveFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(Ok(
+                outcome,
+            )))) => {
                 assert!(outcome.erased);
                 assert_eq!(outcome.device.device_id, "b1b2b3b4b5b6b7b8");
             }
@@ -1305,8 +1330,13 @@ mod tests {
         }
         let data = loaded(desktop.clone().boot_load().await);
         assert!(data.captures.is_empty(), "erase emptied the workspace");
-        match desktop.execute(AppEffect::StorePairFromCode { code }).await {
-            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+        match desktop
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
+                code,
+            }))
+            .await
+        {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(outcome)))) => {
                 assert!(!outcome.vault_adopted, "peer vault already adopted");
             }
             other => panic!("expected direct pairing after erase, got {other:?}"),
@@ -1342,18 +1372,18 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreDeleteTask {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteTask {
                     task_id: "task-1".to_owned(),
-                })
+                }))
                 .await,
             None
         );
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreDeleteCollection {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteCollection {
                     collection_id: "col-manual-1".to_owned(),
-                })
+                }))
                 .await,
             None
         );
@@ -1374,26 +1404,26 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreDeleteTask {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteTask {
                     task_id: "no-such-task".to_owned(),
-                })
+                }))
                 .await,
             None
         );
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreDeleteEvent {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteEvent {
                     event_id: "no-such-event".to_owned(),
-                })
+                }))
                 .await,
             None
         );
         assert_eq!(
             runtime
-                .execute(AppEffect::StoreDeleteCollection {
+                .execute(AppEffect::Capture(CaptureEffect::StoreDeleteCollection {
                     collection_id: "no-such-collection".to_owned(),
-                })
+                }))
                 .await,
             None
         );
@@ -1405,13 +1435,20 @@ mod tests {
         let mut state = crate::app::boot();
         crate::app::update(
             &mut state,
-            AppMessage::QuickCaptureTitleChanged("Parity ordering".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged(
+                "Parity ordering".to_owned(),
+            )),
         );
         crate::app::update(
             &mut state,
-            AppMessage::QuickCaptureDueChanged("Tomorrow 11:00".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureDueChanged(
+                "Tomorrow 11:00".to_owned(),
+            )),
         );
-        let fx = crate::app::update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+        let fx = crate::app::update_with_effects(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+        );
         assert_eq!(fx.len(), 2);
         for effect in fx {
             assert_eq!(runtime.clone().execute(effect).await, None);
@@ -1436,8 +1473,18 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_effects_are_ignored() {
-        assert_eq!(runtime().execute(AppEffect::McpCheckHealth).await, None);
-        assert_eq!(runtime().execute(AppEffect::McpSyncWorkspace).await, None);
+        assert_eq!(
+            runtime()
+                .execute(AppEffect::Mcp(McpEffect::McpCheckHealth))
+                .await,
+            None
+        );
+        assert_eq!(
+            runtime()
+                .execute(AppEffect::Mcp(McpEffect::McpSyncWorkspace))
+                .await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1446,13 +1493,20 @@ mod tests {
         let mut state = crate::app::boot();
         crate::app::update(
             &mut state,
-            AppMessage::QuickCaptureTitleChanged("Ship FK ordering fix".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged(
+                "Ship FK ordering fix".to_owned(),
+            )),
         );
         crate::app::update(
             &mut state,
-            AppMessage::QuickCaptureDueChanged("Today 19:00".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureDueChanged(
+                "Today 19:00".to_owned(),
+            )),
         );
-        let fx = crate::app::update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+        let fx = crate::app::update_with_effects(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+        );
         assert_eq!(fx.len(), 2);
 
         for effect in fx {
@@ -1508,15 +1562,17 @@ mod tests {
     async fn backup_export_effect_writes_full_tree_into_isolated_tempdir() {
         let root = isolated_exports_root("ok");
         let message = runtime()
-            .execute(AppEffect::StoreExportBackup {
+            .execute(AppEffect::Backup(BackupEffect::StoreExportBackup {
                 exports_root: Some(root.display().to_string()),
                 include_media: true,
-            })
+            }))
             .await
             .expect("export reply");
         let path = match message {
-            AppMessage::ExportBackupFinished(Ok(outcome)) => outcome.folder,
-            AppMessage::ExportBackupFinished(Err(err)) => panic!("export failed: {err}"),
+            AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(outcome))) => outcome.folder,
+            AppMessage::Backup(BackupMessage::ExportBackupFinished(Err(err))) => {
+                panic!("export failed: {err}")
+            }
             other => panic!("unexpected reply: {other:?}"),
         };
         let folder = std::path::Path::new(&path);
@@ -1542,14 +1598,14 @@ mod tests {
         let blocker = root.join("not-a-directory");
         std::fs::write(&blocker, b"file").expect("blocker file");
         let message = runtime()
-            .execute(AppEffect::StoreExportBackup {
+            .execute(AppEffect::Backup(BackupEffect::StoreExportBackup {
                 exports_root: Some(blocker.display().to_string()),
                 include_media: true,
-            })
+            }))
             .await
             .expect("export reply");
         match message {
-            AppMessage::ExportBackupFinished(Err(err)) => {
+            AppMessage::Backup(BackupMessage::ExportBackupFinished(Err(err))) => {
                 assert!(err.contains("create export folder failed"));
             }
             other => panic!("expected an export failure, got: {other:?}"),
@@ -1568,9 +1624,9 @@ mod tests {
         let runtime = runtime();
         let reply = runtime
             .clone()
-            .execute(AppEffect::StoreTrashCapture {
+            .execute(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
                 capture_id: "cap-shot-1".to_owned(),
-            })
+            }))
             .await
             .expect("reload reply");
         let data = loaded(reply);
@@ -1587,9 +1643,9 @@ mod tests {
 
         let reply = runtime
             .clone()
-            .execute(AppEffect::StoreRestoreCapture {
+            .execute(AppEffect::Capture(CaptureEffect::StoreRestoreCapture {
                 capture_id: "cap-shot-1".to_owned(),
-            })
+            }))
             .await
             .expect("reload reply");
         let data = loaded(reply);
@@ -1609,9 +1665,9 @@ mod tests {
         for id in ["cap-shot-1", "cap-web-1"] {
             runtime
                 .clone()
-                .execute(AppEffect::StoreTrashCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
                     capture_id: id.to_owned(),
-                })
+                }))
                 .await
                 .expect("reload reply");
         }
@@ -1619,9 +1675,11 @@ mod tests {
         assert_eq!(data.trashed_captures.len(), 2);
         let reply = runtime
             .clone()
-            .execute(AppEffect::StorePermanentlyDeleteCapture {
-                capture_id: "cap-shot-1".to_owned(),
-            })
+            .execute(AppEffect::Capture(
+                CaptureEffect::StorePermanentlyDeleteCapture {
+                    capture_id: "cap-shot-1".to_owned(),
+                },
+            ))
             .await
             .expect("reload reply");
         let data = loaded(reply);
@@ -1629,7 +1687,7 @@ mod tests {
         assert_eq!(data.trashed_captures[0].id, "cap-web-1");
 
         let reply = runtime
-            .execute(AppEffect::StoreEmptyTrash)
+            .execute(AppEffect::Capture(CaptureEffect::StoreEmptyTrash))
             .await
             .expect("reload reply");
         let data = loaded(reply);
@@ -1643,27 +1701,29 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreTrashCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
                     capture_id: "no-such-capture".to_owned(),
-                })
+                }))
                 .await,
             None
         );
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreRestoreCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreRestoreCapture {
                     capture_id: "cap-note-1".to_owned(),
-                })
+                }))
                 .await,
             None,
             "restoring a capture that was never trashed is a quiet no-op"
         );
         assert_eq!(
             runtime
-                .execute(AppEffect::StorePermanentlyDeleteCapture {
-                    capture_id: "no-such-capture".to_owned(),
-                })
+                .execute(AppEffect::Capture(
+                    CaptureEffect::StorePermanentlyDeleteCapture {
+                        capture_id: "no-such-capture".to_owned(),
+                    }
+                ))
                 .await,
             None
         );
@@ -1671,8 +1731,10 @@ mod tests {
 
     fn peer_info(message: Option<AppMessage>) -> PeerSyncInfoData {
         match message {
-            Some(AppMessage::PeerSyncInfoLoaded(Ok(info))) => *info,
-            Some(AppMessage::PeerSyncInfoLoaded(Err(err))) => panic!("peer info failed: {err}"),
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(info)))) => *info,
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Err(err)))) => {
+                panic!("peer info failed: {err}")
+            }
             other => panic!("expected PeerSyncInfoLoaded, got {other:?}"),
         }
     }
@@ -1700,7 +1762,7 @@ mod tests {
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert_eq!(info.device_id.len(), 16);
@@ -1714,10 +1776,12 @@ mod tests {
         let own_code = info.pairing_code.clone();
         match runtime
             .clone()
-            .execute(AppEffect::StorePairFromCode { code: own_code })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
+                code: own_code,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncPairFinished(Err(err))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Err(err)))) => {
                 assert!(err.contains("belongs to this device"), "got: {err}");
             }
             other => panic!("expected self-pair rejection, got {other:?}"),
@@ -1727,12 +1791,12 @@ mod tests {
         for bad in ["https://example.com", "ESSA1:!!!!", "ESSA1:not-json"] {
             match runtime
                 .clone()
-                .execute(AppEffect::StorePairFromCode {
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
                     code: bad.to_owned(),
-                })
+                }))
                 .await
             {
-                Some(AppMessage::PeerSyncPairFinished(Err(err))) => {
+                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Err(err)))) => {
                     assert!(err.contains("invalid pairing code"), "got: {err}");
                 }
                 other => panic!("expected invalid-code rejection, got {other:?}"),
@@ -1741,7 +1805,7 @@ mod tests {
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert!(info.paired_devices.is_empty(), "bad codes paired nothing");
@@ -1750,10 +1814,12 @@ mod tests {
         let code = other_device_code().await;
         let peer_device_id = match runtime
             .clone()
-            .execute(AppEffect::StorePairFromCode { code })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
+                code,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncPairFinished(Ok(summary))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(summary)))) => {
                 assert_eq!(summary.device.label, "Essencia desktop");
                 assert_ne!(summary.device.device_id, info.device_id);
                 summary.device.device_id
@@ -1763,7 +1829,7 @@ mod tests {
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert_eq!(info.paired_devices.len(), 1);
@@ -1772,18 +1838,20 @@ mod tests {
         // Unpair removes the device persistently (and prunes tombstones).
         match runtime
             .clone()
-            .execute(AppEffect::StoreUnpairDevice {
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreUnpairDevice {
                 device_id: peer_device_id.clone(),
-            })
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncUnpairFinished(Ok(id))) => assert_eq!(id, peer_device_id),
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairFinished(Ok(id)))) => {
+                assert_eq!(id, peer_device_id)
+            }
             other => panic!("expected unpair success, got {other:?}"),
         }
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert!(
@@ -1798,7 +1866,7 @@ mod tests {
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         let node_id = info
@@ -1818,8 +1886,12 @@ mod tests {
     #[tokio::test]
     async fn sync_now_without_paired_node_peers_errors_honestly() {
         let runtime = runtime();
-        match runtime.clone().execute(AppEffect::StoreSyncPeersNow).await {
-            Some(AppMessage::PeerSyncSyncFinished(Err(err))) => {
+        match runtime
+            .clone()
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSyncPeersNow))
+            .await
+        {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Err(err)))) => {
                 assert!(err.contains("No paired devices"), "got: {err}");
             }
             other => panic!("expected honest no-peer sync error, got {other:?}"),
@@ -1831,20 +1903,24 @@ mod tests {
         let runtime = runtime();
         match runtime
             .clone()
-            .execute(AppEffect::StoreSaveSyncPrefs {
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSaveSyncPrefs {
                 sync_images: false,
                 sync_audio: true,
                 allow_relay: true,
-            })
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncSyncPrefsSaved(Ok((false, true, true)))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(Ok((
+                false,
+                true,
+                true,
+            ))))) => {}
             other => panic!("expected prefs save reply, got {other:?}"),
         }
         let info = peer_info(
             runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert!(
@@ -1874,12 +1950,12 @@ mod tests {
         );
         match runtime
             .clone()
-            .execute(AppEffect::StorePairFromCode {
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
                 code: payload.encode().unwrap(),
-            })
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncPairFinished(Ok(_))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(_)))) => {}
             other => panic!("expected fake pairing, got {other:?}"),
         }
 
@@ -1897,7 +1973,7 @@ mod tests {
         .await
         .expect("auto-sync event lands");
         match event {
-            Some(AppMessage::PeerSyncAutoSyncFinished(Err(_))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncAutoSyncFinished(Err(_)))) => {}
             other => panic!("expected silent auto-sync failure, got {other:?}"),
         }
         // The superseded timer never fires a second event.
@@ -1918,28 +1994,34 @@ mod tests {
         assert!(!runtime.lan_listening_active().await);
         match runtime
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: true })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: true,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true)))) => {}
             other => panic!("expected listen-on success, got {other:?}"),
         }
         assert!(runtime.lan_listening_active().await, "listener task live");
         // Idempotent second start while already listening.
         match runtime
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: true })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: true,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true)))) => {}
             other => panic!("expected idempotent listen-on, got {other:?}"),
         }
         match runtime
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: false })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: false,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false)))) => {}
             other => panic!("expected listen-off success, got {other:?}"),
         }
         // Cancellation lands promptly: await resolves to None (no session).
@@ -1964,7 +2046,7 @@ mod tests {
         let info_b = peer_info(
             runtime_b
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert!(info_b.node_id.is_some());
@@ -1972,12 +2054,12 @@ mod tests {
         // A pairs from B's code (pristine A adopts B's vault).
         match runtime_a
             .clone()
-            .execute(AppEffect::StorePairFromCode {
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
                 code: info_b.pairing_code.clone(),
-            })
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncPairFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(outcome)))) => {
                 assert_eq!(outcome.device.device_id, info_b.device_id);
                 assert!(outcome.vault_adopted, "pristine A adopts B vault");
             }
@@ -1989,9 +2071,9 @@ mod tests {
         assert_eq!(
             runtime_b
                 .clone()
-                .execute(AppEffect::StoreSaveCapture {
+                .execute(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                     capture: Box::new(sample_capture(&capture_id, "From B over LAN")),
-                })
+                }))
                 .await,
             None
         );
@@ -1999,20 +2081,24 @@ mod tests {
         // B listens (foreground), A syncs now against the paired node.
         match runtime_b
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: true })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: true,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true)))) => {}
             other => panic!("expected listen-on, got {other:?}"),
         }
         let sync = tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            runtime_a.clone().execute(AppEffect::StoreSyncPeersNow),
+            runtime_a
+                .clone()
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSyncPeersNow)),
         )
         .await
         .expect("sync now completes within discovery retries");
         match sync {
-            Some(AppMessage::PeerSyncSyncFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Ok(outcome)))) => {
                 assert_eq!(outcome.peers_contacted, 1, "summary: {}", outcome.summary);
                 assert!(outcome.applied >= 1, "B event applied on A: {outcome:?}");
                 assert!(outcome.workspace_changed);
@@ -2028,7 +2114,9 @@ mod tests {
         .await
         .expect("listen session resolves");
         match listened {
-            Some(AppMessage::PeerSyncListenSessionFinished(Ok(outcome))) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenSessionFinished(Ok(
+                outcome,
+            )))) => {
                 assert!(outcome.events_sent >= 1, "B sent its event: {outcome:?}");
             }
             other => panic!("expected listen session success, got {other:?}"),
@@ -2048,10 +2136,12 @@ mod tests {
         );
         match runtime_b
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: false })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: false,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false)))) => {}
             other => panic!("expected listen-off, got {other:?}"),
         }
     }
@@ -2079,7 +2169,7 @@ mod tests {
         let desktop_info = peer_info(
             desktop_runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         let desktop_node = desktop_info.node_id.clone().expect("desktop node id");
@@ -2114,10 +2204,12 @@ mod tests {
 
         match desktop_runtime
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: true })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: true,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(true))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true)))) => {}
             other => panic!("expected listen-on, got {other:?}"),
         }
 
@@ -2138,7 +2230,7 @@ mod tests {
         .await
         .expect("pair prompt lane event lands");
         match first {
-            Some(AppMessage::PeerSyncPairRequestReceived(pending)) => {
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(pending))) => {
                 assert_eq!(pending.label, "Essencia Mobile");
                 assert_eq!(pending.device_id, "b1b2b3b4b5b6b7b8");
                 assert_eq!(pending.node_id, phone_node);
@@ -2149,7 +2241,9 @@ mod tests {
         assert_eq!(
             desktop_runtime
                 .clone()
-                .execute(AppEffect::StoreRespondPairRequest { accepted: true })
+                .execute(AppEffect::PeerSync(
+                    PeerSyncEffect::StoreRespondPairRequest { accepted: true }
+                ))
                 .await,
             None
         );
@@ -2164,7 +2258,7 @@ mod tests {
         let info = peer_info(
             desktop_runtime
                 .clone()
-                .execute(AppEffect::StoreLoadPeerSyncInfo)
+                .execute(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo))
                 .await,
         );
         assert!(
@@ -2195,11 +2289,15 @@ mod tests {
             .await
             .expect("lane event lands");
             match event {
-                Some(AppMessage::PeerSyncPairRequestAccepted(summary)) => {
+                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestAccepted(
+                    summary,
+                ))) => {
                     saw_accepted = true;
                     assert_eq!(summary.device_id, "b1b2b3b4b5b6b7b8");
                 }
-                Some(AppMessage::PeerSyncListenSessionFinished(Ok(outcome))) => {
+                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenSessionFinished(Ok(
+                    outcome,
+                )))) => {
                     assert!(outcome.applied >= 1, "phone event applied: {outcome:?}");
                     break;
                 }
@@ -2219,10 +2317,12 @@ mod tests {
         );
         match desktop_runtime
             .clone()
-            .execute(AppEffect::StoreSetLanListening { on: false })
+            .execute(AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+                on: false,
+            }))
             .await
         {
-            Some(AppMessage::PeerSyncListenFinished(Ok(false))) => {}
+            Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false)))) => {}
             other => panic!("expected listen-off, got {other:?}"),
         }
     }
@@ -2233,11 +2333,13 @@ mod tests {
         assert_eq!(
             runtime
                 .clone()
-                .execute(AppEffect::StoreUpdateCaptureContent {
-                    capture_id: "cap-note-1".to_owned(),
-                    title: "Edited inline".to_owned(),
-                    body: "Edited body".to_owned(),
-                })
+                .execute(AppEffect::Capture(
+                    CaptureEffect::StoreUpdateCaptureContent {
+                        capture_id: "cap-note-1".to_owned(),
+                        title: "Edited inline".to_owned(),
+                        body: "Edited body".to_owned(),
+                    }
+                ))
                 .await,
             None,
             "inline edit persists quietly"

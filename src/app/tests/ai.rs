@@ -30,33 +30,46 @@ fn managed_config_change_reprobes_custom_gguf_kinds_into_state() {
         .expect("write vision gguf fixture");
 
     let mut state = boot();
-    assert_eq!(state.custom_llm_gguf_kind, None);
-    assert_eq!(state.custom_mmproj_gguf_kind, None);
+    assert_eq!(state.managed_ai.custom_llm_gguf_kind, None);
+    assert_eq!(state.managed_ai.custom_mmproj_gguf_kind, None);
     let llm = llm_path.to_string_lossy().into_owned();
     let mmproj = mmproj_path.to_string_lossy().into_owned();
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            custom_llm_model: Some(llm.clone()),
-            custom_mmproj_model: Some(mmproj.clone()),
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                custom_llm_model: Some(llm.clone()),
+                custom_mmproj_model: Some(mmproj.clone()),
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
-    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
-    assert_eq!(state.custom_mmproj_gguf_kind, Some(GgufKindData::Vision));
+    assert_eq!(
+        state.managed_ai.custom_llm_gguf_kind,
+        Some(GgufKindData::Text)
+    );
+    assert_eq!(
+        state.managed_ai.custom_mmproj_gguf_kind,
+        Some(GgufKindData::Vision)
+    );
 
     // A missing configured file probes Unknown; clearing the path
     // clears the verdict entirely.
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            custom_llm_model: Some(dir.join("gone.gguf").to_string_lossy().into_owned()),
-            custom_mmproj_model: None,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                custom_llm_model: Some(dir.join("gone.gguf").to_string_lossy().into_owned()),
+                custom_mmproj_model: None,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
-    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Unknown));
-    assert_eq!(state.custom_mmproj_gguf_kind, None);
+    assert_eq!(
+        state.managed_ai.custom_llm_gguf_kind,
+        Some(GgufKindData::Unknown)
+    );
+    assert_eq!(state.managed_ai.custom_mmproj_gguf_kind, None);
 
     let _ = (llm, mmproj);
     let _ = std::fs::remove_dir_all(&dir);
@@ -67,10 +80,12 @@ fn managed_custom_path_draft_buffers_spaces_without_persisting_or_probing() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            preset: ModelPreset::Custom,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
     // Per-keystroke typing of a path containing spaces: every edit only
     // buffers raw text — zero SQLite saves, zero engine mirrors, zero
@@ -81,34 +96,36 @@ fn managed_custom_path_draft_buffers_spaces_without_persisting_or_probing() {
         partial.push(ch);
         let effects = update_with_effects(
             &mut state,
-            AppMessage::AiCustomPathDraftEdited {
+            AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
                 field: AiCustomPathField::CustomLlmModel,
                 value: partial.clone(),
-            },
+            }),
         );
         assert!(effects.is_empty(), "keystroke must not persist or probe");
     }
     assert_eq!(
         state
+            .managed_ai
             .ai_path_drafts
             .get(&AiCustomPathField::CustomLlmModel)
             .map(String::as_str),
         Some(typed)
     );
-    assert_eq!(state.managed_ai.custom_llm_model, None);
-    assert_eq!(state.custom_llm_gguf_kind, None);
+    assert_eq!(state.managed_ai.config.custom_llm_model, None);
+    assert_eq!(state.managed_ai.custom_llm_gguf_kind, None);
 
     // Leading/trailing spaces are buffered verbatim too — no mid-edit
     // trim blocks typing or erases in-progress text.
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomLlamaBin,
             value: " /opt/oe bin/llama-server  ".to_owned(),
-        },
+        }),
     );
     assert_eq!(
         state
+            .managed_ai
             .ai_path_drafts
             .get(&AiCustomPathField::CustomLlamaBin)
             .map(String::as_str),
@@ -129,62 +146,71 @@ fn managed_custom_path_draft_applies_trims_persists_and_probes_on_submit() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            preset: ModelPreset::Custom,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
     let draft = format!("  {path}  ");
     let effects = update_with_effects(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomLlmModel,
             value: draft,
-        },
+        }),
     );
     assert!(effects.is_empty());
-    assert_eq!(state.custom_llm_gguf_kind, None);
+    assert_eq!(state.managed_ai.custom_llm_gguf_kind, None);
 
     // Enter/Apply on the field: trim, persist, and probe in one pass.
     let effects = update_with_effects(
         &mut state,
-        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+        AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(
+            AiCustomPathField::CustomLlmModel,
+        )),
     );
     assert_eq!(
-        state.managed_ai.custom_llm_model.as_deref(),
+        state.managed_ai.config.custom_llm_model.as_deref(),
         Some(path.as_str())
     );
-    assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
+    assert_eq!(
+        state.managed_ai.custom_llm_gguf_kind,
+        Some(GgufKindData::Text)
+    );
     assert!(
         !state
+            .managed_ai
             .ai_path_drafts
             .contains_key(&AiCustomPathField::CustomLlmModel)
     );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+    )));
     assert!(
         effects
             .iter()
-            .any(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { .. }))
+            .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiSetKeepWarm { .. })))
     );
 
     // An all-whitespace draft clears the field and its badge on apply.
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomLlmModel,
             value: "   ".to_owned(),
-        },
+        }),
     );
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+        AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(
+            AiCustomPathField::CustomLlmModel,
+        )),
     );
-    assert_eq!(state.managed_ai.custom_llm_model, None);
-    assert_eq!(state.custom_llm_gguf_kind, None);
+    assert_eq!(state.managed_ai.config.custom_llm_model, None);
+    assert_eq!(state.managed_ai.custom_llm_gguf_kind, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -194,51 +220,59 @@ fn managed_custom_path_drafts_apply_all_persists_once_and_clears_drafts() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            preset: ModelPreset::Custom,
-            custom_llm_model: Some("/keep/old.gguf".to_owned()),
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                custom_llm_model: Some("/keep/old.gguf".to_owned()),
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomLlmModel,
             value: "/home/user/My Models/new model.gguf ".to_owned(),
-        },
+        }),
     );
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomWhisperModel,
             value: " /home/user/My Models/whisper.bin".to_owned(),
-        },
+        }),
     );
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomLlamaBin,
             value: "/opt/oe bin/llama-server".to_owned(),
-        },
+        }),
     );
-    let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+    );
     assert_eq!(
-        state.managed_ai.custom_llm_model.as_deref(),
+        state.managed_ai.config.custom_llm_model.as_deref(),
         Some("/home/user/My Models/new model.gguf")
     );
     assert_eq!(
-        state.managed_ai.custom_whisper_model.as_deref(),
+        state.managed_ai.config.custom_whisper_model.as_deref(),
         Some("/home/user/My Models/whisper.bin")
     );
     assert_eq!(
-        state.managed_ai.custom_llama_bin.as_deref(),
+        state.managed_ai.config.custom_llama_bin.as_deref(),
         Some("/opt/oe bin/llama-server")
     );
-    assert!(state.ai_path_drafts.is_empty());
+    assert!(state.managed_ai.ai_path_drafts.is_empty());
     assert_eq!(
         effects
             .iter()
-            .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+            .filter(|effect| matches!(
+                effect,
+                AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+            ))
             .count(),
         1,
         "Apply commits exactly one persistence save for all drafts"
@@ -250,20 +284,22 @@ fn managed_external_config_change_drops_pending_custom_path_drafts() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomWhisperBin,
             value: "/typed/partial path".to_owned(),
-        },
+        }),
     );
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            keep_warm: true,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                keep_warm: true,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
-    assert!(state.ai_path_drafts.is_empty());
-    assert_eq!(state.managed_ai.custom_whisper_bin, None);
+    assert!(state.managed_ai.ai_path_drafts.is_empty());
+    assert_eq!(state.managed_ai.config.custom_whisper_bin, None);
 }
 
 #[test]
@@ -271,12 +307,14 @@ fn external_whisper_cli_path_draft_buffers_spaces_and_persists_on_apply() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            mode: crate::services::AiRuntimeMode::External,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                mode: crate::services::AiRuntimeMode::External,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
-    let managed_before = state.managed_ai.clone();
+    let managed_before = state.managed_ai.config.clone();
 
     // Per-keystroke typing of a spaced path (trailing spaces included):
     // the draft is buffered verbatim with zero effects — no trim, no
@@ -288,52 +326,61 @@ fn external_whisper_cli_path_draft_buffers_spaces_and_persists_on_apply() {
         partial.push(ch);
         let effects = update_with_effects(
             &mut state,
-            AppMessage::AiCustomPathDraftEdited {
+            AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
                 field: AiCustomPathField::ExternalWhisperCli,
                 value: partial.clone(),
-            },
+            }),
         );
         assert!(effects.is_empty(), "keystroke must not persist or trim");
     }
     assert_eq!(
         state
+            .managed_ai
             .ai_path_drafts
             .get(&AiCustomPathField::ExternalWhisperCli)
             .map(String::as_str),
         Some(typed)
     );
-    assert_eq!(state.ai_config.whisper_cli_path, None);
-    assert_eq!(state.managed_ai, managed_before);
+    assert_eq!(state.managed_ai.ai_config.whisper_cli_path, None);
+    assert_eq!(state.managed_ai.config, managed_before);
 
     // Enter-submit on the field: trim into `state.ai_config` and save the
     // external configuration only — no managed save, no keep-warm mirror.
     let effects = update_with_effects(
         &mut state,
-        AppMessage::AiCustomPathDraftApplied(AiCustomPathField::ExternalWhisperCli),
+        AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(
+            AiCustomPathField::ExternalWhisperCli,
+        )),
     );
     assert_eq!(
-        state.ai_config.whisper_cli_path.as_deref(),
+        state.managed_ai.ai_config.whisper_cli_path.as_deref(),
         Some("/opt/oe bin/whisper cli")
     );
-    assert!(state.ai_path_drafts.is_empty());
+    assert!(state.managed_ai.ai_path_drafts.is_empty());
     assert_eq!(
         effects.len(),
         1,
         "the external path applies exactly one save, no managed effects"
     );
-    assert!(matches!(effects[0], AppEffect::StoreSaveAiConfig { .. }));
+    assert!(matches!(
+        effects[0],
+        AppEffect::Ai(AiEffect::StoreSaveAiConfig { .. })
+    ));
 
     // An all-whitespace draft clears the field on Apply.
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::ExternalWhisperCli,
             value: "   ".to_owned(),
-        },
+        }),
     );
-    update(&mut state, AppMessage::AiCustomPathDraftsApplied);
-    assert_eq!(state.ai_config.whisper_cli_path, None);
-    assert!(state.ai_path_drafts.is_empty());
+    update(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+    );
+    assert_eq!(state.managed_ai.ai_config.whisper_cli_path, None);
+    assert!(state.managed_ai.ai_path_drafts.is_empty());
 }
 
 #[test]
@@ -341,31 +388,34 @@ fn path_drafts_apply_all_saves_external_and_managed_configs_once_each() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::ExternalWhisperCli,
             value: "/opt/oe bin/whisper cli ".to_owned(),
-        },
+        }),
     );
     update(
         &mut state,
-        AppMessage::AiCustomPathDraftEdited {
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
             field: AiCustomPathField::CustomWhisperBin,
             value: " /opt/oe bin/whisper server".to_owned(),
-        },
+        }),
     );
-    let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+    );
     assert_eq!(
-        state.ai_config.whisper_cli_path.as_deref(),
+        state.managed_ai.ai_config.whisper_cli_path.as_deref(),
         Some("/opt/oe bin/whisper cli")
     );
     assert_eq!(
-        state.managed_ai.custom_whisper_bin.as_deref(),
+        state.managed_ai.config.custom_whisper_bin.as_deref(),
         Some("/opt/oe bin/whisper server")
     );
     assert_eq!(
         effects
             .iter()
-            .filter(|effect| matches!(effect, AppEffect::StoreSaveAiConfig { .. }))
+            .filter(|effect| matches!(effect, AppEffect::Ai(AiEffect::StoreSaveAiConfig { .. })))
             .count(),
         1,
         "one external save for the whisper-cli draft"
@@ -373,7 +423,10 @@ fn path_drafts_apply_all_saves_external_and_managed_configs_once_each() {
     assert_eq!(
         effects
             .iter()
-            .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+            .filter(|effect| matches!(
+                effect,
+                AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+            ))
             .count(),
         1,
         "one managed save for the custom binary draft"
@@ -383,12 +436,20 @@ fn path_drafts_apply_all_saves_external_and_managed_configs_once_each() {
 #[test]
 fn ai_processed_updates_capture_and_persists_extracted_tasks() {
     let mut state = boot();
-    update(&mut state, AppMessage::ToggleQuickCapture);
     update(
         &mut state,
-        AppMessage::QuickCaptureTextChanged("raw text".to_owned()),
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
     );
-    update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "raw text".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
     let capture_id = state.captures.last().unwrap().id.clone();
     let processed = AiProcessedCapture {
         capture_id: capture_id.clone(),
@@ -409,7 +470,7 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiCaptureProcessed(Box::new(processed)),
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
     );
     let capture = state
         .captures
@@ -425,34 +486,40 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
         .expect("extracted task");
     assert_eq!(task.title, "Buy coffee");
     assert_eq!(task.due_label, "tomorrow");
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { .. })
+    )));
     assert!(
         fx.iter()
-            .any(|e| matches!(e, AppEffect::StoreSaveCapture { .. }))
-    );
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, AppEffect::StoreSaveTask { .. }))
+            .any(|e| matches!(e, AppEffect::Capture(CaptureEffect::StoreSaveTask { .. })))
     );
     // Offline MCP: no todo push.
     assert!(
         !fx.iter()
-            .any(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+            .any(|e| matches!(e, AppEffect::Mcp(McpEffect::McpCreateTodo { .. })))
     );
 }
 
 #[test]
 fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
     let mut state = boot();
-    update(&mut state, AppMessage::ToggleQuickCapture);
     update(
         &mut state,
-        AppMessage::QuickCaptureTextChanged("raw".to_owned()),
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
     );
-    let sub_fx = update_with_effects(&mut state, AppMessage::QuickCaptureSubmit);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged("raw".to_owned())),
+    );
+    let sub_fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
     assert!(
         sub_fx
             .iter()
-            .any(|e| matches!(e, AppEffect::AiProcessCapture { .. })),
+            .any(|e| matches!(e, AppEffect::Ai(AiEffect::AiProcessCapture { .. }))),
         "submit queues the AI pipeline"
     );
     let capture_id = state.captures.last().unwrap().id.clone();
@@ -502,17 +569,17 @@ fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiCaptureProcessed(Box::new(processed)),
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
     );
     let todos: Vec<&AppEffect> = fx
         .iter()
-        .filter(|e| matches!(e, AppEffect::McpCreateTodo { .. }))
+        .filter(|e| matches!(e, AppEffect::Mcp(McpEffect::McpCreateTodo { .. })))
         .collect();
     assert_eq!(todos.len(), 2, "every extracted task pushes an MCP todo");
     assert!(
         matches!(
             todos[0],
-            AppEffect::McpCreateTodo { content, due_hint: None }
+            AppEffect::Mcp(McpEffect::McpCreateTodo{ content, due_hint: None })
                 if content == "File receipt"
         ),
         "no-due label must not leak into the due hint"
@@ -520,7 +587,7 @@ fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
     assert!(
         matches!(
             todos[1],
-            AppEffect::McpCreateTodo { due_hint: Some(hint), .. } if hint == "friday"
+            AppEffect::Mcp(McpEffect::McpCreateTodo{ due_hint: Some(hint), .. }) if hint == "friday"
         ),
         "real due hints ride along"
     );
@@ -536,38 +603,46 @@ fn ai_config_change_persists_through_store_effect() {
         whisper_model: "whisper-large-v3-turbo".to_owned(),
         whisper_cli_path: Some("/usr/local/bin/whisper-cli".to_owned()),
     };
-    let fx = update_with_effects(&mut state, AppMessage::AiConfigChanged(config.clone()));
-    assert_eq!(state.ai_config, config);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiConfigChanged(config.clone())),
+    );
+    assert_eq!(state.managed_ai.ai_config, config);
     assert!(matches!(
         fx.as_slice(),
-        [AppEffect::StoreSaveAiConfig { .. }]
+        [AppEffect::Ai(AiEffect::StoreSaveAiConfig { .. })]
     ));
 }
 
 #[test]
 fn package_download_request_forwards_custom_engine_bins() {
     let mut state = boot();
-    state.managed_ai.custom_llama_bin = Some("/opt/oe-bin/llama-server".to_owned());
-    state.managed_ai.custom_whisper_bin = Some("/opt/oe-bin/whisper-cli".to_owned());
+    state.managed_ai.config.custom_llama_bin = Some("/opt/oe-bin/llama-server".to_owned());
+    state.managed_ai.config.custom_whisper_bin = Some("/opt/oe-bin/whisper-cli".to_owned());
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Balanced),
+        AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
+            crate::services::ModelPreset::Balanced,
+        )),
     );
-    assert!(state.ai_download_active.is_some());
-    assert!(state.ai_managed_error.is_none());
+    assert!(state.managed_ai.ai_download_active.is_some());
+    assert!(state.managed_ai.ai_managed_error.is_none());
     assert!(matches!(
         fx.as_slice(),
-        [AppEffect::AiDownloadPreset {
+        [AppEffect::Ai(AiEffect::AiDownloadPreset{
             preset: crate::services::ModelPreset::Balanced,
             custom_llama_bin: Some(llama_path),
             custom_whisper_bin: Some(path),
-        }] if llama_path == "/opt/oe-bin/llama-server" && path == "/opt/oe-bin/whisper-cli"
+        })] if llama_path == "/opt/oe-bin/llama-server" && path == "/opt/oe-bin/whisper-cli"
     ));
-    let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
-    assert_eq!(state.ai_download_active, None);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDownloadCompleted(Ok(()))),
+    );
+    assert_eq!(state.managed_ai.ai_download_active, None);
     assert!(matches!(
         fx.as_slice(),
-        [AppEffect::AiRefreshManagedStatus { .. }]
+        [AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })]
     ));
 }
 
@@ -576,15 +651,19 @@ fn package_download_failure_surfaces_actionable_error() {
     let mut state = boot();
     update_with_effects(
         &mut state,
-        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+        AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
+            crate::services::ModelPreset::Lite,
+        )),
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiDownloadCompleted(Err("cmake is not installed".to_owned())),
+        AppMessage::Ai(AiMessage::AiDownloadCompleted(Err(
+            "cmake is not installed".to_owned(),
+        ))),
     );
-    assert_eq!(state.ai_download_active, None);
+    assert_eq!(state.managed_ai.ai_download_active, None);
     assert_eq!(
-        state.ai_managed_error.as_deref(),
+        state.managed_ai.ai_managed_error.as_deref(),
         Some("cmake is not installed")
     );
     assert!(fx.is_empty());
@@ -593,23 +672,23 @@ fn package_download_failure_surfaces_actionable_error() {
 #[test]
 fn managed_runtime_defaults_to_managed_balanced_auto() {
     let state = boot();
-    assert_eq!(state.managed_ai, ManagedAiConfigData::default());
+    assert_eq!(state.managed_ai.config, ManagedAiConfigData::default());
     assert_eq!(
-        state.managed_ai.mode,
+        state.managed_ai.config.mode,
         crate::services::AiRuntimeMode::Managed
     );
     assert_eq!(
-        state.managed_ai.preset,
+        state.managed_ai.config.preset,
         crate::services::ModelPreset::Balanced
     );
     assert_eq!(
-        state.managed_ai.compute_target,
+        state.managed_ai.config.compute_target,
         crate::services::ComputeTarget::Auto
     );
-    assert!(!state.managed_ai.keep_warm);
-    assert_eq!(state.managed_ai_status, None);
-    assert_eq!(state.ai_download_active, None);
-    assert_eq!(state.ai_managed_error, None);
+    assert!(!state.managed_ai.config.keep_warm);
+    assert_eq!(state.managed_ai.managed_ai_status, None);
+    assert_eq!(state.managed_ai.ai_download_active, None);
+    assert_eq!(state.managed_ai.ai_managed_error, None);
 }
 
 #[test]
@@ -625,11 +704,11 @@ fn managed_config_change_persists_through_store_effect() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(config.clone())),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(config.clone()))),
     );
-    assert_eq!(state.managed_ai, config);
+    assert_eq!(state.managed_ai.config, config);
     assert_eq!(
-        crate::services::ManagedAiConfig::from(&state.managed_ai)
+        crate::services::ManagedAiConfig::from(&state.managed_ai.config)
             .custom_whisper_model
             .as_deref(),
         Some("/home/user/models/whisper.ggml.bin"),
@@ -638,8 +717,8 @@ fn managed_config_change_persists_through_store_effect() {
     assert!(matches!(
         fx.as_slice(),
         [
-            AppEffect::StoreSaveManagedAiConfig { .. },
-            AppEffect::AiSetKeepWarm { .. }
+            AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. }),
+            AppEffect::Ai(AiEffect::AiSetKeepWarm { .. })
         ]
     ));
 }
@@ -649,15 +728,19 @@ fn managed_keep_warm_toggle_reaches_the_live_supervisor_without_a_capture() {
     let mut state = boot();
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-            keep_warm: true,
-            ..ManagedAiConfigData::default()
-        })),
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                keep_warm: true,
+                ..ManagedAiConfigData::default()
+            },
+        ))),
     );
-    assert!(state.managed_ai.keep_warm);
+    assert!(state.managed_ai.config.keep_warm);
     assert!(
-        fx.iter()
-            .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { enabled: true })),
+        fx.iter().any(|effect| matches!(
+            effect,
+            AppEffect::Ai(AiEffect::AiSetKeepWarm { enabled: true })
+        )),
         "the Settings keep_warm toggle must mirror into the supervisor immediately, \
          so a ticking idle watcher stops before the next capture"
     );
@@ -668,10 +751,13 @@ fn managed_download_cancel_and_completion_lifecycle() {
     let mut state = boot();
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiDownloadPresetRequested(crate::services::ModelPreset::Lite),
+        AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
+            crate::services::ModelPreset::Lite,
+        )),
     );
     assert_eq!(
         state
+            .managed_ai
             .ai_download_active
             .as_ref()
             .map(|(label, _)| label.as_str()),
@@ -679,24 +765,35 @@ fn managed_download_cancel_and_completion_lifecycle() {
     );
     assert!(matches!(
         fx.as_slice(),
-        [AppEffect::AiDownloadPreset { .. }]
+        [AppEffect::Ai(AiEffect::AiDownloadPreset { .. })]
     ));
-    let fx = update_with_effects(&mut state, AppMessage::AiCancelDownloadRequested);
-    assert!(matches!(fx.as_slice(), [AppEffect::AiCancelDownload]));
-    let fx = update_with_effects(&mut state, AppMessage::AiDownloadCompleted(Ok(())));
-    assert_eq!(state.ai_download_active, None);
-    assert_eq!(state.ai_managed_error, None);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCancelDownloadRequested),
+    );
     assert!(matches!(
         fx.as_slice(),
-        [AppEffect::AiRefreshManagedStatus { .. }]
+        [AppEffect::Ai(AiEffect::AiCancelDownload)]
+    ));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDownloadCompleted(Ok(()))),
+    );
+    assert_eq!(state.managed_ai.ai_download_active, None);
+    assert_eq!(state.managed_ai.ai_managed_error, None);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })]
     ));
     update_with_effects(
         &mut state,
-        AppMessage::AiDownloadCompleted(Err("download cancelled".to_owned())),
+        AppMessage::Ai(AiMessage::AiDownloadCompleted(Err(
+            "download cancelled".to_owned()
+        ))),
     );
-    assert_eq!(state.ai_download_active, None);
+    assert_eq!(state.managed_ai.ai_download_active, None);
     assert_eq!(
-        state.ai_managed_error.as_deref(),
+        state.managed_ai.ai_managed_error.as_deref(),
         Some("download cancelled")
     );
 }
@@ -705,33 +802,57 @@ fn managed_download_cancel_and_completion_lifecycle() {
 fn ai_advanced_card_toggle_starts_collapsed_and_is_view_only() {
     let mut state = boot();
     // Mobile parity: the Engine configuration card leads collapsed.
-    assert!(!state.ai_advanced_expanded);
-    let config = state.managed_ai.clone();
+    assert!(!state.managed_ai.ai_advanced_expanded);
+    let config = state.managed_ai.config.clone();
 
-    let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+    );
     assert!(fx.is_empty(), "disclosing the card must dispatch nothing");
-    assert!(state.ai_advanced_expanded);
-    assert_eq!(state.managed_ai, config, "no config write on toggle");
+    assert!(state.managed_ai.ai_advanced_expanded);
+    assert_eq!(state.managed_ai.config, config, "no config write on toggle");
 
-    let fx = update_with_effects(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+    );
     assert!(fx.is_empty());
-    assert!(!state.ai_advanced_expanded);
+    assert!(!state.managed_ai.ai_advanced_expanded);
 }
 
 #[test]
 fn managed_start_stop_and_delete_emit_ai_effects() {
     let mut state = boot();
-    let fx = update_with_effects(&mut state, AppMessage::AiStartManagedRequested);
-    assert!(matches!(fx.as_slice(), [AppEffect::AiStartManaged { .. }]));
-    let fx = update_with_effects(&mut state, AppMessage::AiStopManagedRequested);
-    assert!(matches!(fx.as_slice(), [AppEffect::AiStopManaged { .. }]));
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiDeletePresetRequested(crate::services::ModelPreset::Lite),
+        AppMessage::Ai(AiMessage::AiStartManagedRequested),
     );
-    assert!(matches!(fx.as_slice(), [AppEffect::AiDeletePreset { .. }]));
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::Ai(AiEffect::AiStartManaged { .. })]
+    ));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiStopManagedRequested),
+    );
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::Ai(AiEffect::AiStopManaged { .. })]
+    ));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDeletePresetRequested(
+            crate::services::ModelPreset::Lite,
+        )),
+    );
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::Ai(AiEffect::AiDeletePreset { .. })]
+    ));
     assert_eq!(
         state
+            .managed_ai
             .ai_download_active
             .as_ref()
             .map(|(label, _)| label.as_str()),
@@ -739,8 +860,8 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
     );
     update_with_effects(
         &mut state,
-        AppMessage::AiManagedStatusLoaded(Box::new(ManagedAiStatusData::from(
-            crate::services::ManagedAiSnapshot {
+        AppMessage::Ai(AiMessage::AiManagedStatusLoaded(Box::new(
+            ManagedAiStatusData::from(crate::services::ManagedAiSnapshot {
                 total_ram_mb: 16_000,
                 available_ram_mb: 9_000,
                 gpu_summary: "no GPU detected".to_owned(),
@@ -754,11 +875,12 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
                 whisper_state: crate::services::EngineRunState::Idle,
                 presets: Vec::new(),
                 custom_ready: false,
-            },
+            }),
         ))),
     );
     assert_eq!(
         state
+            .managed_ai
             .managed_ai_status
             .as_ref()
             .map(|s| s.snapshot.tier_label.as_str()),
@@ -769,86 +891,90 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
 #[test]
 fn ai_health_check_request_is_single_flight_and_clears_on_reply() {
     let mut state = boot();
-    assert!(!state.ai_health_checking);
-    let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
-    assert!(state.ai_health_checking);
-    assert!(matches!(fx.as_slice(), [AppEffect::AiCheckHealth { .. }]));
+    assert!(!state.managed_ai.ai_health_checking);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCheckHealthRequested),
+    );
+    assert!(state.managed_ai.ai_health_checking);
+    assert!(matches!(
+        fx.as_slice(),
+        [AppEffect::Ai(AiEffect::AiCheckHealth { .. })]
+    ));
     // Second request while in flight is ignored.
-    let fx = update_with_effects(&mut state, AppMessage::AiCheckHealthRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCheckHealthRequested),
+    );
     assert!(fx.is_empty());
     update_with_effects(
         &mut state,
-        AppMessage::AiHealthChecked(Ok(Box::new(AiHealthData {
+        AppMessage::Ai(AiMessage::AiHealthChecked(Ok(Box::new(AiHealthData {
             llm_ok: true,
             llm_detail: "reachable".to_owned(),
             whisper_ok: false,
             whisper_detail: "connection refused".to_owned(),
-        }))),
+        })))),
     );
-    assert!(!state.ai_health_checking);
-    let health = state.ai_health.as_ref().expect("health recorded");
+    assert!(!state.managed_ai.ai_health_checking);
+    let health = state
+        .managed_ai
+        .ai_health
+        .as_ref()
+        .expect("health recorded");
     assert!(health.llm_ok);
     assert!(!health.whisper_ok);
 }
 
 #[test]
-fn effect_family_routes_media_and_ai_effects() {
-    assert_eq!(
-        AppEffect::MediaCaptureScreen {
+fn effect_predicates_route_media_and_ai_effects() {
+    assert!(
+        AppEffect::Capture(CaptureEffect::MediaCaptureScreen {
             seq: 1,
             stem: "s".into()
-        }
-        .family(),
-        EffectFamily::Media
+        })
+        .is_media()
     );
-    assert_eq!(
-        AppEffect::MediaStopVoice { discard: false }.family(),
-        EffectFamily::Media
-    );
-    assert_eq!(
-        AppEffect::AiProcessCapture {
+    assert!(AppEffect::Capture(CaptureEffect::MediaStopVoice { discard: false }).is_media());
+    assert!(
+        AppEffect::Ai(AiEffect::AiProcessCapture {
             capture_id: "c".into(),
             text: String::new(),
             image_path: None,
             audio_path: None,
             config: Box::new(AiConfigData::default()),
             managed: Box::new(ManagedAiConfigData::default()),
-        }
-        .family(),
-        EffectFamily::Ai
+        })
+        .is_ai()
     );
-    assert_eq!(
-        AppEffect::AiRefreshManagedStatus {
+    assert!(
+        AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
             config: Box::new(ManagedAiConfigData::default())
-        }
-        .family(),
-        EffectFamily::Ai
+        })
+        .is_ai()
     );
-    assert_eq!(AppEffect::AiCancelDownload.family(), EffectFamily::Ai);
-    assert_eq!(
-        AppEffect::AiStartManaged {
+    assert!(AppEffect::Ai(AiEffect::AiCancelDownload).is_ai());
+    assert!(
+        AppEffect::Ai(AiEffect::AiStartManaged {
             managed: Box::new(ManagedAiConfigData::default()),
             base: Box::new(AiConfigData::default()),
-        }
-        .family(),
-        EffectFamily::Ai
+        })
+        .is_ai()
     );
-    assert_eq!(
-        AppEffect::StoreSaveManagedAiConfig {
+    assert!(
+        AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig {
             config: Box::new(ManagedAiConfigData::default())
-        }
-        .family(),
-        EffectFamily::Store
+        })
+        .is_store()
     );
-    assert_eq!(
-        AppEffect::AiCheckHealth {
+    assert!(
+        AppEffect::Ai(AiEffect::AiCheckHealth {
             config: Box::new(AiConfigData::default())
-        }
-        .family(),
-        EffectFamily::Ai
+        })
+        .is_ai()
     );
-    assert_eq!(AppEffect::StoreClearWorkspace.family(), EffectFamily::Store);
-    assert_eq!(AppEffect::McpSyncWorkspace.family(), EffectFamily::Mcp);
+    assert!(AppEffect::StoreClearWorkspace.is_store());
+    assert!(AppEffect::Mcp(McpEffect::McpSyncWorkspace).is_mcp());
 }
 
 #[test]
@@ -886,7 +1012,7 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::AiCaptureProcessed(Box::new(processed)),
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
     );
     let target = state
         .captures
@@ -908,8 +1034,10 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
     );
     // The store update carries tags + merged relations so capture_tags
     // and capture_relations persist exactly what the core decided.
-    assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { capture }
-            if capture.tags == target.tags && capture.related_ids == target.related_ids));
+    assert!(
+        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveCapture{ capture })
+            if capture.tags == target.tags && capture.related_ids == target.related_ids)
+    );
 }
 
 #[test]
@@ -935,7 +1063,7 @@ fn ai_capture_fallback_tags_keep_existing_tags_and_add_no_links() {
     };
     update_with_effects(
         &mut state,
-        AppMessage::AiCaptureProcessed(Box::new(processed)),
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
     );
     let target = state
         .captures

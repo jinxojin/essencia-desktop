@@ -2,7 +2,7 @@
 //! create a collection, pick one, browse its members. All styling is
 //! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
 
-use crate::app::{self, AppMessage, AppState, ContextMenuTarget};
+use crate::app::{self, AppMessage, AppState, CaptureMessage, ContextMenuTarget};
 use crate::ui::components::controls::{ButtonVariant, action_button, icon_button, labeled_input};
 use crate::ui::components::feedback::empty_state;
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
@@ -45,7 +45,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
             "NEW COLLECTION",
             "Collection name",
             &state.collection_draft,
-            AppMessage::CollectionDraftChanged,
+            |draft| AppMessage::Capture(CaptureMessage::CollectionDraftChanged(draft)),
             None,
             false,
         ))
@@ -55,7 +55,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
             mode,
             ButtonVariant::Primary,
             "Create",
-            Some(AppMessage::SubmitCollectionDraft),
+            Some(AppMessage::Capture(CaptureMessage::SubmitCollectionDraft)),
         )
         .padding([spacing::SMD, spacing::MLG])
         .into(),
@@ -104,7 +104,9 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                         ])
                         .align_y(Alignment::Center)
                         .spacing(spacing::MD),
-                        Some(AppMessage::SelectCollection(Some(collection.id.clone()))),
+                        Some(AppMessage::Capture(CaptureMessage::SelectCollection(Some(
+                            collection.id.clone(),
+                        )))),
                     );
                     let row = if collection.smart {
                         owned_row(vec![
@@ -128,7 +130,9 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                                 ButtonVariant::Ghost,
                                 "×",
                                 "Delete collection",
-                                Some(AppMessage::DeleteCollection(collection.id.clone())),
+                                Some(AppMessage::Capture(CaptureMessage::DeleteCollection(
+                                    collection.id.clone(),
+                                ))),
                             ),
                         ])
                         .align_y(Alignment::Center)
@@ -233,12 +237,18 @@ mod tests {
             let _ = collections(&state);
             let mut selected = boot_with_theme(mode);
             let col_id = selected.collections[1].id.clone();
-            update(&mut selected, AppMessage::SelectCollection(Some(col_id)));
             update(
                 &mut selected,
-                AppMessage::CollectionDraftChanged("Roadmap".to_owned()),
+                AppMessage::Capture(CaptureMessage::SelectCollection(Some(col_id))),
             );
-            update(&mut selected, AppMessage::SubmitCollectionDraft);
+            update(
+                &mut selected,
+                AppMessage::Capture(CaptureMessage::CollectionDraftChanged("Roadmap".to_owned())),
+            );
+            update(
+                &mut selected,
+                AppMessage::Capture(CaptureMessage::SubmitCollectionDraft),
+            );
             let _ = collections(&selected);
         }
     }
@@ -267,7 +277,10 @@ mod tests {
             .expect("manual collection")
             .id
             .clone();
-        update(&mut state, AppMessage::DeleteCollection(manual_id.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeleteCollection(manual_id.clone())),
+        );
         assert!(
             !state.collections.iter().any(|c| c.id == manual_id),
             "manual collection delete dispatch removes it"
@@ -291,7 +304,10 @@ mod tests {
             .expect("smart collection")
             .id
             .clone();
-        update(&mut state, AppMessage::SelectCollection(Some(smart_id)));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCollection(Some(smart_id))),
+        );
         let _element: Element<'_, AppMessage> = collections(&state);
     }
 }

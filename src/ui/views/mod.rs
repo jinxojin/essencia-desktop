@@ -22,9 +22,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, Capture, CaptureKind, ClipboardPreview, ContextMenuState,
-    ContextMenuTarget, PendingPairRequest, SidebarMode, ToastState, ToastTone, ViewLoadState,
-    WorkspaceView,
+    AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ClipboardPreview, ContextMenuState,
+    ContextMenuTarget, PeerSyncMessage, PendingPairRequest, SidebarMode, ToastState, ToastTone,
+    ViewLoadState, WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::{copyable_error_banner, empty_state, loading_state};
@@ -284,7 +284,9 @@ pub fn root_main_window<'a>(
             spacing::LG.into(),
             motion.quick_capture_modal.clamped(),
         )
-    } else if !suppress_modal_overlay && (state.search_open || motion.search_modal.value() > 0.0) {
+    } else if !suppress_modal_overlay
+        && (state.search_overlay.search_open || motion.search_modal.value() > 0.0)
+    {
         // Spotlight Search: one constant frame anchored dead-middle, so the
         // card never resizes or re-pads while typing — results only ever
         // expand strictly downward (see `ModalAnchor::SpotlightMiddle`).
@@ -469,7 +471,9 @@ pub fn capture_card(
             selected,
             processing,
             card,
-            Some(AppMessage::SelectCapture(capture.id.clone())),
+            Some(AppMessage::Capture(CaptureMessage::SelectCapture(
+                capture.id.clone(),
+            ))),
         ),
         capture.id.clone(),
     )
@@ -623,14 +627,14 @@ pub fn clipboard_banner(
                     mode,
                     ButtonVariant::Secondary,
                     "Capture to library",
-                    Some(AppMessage::CaptureClipboard),
+                    Some(AppMessage::Capture(CaptureMessage::CaptureClipboard)),
                 )
                 .into(),
                 action_button(
                     mode,
                     ButtonVariant::Ghost,
                     "Dismiss",
-                    Some(AppMessage::DismissClipboardBanner),
+                    Some(AppMessage::Capture(CaptureMessage::DismissClipboardBanner)),
                 )
                 .into(),
             ])
@@ -678,14 +682,18 @@ pub fn pair_request_banner(
                     mode,
                     ButtonVariant::Primary,
                     "Accept & sync",
-                    Some(AppMessage::PeerSyncPairRequestRespond { accepted: true }),
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncPairRequestRespond { accepted: true }
+                    )),
                 )
                 .into(),
                 action_button(
                     mode,
                     ButtonVariant::Secondary,
                     "Decline",
-                    Some(AppMessage::PeerSyncPairRequestRespond { accepted: false }),
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncPairRequestRespond { accepted: false }
+                    )),
                 )
                 .into(),
             ])
@@ -830,7 +838,9 @@ pub fn context_menu_overlay<'a>(
             items.push(context_menu_item(
                 mode,
                 "Edit",
-                Some(AppMessage::StartEditCapture(id.clone())),
+                Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
+                    id.clone(),
+                ))),
             ));
             items.push(divider_subtle(mode).into());
             items.push(context_menu_item(
@@ -842,25 +852,27 @@ pub fn context_menu_overlay<'a>(
                 items.push(context_menu_subitem(
                     mode,
                     "Copy as Plaintext",
-                    Some(AppMessage::CopyCaptureAs {
+                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                         capture_id: id.clone(),
                         format: crate::app::ShareFormat::Plaintext,
-                    }),
+                    })),
                 ));
                 items.push(context_menu_subitem(
                     mode,
                     "Copy as Markdown",
-                    Some(AppMessage::CopyCaptureAs {
+                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                         capture_id: id.clone(),
                         format: crate::app::ShareFormat::Markdown,
-                    }),
+                    })),
                 ));
             }
             items.push(divider_subtle(mode).into());
             items.push(context_menu_item(
                 mode,
                 "Move to Trash",
-                Some(AppMessage::TrashCapture(id.clone())),
+                Some(AppMessage::Capture(CaptureMessage::TrashCapture(
+                    id.clone(),
+                ))),
             ));
         }
         ContextMenuTarget::Collection(id) => {
@@ -873,18 +885,18 @@ pub fn context_menu_overlay<'a>(
                 items.push(context_menu_subitem(
                     mode,
                     "Copy as Plaintext",
-                    Some(AppMessage::CopyCollectionAs {
+                    Some(AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                         collection_id: id.clone(),
                         format: crate::app::ShareFormat::Plaintext,
-                    }),
+                    })),
                 ));
                 items.push(context_menu_subitem(
                     mode,
                     "Copy as Markdown",
-                    Some(AppMessage::CopyCollectionAs {
+                    Some(AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                         collection_id: id.clone(),
                         format: crate::app::ShareFormat::Markdown,
-                    }),
+                    })),
                 ));
             }
             let smart = state
@@ -897,7 +909,9 @@ pub fn context_menu_overlay<'a>(
                 items.push(context_menu_item(
                     mode,
                     "Delete collection",
-                    Some(AppMessage::DeleteCollection(id.clone())),
+                    Some(AppMessage::Capture(CaptureMessage::DeleteCollection(
+                        id.clone(),
+                    ))),
                 ));
             }
         }
@@ -1017,7 +1031,10 @@ mod tests {
     fn root_main_window_suppresses_in_app_modal_only_while_overlay_is_open() {
         for mode in MODES {
             let mut state = boot_with_theme(mode);
-            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             let motion = MotionState::from_state(&state);
             let _ = root_main_window(&state, &motion, false);
             let _ = root_main_window(&state, &motion, true);
@@ -1073,7 +1090,9 @@ mod tests {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(
+                    pending.clone(),
+                )),
             );
             assert!(state.peer_sync.pending_pair_request.is_some());
             for view in VIEWS {
@@ -1085,7 +1104,9 @@ mod tests {
             // Accept clears the banner state; root still constructs.
             update(
                 &mut state,
-                AppMessage::PeerSyncPairRequestRespond { accepted: true },
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestRespond {
+                    accepted: true,
+                }),
             );
             assert!(state.peer_sync.pending_pair_request.is_none());
             let _ = root(&state);
@@ -1109,9 +1130,12 @@ mod tests {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::SelectCapture("cap-note-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
             );
-            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             let _ = root(&state);
             update(&mut state, AppMessage::ToggleSearch);
             let _ = root(&state);
@@ -1132,16 +1156,19 @@ mod tests {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::SelectCapture("cap-shot-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::SelectCapture("cap-shot-1".to_owned())),
             );
-            update(&mut state, AppMessage::ToggleQuickCapture);
             update(
                 &mut state,
-                AppMessage::OpenImageLightbox {
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::OpenImageLightbox {
                     path: "desk_blueprint".to_owned(),
                     title: "Sample screenshot".to_owned(),
                     caption: Some("Placeholder UI capture (synthetic)".to_owned()),
-                },
+                }),
             );
             // Lightbox over an open Quick Capture modal still constructs.
             let _ = root(&state);
@@ -1195,7 +1222,10 @@ mod tests {
             let toast = state.toast.clone().expect("error toast showing");
             assert!(toast.is_pinned());
             let _ = toast_overlay(&state, &toast);
-            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             let _ = root(&state);
             update(&mut state, AppMessage::CloseOverlay);
             assert!(state.toast.is_some(), "pinned error survives CloseOverlay");
@@ -1232,12 +1262,20 @@ mod tests {
         let mut state = boot_with_theme(ThemeMode::Light);
         // Fresh submissions queue the Local AI pipeline with ai_status
         // "processing" — exactly what the card must surface.
-        update(&mut state, AppMessage::EssentialKeyTapText);
         update(
             &mut state,
-            AppMessage::QuickCaptureTextChanged("processing probe".to_owned()),
+            AppMessage::Capture(CaptureMessage::EssentialKeyTapText),
         );
-        update(&mut state, AppMessage::QuickCaptureSubmit);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                "processing probe".to_owned(),
+            )),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+        );
         assert!(!state.quick_capture_open);
         let processing = state
             .captures
@@ -1288,7 +1326,7 @@ mod tests {
             update(&mut state, AppMessage::ToggleSidebar); // Docked -> Hidden
             update(
                 &mut state,
-                AppMessage::SelectCapture("cap-note-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
             );
             motion.sync_targets(&state);
             for _ in 0..4 {
@@ -1374,7 +1412,7 @@ mod tests {
             update(&mut state, AppMessage::ToggleSidebar);
             update(
                 &mut state,
-                AppMessage::SelectCapture("cap-note-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
             );
             motion.sync_targets(&state);
             motion.tick_dt(FRAME);
@@ -1383,7 +1421,10 @@ mod tests {
 
             // Deselect: the departing capture keeps rendering while the
             // spring retracts, then disappears once settled.
-            update(&mut state, AppMessage::DeselectCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::DeselectCapture),
+            );
             motion.sync_targets(&state);
             motion.tick_dt(FRAME);
             assert_eq!(motion.visible_inspector_capture_id(), Some("cap-note-1"));
@@ -1420,7 +1461,10 @@ mod tests {
             // Quick Capture modal mid-fade constructs too.
             update(&mut state, AppMessage::ToggleSearch);
             motion.sync_targets(&state);
-            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             motion.sync_targets(&state);
             motion.tick_dt(FRAME);
             let _ = root_with_motion(&state, &motion);
@@ -1465,7 +1509,10 @@ mod tests {
             let _ = root_with_motion(&state, &motion);
 
             // Menu + open Quick Capture modal: menu stays topmost layer.
-            update(&mut state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             let _ = root_with_motion(&state, &motion);
 
             // Esc closes only the menu (top CloseOverlay tier in the core).
@@ -1487,7 +1534,10 @@ mod tests {
             .clone();
         let menu = ContextMenuTarget::Collection(manual_id.clone());
         assert!(context_menu_target_visible(&state, &menu));
-        update(&mut state, AppMessage::DeleteCollection(manual_id));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeleteCollection(manual_id)),
+        );
         assert!(
             !context_menu_target_visible(&state, &menu),
             "a vanished row must not keep a live menu"
@@ -1497,7 +1547,10 @@ mod tests {
         // right-click the same menu).
         let mut trashed = boot_with_theme(ThemeMode::Dark);
         let id = trashed.captures[0].id.clone();
-        update(&mut trashed, AppMessage::TrashCapture(id.clone()));
+        update(
+            &mut trashed,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id.clone())),
+        );
         assert!(context_menu_target_visible(
             &trashed,
             &ContextMenuTarget::Capture(id)
@@ -1527,10 +1580,10 @@ mod tests {
         assert!(state.context_menu.as_ref().unwrap().share_expanded);
         update(
             &mut state,
-            AppMessage::CopyCollectionAs {
+            AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                 collection_id: "col-manual-1".to_owned(),
                 format: crate::app::ShareFormat::Markdown,
-            },
+            }),
         );
         assert!(state.context_menu.is_none(), "copy closes the menu");
     }

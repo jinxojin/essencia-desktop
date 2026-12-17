@@ -39,7 +39,7 @@ pub const AI_PROCESSING_STATUS: &str = "processing";
 pub fn is_active_pulse(state: &AppState) -> bool {
     state.quick_capture.voice_mode != VoiceCaptureMode::Idle
         || state.audio_playback.is_playing()
-        || state.ai_download_active.is_some()
+        || state.managed_ai.ai_download_active.is_some()
         || state
             .captures
             .iter()
@@ -237,7 +237,7 @@ impl MotionState {
             sidebar_docked: Spring::new(springs::DRAWER, sidebar_docked_target(state)),
             sidebar_overlay: Spring::new(springs::DRAWER, sidebar_overlay_target(state)),
             inspector: Spring::new(springs::MODAL, flag(state.selected_capture.is_some())),
-            search_modal: Spring::new(springs::MODAL, flag(state.search_open)),
+            search_modal: Spring::new(springs::MODAL, flag(state.search_overlay.search_open)),
             search_results: Spring::new(springs::SNAPPY, search_results_target(state)),
             quick_capture_modal: Spring::new(springs::MODAL, flag(state.quick_capture_open)),
             theme_toggle: Spring::new(springs::SNAPPY, theme_toggle_target(state)),
@@ -270,7 +270,8 @@ impl MotionState {
             .set_target(sidebar_overlay_target(state));
         self.inspector
             .set_target(flag(state.selected_capture.is_some()));
-        self.search_modal.set_target(flag(state.search_open));
+        self.search_modal
+            .set_target(flag(state.search_overlay.search_open));
         self.search_results.set_target(search_results_target(state));
         self.quick_capture_modal
             .set_target(flag(state.quick_capture_open));
@@ -442,7 +443,7 @@ fn sidebar_overlay_target(state: &AppState) -> f32 {
 }
 
 fn search_results_target(state: &AppState) -> f32 {
-    flag(state.search_open && !state.search_query.trim().is_empty())
+    flag(state.search_overlay.search_open && !state.search_overlay.search_query.trim().is_empty())
 }
 
 fn theme_toggle_target(state: &AppState) -> f32 {
@@ -460,7 +461,7 @@ fn task_target(task: &crate::app::SpaceTask) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AppMessage, boot, update};
+    use crate::app::{AppMessage, CaptureMessage, boot, update};
     use crate::ui::theme::motion::springs::{DRAWER, MODAL, SNAPPY};
     use std::time::Duration;
 
@@ -646,7 +647,10 @@ mod tests {
         update(state, AppMessage::ToggleSearch);
         update(state, AppMessage::SearchQueryChanged("note".to_owned()));
         let cap_id_0 = state.captures[0].id.clone();
-        update(state, AppMessage::SelectCapture(cap_id_0));
+        update(
+            state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(cap_id_0)),
+        );
         motion.sync_targets(state);
         motion
     }
@@ -754,7 +758,10 @@ mod tests {
         assert_eq!(motion.reduced_motion_toggle.value(), 1.0);
         // Swapping Search -> Quick Capture under reduced motion snaps both
         // drawers instantly (the core keeps the two modals exclusive).
-        update(&mut state, AppMessage::ToggleQuickCapture);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+        );
         motion.sync_targets(&state);
         assert!(!motion.is_animating());
         assert_eq!(motion.quick_capture_modal.value(), 1.0);
@@ -787,7 +794,10 @@ mod tests {
     fn departing_capture_is_retained_while_inspector_slides_out() {
         let mut state = boot();
         let cap_id_0 = state.captures[0].id.clone();
-        update(&mut state, AppMessage::SelectCapture(cap_id_0));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(cap_id_0)),
+        );
         let mut motion = MotionState::from_state(&state);
         assert_eq!(
             motion.visible_inspector_capture_id(),
@@ -798,7 +808,10 @@ mod tests {
         // spring retracts.
         motion.tick_dt(FRAME);
         assert!(motion.inspector.value() > 0.0);
-        update(&mut state, AppMessage::DeselectCapture);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeselectCapture),
+        );
         motion.sync_targets(&state);
         let departing = state.captures[0].id.clone();
         assert_eq!(
@@ -820,14 +833,23 @@ mod tests {
     fn selecting_a_new_capture_replaces_departing_retention() {
         let mut state = boot();
         let cap_id_0 = state.captures[0].id.clone();
-        update(&mut state, AppMessage::SelectCapture(cap_id_0));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(cap_id_0)),
+        );
         let mut motion = MotionState::from_state(&state);
-        update(&mut state, AppMessage::DeselectCapture);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeselectCapture),
+        );
         motion.sync_targets(&state);
         assert!(motion.visible_inspector_capture_id().is_some());
 
         let cap_id_1 = state.captures[1].id.clone();
-        update(&mut state, AppMessage::SelectCapture(cap_id_1));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(cap_id_1)),
+        );
         motion.sync_targets(&state);
         assert_eq!(
             motion.visible_inspector_capture_id(),
@@ -839,10 +861,16 @@ mod tests {
     fn reduced_motion_deselect_clears_departing_immediately() {
         let mut state = boot();
         let cap_id_0 = state.captures[0].id.clone();
-        update(&mut state, AppMessage::SelectCapture(cap_id_0));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(cap_id_0)),
+        );
         update(&mut state, AppMessage::ToggleReducedMotion);
         let mut motion = MotionState::from_state(&state);
-        update(&mut state, AppMessage::DeselectCapture);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeselectCapture),
+        );
         motion.sync_targets(&state);
         assert!(!motion.is_animating());
         assert_eq!(motion.inspector.value(), 0.0);
@@ -862,7 +890,10 @@ mod tests {
             .clone();
         assert_eq!(motion.task_check_progress(&task), 0.0);
 
-        update(&mut state, AppMessage::ToggleTaskComplete(task.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task.clone())),
+        );
         motion.sync_targets(&state);
         assert!(motion.is_animating());
         motion.tick_dt(FRAME);
@@ -880,7 +911,10 @@ mod tests {
         assert_eq!(motion.task_check_progress(&task), 1.0);
 
         // Untoggle retracts the checkmark with the same spring.
-        update(&mut state, AppMessage::ToggleTaskComplete(task.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task.clone())),
+        );
         motion.sync_targets(&state);
         assert!(motion.is_animating());
         for _ in 0..60 {

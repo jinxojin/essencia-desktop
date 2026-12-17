@@ -13,7 +13,7 @@
 //! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
-use crate::app::{AppMessage, AppState};
+use crate::app::{AppMessage, AppState, PeerSyncMessage};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced, toggle_switch,
 };
@@ -61,7 +61,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 mode,
                 ButtonVariant::Ghost,
                 "Dismiss error",
-                Some(AppMessage::PeerSyncDismissError),
+                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError)),
             )
             .into(),
         );
@@ -184,7 +184,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             if peer.pairing_code.is_empty() {
                 None
             } else {
-                Some(AppMessage::PeerSyncCopyCodeRequested)
+                Some(AppMessage::PeerSync(
+                    PeerSyncMessage::PeerSyncCopyCodeRequested,
+                ))
             },
         )
         .into(),
@@ -207,12 +209,12 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             "PAIRING CODE",
             "ESSA2:...",
             &peer.paste_draft,
-            AppMessage::PeerSyncPasteDraftChanged,
+            |draft| AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(draft)),
             InputExtras {
                 hint: None,
                 mono: true,
                 id: None,
-                on_submit: Some(AppMessage::PeerSyncPairRequested),
+                on_submit: Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested)),
             },
         ))
         .width(Length::Fill)
@@ -242,7 +244,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             {
                 None
             } else {
-                Some(AppMessage::PeerSyncPairRequested)
+                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested))
             },
         )
         .into(),
@@ -304,7 +306,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 if peer.vault_resolving {
                     None
                 } else {
-                    Some(AppMessage::PeerSyncVaultMergeRequested)
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncVaultMergeRequested,
+                    ))
                 },
             )
             .into(),
@@ -321,7 +325,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 if peer.vault_resolving {
                     None
                 } else {
-                    Some(AppMessage::PeerSyncVaultEraseRequested)
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncVaultEraseRequested,
+                    ))
                 },
             )
             .into(),
@@ -334,7 +340,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 if peer.vault_resolving {
                     None
                 } else {
-                    Some(AppMessage::PeerSyncVaultConflictCancelled)
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncVaultConflictCancelled,
+                    ))
                 },
             )
             .into(),
@@ -345,7 +353,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     body.push(divider_subtle(mode).into());
     body.push(
         toggle_switch(mode, "Listen on LAN", peer.lan_listening, |_on| {
-            AppMessage::PeerSyncListenToggleRequested
+            AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested)
         })
         .into(),
     );
@@ -441,7 +449,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 if peer.lan_firewall_applying || !peer.lan_firewall.can_apply() {
                     None
                 } else {
-                    Some(AppMessage::PeerSyncApplyLanFirewallRequested)
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncApplyLanFirewallRequested,
+                    ))
                 },
             )
             .into(),
@@ -455,7 +465,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                     .as_deref()
                     .is_some_and(|preview| !preview.trim().is_empty())
                 {
-                    Some(AppMessage::PeerSyncCopyLanFirewallCommandRequested)
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested,
+                    ))
                 } else {
                     None
                 },
@@ -552,8 +564,8 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                         if unpairing {
                             None
                         } else {
-                            Some(AppMessage::PeerSyncUnpairRequested(
-                                device.device_id.clone(),
+                            Some(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncUnpairRequested(device.device_id.clone()),
                             ))
                         },
                     )
@@ -577,7 +589,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             if peer.syncing || peer.paired_devices.is_empty() {
                 None
             } else {
-                Some(AppMessage::PeerSyncSyncNowRequested)
+                Some(AppMessage::PeerSync(
+                    PeerSyncMessage::PeerSyncSyncNowRequested,
+                ))
             },
         )
         .into(),
@@ -641,7 +655,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
-                AppMessage::PeerSyncSyncImagesToggled(on)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on))
             }),
             card_description(
                 mode,
@@ -649,7 +663,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
-                AppMessage::PeerSyncSyncAudioToggled(on)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on))
             }),
             card_description(
                 mode,
@@ -657,7 +671,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
-                AppMessage::PeerSyncAllowRelayToggled(on)
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(on))
             }),
             card_description(
                 mode,
@@ -682,7 +696,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
 mod tests {
     use super::*;
     use crate::app::SettingsTab;
-    use crate::app::{ThemeMode, boot_with_theme, update, update_with_effects};
+    use crate::app::{PeerSyncEffect, ThemeMode, boot_with_theme, update, update_with_effects};
     use crate::ui::views::settings::settings;
     #[test]
     fn peer_sync_section_constructs_in_every_theme_and_state() {
@@ -740,7 +754,10 @@ mod tests {
             state.peer_sync.loading = true;
             state.peer_sync.unpairing_device_id = Some("b1b2b3b4b5b6b7b8".to_owned());
             let _ = settings(&state);
-            update(&mut state, AppMessage::PeerSyncDismissError);
+            update(
+                &mut state,
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+            );
             assert_eq!(state.peer_sync.error, None);
             let _ = settings(&state);
 
@@ -760,8 +777,8 @@ mod tests {
         assert_eq!(
             fx,
             vec![
-                crate::app::AppEffect::StoreLoadPeerSyncInfo,
-                crate::app::AppEffect::StoreSetLanListening { on: true }
+                crate::app::AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo),
+                crate::app::AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening { on: true })
             ]
         );
         assert_eq!(state.settings_tab, Some(SettingsTab::PeerSync));

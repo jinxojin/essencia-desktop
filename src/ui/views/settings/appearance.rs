@@ -13,7 +13,7 @@
 //! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
-use crate::app::{AppMessage, AppState, SettingsTab, ThemeMode};
+use crate::app::{AppMessage, AppState, CaptureMessage, SettingsTab, ThemeMode};
 use crate::ui::components::controls::{
     animated_toggle_switch, animated_toggle_switch_inert, clickable_chip, toggle_switch,
 };
@@ -134,7 +134,7 @@ pub(super) fn appearance_section<'a>(
         mode,
         "Clipboard auto-detect",
         state.clipboard_suggest_enabled,
-        AppMessage::SetClipboardSuggestEnabled,
+        |on| AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on)),
     )
     .width(Length::Fill)
     .into();
@@ -278,14 +278,20 @@ mod tests {
             "switch renders on by default"
         );
         let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(&mut state, AppMessage::SetClipboardSuggestEnabled(false));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(false)),
+        );
         assert!(!state.clipboard_suggest_enabled);
         assert!(
             state.clipboard_preview.is_none(),
             "off clears the suggestion banner"
         );
         let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(&mut state, AppMessage::SetClipboardSuggestEnabled(true));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(true)),
+        );
         assert!(state.clipboard_suggest_enabled);
         let _ = settings_with_motion(&state, &MotionState::from_state(&state));
     }

@@ -15,8 +15,8 @@
 
 use crate::app::ipc_runtime::global_compositor_snippet;
 use crate::app::{
-    AppMessage, AppState, GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction, ThemeMode,
-    WorkspaceView,
+    AppMessage, AppState, GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction, HotkeyMessage,
+    ThemeMode, WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::compact_copy_button;
@@ -118,7 +118,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         if idx > 0 {
             body.push(divider_subtle(mode).into());
         }
-        let rebinding = state.rebinding_hotkey == Some(action);
+        let rebinding = state.hotkey_rebind.rebinding_hotkey == Some(action);
         let keycap_label = if rebinding {
             "PRESS KEYS...".to_owned()
         } else {
@@ -129,7 +129,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 keycap_button(
                     mode,
                     keycap_label,
-                    Some(AppMessage::BeginHotkeyRebind(action)),
+                    Some(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(action))),
                     rebinding,
                 )
                 .into(),
@@ -152,7 +152,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
             .into(),
         );
     }
-    if let Some(feedback) = &state.hotkey_rebind_feedback {
+    if let Some(feedback) = &state.hotkey_rebind.hotkey_rebind_feedback {
         body.push(
             text(feedback)
                 .font(UI_FONT)
@@ -169,7 +169,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 mode,
                 ButtonVariant::Ghost,
                 "Reset to defaults",
-                Some(AppMessage::ResetHotkeyBindings),
+                Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
             )
             .into(),
             text("Restores the original bundled shortcut table.")
@@ -276,7 +276,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         if idx > 0 {
             ipc_body.push(divider_subtle(mode).into());
         }
-        let rebinding = state.rebinding_global_hotkey == Some(action);
+        let rebinding = state.hotkey_rebind.rebinding_global_hotkey == Some(action);
         let keycap_label = if rebinding {
             "PRESS KEYS...".to_owned()
         } else {
@@ -287,7 +287,9 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 keycap_button(
                     mode,
                     keycap_label,
-                    Some(AppMessage::BeginGlobalHotkeyRebind(action)),
+                    Some(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+                        action,
+                    ))),
                     rebinding,
                 )
                 .into(),
@@ -310,7 +312,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
             .into(),
         );
     }
-    if let Some(feedback) = &state.global_hotkey_rebind_feedback {
+    if let Some(feedback) = &state.hotkey_rebind.global_hotkey_rebind_feedback {
         ipc_body.push(
             text(feedback)
                 .font(UI_FONT)
@@ -327,7 +329,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 mode,
                 ButtonVariant::Ghost,
                 "Reset to defaults",
-                Some(AppMessage::ResetGlobalHotkeyBindings),
+                Some(AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings)),
             )
             .into(),
             text("Restores Super+Alt+E (capture), Super+Alt+R (voice), Super+Alt+K (search).")
@@ -357,7 +359,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                     mode,
                     ButtonVariant::Secondary,
                     "Configure Global Shortcuts",
-                    Some(AppMessage::OpenGlobalShortcutPortal),
+                    Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
                 )
                 .into(),
                 text("Opens the desktop's own GlobalShortcuts dialog — portal-bound shortcuts stay user-owned.")
@@ -412,7 +414,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                             mode,
                             ButtonVariant::Secondary,
                             "Apply to ~/.config/niri/config.kdl",
-                            Some(AppMessage::ApplyNiriGlobalHotkeys),
+                            Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
                         )
                         .into(),
                         text("Opt-in: replaces the managed block in your Niri config and keeps a .bak backup.")
@@ -453,7 +455,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 mod tests {
     use super::*;
     use crate::app::SettingsTab;
-    use crate::app::{ThemeMode, boot_with_theme, update, update_with_effects};
+    use crate::app::{HotkeyEffect, ThemeMode, boot_with_theme, update, update_with_effects};
     use crate::ui::views::settings::settings;
     #[test]
     fn hotkey_reference_tracks_the_canonical_sidebar_nav_list() {
@@ -492,20 +494,25 @@ mod tests {
         // Click-to-rebind: the keycap dispatches BeginHotkeyRebind.
         update(
             &mut state,
-            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+            AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
         );
-        assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+        assert_eq!(
+            state.hotkey_rebind.rebinding_hotkey,
+            Some(HotkeyAction::Search)
+        );
         let _ = settings(&state); // "PRESS KEYS..." row builds without panic
 
         // A combo owned by another action shows conflict copy and the row
         // stays in capture mode.
         update(
             &mut state,
-            AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+            AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::ToggleSidebar,
+            )),
         );
         update(
             &mut state,
-            AppMessage::HotkeyCandidate {
+            AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: crate::app::HotkeyCombo {
                     command: true,
                     alt: false,
@@ -513,15 +520,16 @@ mod tests {
                     shift: false,
                     key: "k".to_owned(),
                 },
-            },
+            }),
         );
         let feedback = state
+            .hotkey_rebind
             .hotkey_rebind_feedback
             .clone()
             .expect("conflict feedback");
         assert!(feedback.contains("Spotlight Search"));
         assert_eq!(
-            state.rebinding_hotkey,
+            state.hotkey_rebind.rebinding_hotkey,
             Some(HotkeyAction::ToggleSidebar),
             "a rejected combo keeps capture mode open"
         );
@@ -530,11 +538,11 @@ mod tests {
         // A valid combo saves and the section re-renders with the new keycap.
         update(
             &mut state,
-            AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+            AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
         );
         update(
             &mut state,
-            AppMessage::HotkeyCandidate {
+            AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: crate::app::HotkeyCombo {
                     command: true,
                     alt: false,
@@ -542,10 +550,10 @@ mod tests {
                     shift: false,
                     key: "j".to_owned(),
                 },
-            },
+            }),
         );
         assert_eq!(state.hotkey_bindings.search.label(), "CTRL+J");
-        assert_eq!(state.rebinding_hotkey, None);
+        assert_eq!(state.hotkey_rebind.rebinding_hotkey, None);
         let _ = settings(&state);
     }
 
@@ -555,11 +563,13 @@ mod tests {
         state.settings_tab = Some(SettingsTab::Hotkeys);
         update(
             &mut state,
-            AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+            AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::ToggleSidebar,
+            )),
         );
         update(
             &mut state,
-            AppMessage::HotkeyCandidate {
+            AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: crate::app::HotkeyCombo {
                     command: false,
                     alt: true,
@@ -567,17 +577,20 @@ mod tests {
                     shift: false,
                     key: "b".to_owned(),
                 },
-            },
+            }),
         );
         assert!(state.hotkey_bindings.sidebar.alt);
         let _ = settings(&state);
 
         // Esc from the keyboard mapper cancels capture mode.
         update(&mut state, AppMessage::CloseOverlay);
-        assert_eq!(state.rebinding_hotkey, None);
+        assert_eq!(state.hotkey_rebind.rebinding_hotkey, None);
 
         // Reset restores the bundled table.
-        update(&mut state, AppMessage::ResetHotkeyBindings);
+        update(
+            &mut state,
+            AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings),
+        );
         assert_eq!(state.hotkey_bindings, crate::app::HotkeyBindings::default());
         let _ = settings(&state);
     }
@@ -615,8 +628,8 @@ mod tests {
                 let mut state = boot_with_theme(ThemeMode::Dark);
                 state.settings_tab = Some(SettingsTab::Hotkeys);
                 state.global_hotkey_status = status.clone();
-                state.rebinding_global_hotkey = rebinding;
-                state.global_hotkey_rebind_feedback = Some(
+                state.hotkey_rebind.rebinding_global_hotkey = rebinding;
+                state.hotkey_rebind.global_hotkey_rebind_feedback = Some(
                     "SUPER+ALT+R is already bound to Global Voice Recording - pick another combo."
                         .to_owned(),
                 );
@@ -631,10 +644,12 @@ mod tests {
         state.settings_tab = Some(SettingsTab::Hotkeys);
         update(
             &mut state,
-            AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+            AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+                GlobalHotkeyAction::Capture,
+            )),
         );
         assert_eq!(
-            state.rebinding_global_hotkey,
+            state.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture)
         );
         let _ = settings(&state);
@@ -642,7 +657,7 @@ mod tests {
         // Conflict with the Search default: capture stays open, copy names both sides.
         let _ = update_with_effects(
             &mut state,
-            AppMessage::CommitGlobalHotkeyRebind {
+            AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
                 combo: crate::app::HotkeyCombo {
                     command: false,
                     super_key: true,
@@ -650,23 +665,24 @@ mod tests {
                     shift: false,
                     key: "k".to_owned(),
                 },
-            },
+            }),
         );
         let feedback = state
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .clone()
             .expect("conflict copy");
         assert!(feedback.contains("SUPER+ALT+K"));
         assert!(feedback.contains("Global Search"));
         assert_eq!(
-            state.rebinding_global_hotkey,
+            state.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture)
         );
 
         // Ctrl-bearing combos are rejected by the runtime contract.
         let _ = update_with_effects(
             &mut state,
-            AppMessage::CommitGlobalHotkeyRebind {
+            AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
                 combo: crate::app::HotkeyCombo {
                     command: true,
                     super_key: true,
@@ -674,17 +690,17 @@ mod tests {
                     shift: false,
                     key: "e".to_owned(),
                 },
-            },
+            }),
         );
         assert_eq!(
-            state.rebinding_global_hotkey,
+            state.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture)
         );
 
         // A free Super+Alt+T saves, clears capture, and persists the table.
         let effects = update_with_effects(
             &mut state,
-            AppMessage::CommitGlobalHotkeyRebind {
+            AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
                 combo: crate::app::HotkeyCombo {
                     command: false,
                     super_key: true,
@@ -692,18 +708,23 @@ mod tests {
                     shift: false,
                     key: "t".to_owned(),
                 },
-            },
+            }),
         );
         assert_eq!(state.global_hotkey_bindings.capture.key, "t");
-        assert_eq!(state.rebinding_global_hotkey, None);
-        assert!(state.global_hotkey_rebind_feedback.is_none());
+        assert_eq!(state.hotkey_rebind.rebinding_global_hotkey, None);
+        assert!(state.hotkey_rebind.global_hotkey_rebind_feedback.is_none());
         assert!(matches!(
             effects.as_slice(),
-            [crate::app::AppEffect::StoreSaveGlobalHotkeys { .. }]
+            [crate::app::AppEffect::Hotkey(
+                HotkeyEffect::StoreSaveGlobalHotkeys { .. }
+            )]
         ));
 
         // Reset restores the bundled table.
-        update(&mut state, AppMessage::ResetGlobalHotkeyBindings);
+        update(
+            &mut state,
+            AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings),
+        );
         assert_eq!(
             state.global_hotkey_bindings,
             crate::app::GlobalHotkeyBindings::default()
@@ -715,14 +736,22 @@ mod tests {
     fn portal_and_niri_messages_emit_hotkey_family_effects() {
         let mut state = boot_with_theme(ThemeMode::Light);
         assert_eq!(
-            update_with_effects(&mut state, AppMessage::OpenGlobalShortcutPortal),
-            vec![crate::app::AppEffect::OpenGlobalShortcutPortal]
+            update_with_effects(
+                &mut state,
+                AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)
+            ),
+            vec![crate::app::AppEffect::Hotkey(
+                HotkeyEffect::OpenGlobalShortcutPortal
+            )]
         );
-        let effects = update_with_effects(&mut state, AppMessage::ApplyNiriGlobalHotkeys);
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys),
+        );
         assert_eq!(effects.len(), 1);
         assert!(effects[0].is_hotkey());
         match &effects[0] {
-            crate::app::AppEffect::ApplyNiriGlobalHotkeys { bindings } => {
+            crate::app::AppEffect::Hotkey(HotkeyEffect::ApplyNiriGlobalHotkeys { bindings }) => {
                 assert_eq!(
                     *bindings,
                     crate::app::GlobalHotkeyBindings::default().encode()

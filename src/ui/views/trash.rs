@@ -17,7 +17,8 @@ use iced::widget::{Column, Row, column, mouse_area, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    AppMessage, AppState, Capture, ContextMenuTarget, ThemeMode, trash_days_remaining,
+    AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget, ThemeMode,
+    trash_days_remaining,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
 use crate::ui::components::feedback::empty_state;
@@ -56,14 +57,14 @@ fn empty_trash_control(state: &AppState) -> Element<'static, AppMessage> {
                 mode,
                 ButtonVariant::Destructive,
                 "Empty trash",
-                Some(AppMessage::ConfirmEmptyTrash),
+                Some(AppMessage::Capture(CaptureMessage::ConfirmEmptyTrash)),
             )
             .into(),
             action_button(
                 mode,
                 ButtonVariant::Ghost,
                 "Cancel",
-                Some(AppMessage::CancelEmptyTrash),
+                Some(AppMessage::Capture(CaptureMessage::CancelEmptyTrash)),
             )
             .into(),
         ])
@@ -77,7 +78,7 @@ fn empty_trash_control(state: &AppState) -> Element<'static, AppMessage> {
             if state.trashed_captures.is_empty() {
                 None
             } else {
-                Some(AppMessage::RequestEmptyTrash)
+                Some(AppMessage::Capture(CaptureMessage::RequestEmptyTrash))
             },
         )
         .into()
@@ -124,14 +125,18 @@ fn trash_row(
             mode,
             ButtonVariant::Primary,
             "Restore",
-            Some(AppMessage::RestoreCapture(capture.id.clone())),
+            Some(AppMessage::Capture(CaptureMessage::RestoreCapture(
+                capture.id.clone(),
+            ))),
         )
         .into(),
         action_button(
             mode,
             ButtonVariant::Ghost,
             "Delete permanently",
-            Some(AppMessage::PermanentlyDeleteCapture(capture.id.clone())),
+            Some(AppMessage::Capture(
+                CaptureMessage::PermanentlyDeleteCapture(capture.id.clone()),
+            )),
         )
         .into(),
     ])
@@ -252,7 +257,10 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut state = boot_with_theme(mode);
             let id = state.captures[0].id.clone();
-            update(&mut state, AppMessage::TrashCapture(id));
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::TrashCapture(id)),
+            );
             assert_eq!(state.trashed_captures.len(), 1);
             let _element: Element<'_, AppMessage> = trash(&state);
         }
@@ -262,18 +270,33 @@ mod tests {
     fn empty_trash_confirmation_is_inline_and_cancelable() {
         let mut state = boot_with_theme(ThemeMode::Dark);
         let id = state.captures[0].id.clone();
-        update(&mut state, AppMessage::TrashCapture(id));
-        update(&mut state, AppMessage::RequestEmptyTrash);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id)),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::RequestEmptyTrash),
+        );
         assert!(
             state.confirming_empty_trash,
             "core raises the inline confirm"
         );
         let _: Element<'_, AppMessage> = trash(&state);
-        update(&mut state, AppMessage::CancelEmptyTrash);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::CancelEmptyTrash),
+        );
         assert!(!state.confirming_empty_trash);
         let _: Element<'_, AppMessage> = trash(&state);
-        update(&mut state, AppMessage::RequestEmptyTrash);
-        update(&mut state, AppMessage::ConfirmEmptyTrash);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::RequestEmptyTrash),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ConfirmEmptyTrash),
+        );
         assert!(
             state.trashed_captures.is_empty(),
             "confirm purges everything"
@@ -285,9 +308,15 @@ mod tests {
     fn restore_dispatch_returns_capture_to_the_active_list() {
         let mut state = boot_with_theme(ThemeMode::Dark);
         let id = state.captures[0].id.clone();
-        update(&mut state, AppMessage::TrashCapture(id.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id.clone())),
+        );
         assert!(state.captures.iter().all(|c| c.id != id));
-        update(&mut state, AppMessage::RestoreCapture(id.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::RestoreCapture(id.clone())),
+        );
         assert!(state.captures.iter().any(|c| c.id == id));
         assert!(state.trashed_captures.is_empty());
     }

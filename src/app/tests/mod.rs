@@ -90,12 +90,14 @@ fn backup_and_sync_outcomes_raise_global_toasts() {
     // Export success: info toast naming the folder.
     update(
         &mut state,
-        AppMessage::ExportBackupFinished(Ok(BackupExportOutcome {
-            folder: "/data/exports/essencia-backup-20261215-101500".to_owned(),
-            media_referenced: 0,
-            media_exported: 0,
-            media_skipped: 0,
-        })),
+        AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(
+            BackupExportOutcome {
+                folder: "/data/exports/essencia-backup-20261215-101500".to_owned(),
+                media_referenced: 0,
+                media_exported: 0,
+                media_skipped: 0,
+            },
+        ))),
     );
     let toast = state.toast.clone().expect("export success toast");
     assert_eq!(toast.tone, ToastTone::Info);
@@ -109,7 +111,9 @@ fn backup_and_sync_outcomes_raise_global_toasts() {
     // Export failure: pinned error toast with the reason verbatim.
     update(
         &mut state,
-        AppMessage::ExportBackupFinished(Err("disk full".to_owned())),
+        AppMessage::Backup(BackupMessage::ExportBackupFinished(Err(
+            "disk full".to_owned()
+        ))),
     );
     let toast = state.toast.clone().expect("export failure toast");
     assert_eq!(toast.tone, ToastTone::Error);
@@ -119,16 +123,18 @@ fn backup_and_sync_outcomes_raise_global_toasts() {
     // Import success: info toast with the honest counts summary.
     update(
         &mut state,
-        AppMessage::ImportBackupFinished(Ok(BackupImportOutcome {
-            captures: 2,
-            trashed_captures: 0,
-            tasks: 1,
-            collections: 1,
-            events: 0,
-            media_referenced: 0,
-            media_imported: 0,
-            media_skipped: 0,
-        })),
+        AppMessage::Backup(BackupMessage::ImportBackupFinished(Ok(
+            BackupImportOutcome {
+                captures: 2,
+                trashed_captures: 0,
+                tasks: 1,
+                collections: 1,
+                events: 0,
+                media_referenced: 0,
+                media_imported: 0,
+                media_skipped: 0,
+            },
+        ))),
     );
     let toast = state.toast.clone().expect("import success toast");
     assert_eq!(toast.tone, ToastTone::Info);
@@ -138,7 +144,9 @@ fn backup_and_sync_outcomes_raise_global_toasts() {
     // Import failure: pinned error toast.
     update(
         &mut state,
-        AppMessage::ImportBackupFinished(Err("no backup.json found".to_owned())),
+        AppMessage::Backup(BackupMessage::ImportBackupFinished(Err(
+            "no backup.json found".to_owned(),
+        ))),
     );
     let toast = state.toast.clone().expect("import failure toast");
     assert_eq!(toast.tone, ToastTone::Error);
@@ -148,7 +156,9 @@ fn backup_and_sync_outcomes_raise_global_toasts() {
     // Peer sync failure: pinned error toast over the panel copy.
     update(
         &mut state,
-        AppMessage::PeerSyncSyncFinished(Err("Sync now reached no peers".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Err(
+            "Sync now reached no peers".to_owned(),
+        ))),
     );
     let toast = state.toast.clone().expect("sync failure toast");
     assert_eq!(toast.tone, ToastTone::Error);
@@ -293,18 +303,27 @@ fn reset_mock_data_restores_pristine_state() {
     let pristine = boot();
     update(
         &mut state,
-        AppMessage::QuickCaptureTitleChanged("x".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged("x".to_owned())),
     );
-    update(&mut state, AppMessage::QuickCaptureSave);
-    update(&mut state, AppMessage::CaptureClipboard);
     update(
         &mut state,
-        AppMessage::ToggleTaskComplete("task-2".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
     );
-    update(&mut state, AppMessage::CreateCollection("Temp".to_owned()));
     update(
         &mut state,
-        AppMessage::DeleteCapture("cap-note-2".to_owned()),
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleTaskComplete("task-2".to_owned())),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CreateCollection("Temp".to_owned())),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteCapture("cap-note-2".to_owned())),
     );
     update(&mut state, AppMessage::SimulateError("bad".to_owned()));
     update(&mut state, AppMessage::ResetMockData);
@@ -321,12 +340,18 @@ fn reset_mock_data_restores_pristine_state() {
 #[test]
 fn pending_changes_stay_honestly_offline() {
     let mut state = boot();
-    update(&mut state, AppMessage::QuickCaptureSave); // empty -> ignored
     update(
         &mut state,
-        AppMessage::QuickCaptureBodyChanged("body".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    ); // empty -> ignored
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureBodyChanged("body".to_owned())),
     );
-    update(&mut state, AppMessage::QuickCaptureSave);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     assert_eq!(state.pending_changes.len(), 1);
     assert!(!state.sync_status.connected);
     assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
@@ -574,15 +599,26 @@ fn reset_clears_new_ui_state_fields() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::SelectLibraryFilter(Some(CaptureKind::Web)),
+        AppMessage::Capture(CaptureMessage::SelectLibraryFilter(Some(CaptureKind::Web))),
     );
-    update(&mut state, AppMessage::ToggleQuickCapture);
-    update(&mut state, AppMessage::DismissClipboardBanner);
     update(
         &mut state,
-        AppMessage::CollectionDraftChanged("Sample pile".to_owned()),
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
     );
-    update(&mut state, AppMessage::SubmitCollectionDraft);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CollectionDraftChanged(
+            "Sample pile".to_owned(),
+        )),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SubmitCollectionDraft),
+    );
     update(&mut state, AppMessage::ResetMockData);
     assert_eq!(state, boot());
 }
@@ -592,9 +628,12 @@ fn close_overlay_dismisses_modal_first_then_inspector() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::SelectCapture("cap-note-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
     );
-    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
     update(
         &mut state,
         AppMessage::SearchQueryChanged("note".to_owned()),
@@ -604,9 +643,9 @@ fn close_overlay_dismisses_modal_first_then_inspector() {
     // inspector selection.
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.quick_capture_open);
-    assert!(!state.search_open);
+    assert!(!state.search_overlay.search_open);
     assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
-    assert_eq!(state.search_selected_index, 0);
+    assert_eq!(state.search_overlay.search_selected_index, 0);
     // Tier 2: no modal open, so CloseOverlay dismisses the inspector.
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.selected_capture, None);
@@ -620,7 +659,7 @@ fn close_overlay_esc_chain_prefers_modal_then_sidebar_overlay_then_inspector() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::SelectCapture("cap-note-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
     );
     update(&mut state, AppMessage::OpenSidebarOverlay);
     update(&mut state, AppMessage::ToggleSearch);
@@ -630,7 +669,7 @@ fn close_overlay_esc_chain_prefers_modal_then_sidebar_overlay_then_inspector() {
     update(&mut state, AppMessage::OpenSidebarOverlay);
     // Tier 1: modal wins over everything.
     update(&mut state, AppMessage::CloseOverlay);
-    assert!(!state.search_open);
+    assert!(!state.search_overlay.search_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
     assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
     // Tier 2: the overlay sidebar collapses before the inspector.
@@ -721,13 +760,20 @@ fn new_local_entities_mint_uuidv7_ids() {
     // Quick capture with a due date mints a UUIDv7 capture and task.
     update(
         &mut state,
-        AppMessage::QuickCaptureTitleChanged("Uuid idea".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged(
+            "Uuid idea".to_owned(),
+        )),
     );
     update(
         &mut state,
-        AppMessage::QuickCaptureDueChanged("tomorrow".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureDueChanged(
+            "tomorrow".to_owned(),
+        )),
     );
-    update(&mut state, AppMessage::QuickCaptureSave);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     let capture_id = state.captures.last().unwrap().id.clone();
     assert!(is_uuidv7(&capture_id), "capture id {capture_id}");
     assert!(
@@ -736,13 +782,16 @@ fn new_local_entities_mint_uuidv7_ids() {
     );
 
     // Clipboard capture (mock handoff preview).
-    update(&mut state, AppMessage::CaptureClipboard);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
     assert!(is_uuidv7(&state.captures.last().unwrap().id.clone()));
 
     // Manual collection.
     update(
         &mut state,
-        AppMessage::CreateCollection("Uuid pile".to_owned()),
+        AppMessage::Capture(CaptureMessage::CreateCollection("Uuid pile".to_owned())),
     );
     let collection_id = state.collections.last().unwrap().id.clone();
     assert!(is_uuidv7(&collection_id), "collection id {collection_id}");
@@ -766,62 +815,80 @@ fn local_mutations_emit_store_effects() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::QuickCaptureTitleChanged("Persist me".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged(
+            "Persist me".to_owned(),
+        )),
     );
-    let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     assert_eq!(fx.len(), 1);
     let quick_id = state.captures.last().unwrap().id.clone();
     assert!(is_uuidv7(&quick_id), "quick capture id {quick_id}");
-    assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == quick_id));
+    assert!(
+        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveCapture{ capture }) if capture.id == quick_id)
+    );
 
-    let fx = update_with_effects(&mut state, AppMessage::CaptureClipboard);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
     let clipboard_id = state.captures.last().unwrap().id.clone();
     assert!(
         is_uuidv7(&clipboard_id),
         "clipboard capture id {clipboard_id}"
     );
     assert!(
-        matches!(&fx[0], AppEffect::StoreSaveCapture { capture } if capture.id == clipboard_id)
+        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveCapture{ capture }) if capture.id == clipboard_id)
     );
 
     let fx = update_with_effects(
         &mut state,
-        AppMessage::ToggleTaskComplete("task-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::ToggleTaskComplete("task-1".to_owned())),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreToggleTask {
+        vec![AppEffect::Capture(CaptureEffect::StoreToggleTask {
             task_id: "task-1".to_owned(),
             status: TaskStatus::Completed
-        }]
+        })]
     );
 
-    let fx = update_with_effects(&mut state, AppMessage::CreateCollection("Pile".to_owned()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CreateCollection("Pile".to_owned())),
+    );
     assert!(
-        matches!(&fx[0], AppEffect::StoreSaveCollection { collection } if collection.name == "Pile")
+        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveCollection{ collection }) if collection.name == "Pile")
     );
     let col_id = state.collections.last().unwrap().id.clone();
     let fx = update_with_effects(
         &mut state,
-        AppMessage::ToggleCollectionMembership {
+        AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
             capture_id: "cap-note-1".to_owned(),
             collection_id: col_id.clone(),
-        },
+        }),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
-            collection_id: col_id
-        }]
+        vec![AppEffect::Capture(
+            CaptureEffect::StoreToggleCollectionMembership {
+                capture_id: "cap-note-1".to_owned(),
+                collection_id: col_id
+            }
+        )]
     );
 
-    let fx = update_with_effects(&mut state, AppMessage::DeleteCapture(quick_id.clone()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteCapture(quick_id.clone())),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreDeleteCapture {
+        vec![AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
             capture_id: quick_id
-        }]
+        })]
     );
 
     let fx = update_with_effects(&mut state, AppMessage::ResetMockData);
@@ -851,13 +918,13 @@ fn clear_workspace_clears_local_lists_and_refuses_when_connected() {
 
 #[test]
 fn effect_routing_helpers_split_mcp_and_store_families() {
-    assert!(AppEffect::McpCheckHealth.is_mcp());
-    assert!(!AppEffect::McpCheckHealth.is_store());
+    assert!(AppEffect::Mcp(McpEffect::McpCheckHealth).is_mcp());
+    assert!(!AppEffect::Mcp(McpEffect::McpCheckHealth).is_store());
     assert!(
-        AppEffect::McpSearchRemote {
+        AppEffect::Mcp(McpEffect::McpSearchRemote {
             seq: 1,
             query: "x".to_owned()
-        }
+        })
         .is_mcp()
     );
     assert!(AppEffect::StoreReloadWorkspace.is_store());
@@ -875,7 +942,7 @@ fn effect_routing_helpers_split_mcp_and_store_families() {
 fn reset_still_restores_pristine_state_with_new_persistence_fields() {
     let mut state = boot();
     let _ = update_with_effects(&mut state, AppMessage::PersistenceFailed("boom".to_owned()));
-    state.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+    state.search_overlay.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
     state.db_location = "in-memory".to_owned();
     update(&mut state, AppMessage::ResetMockData);
     assert_eq!(state, boot());
@@ -903,16 +970,27 @@ fn store_mode_is_quiet_honest_and_task_delete_wired() {
     // Local mutations persist directly: zero phantom pending changes.
     update(
         &mut state,
-        AppMessage::QuickCaptureBodyChanged("quiet body".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureBodyChanged(
+            "quiet body".to_owned(),
+        )),
     );
-    let fx = update_with_effects(&mut state, AppMessage::QuickCaptureSave);
-    assert!(matches!(&fx[0], AppEffect::StoreSaveCapture { .. }));
-    let fx = update_with_effects(&mut state, AppMessage::DeleteTask("task-db-1".to_owned()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
+    assert!(matches!(
+        &fx[0],
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { .. })
+    ));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteTask("task-db-1".to_owned())),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreDeleteTask {
+        vec![AppEffect::Capture(CaptureEffect::StoreDeleteTask {
             task_id: "task-db-1".to_owned()
-        }]
+        })]
     );
     assert!(!state.tasks.iter().any(|t| t.id == "task-db-1"));
     assert!(
@@ -981,13 +1059,24 @@ fn store_mode_fallback_labels_drop_sample_suffix() {
     );
     update(
         &mut state,
-        AppMessage::QuickCaptureBodyChanged("body only".to_owned()),
+        AppMessage::Capture(CaptureMessage::QuickCaptureBodyChanged(
+            "body only".to_owned(),
+        )),
     );
-    update(&mut state, AppMessage::QuickCaptureSave);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     assert_eq!(state.captures.last().unwrap().title, UNTITLED_NOTE_TITLE);
-    update(&mut state, AppMessage::CaptureClipboard);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
     assert_eq!(state.captures.last().unwrap().title, CLIPBOARD_NOTE_TITLE);
-    update(&mut state, AppMessage::SubmitCollectionDraft);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SubmitCollectionDraft),
+    );
     assert_eq!(
         state.collections.last().unwrap().name,
         UNTITLED_COLLECTION_NAME
@@ -997,19 +1086,31 @@ fn store_mode_fallback_labels_drop_sample_suffix() {
 #[test]
 fn delete_event_removes_from_state_and_refuses_when_connected() {
     let mut state = boot();
-    let fx = update_with_effects(&mut state, AppMessage::DeleteEvent("evt-1".to_owned()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteEvent("evt-1".to_owned())),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreDeleteEvent {
+        vec![AppEffect::Capture(CaptureEffect::StoreDeleteEvent {
             event_id: "evt-1".to_owned()
-        }]
+        })]
     );
     assert!(!state.events.iter().any(|e| e.id == "evt-1"));
     // Unknown ids are honest no-ops.
-    assert!(update_with_effects(&mut state, AppMessage::DeleteEvent("nope".to_owned())).is_empty());
+    assert!(
+        update_with_effects(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeleteEvent("nope".to_owned()))
+        )
+        .is_empty()
+    );
     // Connected refusal: honest banner, no destructive local effect.
     state.sync_status.connected = true;
-    let fx = update_with_effects(&mut state, AppMessage::DeleteEvent("evt-2".to_owned()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteEvent("evt-2".to_owned())),
+    );
     assert!(fx.is_empty());
     assert!(state.mcp_error.is_some());
     assert!(state.events.iter().any(|e| e.id == "evt-2"));
@@ -1020,23 +1121,26 @@ fn close_overlay_precedence_menu_then_lightbox_then_edit_then_modal() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::SelectCapture("cap-note-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
     );
     // The Quick Capture modal auto-collapses an Overlay sidebar when it
     // opens, so raise the sidebar overlay only after the modal is open.
-    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
     update(&mut state, AppMessage::OpenSidebarOverlay);
     update(
         &mut state,
-        AppMessage::StartEditCapture("cap-note-1".to_owned()),
+        AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
     );
     update(
         &mut state,
-        AppMessage::OpenImageLightbox {
+        AppMessage::Capture(CaptureMessage::OpenImageLightbox {
             path: "/tmp/shot.png".to_owned(),
             title: "Shot".to_owned(),
             caption: None,
-        },
+        }),
     );
     update(
         &mut state,
@@ -1047,9 +1151,9 @@ fn close_overlay_precedence_menu_then_lightbox_then_edit_then_modal() {
     assert!(state.image_lightbox.is_some());
     update(&mut state, AppMessage::CloseOverlay);
     assert!(state.image_lightbox.is_none());
-    assert!(state.editing_capture_id.is_some());
+    assert!(state.inline_edit.editing_capture_id.is_some());
     update(&mut state, AppMessage::CloseOverlay);
-    assert!(state.editing_capture_id.is_none());
+    assert!(state.inline_edit.editing_capture_id.is_none());
     assert!(state.quick_capture_open);
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.quick_capture_open);

@@ -12,7 +12,8 @@ use iced::widget::{Column, Row, Space, button, column, container, image, slider,
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, CaptureKind, TaskStatus, ThemeMode, format_mm_ss,
+    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, McpMessage, TaskStatus,
+    ThemeMode, format_mm_ss,
 };
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated, clickable_chip,
@@ -36,11 +37,11 @@ use super::{
 pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
     let path = capture.image_asset.as_deref()?;
     super::media::sample_image_handle(path)?;
-    Some(AppMessage::OpenImageLightbox {
+    Some(AppMessage::Capture(CaptureMessage::OpenImageLightbox {
         path: path.to_owned(),
         title: capture.title.clone(),
         caption: capture.image_caption.clone(),
-    })
+    }))
 }
 
 /// Honest footer copy — never echoes `sync_status.mode_label`, which lives
@@ -127,10 +128,10 @@ fn voice_memo_player(
                         ButtonVariant::Primary
                     },
                     if playing { "Pause" } else { "Play" },
-                    Some(AppMessage::AudioTogglePlay {
+                    Some(AppMessage::Capture(CaptureMessage::AudioTogglePlay {
                         capture_id: capture.id.clone(),
                         path: path.to_owned(),
-                    }),
+                    })),
                 )
                 .into(),
                 Space::new().width(Length::Fill).into(),
@@ -145,7 +146,7 @@ fn voice_memo_player(
         )
         .push(
             slider(0.0f32..=1.0f32, fraction, |fraction| {
-                AppMessage::AudioSeek { fraction }
+                AppMessage::Capture(CaptureMessage::AudioSeek { fraction })
             })
             .step(0.001_f32)
             .style(styles::audio_seek_style(mode))
@@ -165,7 +166,7 @@ pub fn inspector_with_motion<'a>(
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let editing = state.editing_capture_id.as_deref() == Some(capture.id.as_str());
+    let editing = state.inline_edit.editing_capture_id.as_deref() == Some(capture.id.as_str());
 
     let mut header_children: Vec<Element<'static, AppMessage>> =
         vec![section_label(mode, "DETAIL")];
@@ -178,7 +179,7 @@ pub fn inspector_with_motion<'a>(
         ButtonVariant::Ghost,
         "×",
         "Close",
-        Some(AppMessage::DeselectCapture),
+        Some(AppMessage::Capture(CaptureMessage::DeselectCapture)),
     ));
     let header = owned_row(header_children);
 
@@ -236,8 +237,8 @@ pub fn inspector_with_motion<'a>(
                     mode,
                     "TITLE",
                     "Capture title",
-                    &state.edit_title_draft,
-                    AppMessage::EditTitleChanged,
+                    &state.inline_edit.edit_title_draft,
+                    |title| AppMessage::Capture(CaptureMessage::EditTitleChanged(title)),
                     None,
                     false,
                 ),
@@ -245,8 +246,8 @@ pub fn inspector_with_motion<'a>(
                     mode,
                     "BODY",
                     "Body text",
-                    &state.edit_body_draft,
-                    AppMessage::EditBodyChanged,
+                    &state.inline_edit.edit_body_draft,
+                    |body| AppMessage::Capture(CaptureMessage::EditBodyChanged(body)),
                     None,
                     false,
                 ),
@@ -255,14 +256,14 @@ pub fn inspector_with_motion<'a>(
                         mode,
                         ButtonVariant::Primary,
                         "Save",
-                        Some(AppMessage::SaveCaptureEdit),
+                        Some(AppMessage::Capture(CaptureMessage::SaveCaptureEdit)),
                     )
                     .into(),
                     action_button(
                         mode,
                         ButtonVariant::Ghost,
                         "Cancel",
-                        Some(AppMessage::CancelCaptureEdit),
+                        Some(AppMessage::Capture(CaptureMessage::CancelCaptureEdit)),
                     )
                     .into(),
                 ])
@@ -468,7 +469,9 @@ pub fn inspector_with_motion<'a>(
                         .into(),
                     ])
                     .spacing(spacing::XS),
-                    Some(AppMessage::ToggleTaskComplete(task.id.clone())),
+                    Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                        task.id.clone(),
+                    ))),
                 );
                 let row = if can_delete_tasks {
                     owned_row(vec![
@@ -478,7 +481,9 @@ pub fn inspector_with_motion<'a>(
                             ButtonVariant::Ghost,
                             "×",
                             "Delete task",
-                            Some(AppMessage::DeleteTask(task.id.clone())),
+                            Some(AppMessage::Capture(CaptureMessage::DeleteTask(
+                                task.id.clone(),
+                            ))),
                         ),
                     ])
                     .align_y(Alignment::Center)
@@ -536,7 +541,9 @@ pub fn inspector_with_motion<'a>(
                             .into(),
                     ])
                     .spacing(spacing::XS),
-                    Some(AppMessage::SelectCapture(other.id.clone())),
+                    Some(AppMessage::Capture(CaptureMessage::SelectCapture(
+                        other.id.clone(),
+                    ))),
                 );
                 if index > 0 {
                     column![divider_subtle(mode), row]
@@ -591,9 +598,11 @@ pub fn inspector_with_motion<'a>(
                         mode,
                         collection.name.clone(),
                         capture.collection_ids.iter().any(|id| id == &collection_id),
-                        move |_| AppMessage::ToggleCollectionMembership {
-                            capture_id: capture_id.clone(),
-                            collection_id: collection_id.clone(),
+                        move |_| {
+                            AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
+                                capture_id: capture_id.clone(),
+                                collection_id: collection_id.clone(),
+                            })
                         },
                     )
                     .width(Length::Fill)
@@ -688,10 +697,10 @@ pub fn inspector_with_motion<'a>(
                         ButtonVariant::Primary,
                         "Accept",
                         if can_write {
-                            Some(AppMessage::McpAcceptTodoSuggestion {
+                            Some(AppMessage::Mcp(McpMessage::McpAcceptTodoSuggestion {
                                 record_id: sug.record_id.clone(),
                                 suggestion_id: sug.suggestion_id.clone(),
-                            })
+                            }))
                         } else {
                             None
                         },
@@ -747,7 +756,9 @@ pub fn inspector_with_motion<'a>(
                     mode,
                     ButtonVariant::Secondary,
                     label,
-                    Some(AppMessage::McpLoadTranscript(capture.id.clone())),
+                    Some(AppMessage::Mcp(McpMessage::McpLoadTranscript(
+                        capture.id.clone(),
+                    ))),
                 )
                 .into(),
             );
@@ -768,7 +779,9 @@ pub fn inspector_with_motion<'a>(
     // honest read-only note while Edit stays available (local editing).
     let mut action_children: Vec<Element<'static, AppMessage>> = vec![edit_icon_button(
         mode,
-        Some(AppMessage::StartEditCapture(capture.id.clone())),
+        Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
+            capture.id.clone(),
+        ))),
     )];
     if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
         action_children.push(
@@ -782,7 +795,9 @@ pub fn inspector_with_motion<'a>(
     } else {
         action_children.push(trash_icon_button(
             mode,
-            Some(AppMessage::TrashCapture(capture.id.clone())),
+            Some(AppMessage::Capture(CaptureMessage::TrashCapture(
+                capture.id.clone(),
+            ))),
         ));
     }
     let delete_section: Element<'static, AppMessage> = container(
@@ -829,7 +844,10 @@ mod tests {
 
     fn with_selection(mode: ThemeMode, capture_id: &str) -> AppState {
         let mut state = boot_with_theme(mode);
-        update(&mut state, AppMessage::SelectCapture(capture_id.to_owned()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.to_owned())),
+        );
         state
     }
 
@@ -959,18 +977,21 @@ mod tests {
         let mut state = boot_with_theme(ThemeMode::Dark);
         update(
             &mut state,
-            AppMessage::SelectCapture("cap-voice-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::SelectCapture("cap-voice-1".to_owned())),
         );
         let collection_id = state.collections[1].id.clone();
         update(
             &mut state,
-            AppMessage::ToggleCollectionMembership {
+            AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
                 capture_id: "cap-voice-1".to_owned(),
                 collection_id,
-            },
+            }),
         );
         let task_id = state.tasks[0].id.clone();
-        update(&mut state, AppMessage::ToggleTaskComplete(task_id));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+        );
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
     }
@@ -981,7 +1002,10 @@ mod tests {
         let mut motion = MotionState::from_state(&state);
         if let Some(task) = app::tasks_for_capture(&state, "cap-note-1").first() {
             let task_id = task.id.clone();
-            update(&mut state, AppMessage::ToggleTaskComplete(task_id.clone()));
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id.clone())),
+            );
             motion.sync_targets(&state);
             motion.tick_dt(1.0 / 60.0);
             assert!(
@@ -1037,7 +1061,10 @@ mod tests {
         assert!(footer_note(&memory).contains("no pending changes"));
         if let Some(task) = app::tasks_for_capture(&memory, "cap-voice-1").first() {
             let task_id = task.id.clone();
-            update(&mut memory, AppMessage::ToggleTaskComplete(task_id));
+            update(
+                &mut memory,
+                AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+            );
             assert!(footer_note(&memory).contains("pending local change"));
         }
     }
@@ -1052,7 +1079,10 @@ mod tests {
             .clone();
         let capture = app::selected_capture(&state).unwrap();
         let _: Element<'_, AppMessage> = inspector(&state, capture);
-        update(&mut state, AppMessage::DeleteTask(task.clone()));
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::DeleteTask(task.clone())),
+        );
         assert!(!state.tasks.iter().any(|t| t.id == task));
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
@@ -1108,8 +1138,8 @@ mod tests {
         // The chip's click message opens Spotlight prefilled with the tag.
         let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
         update(&mut state, AppMessage::SearchByTag("design".to_owned()));
-        assert!(state.search_open);
-        assert_eq!(state.search_query, "design");
+        assert!(state.search_overlay.search_open);
+        assert_eq!(state.search_overlay.search_query, "design");
     }
 
     #[test]
@@ -1118,9 +1148,12 @@ mod tests {
             let mut state = with_selection(mode, "cap-note-1");
             update(
                 &mut state,
-                AppMessage::StartEditCapture("cap-note-1".to_owned()),
+                AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
             );
-            assert_eq!(state.editing_capture_id.as_deref(), Some("cap-note-1"));
+            assert_eq!(
+                state.inline_edit.editing_capture_id.as_deref(),
+                Some("cap-note-1")
+            );
             let capture = app::selected_capture(&state).unwrap();
             let _element: Element<'_, AppMessage> = inspector(&state, capture);
         }
@@ -1136,20 +1169,26 @@ mod tests {
             .clone();
         update(
             &mut state,
-            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
         );
         update(
             &mut state,
-            AppMessage::EditTitleChanged("Renamed Note".to_owned()),
+            AppMessage::Capture(CaptureMessage::EditTitleChanged("Renamed Note".to_owned())),
         );
         update(
             &mut state,
-            AppMessage::EditBodyChanged("edited body".to_owned()),
+            AppMessage::Capture(CaptureMessage::EditBodyChanged("edited body".to_owned())),
         );
         let capture = app::selected_capture(&state).unwrap();
         let _: Element<'_, AppMessage> = inspector(&state, capture);
-        update(&mut state, AppMessage::SaveCaptureEdit);
-        assert!(state.editing_capture_id.is_none(), "Save leaves edit mode");
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SaveCaptureEdit),
+        );
+        assert!(
+            state.inline_edit.editing_capture_id.is_none(),
+            "Save leaves edit mode"
+        );
         let saved = state
             .captures
             .iter()
@@ -1163,14 +1202,17 @@ mod tests {
         let mut cancel = with_selection(ThemeMode::Dark, "cap-note-1");
         update(
             &mut cancel,
-            AppMessage::StartEditCapture("cap-note-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
         );
         update(
             &mut cancel,
-            AppMessage::EditTitleChanged("Discarded".to_owned()),
+            AppMessage::Capture(CaptureMessage::EditTitleChanged("Discarded".to_owned())),
         );
-        update(&mut cancel, AppMessage::CancelCaptureEdit);
-        assert!(cancel.editing_capture_id.is_none());
+        update(
+            &mut cancel,
+            AppMessage::Capture(CaptureMessage::CancelCaptureEdit),
+        );
+        assert!(cancel.inline_edit.editing_capture_id.is_none());
         let untouched = cancel
             .captures
             .iter()
@@ -1188,7 +1230,7 @@ mod tests {
         let _: Element<'_, AppMessage> = inspector(&state, capture);
         update(
             &mut state,
-            AppMessage::TrashCapture("cap-note-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::TrashCapture("cap-note-1".to_owned())),
         );
         assert!(state.captures.iter().all(|c| c.id != "cap-note-1"));
         assert!(state.trashed_captures.iter().any(|c| c.id == "cap-note-1"));

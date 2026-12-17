@@ -14,8 +14,8 @@ pub use crate::services::{
 };
 
 use super::{
-    AppMessage, AppState, GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings,
-    GlobalHotkeyStatus, HotkeyCombo,
+    AppMessage, AppState, CaptureMessage, GlobalHotkeyAction, GlobalHotkeyBackend,
+    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyCombo,
 };
 
 /// Map a global IPC trigger onto the equivalent in-app transition, gated on
@@ -32,10 +32,10 @@ use super::{
 /// * `Focus` → `None`: the shell only raises/focuses the window.
 pub fn trigger_to_app_message(cmd: TriggerCommand, state: &AppState) -> Option<AppMessage> {
     match cmd {
-        TriggerCommand::Capture => Some(AppMessage::EssentialKeyTapText),
-        TriggerCommand::Voice => Some(AppMessage::ToggleLongVoice),
+        TriggerCommand::Capture => Some(AppMessage::Capture(CaptureMessage::EssentialKeyTapText)),
+        TriggerCommand::Voice => Some(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
         TriggerCommand::Search => {
-            if state.search_open {
+            if state.search_overlay.search_open {
                 None
             } else {
                 Some(AppMessage::ToggleSearch)
@@ -264,11 +264,11 @@ mod tests {
         let state = boot();
         assert_eq!(
             trigger_to_app_message(TriggerCommand::Capture, &state),
-            Some(AppMessage::EssentialKeyTapText)
+            Some(AppMessage::Capture(CaptureMessage::EssentialKeyTapText))
         );
         assert_eq!(
             trigger_to_app_message(TriggerCommand::Voice, &state),
-            Some(AppMessage::ToggleLongVoice)
+            Some(AppMessage::Capture(CaptureMessage::ToggleLongVoice))
         );
         assert!(!voice_recording(&state));
     }
@@ -276,14 +276,20 @@ mod tests {
     #[test]
     fn voice_trigger_toggles_long_recording_through_the_core() {
         let mut state = boot();
-        let fx = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleLongVoice),
+        );
         assert_eq!(
             state.quick_capture.voice_mode,
             VoiceCaptureMode::LongRecording
         );
         assert!(voice_recording(&state));
         assert!(!fx.is_empty(), "voice start emits the recorder effect");
-        let _ = update_with_effects(&mut state, AppMessage::ToggleLongVoice);
+        let _ = update_with_effects(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleLongVoice),
+        );
         assert_eq!(state.quick_capture.voice_mode, VoiceCaptureMode::Idle);
         assert!(!voice_recording(&state));
     }
@@ -295,7 +301,7 @@ mod tests {
             trigger_to_app_message(TriggerCommand::Search, &state),
             Some(AppMessage::ToggleSearch)
         );
-        state.search_open = true;
+        state.search_overlay.search_open = true;
         assert_eq!(trigger_to_app_message(TriggerCommand::Search, &state), None);
     }
 

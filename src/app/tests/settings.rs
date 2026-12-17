@@ -8,7 +8,10 @@ fn theme_toggles_and_survive_data_transitions() {
     update(&mut state, AppMessage::ToggleTheme);
     assert_eq!(state.theme, ThemeMode::Light);
     update(&mut state, AppMessage::ToggleTheme);
-    update(&mut state, AppMessage::QuickCaptureSave);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
+    );
     assert_eq!(state.theme, ThemeMode::Dark);
     assert_eq!(state.status, INITIAL_STATUS);
 }
@@ -98,14 +101,17 @@ fn opening_search_or_quick_capture_auto_hides_a_peeking_overlay() {
     let mut state = boot();
     update(&mut state, AppMessage::OpenSidebarOverlay);
     update(&mut state, AppMessage::ToggleSearch);
-    assert!(state.search_open);
+    assert!(state.search_overlay.search_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
     // Closing the modal leaves the sidebar Hidden (hover can peek again).
     update(&mut state, AppMessage::ToggleSearch);
-    assert!(!state.search_open);
+    assert!(!state.search_overlay.search_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
     update(&mut state, AppMessage::OpenSidebarOverlay);
-    update(&mut state, AppMessage::ToggleQuickCapture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
     assert!(state.quick_capture_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
     // A Docked layout is never auto-hidden by opening a modal, and no
@@ -185,26 +191,38 @@ fn preference_effects_emit_for_theme_sidebar_and_motion() {
 #[test]
 fn export_backup_request_is_single_flight_until_finished() {
     let mut state = boot();
-    assert!(!state.export_in_progress);
-    assert!(state.last_export_result.is_none());
-    let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
-    assert!(state.export_in_progress);
+    assert!(!state.backup.export_in_progress);
+    assert!(state.backup.last_export_result.is_none());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ExportBackupRequested),
+    );
+    assert!(state.backup.export_in_progress);
     assert!(matches!(
         &fx[fx.len() - 1],
-        AppEffect::StoreExportBackup { exports_root, include_media: true } if exports_root.is_none()
+        AppEffect::Backup(BackupEffect::StoreExportBackup{ exports_root, include_media: true }) if exports_root.is_none()
     ));
-    assert!(state.backup_include_media, "media sidecar defaults ON");
+    assert!(
+        state.backup.backup_include_media,
+        "media sidecar defaults ON"
+    );
     assert_eq!(fx.len(), 1);
     // Re-click while in flight: no duplicate effect, flag stays raised.
-    let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ExportBackupRequested),
+    );
     assert!(fx.is_empty());
-    assert!(state.export_in_progress);
+    assert!(state.backup.export_in_progress);
 }
 
 #[test]
 fn export_backup_success_records_path_and_allows_retry() {
     let mut state = boot();
-    update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+    update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ExportBackupRequested),
+    );
     let outcome = BackupExportOutcome {
         folder: "/data/exports/essencia-backup-20261209-101500".to_owned(),
         media_referenced: 3,
@@ -213,32 +231,38 @@ fn export_backup_success_records_path_and_allows_retry() {
     };
     update(
         &mut state,
-        AppMessage::ExportBackupFinished(Ok(outcome.clone())),
+        AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(outcome.clone()))),
     );
-    assert!(!state.export_in_progress);
-    assert_eq!(state.last_export_result, Some(Ok(outcome)));
+    assert!(!state.backup.export_in_progress);
+    assert_eq!(state.backup.last_export_result, Some(Ok(outcome)));
     assert!(state.status.contains("essencia-backup-20261209-101500"));
     // Finished clears the guard so a new request is accepted again.
-    let fx = update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ExportBackupRequested),
+    );
     assert_eq!(fx.len(), 1);
-    assert!(state.export_in_progress);
+    assert!(state.backup.export_in_progress);
     // The next attempt clears the previous outcome up front.
-    assert!(state.last_export_result.is_none());
+    assert!(state.backup.last_export_result.is_none());
 }
 
 #[test]
 fn export_backup_failure_records_reason_and_clears_guard() {
     let mut state = boot();
-    update_with_effects(&mut state, AppMessage::ExportBackupRequested);
+    update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ExportBackupRequested),
+    );
     update(
         &mut state,
-        AppMessage::ExportBackupFinished(Err(
-            "create export folder failed: permission denied".to_owned()
-        )),
+        AppMessage::Backup(BackupMessage::ExportBackupFinished(Err(
+            "create export folder failed: permission denied".to_owned(),
+        ))),
     );
-    assert!(!state.export_in_progress);
+    assert!(!state.backup.export_in_progress);
     assert_eq!(
-        state.last_export_result,
+        state.backup.last_export_result,
         Some(Err(
             "create export folder failed: permission denied".to_owned()
         ))
@@ -248,44 +272,66 @@ fn export_backup_failure_records_reason_and_clears_guard() {
 #[test]
 fn backup_import_request_gates_on_path_and_single_flight() {
     let mut state = boot();
-    assert!(state.backup_include_media, "media sidecar defaults ON");
+    assert!(
+        state.backup.backup_include_media,
+        "media sidecar defaults ON"
+    );
     // Empty path draft never fires an import effect.
-    let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ImportBackupRequested),
+    );
     assert!(fx.is_empty());
-    assert!(!state.import_in_progress);
+    assert!(!state.backup.import_in_progress);
     // Toggle round-trips.
-    update(&mut state, AppMessage::BackupIncludeMediaToggled(false));
-    assert!(!state.backup_include_media);
-    update(&mut state, AppMessage::BackupIncludeMediaToggled(true));
-    assert!(state.backup_include_media);
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BackupIncludeMediaToggled(false)),
+    );
+    assert!(!state.backup.backup_include_media);
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BackupIncludeMediaToggled(true)),
+    );
+    assert!(state.backup.backup_include_media);
     // Path + request fires exactly one import effect; re-clicks are ignored.
     update(
         &mut state,
-        AppMessage::BackupImportPathChanged("/data/backup".to_owned()),
+        AppMessage::Backup(BackupMessage::BackupImportPathChanged(
+            "/data/backup".to_owned(),
+        )),
     );
-    let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
-    assert!(state.import_in_progress);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ImportBackupRequested),
+    );
+    assert!(state.backup.import_in_progress);
     assert!(fx.iter().any(|e| matches!(
         e,
-        AppEffect::StoreImportBackup { path } if path == "/data/backup"
+        AppEffect::Backup(BackupEffect::StoreImportBackup{ path }) if path == "/data/backup"
     )));
-    let fx = update_with_effects(&mut state, AppMessage::ImportBackupRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::ImportBackupRequested),
+    );
     assert!(fx.is_empty());
     // Success records honest counts and schedules a workspace reload.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::ImportBackupFinished(Ok(BackupImportOutcome {
-            captures: 2,
-            trashed_captures: 0,
-            tasks: 1,
-            collections: 1,
-            events: 0,
-            media_referenced: 4,
-            media_imported: 3,
-            media_skipped: 1,
-        })),
+        AppMessage::Backup(BackupMessage::ImportBackupFinished(Ok(
+            BackupImportOutcome {
+                captures: 2,
+                trashed_captures: 0,
+                tasks: 1,
+                collections: 1,
+                events: 0,
+                media_referenced: 4,
+                media_imported: 3,
+                media_skipped: 1,
+            },
+        ))),
     );
-    assert!(!state.import_in_progress);
+    assert!(!state.backup.import_in_progress);
     assert!(fx.contains(&AppEffect::StoreReloadWorkspace));
     assert!(state.status.contains("Imported 2 captures"));
     assert!(state.status.contains("media 3/4 files"));
@@ -296,10 +342,13 @@ fn hotkey_rebind_saves_valid_combos_and_persists_them() {
     let mut state = boot();
     let fx = update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
     );
     assert_eq!(fx, Vec::new(), "entering rebind mode persists nothing");
-    assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+    assert_eq!(
+        state.hotkey_rebind.rebinding_hotkey,
+        Some(HotkeyAction::Search)
+    );
     let combo = HotkeyCombo {
         command: true,
         alt: false,
@@ -307,20 +356,23 @@ fn hotkey_rebind_saves_valid_combos_and_persists_them() {
         shift: false,
         key: "j".to_owned(),
     };
-    let fx = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo });
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo }),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveHotkeys {
+        vec![AppEffect::Hotkey(HotkeyEffect::StoreSaveHotkeys {
             bindings: state.hotkey_bindings.encode(),
-        }]
+        })]
     );
     assert_eq!(state.hotkey_bindings.search.key, "j");
     assert_eq!(state.hotkey_bindings.search.label(), "CTRL+J");
     assert_eq!(
-        state.rebinding_hotkey, None,
+        state.hotkey_rebind.rebinding_hotkey, None,
         "a successful rebind exits capture mode"
     );
-    assert_eq!(state.hotkey_rebind_feedback, None);
+    assert_eq!(state.hotkey_rebind.hotkey_rebind_feedback, None);
 }
 
 #[test]
@@ -329,7 +381,7 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
     // Ctrl+1 is reserved for workspace navigation.
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
     );
     let digit = HotkeyCombo {
         command: true,
@@ -338,9 +390,13 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
         shift: false,
         key: "1".to_owned(),
     };
-    let fx = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: digit });
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo: digit }),
+    );
     assert_eq!(fx, Vec::new(), "a rejected combo persists nothing");
     let feedback = state
+        .hotkey_rebind
         .hotkey_rebind_feedback
         .clone()
         .expect("reserved combo feedback");
@@ -349,7 +405,7 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
         "feedback names the reserved combo"
     );
     assert_eq!(
-        state.rebinding_hotkey,
+        state.hotkey_rebind.rebinding_hotkey,
         Some(HotkeyAction::Search),
         "capture mode stays open"
     );
@@ -361,9 +417,13 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
         shift: false,
         key: "escape".to_owned(),
     };
-    let _ = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: esc });
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo: esc }),
+    );
     assert!(
         state
+            .hotkey_rebind
             .hotkey_rebind_feedback
             .as_deref()
             .unwrap()
@@ -372,7 +432,7 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
     // Ctrl+K collides with Spotlight Search itself while rebinding Long Voice.
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::LongVoice),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::LongVoice)),
     );
     let clash = HotkeyCombo {
         command: true,
@@ -381,8 +441,12 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
         shift: false,
         key: "k".to_owned(),
     };
-    let _ = update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo: clash });
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo: clash }),
+    );
     let feedback = state
+        .hotkey_rebind
         .hotkey_rebind_feedback
         .clone()
         .expect("conflict feedback");
@@ -390,7 +454,7 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
         feedback.contains("Spotlight Search"),
         "conflict names the owning action"
     );
-    assert_eq!(state.hotkey_rebind_feedback, Some(feedback));
+    assert_eq!(state.hotkey_rebind.hotkey_rebind_feedback, Some(feedback));
     assert_eq!(
         state.hotkey_bindings.long_voice.key, "r",
         "a conflicting combo never overwrites the binding"
@@ -401,19 +465,25 @@ fn hotkey_rebind_rejects_reserved_combos_and_conflicts_with_feedback() {
 fn escape_cancels_hotkey_rebind_before_touching_overlay_tiers() {
     let mut state = boot();
     update_with_effects(&mut state, AppMessage::ToggleSearch);
-    assert!(state.search_open);
+    assert!(state.search_overlay.search_open);
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::Settings),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Settings)),
     );
-    state.hotkey_rebind_feedback = Some("stale".to_owned());
+    state.hotkey_rebind.hotkey_rebind_feedback = Some("stale".to_owned());
     update_with_effects(&mut state, AppMessage::CloseOverlay);
-    assert_eq!(state.rebinding_hotkey, None, "Esc cancels rebind capture");
     assert_eq!(
-        state.hotkey_rebind_feedback, None,
+        state.hotkey_rebind.rebinding_hotkey, None,
+        "Esc cancels rebind capture"
+    );
+    assert_eq!(
+        state.hotkey_rebind.hotkey_rebind_feedback, None,
         "conflict copy clears too"
     );
-    assert!(state.search_open, "the pending overlay stays open");
+    assert!(
+        state.search_overlay.search_open,
+        "the pending overlay stays open"
+    );
 }
 
 #[test]
@@ -421,7 +491,9 @@ fn reset_hotkey_bindings_restores_defaults_and_persists() {
     let mut state = boot();
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::ToggleSidebar),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+            HotkeyAction::ToggleSidebar,
+        )),
     );
     let combo = HotkeyCombo {
         command: false,
@@ -430,14 +502,20 @@ fn reset_hotkey_bindings_restores_defaults_and_persists() {
         shift: false,
         key: "b".to_owned(),
     };
-    update_with_effects(&mut state, AppMessage::HotkeyCandidate { combo });
+    update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate { combo }),
+    );
     assert!(state.hotkey_bindings.sidebar.alt);
-    let fx = update_with_effects(&mut state, AppMessage::ResetHotkeyBindings);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveHotkeys {
+        vec![AppEffect::Hotkey(HotkeyEffect::StoreSaveHotkeys {
             bindings: HotkeyBindings::default().encode(),
-        }]
+        })]
     );
     assert_eq!(state.hotkey_bindings, HotkeyBindings::default());
 }
@@ -458,28 +536,30 @@ fn global_hotkey_rebind_saves_valid_combos_and_persists_them() {
     assert_eq!(state.global_hotkey_bindings.capture.label(), "SUPER+ALT+E");
     let fx = update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Search,
+        )),
     );
     assert_eq!(fx, Vec::new(), "entering rebind mode persists nothing");
     assert_eq!(
-        state.rebinding_global_hotkey,
+        state.hotkey_rebind.rebinding_global_hotkey,
         Some(GlobalHotkeyAction::Search)
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::CommitGlobalHotkeyRebind {
+        AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
             combo: global_combo("k", false, true),
-        },
+        }),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveGlobalHotkeys {
+        vec![AppEffect::Hotkey(HotkeyEffect::StoreSaveGlobalHotkeys {
             bindings: state.global_hotkey_bindings.encode(),
-        }]
+        })]
     );
     assert_eq!(state.global_hotkey_bindings.search.label(), "SUPER+SHIFT+K");
-    assert_eq!(state.rebinding_global_hotkey, None);
-    assert_eq!(state.global_hotkey_rebind_feedback, None);
+    assert_eq!(state.hotkey_rebind.rebinding_global_hotkey, None);
+    assert_eq!(state.hotkey_rebind.global_hotkey_rebind_feedback, None);
 }
 
 #[test]
@@ -487,7 +567,9 @@ fn global_hotkey_rebind_rejects_bad_combos_and_names_conflicts() {
     let mut state = boot();
     update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Capture,
+        )),
     );
     // A Ctrl-bearing combo is unsupported by the global runtime.
     let ctrl = HotkeyCombo {
@@ -499,11 +581,12 @@ fn global_hotkey_rebind_rejects_bad_combos_and_names_conflicts() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::CommitGlobalHotkeyRebind { combo: ctrl },
+        AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind { combo: ctrl }),
     );
     assert_eq!(fx, Vec::new(), "a rejected combo persists nothing");
     assert!(
         state
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .as_deref()
             .unwrap()
@@ -511,7 +594,7 @@ fn global_hotkey_rebind_rejects_bad_combos_and_names_conflicts() {
         "feedback names the unsupported modifier"
     );
     assert_eq!(
-        state.rebinding_global_hotkey,
+        state.hotkey_rebind.rebinding_global_hotkey,
         Some(GlobalHotkeyAction::Capture),
         "capture mode stays open"
     );
@@ -519,9 +602,10 @@ fn global_hotkey_rebind_rejects_bad_combos_and_names_conflicts() {
     let clash = global_combo("r", true, false);
     let _ = update_with_effects(
         &mut state,
-        AppMessage::CommitGlobalHotkeyRebind { combo: clash },
+        AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind { combo: clash }),
     );
     let feedback = state
+        .hotkey_rebind
         .global_hotkey_rebind_feedback
         .clone()
         .expect("conflict feedback");
@@ -537,27 +621,32 @@ fn in_app_and_global_rebind_capture_are_mutually_exclusive() {
     let mut state = boot();
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
     );
     update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Voice),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Voice,
+        )),
     );
     assert_eq!(
-        state.rebinding_global_hotkey,
+        state.hotkey_rebind.rebinding_global_hotkey,
         Some(GlobalHotkeyAction::Voice),
         "the global begin wins"
     );
     assert_eq!(
-        state.rebinding_hotkey, None,
+        state.hotkey_rebind.rebinding_hotkey, None,
         "the in-app capture was cancelled"
     );
     update_with_effects(
         &mut state,
-        AppMessage::BeginHotkeyRebind(HotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
     );
-    assert_eq!(state.rebinding_global_hotkey, None);
-    assert_eq!(state.rebinding_hotkey, Some(HotkeyAction::Search));
+    assert_eq!(state.hotkey_rebind.rebinding_global_hotkey, None);
+    assert_eq!(
+        state.hotkey_rebind.rebinding_hotkey,
+        Some(HotkeyAction::Search)
+    );
 }
 
 #[test]
@@ -566,23 +655,33 @@ fn esc_and_explicit_cancel_end_global_rebind_without_touching_overlays() {
     update_with_effects(&mut state, AppMessage::ToggleSearch);
     update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Search),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Search,
+        )),
     );
-    state.global_hotkey_rebind_feedback = Some("stale".to_owned());
+    state.hotkey_rebind.global_hotkey_rebind_feedback = Some("stale".to_owned());
     update_with_effects(&mut state, AppMessage::CloseOverlay);
     assert_eq!(
-        state.rebinding_global_hotkey, None,
+        state.hotkey_rebind.rebinding_global_hotkey, None,
         "Esc cancels global capture"
     );
-    assert_eq!(state.global_hotkey_rebind_feedback, None);
-    assert!(state.search_open, "the pending overlay stays open");
+    assert_eq!(state.hotkey_rebind.global_hotkey_rebind_feedback, None);
+    assert!(
+        state.search_overlay.search_open,
+        "the pending overlay stays open"
+    );
 
     update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Capture,
+        )),
     );
-    update_with_effects(&mut state, AppMessage::CancelGlobalHotkeyRebind);
-    assert_eq!(state.rebinding_global_hotkey, None);
+    update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::CancelGlobalHotkeyRebind),
+    );
+    assert_eq!(state.hotkey_rebind.rebinding_global_hotkey, None);
 }
 
 #[test]
@@ -590,21 +689,26 @@ fn reset_global_hotkey_bindings_restores_super_alt_defaults_and_persists() {
     let mut state = boot();
     update_with_effects(
         &mut state,
-        AppMessage::BeginGlobalHotkeyRebind(GlobalHotkeyAction::Capture),
+        AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+            GlobalHotkeyAction::Capture,
+        )),
     );
     update_with_effects(
         &mut state,
-        AppMessage::CommitGlobalHotkeyRebind {
+        AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
             combo: global_combo("t", true, false),
-        },
+        }),
     );
     assert_eq!(state.global_hotkey_bindings.capture.label(), "SUPER+ALT+T");
-    let fx = update_with_effects(&mut state, AppMessage::ResetGlobalHotkeyBindings);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveGlobalHotkeys {
+        vec![AppEffect::Hotkey(HotkeyEffect::StoreSaveGlobalHotkeys {
             bindings: GlobalHotkeyBindings::default().encode(),
-        }]
+        })]
     );
     assert_eq!(
         state.global_hotkey_bindings,
@@ -618,37 +722,49 @@ fn global_hotkey_status_portal_and_niri_messages_flow() {
     assert_eq!(state.global_hotkey_status.summary(), "Inactive");
     update_with_effects(
         &mut state,
-        AppMessage::GlobalHotkeyStatusUpdated(GlobalHotkeyStatus {
-            backend: GlobalHotkeyBackend::CompositorConfig,
-            detail: Some("niri".to_owned()),
-        }),
+        AppMessage::Hotkey(HotkeyMessage::GlobalHotkeyStatusUpdated(
+            GlobalHotkeyStatus {
+                backend: GlobalHotkeyBackend::CompositorConfig,
+                detail: Some("niri".to_owned()),
+            },
+        )),
     );
     assert_eq!(
         state.global_hotkey_status.summary(),
         "Compositor config · niri"
     );
 
-    let fx = update_with_effects(&mut state, AppMessage::OpenGlobalShortcutPortal);
-    assert_eq!(fx, vec![AppEffect::OpenGlobalShortcutPortal]);
-
-    let fx = update_with_effects(&mut state, AppMessage::ApplyNiriGlobalHotkeys);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::ApplyNiriGlobalHotkeys {
+        vec![AppEffect::Hotkey(HotkeyEffect::OpenGlobalShortcutPortal)]
+    );
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::Hotkey(HotkeyEffect::ApplyNiriGlobalHotkeys {
             bindings: state.global_hotkey_bindings.encode(),
-        }],
+        })],
         "the apply effect carries the current encoded table"
     );
 
     update_with_effects(
         &mut state,
-        AppMessage::NiriConfigApplied {
+        AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
             applied: true,
             detail: Some("Niri config updated (backup at config.kdl.bak)".to_owned()),
-        },
+        }),
     );
     assert!(
         state
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .as_deref()
             .unwrap()
@@ -657,13 +773,14 @@ fn global_hotkey_status_portal_and_niri_messages_flow() {
     );
     update_with_effects(
         &mut state,
-        AppMessage::NiriConfigApplied {
+        AppMessage::Hotkey(HotkeyMessage::NiriConfigApplied {
             applied: false,
             detail: None,
-        },
+        }),
     );
     assert!(
         state
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .as_deref()
             .unwrap()

@@ -48,12 +48,15 @@ fn peer_sync_tab_open_auto_starts_lan_listen_with_no_paired_devices() {
     assert_eq!(
         fx,
         vec![
-            AppEffect::StoreLoadPeerSyncInfo,
-            AppEffect::StoreSetLanListening { on: true }
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo),
+            AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening { on: true })
         ]
     );
     assert!(state.peer_sync.lan_listen_pending);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
     assert!(!state.peer_sync.lan_listen_pending);
 
@@ -61,7 +64,9 @@ fn peer_sync_tab_open_auto_starts_lan_listen_with_no_paired_devices() {
     // not re-emit (already listening).
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info(),
+        )))),
     );
     assert!(fx.is_empty(), "already listening needs no restart: {fx:?}");
     assert!(state.peer_sync.lan_listening);
@@ -74,15 +79,29 @@ fn peer_sync_tab_auto_listen_pause_survives_reopen_and_info_refresh() {
         &mut state,
         AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
     );
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
 
     // Toggling Listen on LAN OFF stops the listener and pauses
     // auto-listen until the user toggles it back ON.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: false
+        })]
+    );
     assert!(state.peer_sync.lan_paused_by_user);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false))),
+    );
     assert!(!state.peer_sync.lan_listening);
     assert!(!state.peer_sync.lan_listen_pending);
 
@@ -100,7 +119,9 @@ fn peer_sync_tab_auto_listen_pause_survives_reopen_and_info_refresh() {
     // Refreshing info (even with a paired device) also leaves it paused.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info_with_pair(),
+        )))),
     );
     assert!(
         fx.is_empty(),
@@ -109,10 +130,21 @@ fn peer_sync_tab_auto_listen_pause_survives_reopen_and_info_refresh() {
     assert!(!state.peer_sync.lan_listening);
 
     // Toggling it back ON clears the pause and starts the listener.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: true
+        })]
+    );
     assert!(!state.peer_sync.lan_paused_by_user);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
 }
 
@@ -125,11 +157,21 @@ fn peer_sync_info_loaded_with_paired_device_still_auto_starts_off_tab() {
     // when the Peer Sync tab is not open.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info_with_pair(),
+        )))),
     );
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: true
+        })]
+    );
     assert!(state.peer_sync.lan_listen_pending);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
 }
 
@@ -147,8 +189,8 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert_eq!(
         fx,
         vec![
-            AppEffect::StoreLoadPeerSyncInfo,
-            AppEffect::StoreSetLanListening { on: true }
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo),
+            AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening { on: true })
         ]
     );
     assert!(state.peer_sync.loading);
@@ -160,7 +202,10 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert!(fx.is_empty(), "in-flight load is not duplicated");
 
     // Copy before load: honest peer error, MCP untouched.
-    update(&mut state, AppMessage::PeerSyncCopyCodeRequested);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyCodeRequested),
+    );
     assert_eq!(
         state.peer_sync.error.as_deref(),
         Some("Pairing code is not loaded yet.")
@@ -172,7 +217,9 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     // Info load populates the panel; status is peer-only copy.
     update(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info(),
+        )))),
     );
     assert!(state.peer_sync.loaded);
     assert!(!state.peer_sync.loading);
@@ -186,7 +233,9 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     // Debug must never leak the vault-bearing pairing code or draft.
     update(
         &mut state,
-        AppMessage::PeerSyncPasteDraftChanged("ESSA1:draft-secret".to_owned()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(
+            "ESSA1:draft-secret".to_owned(),
+        )),
     );
     let debug = format!("{:?}", state.peer_sync);
     assert!(!debug.contains("secret-payload"));
@@ -194,7 +243,10 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert!(debug.contains("[redacted]"));
 
     // Copy now succeeds and flips only peer feedback.
-    update(&mut state, AppMessage::PeerSyncCopyCodeRequested);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyCodeRequested),
+    );
     assert!(state.peer_sync.pairing_code_copied);
     assert!(state.peer_sync.status.contains("copied"));
     assert_eq!(state.sync_status, mcp_before);
@@ -206,16 +258,22 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
         &mut blank,
         AppMessage::SelectSettingsTab(Some(SettingsTab::PeerSync)),
     );
-    let fx = update_with_effects(&mut blank, AppMessage::PeerSyncPairRequested);
+    let fx = update_with_effects(
+        &mut blank,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested),
+    );
     assert!(fx.is_empty());
     assert!(blank.peer_sync.error.as_deref().unwrap().contains("ESSA"));
 
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncPairRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StorePairFromCode {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
             code: "ESSA1:draft-secret".to_owned()
-        }]
+        })]
     );
     assert!(state.peer_sync.pairing_in_progress);
 
@@ -228,12 +286,17 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
-            device: summary,
-            vault_adopted: false,
-        }))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(Box::new(
+            PeerSyncPairOutcome {
+                device: summary,
+                vault_adopted: false,
+            },
+        )))),
     );
-    assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)]
+    );
     assert!(!state.peer_sync.pairing_in_progress);
     assert!(state.peer_sync.paste_draft.is_empty());
     assert_eq!(state.peer_sync.paired_devices.len(), 1);
@@ -243,13 +306,15 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     // Unpair round-trip removes the device and refreshes.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncUnpairRequested("b1b2b3b4b5b6b7b8".to_owned()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairRequested(
+            "b1b2b3b4b5b6b7b8".to_owned(),
+        )),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreUnpairDevice {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreUnpairDevice {
             device_id: "b1b2b3b4b5b6b7b8".to_owned()
-        }]
+        })]
     );
     assert_eq!(
         state.peer_sync.unpairing_device_id.as_deref(),
@@ -257,9 +322,14 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncUnpairFinished(Ok("b1b2b3b4b5b6b7b8".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairFinished(Ok(
+            "b1b2b3b4b5b6b7b8".to_owned(),
+        ))),
     );
-    assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)]
+    );
     assert!(state.peer_sync.paired_devices.is_empty());
     assert_eq!(state.peer_sync.unpairing_device_id, None);
     assert_eq!(state.sync_status, mcp_before);
@@ -267,7 +337,9 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     // Failures land in the peer channel only.
     update(
         &mut state,
-        AppMessage::PeerSyncPairFinished(Err("invalid pairing code: bad".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Err(
+            "invalid pairing code: bad".to_owned(),
+        ))),
     );
     assert_eq!(
         state.peer_sync.error.as_deref(),
@@ -275,7 +347,10 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     assert!(state.mcp_error.is_none());
     assert!(state.persistence_error.is_none());
-    update(&mut state, AppMessage::PeerSyncDismissError);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
     assert_eq!(state.peer_sync.error, None);
     assert_eq!(state.sync_status, mcp_before);
 }
@@ -285,14 +360,19 @@ fn peer_sync_vault_conflict_merge_erase_arm_and_cancel_transitions() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::PeerSyncPasteDraftChanged("ESSA2:conflict-code".to_owned()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(
+            "ESSA2:conflict-code".to_owned(),
+        )),
     );
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncPairRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StorePairFromCode {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StorePairFromCode {
             code: "ESSA2:conflict-code".to_owned()
-        }]
+        })]
     );
     assert!(state.peer_sync.pairing_in_progress);
 
@@ -304,26 +384,35 @@ fn peer_sync_vault_conflict_merge_erase_arm_and_cancel_transitions() {
     };
     update(
         &mut state,
-        AppMessage::PeerSyncVaultConflictDetected(conflict.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultConflictDetected(
+            conflict.clone(),
+        )),
     );
     assert_eq!(state.peer_sync.vault_conflict, Some(conflict.clone()));
     assert!(!state.peer_sync.pairing_in_progress);
     assert!(state.peer_sync.error.is_none());
 
     // Merge emits the merge effect with the conflicted draft.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultMergeRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultMergeRequested),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreMergeAndPairFromCode {
-            code: "ESSA2:conflict-code".to_owned()
-        }]
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreMergeAndPairFromCode {
+                code: "ESSA2:conflict-code".to_owned()
+            }
+        )]
     );
     assert!(state.peer_sync.vault_resolving);
 
     // A failed merge leaves the conflict up for another choice.
     update(
         &mut state,
-        AppMessage::PeerSyncVaultResolveFinished(Err("vault merge aborted".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(Err(
+            "vault merge aborted".to_owned(),
+        ))),
     );
     assert!(!state.peer_sync.vault_resolving);
     assert_eq!(state.peer_sync.vault_conflict, Some(conflict.clone()));
@@ -331,38 +420,51 @@ fn peer_sync_vault_conflict_merge_erase_arm_and_cancel_transitions() {
         state.peer_sync.error.as_deref(),
         Some("vault merge aborted")
     );
-    update(&mut state, AppMessage::PeerSyncDismissError);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
 
     // Erase is two-step: first click arms only, second executes.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultEraseRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultEraseRequested),
+    );
     assert!(fx.is_empty(), "first erase click only arms");
     assert!(state.peer_sync.vault_erase_armed);
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncVaultEraseRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultEraseRequested),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreEraseAndPairFromCode {
-            code: "ESSA2:conflict-code".to_owned()
-        }]
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreEraseAndPairFromCode {
+                code: "ESSA2:conflict-code".to_owned()
+            }
+        )]
     );
 
     // Resolution clears the conflict and reloads workspace + panel.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncVaultResolveFinished(Ok(Box::new(PeerSyncVaultResolveOutcome {
-            device: PairedDeviceSummary {
-                device_id: "b1b2b3b4b5b6b7b8".to_owned(),
-                label: "Pixel".to_owned(),
-                node_id: None,
-                server_url: None,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultResolveFinished(Ok(Box::new(
+            PeerSyncVaultResolveOutcome {
+                device: PairedDeviceSummary {
+                    device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+                    label: "Pixel".to_owned(),
+                    node_id: None,
+                    server_url: None,
+                },
+                erased: true,
             },
-            erased: true,
-        }))),
+        )))),
     );
     assert_eq!(
         fx,
         vec![
             AppEffect::StoreReloadWorkspace,
-            AppEffect::StoreLoadPeerSyncInfo
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)
         ]
     );
     assert!(state.peer_sync.vault_conflict.is_none());
@@ -381,17 +483,24 @@ fn peer_sync_vault_conflict_merge_erase_arm_and_cancel_transitions() {
     // Cancel dismisses a fresh conflict; editing the draft clears it.
     update(
         &mut state,
-        AppMessage::PeerSyncVaultConflictDetected(conflict.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultConflictDetected(
+            conflict.clone(),
+        )),
     );
-    update(&mut state, AppMessage::PeerSyncVaultConflictCancelled);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultConflictCancelled),
+    );
     assert!(state.peer_sync.vault_conflict.is_none());
     update(
         &mut state,
-        AppMessage::PeerSyncVaultConflictDetected(conflict),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncVaultConflictDetected(conflict)),
     );
     update(
         &mut state,
-        AppMessage::PeerSyncPasteDraftChanged("ESSA2:other".to_owned()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(
+            "ESSA2:other".to_owned(),
+        )),
     );
     assert!(state.peer_sync.vault_conflict.is_none());
 }
@@ -420,29 +529,42 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     let mcp_before = state.sync_status.clone();
     update(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info(),
+        )))),
     );
     assert_eq!(state.peer_sync.node_id.as_deref(), Some("node-a"));
     assert!(!state.peer_sync.pairing_qr_svg.is_empty());
 
     // Sync now: in-flight flag + effect exactly once.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncNowRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSyncPeersNow]);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncNowRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSyncPeersNow)]
+    );
     assert!(state.peer_sync.syncing);
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncNowRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncNowRequested),
+    );
     assert!(fx.is_empty(), "duplicate sync-now is a no-op");
 
     // Success with changed workspace: last_sync recorded, reload +
     // info refresh emitted, MCP status untouched.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncSyncFinished(Ok(Box::new(sample_sync_outcome(true)))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Ok(Box::new(
+            sample_sync_outcome(true),
+        )))),
     );
     assert_eq!(
         fx,
         vec![
             AppEffect::StoreReloadWorkspace,
-            AppEffect::StoreLoadPeerSyncInfo
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)
         ]
     );
     assert!(!state.peer_sync.syncing);
@@ -459,11 +581,16 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     assert!(state.pending_changes.is_empty());
 
     // Failure lands only in the peer channel.
-    update(&mut state, AppMessage::PeerSyncSyncNowRequested);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncNowRequested),
+    );
     assert!(state.peer_sync.syncing);
     update(
         &mut state,
-        AppMessage::PeerSyncSyncFinished(Err("Sync now reached no peers".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Err(
+            "Sync now reached no peers".to_owned(),
+        ))),
     );
     assert!(!state.peer_sync.syncing);
     assert_eq!(
@@ -471,27 +598,57 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
         Some("Sync now reached no peers")
     );
     assert_eq!(state.sync_status, mcp_before);
-    update(&mut state, AppMessage::PeerSyncDismissError);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
 
     // Listen toggle on -> effect, reply flips state; toggle off again.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: true
+        })]
+    );
     assert!(state.peer_sync.lan_listen_pending);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
     assert!(!state.peer_sync.lan_listen_pending);
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: false
+        })]
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false))),
+    );
     assert!(!state.peer_sync.lan_listening);
 
     // A finished listen session records stats; the listener stays
     // up across sessions (auto-listen until toggled off).
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncListenSessionFinished(Ok(Box::new(sample_sync_outcome(false)))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenSessionFinished(Ok(
+            Box::new(sample_sync_outcome(false)),
+        ))),
     );
     assert!(fx.is_empty(), "unchanged workspace needs no reload");
     assert!(
@@ -519,10 +676,12 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     };
     update(
         &mut state,
-        AppMessage::PeerSyncPairFinished(Ok(Box::new(PeerSyncPairOutcome {
-            device: summary,
-            vault_adopted: true,
-        }))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairFinished(Ok(Box::new(
+            PeerSyncPairOutcome {
+                device: summary,
+                vault_adopted: true,
+            },
+        )))),
     );
     assert!(
         state
@@ -553,24 +712,45 @@ fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     // Paired info load auto-starts the listener and adopts prefs.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(info))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(info)))),
     );
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: true }]);
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: true
+        })]
+    );
     assert!(state.peer_sync.lan_listen_pending);
     assert!(!state.peer_sync.sync_images);
     assert!(state.peer_sync.sync_audio);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
 
     // Toggling Listen OFF pauses auto-listen: a later info refresh
     // does not restart it.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncListenToggleRequested);
-    assert_eq!(fx, vec![AppEffect::StoreSetLanListening { on: false }]);
-    assert!(state.peer_sync.lan_paused_by_user);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info_with_pair()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening {
+            on: false
+        })]
+    );
+    assert!(state.peer_sync.lan_paused_by_user);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false))),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info_with_pair(),
+        )))),
     );
     assert!(
         fx.is_empty(),
@@ -579,63 +759,85 @@ fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     assert!(!state.peer_sync.lan_listening);
 
     // Sync pictures toggle persists the full prefs pair.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncSyncAudioToggled(false));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(false)),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveSyncPrefs {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSaveSyncPrefs {
             sync_images: true,
             sync_audio: false,
             allow_relay: false,
-        }]
+        })]
     );
     assert!(!state.peer_sync.sync_audio);
     update(
         &mut state,
-        AppMessage::PeerSyncSyncPrefsSaved(Ok((true, false, false))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(Ok((
+            true, false, false,
+        )))),
     );
     assert!(state.peer_sync.sync_images && !state.peer_sync.sync_audio);
     assert!(!state.peer_sync.allow_relay, "relay defaults off");
 
     // Relay toggle while NOT listening: save only, no restart.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncAllowRelayToggled(true));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(true)),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreSaveSyncPrefs {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreSaveSyncPrefs {
             sync_images: true,
             sync_audio: false,
             allow_relay: true,
-        }]
+        })]
     );
     assert!(state.peer_sync.allow_relay);
 
     // Relay toggle while listening: save, then a clean stop/start
     // restart (chained in order) so the new preset binds at once.
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening);
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncAllowRelayToggled(false));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(false)),
+    );
     assert_eq!(
         fx,
         vec![
-            AppEffect::StoreSaveSyncPrefs {
+            AppEffect::PeerSync(PeerSyncEffect::StoreSaveSyncPrefs {
                 sync_images: true,
                 sync_audio: false,
                 allow_relay: false,
-            },
-            AppEffect::StoreSetLanListening { on: false },
-            AppEffect::StoreSetLanListening { on: true },
+            }),
+            AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening { on: false }),
+            AppEffect::PeerSync(PeerSyncEffect::StoreSetLanListening { on: true }),
         ]
     );
     assert!(state.peer_sync.lan_listen_pending);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(false)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(false))),
+    );
     assert!(!state.peer_sync.lan_listening);
-    update(&mut state, AppMessage::PeerSyncListenFinished(Ok(true)));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenFinished(Ok(true))),
+    );
     assert!(state.peer_sync.lan_listening && !state.peer_sync.allow_relay);
 
     // Silent auto-sync failure: no banner, no status change.
     let status_before = state.peer_sync.status.clone();
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncAutoSyncFinished(Err("peer unreachable".to_owned())),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncAutoSyncFinished(Err(
+            "peer unreachable".to_owned(),
+        ))),
     );
     assert!(fx.is_empty());
     assert_eq!(state.peer_sync.error, None);
@@ -645,13 +847,15 @@ fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     // Silent auto-sync success with inbound change reloads quietly.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncAutoSyncFinished(Ok(Box::new(sample_sync_outcome(true)))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncAutoSyncFinished(Ok(Box::new(
+            sample_sync_outcome(true),
+        )))),
     );
     assert_eq!(
         fx,
         vec![
             AppEffect::StoreReloadWorkspace,
-            AppEffect::StoreLoadPeerSyncInfo
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)
         ]
     );
     assert_eq!(state.peer_sync.error, None);
@@ -674,7 +878,9 @@ fn peer_sync_pair_request_banner_transitions() {
     let mcp_before = state.sync_status.clone();
     update(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info(),
+        )))),
     );
     let pending = PendingPairRequest {
         device_id: "d1d2d3d4d5d6d7d8".to_owned(),
@@ -686,27 +892,33 @@ fn peer_sync_pair_request_banner_transitions() {
     // not displace the first.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(
+            pending.clone(),
+        )),
     );
     assert!(fx.is_empty());
     assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
     update(
         &mut state,
-        AppMessage::PeerSyncPairRequestReceived(PendingPairRequest {
-            device_id: "ffffffffffffffff".to_owned(),
-            ..pending.clone()
-        }),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(
+            PendingPairRequest {
+                device_id: "ffffffffffffffff".to_owned(),
+                ..pending.clone()
+            },
+        )),
     );
     assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
 
     // Accept: banner clears and the decision effect fires.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairRequestRespond { accepted: true },
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestRespond { accepted: true }),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreRespondPairRequest { accepted: true }]
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreRespondPairRequest { accepted: true }
+        )]
     );
     assert!(state.peer_sync.pending_pair_request.is_none());
     assert!(state.peer_sync.status.contains("Pairing accepted"));
@@ -721,9 +933,14 @@ fn peer_sync_pair_request_banner_transitions() {
     };
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairRequestAccepted(summary.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestAccepted(
+            summary.clone(),
+        )),
     );
-    assert_eq!(fx, vec![AppEffect::StoreLoadPeerSyncInfo]);
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)]
+    );
     assert!(state.peer_sync.loading);
     assert!(
         state.peer_sync.paired_devices.contains(&summary),
@@ -734,18 +951,22 @@ fn peer_sync_pair_request_banner_transitions() {
     // else changes.
     update(
         &mut state,
-        AppMessage::PeerSyncPairRequestReceived(PendingPairRequest {
-            device_id: "e1e2e3e4e5e6e7e8".to_owned(),
-            ..pending.clone()
-        }),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(
+            PendingPairRequest {
+                device_id: "e1e2e3e4e5e6e7e8".to_owned(),
+                ..pending.clone()
+            },
+        )),
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairRequestRespond { accepted: false },
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestRespond { accepted: false }),
     );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreRespondPairRequest { accepted: false }]
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreRespondPairRequest { accepted: false }
+        )]
     );
     assert!(state.peer_sync.pending_pair_request.is_none());
     assert!(
@@ -760,21 +981,27 @@ fn peer_sync_pair_request_banner_transitions() {
     // drops a matching banner.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::PeerSyncPairRequestRespond { accepted: true },
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestRespond { accepted: true }),
     );
     assert!(fx.is_empty());
     update(
         &mut state,
-        AppMessage::PeerSyncPairRequestReceived(pending.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestReceived(
+            pending.clone(),
+        )),
     );
     update(
         &mut state,
-        AppMessage::PeerSyncPairRequestCleared("ffffffffffffffff".to_owned()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestCleared(
+            "ffffffffffffffff".to_owned(),
+        )),
     );
     assert_eq!(state.peer_sync.pending_pair_request, Some(pending.clone()));
     update(
         &mut state,
-        AppMessage::PeerSyncPairRequestCleared(pending.device_id.clone()),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequestCleared(
+            pending.device_id.clone(),
+        )),
     );
     assert!(state.peer_sync.pending_pair_request.is_none());
 
@@ -790,7 +1017,9 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     // Loaded probe: UFW + subnet + preview ride the info payload.
     update(
         &mut state,
-        AppMessage::PeerSyncInfoLoaded(Ok(Box::new(sample_peer_info()))),
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
+            sample_peer_info(),
+        )))),
     );
     assert_eq!(state.peer_sync.lan_firewall.kind, LanFirewallKindData::Ufw);
     assert_eq!(
@@ -802,24 +1031,30 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
 
     // Apply: exactly one StoreApplyLanFirewall effect carrying the
     // previewed kind+cidr; duplicate requests are no-ops.
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallRequested),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::StoreApplyLanFirewall {
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreApplyLanFirewall {
             kind: LanFirewallKindData::Ufw,
             lan_cidr: "192.168.1.0/24".to_owned(),
-        }]
+        })]
     );
     assert!(state.peer_sync.lan_firewall_applying);
-    let fx = update_with_effects(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallRequested),
+    );
     assert!(fx.is_empty(), "duplicate apply is a no-op");
 
     // Success: feedback + status, applying cleared, MCP untouched.
     update(
         &mut state,
-        AppMessage::PeerSyncApplyLanFirewallFinished(Ok(
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallFinished(Ok(
             "Allowed incoming UDP from 192.168.1.0/24 for LAN sync via UFW (pkexec).".to_owned(),
-        )),
+        ))),
     );
     assert!(!state.peer_sync.lan_firewall_applying);
     assert!(
@@ -838,7 +1073,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     // clipboard); an empty preview is an honest peer error.
     update(
         &mut state,
-        AppMessage::PeerSyncCopyLanFirewallCommandRequested,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested),
     );
     assert!(state.peer_sync.lan_firewall_copied);
     assert!(
@@ -851,12 +1086,15 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     assert_eq!(state.sync_status, mcp_before);
 
     // Failure (e.g. Polkit cancel 126) lands in the peer channel only.
-    update(&mut state, AppMessage::PeerSyncApplyLanFirewallRequested);
     update(
         &mut state,
-        AppMessage::PeerSyncApplyLanFirewallFinished(Err(
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallFinished(Err(
             "Firewall change cancelled (pkexec exit 126).".to_owned(),
-        )),
+        ))),
     );
     assert!(!state.peer_sync.lan_firewall_applying);
     assert_eq!(
@@ -865,11 +1103,17 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     );
     assert_eq!(state.peer_sync.lan_firewall_feedback, None);
     assert_eq!(state.sync_status, mcp_before);
-    update(&mut state, AppMessage::PeerSyncDismissError);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
 
     // No detected firewall: apply and copy are honest errors, no effect.
     let mut bare = boot();
-    let fx = update_with_effects(&mut bare, AppMessage::PeerSyncApplyLanFirewallRequested);
+    let fx = update_with_effects(
+        &mut bare,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallRequested),
+    );
     assert!(fx.is_empty());
     assert!(
         bare.peer_sync
@@ -882,7 +1126,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     assert!(!bare.peer_sync.lan_firewall_applying);
     update(
         &mut bare,
-        AppMessage::PeerSyncCopyLanFirewallCommandRequested,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested),
     );
     assert!(!bare.peer_sync.lan_firewall_copied);
     assert!(
@@ -897,13 +1141,13 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
 #[test]
 fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
     let mut state = boot();
-    let start_fx = update_with_effects(&mut state, AppMessage::McpConnectManual);
+    let start_fx = update_with_effects(&mut state, AppMessage::Mcp(McpMessage::McpConnectManual));
     assert_eq!(state.mcp_auth, McpAuthState::StartingOAuth);
     assert_eq!(
         start_fx,
-        vec![AppEffect::McpStartOAuth {
+        vec![AppEffect::Mcp(McpEffect::McpStartOAuth {
             open_browser: false
-        }]
+        })]
     );
 
     let collections_before = state.collections.len();
@@ -963,7 +1207,7 @@ fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
     };
     let _ = update_with_effects(
         &mut state,
-        AppMessage::McpWorkspaceSynced(Ok(Box::new(sync))),
+        AppMessage::Mcp(McpMessage::McpWorkspaceSynced(Ok(Box::new(sync)))),
     );
     assert!(state.sync_status.connected);
     assert!(
@@ -980,24 +1224,33 @@ fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
     );
 
     // Selecting a live recording lazily fetches its full summary/suggestions.
-    let fx = update_with_effects(&mut state, AppMessage::SelectCapture("rec-1".to_owned()));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture("rec-1".to_owned())),
+    );
     assert_eq!(
         fx,
-        vec![AppEffect::McpFetchDetail {
+        vec![AppEffect::Mcp(McpEffect::McpFetchDetail {
             capture_id: "rec-1".to_owned(),
             kind: CaptureKind::Voice,
-        }]
+        })]
     );
 
     // Deleting captures is refused honestly in Essential MCP v1.0.
-    let _ = update_with_effects(&mut state, AppMessage::DeleteCapture("rec-1".to_owned()));
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteCapture("rec-1".to_owned())),
+    );
     assert_eq!(state.captures.len(), 1);
     assert!(state.mcp_error.is_some());
 
     // Disconnecting restores local mode cleanly.
-    let disc_fx = update_with_effects(&mut state, AppMessage::McpDisconnect);
-    assert_eq!(disc_fx, vec![AppEffect::McpDisconnect]);
-    let _ = update_with_effects(&mut state, AppMessage::McpDisconnected(Ok(())));
+    let disc_fx = update_with_effects(&mut state, AppMessage::Mcp(McpMessage::McpDisconnect));
+    assert_eq!(disc_fx, vec![AppEffect::Mcp(McpEffect::McpDisconnect)]);
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),
+    );
     assert!(!state.sync_status.connected);
     assert_eq!(state.mcp_auth, McpAuthState::Disconnected);
 }
@@ -1018,40 +1271,40 @@ fn mcp_search_drops_stale_sequence_numbers() {
     );
     assert_eq!(
         fx1,
-        vec![AppEffect::McpSearchRemote {
+        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
             seq: 1,
             query: "alpha".to_owned()
-        }]
+        })]
     );
     assert_eq!(
         fx2,
-        vec![AppEffect::McpSearchRemote {
+        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
             seq: 2,
             query: "beta".to_owned()
-        }]
+        })]
     );
 
     // Stale seq=1 response must be ignored.
     let _ = update_with_effects(
         &mut state,
-        AppMessage::McpSearchCompleted {
+        AppMessage::Mcp(McpMessage::McpSearchCompleted {
             seq: 1,
             query: "alpha".to_owned(),
             result: Ok((Vec::new(), Vec::new())),
-        },
+        }),
     );
-    assert!(state.mcp_search_captures.is_none());
+    assert!(state.search_overlay.mcp_search_captures.is_none());
 
     // Matching seq=2 response is accepted.
     let _ = update_with_effects(
         &mut state,
-        AppMessage::McpSearchCompleted {
+        AppMessage::Mcp(McpMessage::McpSearchCompleted {
             seq: 2,
             query: "beta".to_owned(),
             result: Ok((Vec::new(), Vec::new())),
-        },
+        }),
     );
-    assert!(state.mcp_search_captures.is_some());
+    assert!(state.search_overlay.mcp_search_captures.is_some());
 }
 
 #[test]
@@ -1077,10 +1330,10 @@ fn search_effect_prefers_mcp_when_connected_and_store_when_offline() {
     );
     assert_eq!(
         fx,
-        vec![AppEffect::McpSearchRemote {
+        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
             seq: 2,
             query: "sample".to_owned()
-        }]
+        })]
     );
 }
 
@@ -1148,7 +1401,10 @@ fn mcp_disconnect_resets_only_mcp_state_and_never_sample_data() {
     let mut state = boot();
     state.sync_status.connected = true;
     state.captures = vec![capture("rec-live-1", "Live recording")];
-    let fx = update_with_effects(&mut state, AppMessage::McpDisconnected(Ok(())));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),
+    );
     assert!(
         !fx.iter()
             .any(|e| matches!(e, AppEffect::StoreResetSampleData)),
@@ -1169,14 +1425,16 @@ fn mcp_workspace_sync_keeps_local_events_and_collections() {
     assert!(events_before > 0 && collections_before > 0);
     update(
         &mut state,
-        AppMessage::McpWorkspaceSynced(Ok(Box::new(crate::app::McpSyncData {
-            captures: Vec::new(),
-            tasks: Vec::new(),
-            granted_scopes: Vec::new(),
-            server_label: "sync-test".to_owned(),
-            capabilities: Default::default(),
-            warnings: Vec::new(),
-        }))),
+        AppMessage::Mcp(McpMessage::McpWorkspaceSynced(Ok(Box::new(
+            crate::app::McpSyncData {
+                captures: Vec::new(),
+                tasks: Vec::new(),
+                granted_scopes: Vec::new(),
+                server_label: "sync-test".to_owned(),
+                capabilities: Default::default(),
+                warnings: Vec::new(),
+            },
+        )))),
     );
     assert_eq!(
         state.events.len(),

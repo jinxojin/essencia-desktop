@@ -5,8 +5,8 @@
 //!
 //! Mirrors [`super::store_runtime`]: the handle is `Clone`, shared across
 //! clones via `Arc`, and every return value is an app-domain
-//! [`AppMessage`]. Media effects belong to [`EffectFamily::Media`] and AI
-//! effects to [`EffectFamily::Ai`]; store and MCP effects are ignored here.
+//! [`AppMessage`]. Media effects live under [`CaptureEffect`] and AI
+//! effects under [`AiEffect`]; store and MCP effects are ignored here.
 //!
 //! Strict isolation: only `std`, `tokio`, and `crate::services` — never
 //! `crate::platform`, `crate::integrations`, `crate::database`, or `iced`.
@@ -25,7 +25,7 @@ use tracing::debug;
 use super::domain::{
     AiHealthData, AiProcessedCapture, ClipboardAttach, ManagedAiStatusData, RecordedVoiceClip,
 };
-use super::{AppEffect, AppMessage, EffectFamily};
+use super::{AiEffect, AiMessage, AppEffect, AppMessage, CaptureEffect, CaptureMessage};
 
 /// Opaque async handle bridging Media/AI [`AppEffect`]s to the service-layer
 /// capture facade and Local AI pipeline. The active [`VoiceRecorderHandle`]
@@ -101,21 +101,21 @@ impl AiRuntime {
         self.supervisor.live_download_progress()
     }
 
-    /// Execute one [`EffectFamily::Media`] effect (screen capture, clipboard
+    /// Execute one media [`CaptureEffect`] effect (screen capture, clipboard
     /// paste, voice start/stop) and map to an [`AppMessage`]. Foreign-family
     /// effects return `None`.
     pub async fn execute_media(self, effect: AppEffect) -> Option<AppMessage> {
-        if effect.family() != EffectFamily::Media {
+        let AppEffect::Capture(effect) = effect else {
             return None;
-        }
+        };
         match effect {
-            AppEffect::MediaCaptureScreen { seq, stem } => {
-                Some(AppMessage::QuickCaptureScreenReady {
+            CaptureEffect::MediaCaptureScreen { seq, stem } => Some(AppMessage::Capture(
+                CaptureMessage::QuickCaptureScreenReady {
                     seq,
                     result: capture_screen_file(&stem).await,
-                })
-            }
-            AppEffect::MediaPasteClipboard { seq, stem } => {
+                },
+            )),
+            CaptureEffect::MediaPasteClipboard { seq, stem } => {
                 let result = read_clipboard_media(&stem)
                     .await
                     .map(|payload| match payload {
@@ -126,17 +126,21 @@ impl AiRuntime {
                             ClipboardAttach::Text(text)
                         }
                     });
-                Some(AppMessage::QuickCaptureClipboardReady { seq, result })
+                Some(AppMessage::Capture(
+                    CaptureMessage::QuickCaptureClipboardReady { seq, result },
+                ))
             }
-            AppEffect::ProbeClipboard { seq } => Some(AppMessage::ClipboardProbeReady {
-                seq,
-                result: probe_clipboard_text().await,
-            }),
-            AppEffect::MediaStartVoice { stem } => {
+            CaptureEffect::ProbeClipboard { seq } => {
+                Some(AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
+                    seq,
+                    result: probe_clipboard_text().await,
+                }))
+            }
+            CaptureEffect::MediaStartVoice { stem } => {
                 let mut slot = self.recorder.lock().await;
                 if slot.is_some() {
-                    return Some(AppMessage::VoiceRecordingStarted(Err(
-                        "voice recording already active".to_owned(),
+                    return Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStarted(
+                        Err("voice recording already active".to_owned()),
                     )));
                 }
                 let started =
@@ -144,28 +148,32 @@ impl AiRuntime {
                 match started {
                     Ok(Ok(handle)) => {
                         *slot = Some(handle);
-                        Some(AppMessage::VoiceRecordingStarted(Ok(())))
+                        Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStarted(
+                            Ok(()),
+                        )))
                     }
-                    Ok(Err(err)) => Some(AppMessage::VoiceRecordingStarted(Err(err))),
-                    Err(_) => Some(AppMessage::VoiceRecordingStarted(Err(
-                        "voice recorder task failed".to_owned(),
+                    Ok(Err(err)) => Some(AppMessage::Capture(
+                        CaptureMessage::VoiceRecordingStarted(Err(err)),
+                    )),
+                    Err(_) => Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStarted(
+                        Err("voice recorder task failed".to_owned()),
                     ))),
                 }
             }
-            AppEffect::MediaStopVoice { discard } => {
+            CaptureEffect::MediaStopVoice { discard } => {
                 let handle = self.recorder.lock().await.take();
                 let Some(handle) = handle else {
-                    return Some(AppMessage::VoiceRecordingStopped {
+                    return Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStopped {
                         result: Err("no active voice recording".to_owned()),
                         discard,
-                    });
+                    }));
                 };
                 if discard {
                     handle.cancel();
-                    return Some(AppMessage::VoiceRecordingStopped {
+                    return Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStopped {
                         result: Err("recording discarded".to_owned()),
                         discard: true,
-                    });
+                    }));
                 }
                 let stopped = tokio::task::spawn_blocking(move || handle.stop()).await;
                 let result = match stopped {
@@ -176,12 +184,12 @@ impl AiRuntime {
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err("voice recorder task failed".to_owned()),
                 };
-                Some(AppMessage::VoiceRecordingStopped {
+                Some(AppMessage::Capture(CaptureMessage::VoiceRecordingStopped {
                     result,
                     discard: false,
-                })
+                }))
             }
-            AppEffect::MediaAudioPlay { path } => {
+            CaptureEffect::MediaAudioPlay { path } => {
                 // Replace any previous take first so only one output stream
                 // ever exists; opening runs on the blocking pool because it
                 // decodes the WAV and spawns the stream worker.
@@ -195,127 +203,62 @@ impl AiRuntime {
                         handle.play_or_resume();
                         *self.player.lock().await = Some(handle);
                         debug!("voice memo playback started");
-                        Some(AppMessage::AudioPlaybackReady(Ok(duration_ms)))
+                        Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(Ok(
+                            duration_ms,
+                        ))))
                     }
                     Ok(Err(err)) => {
                         debug!("voice memo playback failed");
-                        Some(AppMessage::AudioPlaybackReady(Err(err)))
+                        Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(
+                            Err(err),
+                        )))
                     }
-                    Err(_) => Some(AppMessage::AudioPlaybackReady(Err(
-                        "audio player task failed".to_owned(),
+                    Err(_) => Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(
+                        Err("audio player task failed".to_owned()),
                     ))),
                 }
             }
-            AppEffect::MediaAudioPause => {
+            CaptureEffect::MediaAudioPause => {
                 let slot = self.player.lock().await;
                 if let Some(handle) = slot.as_ref() {
                     handle.pause();
                 }
                 None
             }
-            AppEffect::MediaAudioResume => {
+            CaptureEffect::MediaAudioResume => {
                 let slot = self.player.lock().await;
                 if let Some(handle) = slot.as_ref() {
                     handle.play_or_resume();
                 }
                 None
             }
-            AppEffect::MediaAudioSeek { fraction } => {
+            CaptureEffect::MediaAudioSeek { fraction } => {
                 let slot = self.player.lock().await;
                 if let Some(handle) = slot.as_ref() {
                     handle.seek_fraction(fraction);
                 }
                 None
             }
-            AppEffect::MediaAudioStop => {
+            CaptureEffect::MediaAudioStop => {
                 if let Some(handle) = self.player.lock().await.take() {
                     handle.stop();
                     debug!("voice memo playback stopped");
                 }
                 None
             }
-            // Store/MCP/AI effects were filtered by the `EffectFamily::Media`
-            // gate above; an exhaustive match with NO `_ =>` catch-all keeps
-            // a future variant a compile error until it is routed.
-            AppEffect::StoreSearch { .. }
-            | AppEffect::StoreSaveCapture { .. }
-            | AppEffect::StoreSaveTask { .. }
-            | AppEffect::StoreToggleTask { .. }
-            | AppEffect::StoreDeleteCapture { .. }
-            | AppEffect::StoreTrashCapture { .. }
-            | AppEffect::StoreRestoreCapture { .. }
-            | AppEffect::StorePermanentlyDeleteCapture { .. }
-            | AppEffect::StoreEmptyTrash
-            | AppEffect::StoreUpdateCaptureContent { .. }
-            | AppEffect::StoreDeleteTask { .. }
-            | AppEffect::StoreDeleteEvent { .. }
-            | AppEffect::StoreDeleteCollection { .. }
-            | AppEffect::StoreSaveCollection { .. }
-            | AppEffect::StoreToggleCollectionMembership { .. }
-            | AppEffect::StoreSaveTheme { .. }
-            | AppEffect::StoreSaveExtraDark { .. }
-            | AppEffect::StoreSaveSidebarMode { .. }
-            | AppEffect::StoreSaveReducedMotion { .. }
-            | AppEffect::StoreSaveClipboardSuggest { .. }
-            | AppEffect::StoreSaveTaskReminders { .. }
-            | AppEffect::StoreSaveHotkeys { .. }
-            | AppEffect::StoreSaveGlobalHotkeys { .. }
-            | AppEffect::StoreSaveAiConfig { .. }
-            | AppEffect::StoreSaveManagedAiConfig { .. }
-            | AppEffect::StoreClearWorkspace
-            | AppEffect::StoreResetSampleData
-            | AppEffect::StoreReloadWorkspace
-            | AppEffect::StoreExportBackup { .. }
-            | AppEffect::StoreImportBackup { .. }
-            | AppEffect::StoreLoadPeerSyncInfo
-            | AppEffect::StorePairFromCode { .. }
-            | AppEffect::StoreMergeAndPairFromCode { .. }
-            | AppEffect::StoreEraseAndPairFromCode { .. }
-            | AppEffect::StoreUnpairDevice { .. }
-            | AppEffect::StoreSyncPeersNow
-            | AppEffect::StoreApplyLanFirewall { .. }
-            | AppEffect::StoreRespondPairRequest { .. }
-            | AppEffect::StoreSaveSyncPrefs { .. }
-            | AppEffect::StoreSetLanListening { .. }
-            | AppEffect::AiProcessCapture { .. }
-            | AppEffect::AiCheckHealth { .. }
-            | AppEffect::AiRefreshManagedStatus { .. }
-            | AppEffect::AiDownloadPreset { .. }
-            | AppEffect::AiCancelDownload
-            | AppEffect::AiDeletePreset { .. }
-            | AppEffect::AiStartManaged { .. }
-            | AppEffect::AiStopManaged { .. }
-            | AppEffect::AiSetKeepWarm { .. }
-            | AppEffect::McpStartOAuth { .. }
-            | AppEffect::McpCompleteManualCallback(_)
-            | AppEffect::McpCancelOAuth
-            | AppEffect::McpSyncWorkspace
-            | AppEffect::McpCheckHealth
-            | AppEffect::McpDisconnect
-            | AppEffect::McpFetchDetail { .. }
-            | AppEffect::McpFetchTranscript { .. }
-            | AppEffect::McpSearchRemote { .. }
-            | AppEffect::McpCreateTodo { .. }
-            | AppEffect::McpToggleTodo { .. }
-            | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. }
-            | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. }
-            | AppEffect::NotifyTaskDue { .. } => {
-                unreachable!("checked by EffectFamily::Media")
-            }
+            _ => None,
         }
     }
 
-    /// Execute one [`EffectFamily::Ai`] effect (capture pipeline processing,
+    /// Execute one [`AiEffect`] effect (capture pipeline processing,
     /// endpoint health probe) and map to an [`AppMessage`]. Foreign-family
     /// effects return `None`.
     pub async fn execute_ai(self, effect: AppEffect) -> Option<AppMessage> {
-        if effect.family() != EffectFamily::Ai {
+        let AppEffect::Ai(effect) = effect else {
             return None;
-        }
+        };
         match effect {
-            AppEffect::AiProcessCapture {
+            AiEffect::AiProcessCapture {
                 capture_id,
                 text,
                 image_path,
@@ -353,30 +296,30 @@ impl AiRuntime {
                         audio_path,
                     })
                     .await;
-                Some(AppMessage::AiCaptureProcessed(Box::new(
+                Some(AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(
                     AiProcessedCapture::from(output),
-                )))
-            }
-            AppEffect::AiCheckHealth { config } => {
-                let status = check_ai_health(&AiConfig::from(&*config)).await;
-                Some(AppMessage::AiHealthChecked(Ok(Box::new(
-                    AiHealthData::from(status),
                 ))))
             }
-            AppEffect::AiRefreshManagedStatus { config } => {
+            AiEffect::AiCheckHealth { config } => {
+                let status = check_ai_health(&AiConfig::from(&*config)).await;
+                Some(AppMessage::Ai(AiMessage::AiHealthChecked(Ok(Box::new(
+                    AiHealthData::from(status),
+                )))))
+            }
+            AiEffect::AiRefreshManagedStatus { config } => {
                 let snapshot = self
                     .supervisor
                     .inspect_status(&ManagedAiConfig::from(&*config))
                     .await;
-                Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                Some(AppMessage::Ai(AiMessage::AiManagedStatusLoaded(Box::new(
                     ManagedAiStatusData::from(snapshot),
-                )))
+                ))))
             }
-            AppEffect::AiDownloadPreset {
+            AiEffect::AiDownloadPreset {
                 preset,
                 custom_llama_bin,
                 custom_whisper_bin,
-            } => Some(AppMessage::AiDownloadCompleted(
+            } => Some(AppMessage::Ai(AiMessage::AiDownloadCompleted(
                 self.supervisor
                     .download_preset(
                         preset,
@@ -384,15 +327,15 @@ impl AiRuntime {
                         custom_whisper_bin.as_deref(),
                     )
                     .await,
-            )),
-            AppEffect::AiCancelDownload => {
+            ))),
+            AiEffect::AiCancelDownload => {
                 self.supervisor.cancel_download();
                 None
             }
-            AppEffect::AiDeletePreset { preset } => Some(AppMessage::AiDownloadCompleted(
-                self.supervisor.delete_preset(preset).await,
+            AiEffect::AiDeletePreset { preset } => Some(AppMessage::Ai(
+                AiMessage::AiDownloadCompleted(self.supervisor.delete_preset(preset).await),
             )),
-            AppEffect::AiStartManaged { managed, base } => {
+            AiEffect::AiStartManaged { managed, base } => {
                 let managed_cfg = ManagedAiConfig::from(&*managed);
                 match self
                     .supervisor
@@ -401,24 +344,24 @@ impl AiRuntime {
                 {
                     Ok(_) => {
                         let snapshot = self.supervisor.inspect_status(&managed_cfg).await;
-                        Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                        Some(AppMessage::Ai(AiMessage::AiManagedStatusLoaded(Box::new(
                             ManagedAiStatusData::from(snapshot),
-                        )))
+                        ))))
                     }
-                    Err(err) => Some(AppMessage::AiDownloadCompleted(Err(err))),
+                    Err(err) => Some(AppMessage::Ai(AiMessage::AiDownloadCompleted(Err(err)))),
                 }
             }
-            AppEffect::AiStopManaged { config } => {
+            AiEffect::AiStopManaged { config } => {
                 self.supervisor.stop_all().await;
                 let snapshot = self
                     .supervisor
                     .inspect_status(&ManagedAiConfig::from(&*config))
                     .await;
-                Some(AppMessage::AiManagedStatusLoaded(Box::new(
+                Some(AppMessage::Ai(AiMessage::AiManagedStatusLoaded(Box::new(
                     ManagedAiStatusData::from(snapshot),
-                )))
+                ))))
             }
-            AppEffect::AiSetKeepWarm { enabled } => {
+            AiEffect::AiSetKeepWarm { enabled } => {
                 // Mirrors the Settings toggle into the live supervisor: a
                 // ticking idle watcher stops at once (or re-arms when warmth
                 // is switched off) without waiting for another capture.
@@ -426,84 +369,14 @@ impl AiRuntime {
                 debug!(keep_warm = enabled, "managed keep_warm mirrored");
                 None
             }
-            // Media/Store/MCP effects were filtered by the `EffectFamily::Ai`
-            // gate above; the exhaustive or-pattern keeps a future variant a
-            // compile error until it is routed.
-            AppEffect::MediaCaptureScreen { .. }
-            | AppEffect::MediaPasteClipboard { .. }
-            | AppEffect::ProbeClipboard { .. }
-            | AppEffect::MediaStartVoice { .. }
-            | AppEffect::MediaStopVoice { .. }
-            | AppEffect::MediaAudioPlay { .. }
-            | AppEffect::MediaAudioPause
-            | AppEffect::MediaAudioResume
-            | AppEffect::MediaAudioSeek { .. }
-            | AppEffect::MediaAudioStop
-            | AppEffect::StoreSearch { .. }
-            | AppEffect::StoreSaveCapture { .. }
-            | AppEffect::StoreSaveTask { .. }
-            | AppEffect::StoreToggleTask { .. }
-            | AppEffect::StoreDeleteCapture { .. }
-            | AppEffect::StoreTrashCapture { .. }
-            | AppEffect::StoreRestoreCapture { .. }
-            | AppEffect::StorePermanentlyDeleteCapture { .. }
-            | AppEffect::StoreEmptyTrash
-            | AppEffect::StoreUpdateCaptureContent { .. }
-            | AppEffect::StoreDeleteTask { .. }
-            | AppEffect::StoreDeleteEvent { .. }
-            | AppEffect::StoreDeleteCollection { .. }
-            | AppEffect::StoreSaveCollection { .. }
-            | AppEffect::StoreToggleCollectionMembership { .. }
-            | AppEffect::StoreSaveTheme { .. }
-            | AppEffect::StoreSaveExtraDark { .. }
-            | AppEffect::StoreSaveSidebarMode { .. }
-            | AppEffect::StoreSaveReducedMotion { .. }
-            | AppEffect::StoreSaveClipboardSuggest { .. }
-            | AppEffect::StoreSaveTaskReminders { .. }
-            | AppEffect::StoreSaveHotkeys { .. }
-            | AppEffect::StoreSaveGlobalHotkeys { .. }
-            | AppEffect::StoreSaveAiConfig { .. }
-            | AppEffect::StoreClearWorkspace
-            | AppEffect::StoreResetSampleData
-            | AppEffect::StoreReloadWorkspace
-            | AppEffect::StoreExportBackup { .. }
-            | AppEffect::StoreImportBackup { .. }
-            | AppEffect::StoreLoadPeerSyncInfo
-            | AppEffect::StorePairFromCode { .. }
-            | AppEffect::StoreMergeAndPairFromCode { .. }
-            | AppEffect::StoreEraseAndPairFromCode { .. }
-            | AppEffect::StoreUnpairDevice { .. }
-            | AppEffect::StoreSyncPeersNow
-            | AppEffect::StoreApplyLanFirewall { .. }
-            | AppEffect::StoreRespondPairRequest { .. }
-            | AppEffect::StoreSaveSyncPrefs { .. }
-            | AppEffect::StoreSetLanListening { .. }
-            | AppEffect::StoreSaveManagedAiConfig { .. }
-            | AppEffect::McpStartOAuth { .. }
-            | AppEffect::McpCompleteManualCallback(_)
-            | AppEffect::McpCancelOAuth
-            | AppEffect::McpSyncWorkspace
-            | AppEffect::McpCheckHealth
-            | AppEffect::McpDisconnect
-            | AppEffect::McpFetchDetail { .. }
-            | AppEffect::McpFetchTranscript { .. }
-            | AppEffect::McpSearchRemote { .. }
-            | AppEffect::McpCreateTodo { .. }
-            | AppEffect::McpToggleTodo { .. }
-            | AppEffect::McpAcceptSuggestion { .. }
-            | AppEffect::McpDeleteTodo { .. }
-            | AppEffect::OpenGlobalShortcutPortal
-            | AppEffect::ApplyNiriGlobalHotkeys { .. }
-            | AppEffect::NotifyTaskDue { .. } => {
-                unreachable!("checked by EffectFamily::Ai")
-            }
+            _ => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AiRuntime, AppEffect, ManagedAiConfig};
+    use super::{AiEffect, AiRuntime, AppEffect, ManagedAiConfig};
     use crate::app::ManagedAiConfigData;
     use crate::services::ModelPreset;
 
@@ -520,7 +393,7 @@ mod tests {
         );
         let message = runtime
             .clone()
-            .execute_ai(AppEffect::AiSetKeepWarm { enabled: true })
+            .execute_ai(AppEffect::Ai(AiEffect::AiSetKeepWarm { enabled: true }))
             .await;
         assert!(
             message.is_none(),

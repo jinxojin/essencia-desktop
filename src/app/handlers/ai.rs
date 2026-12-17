@@ -1,0 +1,193 @@
+//! Layer 1 — Local AI and managed AI messages.
+
+use super::super::*;
+
+pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect> {
+    let mut effects = Vec::new();
+    match message {
+        AiMessage::AiCaptureProcessed(processed) => {
+            let processed = *processed;
+            // Rank auto-links before taking the mutable borrow of captures.
+            let auto_related =
+                auto_related_captures(&state.captures, &processed.capture_id, &processed.tags);
+            let Some(capture) = state
+                .captures
+                .iter_mut()
+                .find(|c| c.id == processed.capture_id)
+            else {
+                return effects;
+            };
+            capture.title = processed.title;
+            capture.summary = processed.summary;
+            capture.body = processed.body;
+            capture.transcript = processed.transcript;
+            capture.image_asset = processed.image_asset;
+            capture.ai_status = processed.ai_status;
+            capture.ai_discarded_image = processed.ai_discarded_image;
+            // A fallback pass carries no tags: keep whatever the capture had.
+            if !processed.tags.is_empty() {
+                capture.tags = processed.tags;
+            }
+            // Merge (never duplicate) the top-ranked shared-tag captures into
+            // the related list; the store persists it as capture_relations.
+            for related_id in auto_related {
+                if !capture.related_ids.contains(&related_id) {
+                    capture.related_ids.push(related_id);
+                }
+            }
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture.clone()),
+            }));
+            // Auto-push extracted todos to Essential MCP only while a live
+            // connection with write capability exists.
+            let push_todos =
+                state.sync_status.connected && state.sync_status.capabilities.can_write_todos;
+            for extracted in processed.extracted_tasks {
+                let task_id = new_local_id();
+                let task = SpaceTask {
+                    id: task_id,
+                    title: extracted.title.clone(),
+                    due_label: extracted.due_label.clone(),
+                    status: extracted.status,
+                    capture_id: Some(processed.capture_id.clone()),
+                    priority: None,
+                    updated_at: None,
+                    due_at: extracted.due_at.clone(),
+                };
+                // Appending mirrors the store's rowid order (see C-parity rule).
+                state.tasks.push(task.clone());
+                effects.push(AppEffect::Capture(CaptureEffect::StoreSaveTask {
+                    task: Box::new(task),
+                }));
+                if push_todos {
+                    let due_hint = (extracted.due_label != AI_NO_DUE_LABEL)
+                        .then(|| extracted.due_label.clone());
+                    effects.push(AppEffect::Mcp(McpEffect::McpCreateTodo {
+                        content: extracted.title,
+                        due_hint,
+                    }));
+                }
+            }
+            debug!(capture_id = %processed.capture_id, "AI capture processed");
+        }
+        AiMessage::AiConfigChanged(config) => {
+            state.managed_ai.ai_config = config.clone();
+            debug!("local AI configuration updated");
+            effects.push(AppEffect::Ai(AiEffect::StoreSaveAiConfig {
+                config: Box::new(config),
+            }));
+        }
+        AiMessage::AiCheckHealthRequested => {
+            if state.managed_ai.ai_health_checking {
+                return effects;
+            }
+            state.managed_ai.ai_health_checking = true;
+            effects.push(AppEffect::Ai(AiEffect::AiCheckHealth {
+                config: Box::new(state.managed_ai.ai_config.clone()),
+            }));
+        }
+        AiMessage::AiHealthChecked(result) => {
+            state.managed_ai.ai_health_checking = false;
+            state.managed_ai.ai_health = Some(match result {
+                Ok(data) => *data,
+                Err(err) => AiHealthData {
+                    llm_ok: false,
+                    llm_detail: err.clone(),
+                    whisper_ok: false,
+                    whisper_detail: err,
+                },
+            });
+        }
+        AiMessage::AiManagedConfigChanged(config) => {
+            state.managed_ai.config = *config;
+            // Freshly persisted values supersede any half-typed draft text.
+            state.managed_ai.ai_path_drafts.clear();
+            persist_managed_ai_config(state, &mut effects);
+        }
+        AiMessage::AiCustomPathDraftEdited { field, value } => {
+            // Per-keystroke draft buffering: keep the raw text verbatim (so
+            // paths containing spaces stay typeable) and emit zero effects —
+            // no SQLite write and no disk probe until an explicit apply.
+            state.managed_ai.ai_path_drafts.insert(field, value);
+        }
+        AiMessage::AiCustomPathDraftApplied(field) => {
+            if let Some(draft) = state.managed_ai.ai_path_drafts.remove(&field) {
+                commit_custom_path_draft(state, field, &draft);
+                persist_committed_path_drafts(state, &[field], &mut effects);
+            }
+        }
+        AiMessage::AiCustomPathDraftsApplied => {
+            let drafts: Vec<(AiCustomPathField, String)> =
+                std::mem::take(&mut state.managed_ai.ai_path_drafts)
+                    .into_iter()
+                    .collect();
+            if !drafts.is_empty() {
+                let fields: Vec<AiCustomPathField> =
+                    drafts.iter().map(|(field, _)| *field).collect();
+                for (field, draft) in drafts {
+                    commit_custom_path_draft(state, field, &draft);
+                }
+                persist_committed_path_drafts(state, &fields, &mut effects);
+            }
+        }
+        AiMessage::AiRefreshManagedStatus => {
+            effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+                config: Box::new(state.managed_ai.config.clone()),
+            }));
+        }
+        AiMessage::AiManagedStatusLoaded(status) => {
+            state.managed_ai.managed_ai_status = Some(*status);
+        }
+        AiMessage::AiDownloadPresetRequested(preset) => {
+            state.managed_ai.ai_managed_error = None;
+            state.managed_ai.ai_download_active = Some((preset.label().to_owned(), 0.0));
+            debug!(preset = preset.id(), "managed package download requested");
+            effects.push(AppEffect::Ai(AiEffect::AiDownloadPreset {
+                preset,
+                custom_llama_bin: state.managed_ai.config.custom_llama_bin.clone(),
+                custom_whisper_bin: state.managed_ai.config.custom_whisper_bin.clone(),
+            }));
+        }
+        AiMessage::AiCancelDownloadRequested => {
+            effects.push(AppEffect::Ai(AiEffect::AiCancelDownload));
+        }
+        AiMessage::AiDeletePresetRequested(preset) => {
+            state.managed_ai.ai_managed_error = None;
+            state.managed_ai.ai_download_active =
+                Some((format!("Deleting {}", preset.label()), 1.0));
+            debug!(preset = preset.id(), "managed preset delete requested");
+            effects.push(AppEffect::Ai(AiEffect::AiDeletePreset { preset }));
+        }
+        AiMessage::AiDownloadCompleted(result) => {
+            state.managed_ai.ai_download_active = None;
+            match result {
+                Ok(()) => {
+                    effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+                        config: Box::new(state.managed_ai.config.clone()),
+                    }));
+                }
+                Err(err) => {
+                    state.managed_ai.ai_managed_error = Some(err);
+                }
+            }
+        }
+        AiMessage::AiStartManagedRequested => {
+            state.managed_ai.ai_managed_error = None;
+            effects.push(AppEffect::Ai(AiEffect::AiStartManaged {
+                managed: Box::new(state.managed_ai.config.clone()),
+                base: Box::new(state.managed_ai.ai_config.clone()),
+            }));
+        }
+        AiMessage::AiStopManagedRequested => {
+            effects.push(AppEffect::Ai(AiEffect::AiStopManaged {
+                config: Box::new(state.managed_ai.config.clone()),
+            }));
+        }
+        AiMessage::ToggleAiAdvancedExpanded => {
+            // View-only disclosure: flipping it must never touch the managed
+            // configuration or dispatch an effect.
+            state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
+        }
+    }
+    effects
+}

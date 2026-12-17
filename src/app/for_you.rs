@@ -373,7 +373,7 @@ pub fn for_you_snapshot(state: &AppState) -> ForYouSnapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AppMessage, ThemeMode, boot, boot_with_theme, update};
+    use crate::app::{AppMessage, CaptureMessage, ThemeMode, boot, boot_with_theme, update};
     use chrono::NaiveTime;
 
     fn now() -> NaiveDateTime {
@@ -901,7 +901,7 @@ mod tests {
         });
         update(
             &mut state,
-            AppMessage::TrashCapture("cap-shot-1".to_owned()),
+            AppMessage::Capture(CaptureMessage::TrashCapture("cap-shot-1".to_owned())),
         );
         let snapshot = for_you_snapshot(&state);
         assert_eq!(ids(&snapshot.pending), ["t-1", "t-2"]);

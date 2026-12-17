@@ -5,7 +5,7 @@
 //! `styles::borderless_input_style` — no inline style closures.
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, ImageLightboxState, SpaceTask, TaskStatus,
+    self, AppMessage, AppState, Capture, CaptureMessage, ImageLightboxState, SpaceTask, TaskStatus,
     VoiceCaptureMode,
 };
 use crate::ui::components::controls::{
@@ -29,13 +29,13 @@ use super::{capture_card, kind_title, list_row_button, meta_pair, scroll_body, s
 /// Search: one input filters captures and tasks across the local library.
 pub fn search(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
-    let query = state.search_query.clone();
+    let query = state.search_overlay.search_query.clone();
 
     let input = container(labeled_input(
         mode,
         "SEARCH YOUR LOCAL SPACE",
         "Type to filter captures and tasks",
-        &state.search_query,
+        &state.search_overlay.search_query,
         AppMessage::SearchQueryChanged,
         Some(InputHint {
             text: "Typing changes only the view state — never the sync log.",
@@ -227,7 +227,9 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                     mode,
                     ButtonVariant::Ghost,
                     "Discard image",
-                    Some(AppMessage::QuickCaptureDiscardImage),
+                    Some(AppMessage::Capture(
+                        CaptureMessage::QuickCaptureDiscardImage,
+                    )),
                 )
                 .into(),
             ])
@@ -244,7 +246,9 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 mode,
                 ButtonVariant::Secondary,
                 "Paste",
-                Some(AppMessage::QuickCapturePasteClipboard),
+                Some(AppMessage::Capture(
+                    CaptureMessage::QuickCapturePasteClipboard,
+                )),
             )
             .into(),
         );
@@ -263,8 +267,8 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 &state.quick_capture.body,
             )
             .id(quick_capture_title_id())
-            .on_input(AppMessage::QuickCaptureTextChanged)
-            .on_submit(AppMessage::QuickCaptureSubmit)
+            .on_input(|body| AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(body)))
+            .on_submit(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit))
             .font(UI_FONT)
             .size(typography::MD)
             .padding([spacing::SM, spacing::MD])
@@ -277,7 +281,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 mode,
                 ButtonVariant::Secondary,
                 "Long voice",
-                Some(AppMessage::ToggleLongVoice),
+                Some(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
             )
             .into(),
             Space::new().width(Length::Fill).into(),
@@ -292,7 +296,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 mode,
                 ButtonVariant::Execute,
                 "Process",
-                Some(AppMessage::QuickCaptureSubmit),
+                Some(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit)),
             )
             .into(),
         ])
@@ -330,9 +334,9 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         .spacing(spacing::XS)
         .align_y(Alignment::Center);
         let stop_message = if hold {
-            AppMessage::EssentialKeyHoldVoiceRelease
+            AppMessage::Capture(CaptureMessage::EssentialKeyHoldVoiceRelease)
         } else {
-            AppMessage::ToggleLongVoice
+            AppMessage::Capture(CaptureMessage::ToggleLongVoice)
         };
         // Row 1: badge + live MM:SS + the segmented RMS meter, with the
         // remaining width left as breathing room — no hint essay.
@@ -441,7 +445,7 @@ pub fn search_dialog_with_motion<'a>(
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let query = state.search_query.trim();
+    let query = state.search_overlay.search_query.trim();
     let idle = query.is_empty();
 
     // Constant 4-slot bar — icon · input · clear slot · close. Every slot is
@@ -470,7 +474,7 @@ pub fn search_dialog_with_motion<'a>(
         // never a second border inside the Spotlight bar.
         text_input(
             "Search captures, notes, transcripts, tasks…",
-            &state.search_query,
+            &state.search_overlay.search_query,
         )
         .id(search_input_id())
         .on_input(AppMessage::SearchQueryChanged)
@@ -496,7 +500,7 @@ pub fn search_dialog_with_motion<'a>(
         // result list: captures occupy 0..capture_list.len() and tasks
         // capture_list.len()..total. `state.search_selected_index` always
         // stays within range while any result exists (app-core guarded).
-        let selected = state.search_selected_index;
+        let selected = state.search_overlay.search_selected_index;
 
         if capture_list.is_empty() && task_list.is_empty() {
             result_items.push(empty_state(
@@ -593,7 +597,9 @@ pub fn search_dialog_with_motion<'a>(
                         mode,
                         capture_list.len() + index == selected,
                         row_content,
-                        Some(AppMessage::ToggleTaskComplete(task.id.clone())),
+                        Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                            task.id.clone(),
+                        ))),
                     );
                     if index > 0 {
                         result_items.push(
@@ -747,7 +753,7 @@ pub fn image_lightbox_modal<'a>(
             ButtonVariant::Ghost,
             "×",
             "Close (Esc)",
-            Some(AppMessage::CloseImageLightbox),
+            Some(AppMessage::Capture(CaptureMessage::CloseImageLightbox)),
         ),
     ])
     .align_y(Alignment::Center)
@@ -813,7 +819,7 @@ pub fn image_lightbox_modal<'a>(
             .padding(spacing::LG)
             .style(styles::modal_scrim_style(mode)),
     )
-    .on_press(AppMessage::CloseImageLightbox)
+    .on_press(AppMessage::Capture(CaptureMessage::CloseImageLightbox))
     .into()
 }
 
@@ -832,12 +838,12 @@ pub fn overlay_window_view<'a>(
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
-    let card: Element<'_, AppMessage> = if state.search_open {
+    let card: Element<'_, AppMessage> = if state.search_overlay.search_open {
         search_dialog_with_motion(state, motion)
     } else {
         quick_capture_panel(state)
     };
-    let card_width = if state.search_open {
+    let card_width = if state.search_overlay.search_open {
         super::SEARCH_MODAL_WIDTH
     } else {
         OVERLAY_CAPTURE_CARD_WIDTH
@@ -866,7 +872,10 @@ mod tests {
         for mode in MODES {
             // Quick Capture / Voice trigger state: standalone capture card.
             let mut capture_state = boot_with_theme(mode);
-            update(&mut capture_state, AppMessage::ToggleQuickCapture);
+            update(
+                &mut capture_state,
+                AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+            );
             let motion = MotionState::from_state(&capture_state);
             let _ = overlay_window_view(&capture_state, &motion);
             // Spotlight trigger: standalone search card, zero scrim.
@@ -890,24 +899,27 @@ mod tests {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::OpenImageLightbox {
+                AppMessage::Capture(CaptureMessage::OpenImageLightbox {
                     path: "desk_blueprint".to_owned(),
                     title: "Sample screenshot".to_owned(),
                     caption: Some("Placeholder UI capture (synthetic)".to_owned()),
-                },
+                }),
             );
             let lightbox = state.image_lightbox.clone().expect("lightbox open");
             let _ = image_lightbox_modal(&state, &lightbox);
             // Unresolvable path degrades to the honest empty state, never
             // fabricated pixels.
-            update(&mut state, AppMessage::CloseImageLightbox);
             update(
                 &mut state,
-                AppMessage::OpenImageLightbox {
+                AppMessage::Capture(CaptureMessage::CloseImageLightbox),
+            );
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::OpenImageLightbox {
                     path: "/nonexistent/media/capture.png".to_owned(),
                     title: "Missing capture".to_owned(),
                     caption: None,
-                },
+                }),
             );
             let missing = state.image_lightbox.clone().expect("lightbox open");
             let _ = image_lightbox_modal(&state, &missing);
@@ -938,15 +950,23 @@ mod tests {
         for mode in MODES {
             // Text mode: fresh Essential tap (auto screen capture in flight).
             let mut text_mode = boot_with_theme(mode);
-            update(&mut text_mode, AppMessage::EssentialKeyTapText);
             update(
                 &mut text_mode,
-                AppMessage::QuickCaptureTextChanged("Remind me about this".to_owned()),
+                AppMessage::Capture(CaptureMessage::EssentialKeyTapText),
+            );
+            update(
+                &mut text_mode,
+                AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                    "Remind me about this".to_owned(),
+                )),
             );
             let _ = quick_capture_panel(&text_mode);
             // Hold mode: recording strip with live telemetry + landed image.
             let mut hold = boot_with_theme(mode);
-            update(&mut hold, AppMessage::EssentialKeyHoldVoiceStart);
+            update(
+                &mut hold,
+                AppMessage::Capture(CaptureMessage::EssentialKeyHoldVoiceStart),
+            );
             hold.quick_capture.voice_rms = 0.45;
             hold.quick_capture.voice_elapsed_ms = 4_200;
             hold.quick_capture.screen_capturing = false;
@@ -954,7 +974,10 @@ mod tests {
             let _ = quick_capture_panel(&hold);
             // Long mode.
             let mut long = boot_with_theme(mode);
-            update(&mut long, AppMessage::ToggleLongVoice);
+            update(
+                &mut long,
+                AppMessage::Capture(CaptureMessage::ToggleLongVoice),
+            );
             let _ = quick_capture_panel(&long);
         }
     }
@@ -991,24 +1014,35 @@ mod tests {
     #[test]
     fn quick_capture_single_input_carries_stable_id_and_submit_closes() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        update(&mut state, AppMessage::EssentialKeyTapText);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::EssentialKeyTapText),
+        );
         let _ = quick_capture_panel(&state);
         assert_eq!(
             quick_capture_title_id(),
             iced::widget::Id::new(QUICK_CAPTURE_TITLE_ID)
         );
         // Enter on an empty draft submits but app-core ignores the save.
-        update(&mut state, AppMessage::QuickCaptureSubmit);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+        );
         assert!(state.quick_capture_open);
         // The single input binds the draft BODY — the exact field
         // QuickCaptureTextChanged/QuickCaptureSubmit use.
         update(
             &mut state,
-            AppMessage::QuickCaptureTextChanged("Ship it".to_owned()),
+            AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                "Ship it".to_owned(),
+            )),
         );
         assert_eq!(state.quick_capture.body, "Ship it");
         assert_eq!(state.quick_capture.title, "");
-        update(&mut state, AppMessage::QuickCaptureSubmit);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+        );
         assert!(!state.quick_capture_open);
         let submitted = state
             .captures

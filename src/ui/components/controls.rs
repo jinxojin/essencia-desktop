@@ -955,7 +955,7 @@ pub fn animated_toggle_switch_inert<Message: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::AppMessage;
+    use crate::app::{AiMessage, AppMessage};
     use crate::ui::theme::styles::no_shadow;
     use crate::ui::theme::theme_for;
 
@@ -1317,7 +1317,7 @@ mod tests {
                     mode,
                     expanded,
                     "Show engine configuration",
-                    AppMessage::ToggleAiAdvancedExpanded,
+                    AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
                 );
             }
         }

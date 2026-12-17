@@ -8,7 +8,7 @@ use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::{Column, Row, column, container, scrollable};
 use iced::{Alignment, Element, Length, Padding};
 
-use crate::app::{self, AppMessage, AppState, Capture, CaptureKind};
+use crate::app::{self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage};
 use crate::ui::components::controls::clickable_pill_with_count;
 use crate::ui::components::feedback::empty_state;
 use crate::ui::theme::{spacing, styles};
@@ -68,7 +68,7 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
                 label,
                 count,
                 selected,
-                AppMessage::SelectLibraryFilter(target),
+                AppMessage::Capture(CaptureMessage::SelectLibraryFilter(target)),
             )
         };
     let pills = Row::with_children(
@@ -174,11 +174,16 @@ mod tests {
             let mut filtered = boot_state(mode);
             update(
                 &mut filtered,
-                AppMessage::SelectLibraryFilter(Some(CaptureKind::Screenshot)),
+                AppMessage::Capture(CaptureMessage::SelectLibraryFilter(Some(
+                    CaptureKind::Screenshot,
+                ))),
             );
             let _element: Element<'static, AppMessage> = library(&filtered);
             let mut emptied = boot_state(mode);
-            update(&mut emptied, AppMessage::CaptureClipboard);
+            update(
+                &mut emptied,
+                AppMessage::Capture(CaptureMessage::CaptureClipboard),
+            );
             let _element: Element<'static, AppMessage> = library(&emptied);
         }
     }

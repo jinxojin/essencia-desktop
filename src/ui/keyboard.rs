@@ -20,7 +20,7 @@
 
 use super::UiMessage;
 use super::views::SIDEBAR_NAV_VIEWS;
-use crate::app::{AppMessage, HotkeyCombo, WorkspaceView};
+use crate::app::{AppMessage, CaptureMessage, HotkeyCombo, HotkeyMessage, WorkspaceView};
 use iced::keyboard::{Key, Modifiers, key::Named};
 
 /// Maps Search-overlay navigation keys (state-independent — Iced 0.14
@@ -57,11 +57,11 @@ pub(super) fn quick_capture_tab_message(
     modifiers: Modifiers,
 ) -> Option<AppMessage> {
     match key {
-        Key::Named(iced::keyboard::key::Named::Tab) if !modifiers.command() => {
-            Some(AppMessage::QuickCaptureCycleField {
+        Key::Named(iced::keyboard::key::Named::Tab) if !modifiers.command() => Some(
+            AppMessage::Capture(CaptureMessage::QuickCaptureCycleField {
                 reverse: modifiers.shift(),
-            })
-        }
+            }),
+        ),
         _ => None,
     }
 }
@@ -139,15 +139,17 @@ pub(super) fn hotkey_candidate_message(
         return None;
     }
     let label = key_label(key)?;
-    Some(UiMessage::App(AppMessage::HotkeyCandidate {
-        combo: HotkeyCombo {
-            command: modifiers.command(),
-            alt: modifiers.alt(),
-            super_key: modifiers.logo(),
-            shift: modifiers.shift(),
-            key: label,
+    Some(UiMessage::App(AppMessage::Hotkey(
+        HotkeyMessage::HotkeyCandidate {
+            combo: HotkeyCombo {
+                command: modifiers.command(),
+                alt: modifiers.alt(),
+                super_key: modifiers.logo(),
+                shift: modifiers.shift(),
+                key: label,
+            },
         },
-    }))
+    )))
 }
 
 /// Maps every `KeyReleased` of a normalisable key to
@@ -296,7 +298,7 @@ mod tests {
     }
 
     fn candidate(key: &str, modifiers: Modifiers) -> UiMessage {
-        UiMessage::App(AppMessage::HotkeyCandidate {
+        UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
             combo: HotkeyCombo {
                 command: modifiers.command(),
                 alt: modifiers.alt(),
@@ -304,7 +306,7 @@ mod tests {
                 shift: modifiers.shift(),
                 key: key.to_owned(),
             },
-        })
+        }))
     }
 
     #[test]
@@ -330,8 +332,8 @@ mod tests {
         let mut state = LaunchOptions::default().boot();
         let _ = update(&mut state, AppMessage::SearchMoveSelection(1));
         let _ = update(&mut state, AppMessage::SearchActivateSelected);
-        assert!(!state.search_open);
-        assert_eq!(state.search_selected_index, 0);
+        assert!(!state.search_overlay.search_open);
+        assert_eq!(state.search_overlay.search_selected_index, 0);
         assert!(state.selected_capture.is_none());
 
         // Search open: the same messages route through to app-core.
@@ -341,7 +343,10 @@ mod tests {
             AppMessage::SearchQueryChanged("zzz-no-match".to_owned()),
         );
         let _ = update(&mut state, AppMessage::SearchMoveSelection(3));
-        assert_eq!(state.search_selected_index, 0, "no results → cursor resets");
+        assert_eq!(
+            state.search_overlay.search_selected_index, 0,
+            "no results → cursor resets"
+        );
     }
 
     #[test]
@@ -432,7 +437,7 @@ mod tests {
         );
         assert_eq!(routed, Some(candidate("k", command)));
         let _ = update_shell(&mut shell, routed.expect("Ctrl+K candidate"));
-        assert!(shell.app.search_open);
+        assert!(shell.app.search_overlay.search_open);
 
         // Ctrl+B cycles the sidebar; Ctrl+, opens Settings.
         let _ = update_shell(
@@ -504,7 +509,7 @@ mod tests {
             )
             .expect("Ctrl+J candidate"),
         );
-        assert!(!shell.app.search_open);
+        assert!(!shell.app.search_overlay.search_open);
 
         // Auto-repeat Ctrl+K produces no message at all: Search stays open
         // exactly once.
@@ -559,11 +564,13 @@ mod tests {
         let mut rebound = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(
             &mut rebound,
-            UiMessage::App(AppMessage::BeginHotkeyRebind(HotkeyAction::EssentialKey)),
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::EssentialKey,
+            ))),
         );
         let _ = update_shell(
             &mut rebound,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: true,
                     alt: false,
@@ -571,7 +578,7 @@ mod tests {
                     shift: false,
                     key: "space".to_owned(),
                 },
-            }),
+            })),
         );
         assert_eq!(rebound.app.hotkey_bindings.essential_key.key, "space");
         // The old key is now inert…
@@ -614,9 +621,14 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::BeginHotkeyRebind(HotkeyAction::Search)),
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::Search,
+            ))),
         );
-        assert_eq!(shell.app.rebinding_hotkey, Some(HotkeyAction::Search));
+        assert_eq!(
+            shell.app.hotkey_rebind.rebinding_hotkey,
+            Some(HotkeyAction::Search)
+        );
 
         // Ctrl+J during rebind SAVES the combo instead of doing nothing.
         let _ = update_shell(
@@ -630,7 +642,7 @@ mod tests {
         );
         assert_eq!(shell.app.hotkey_bindings.search.key, "j");
         assert_eq!(
-            shell.app.rebinding_hotkey, None,
+            shell.app.hotkey_rebind.rebinding_hotkey, None,
             "a save exits capture mode"
         );
 
@@ -639,7 +651,9 @@ mod tests {
         // Essential Key binding itself.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::BeginHotkeyRebind(HotkeyAction::Settings)),
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::Settings,
+            ))),
         );
         let _ = update_shell(
             &mut shell,
@@ -657,6 +671,7 @@ mod tests {
         assert!(!shell.app.quick_capture_open);
         let feedback = shell
             .app
+            .hotkey_rebind
             .hotkey_rebind_feedback
             .clone()
             .expect("conflict copy");
@@ -665,8 +680,8 @@ mod tests {
 
         // Esc (via CloseOverlay) cancels capture mode.
         let _ = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));
-        assert_eq!(shell.app.rebinding_hotkey, None);
-        assert_eq!(shell.app.hotkey_rebind_feedback, None);
+        assert_eq!(shell.app.hotkey_rebind.rebinding_hotkey, None);
+        assert_eq!(shell.app.hotkey_rebind.hotkey_rebind_feedback, None);
     }
 
     #[test]
@@ -745,9 +760,9 @@ mod tests {
                 iced::event::Status::Ignored,
                 window,
             ),
-            Some(UiMessage::App(AppMessage::QuickCaptureCycleField {
-                reverse: false,
-            }))
+            Some(UiMessage::App(AppMessage::Capture(
+                CaptureMessage::QuickCaptureCycleField { reverse: false }
+            )))
         );
 
         // Held Command shortcuts emit nothing at all (repeat candidates).
@@ -798,7 +813,7 @@ mod tests {
         )
         .expect("Ctrl+K maps to a candidate");
         let _ = update_shell(&mut shell, open);
-        assert!(shell.app.search_open);
+        assert!(shell.app.search_overlay.search_open);
 
         let _ = update(
             &mut shell.app,
@@ -812,7 +827,7 @@ mod tests {
             &mut shell.app,
             search_nav_message(Key::Named(Named::ArrowDown)).expect("second ↓ maps to move-down"),
         );
-        assert_eq!(shell.app.search_selected_index, 2);
+        assert_eq!(shell.app.search_overlay.search_selected_index, 2);
 
         let enter = Key::Named(Named::Enter);
         let _ = update(
@@ -820,9 +835,9 @@ mod tests {
             search_nav_message(enter).expect("Enter maps to activate"),
         );
         // Activation opened the highlighted capture and closed Search.
-        assert!(!shell.app.search_open);
+        assert!(!shell.app.search_overlay.search_open);
         assert!(shell.app.selected_capture.is_some());
-        assert_eq!(shell.app.search_selected_index, 0);
+        assert_eq!(shell.app.search_overlay.search_selected_index, 0);
     }
 
     #[test]
@@ -830,11 +845,15 @@ mod tests {
         let tab = Key::Named(Named::Tab);
         assert_eq!(
             quick_capture_tab_message(tab.clone(), Modifiers::empty()),
-            Some(AppMessage::QuickCaptureCycleField { reverse: false })
+            Some(AppMessage::Capture(
+                CaptureMessage::QuickCaptureCycleField { reverse: false }
+            ))
         );
         assert_eq!(
             quick_capture_tab_message(tab.clone(), Modifiers::SHIFT),
-            Some(AppMessage::QuickCaptureCycleField { reverse: true })
+            Some(AppMessage::Capture(
+                CaptureMessage::QuickCaptureCycleField { reverse: true }
+            ))
         );
         assert_eq!(
             quick_capture_tab_message(tab, Modifiers::COMMAND),
@@ -880,7 +899,7 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT,
                 false
             ),
-            Some(UiMessage::App(AppMessage::HotkeyCandidate { combo, .. }))
+            Some(UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate{ combo, .. })))
                 if combo.command && combo.alt && !combo.super_key
         ));
         assert_eq!(
@@ -896,22 +915,26 @@ mod tests {
     #[test]
     fn escape_cancels_global_rebind_capture_before_touching_overlays() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
-        shell.app.rebinding_global_hotkey = Some(GlobalHotkeyAction::Capture);
-        shell.app.global_hotkey_rebind_feedback = Some("stale copy".to_owned());
-        shell.app.search_open = true;
+        shell.app.hotkey_rebind.rebinding_global_hotkey = Some(GlobalHotkeyAction::Capture);
+        shell.app.hotkey_rebind.global_hotkey_rebind_feedback = Some("stale copy".to_owned());
+        shell.app.search_overlay.search_open = true;
         let _ = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));
-        assert_eq!(shell.app.rebinding_global_hotkey, None);
+        assert_eq!(shell.app.hotkey_rebind.rebinding_global_hotkey, None);
         assert!(
-            shell.app.global_hotkey_rebind_feedback.is_none(),
+            shell
+                .app
+                .hotkey_rebind
+                .global_hotkey_rebind_feedback
+                .is_none(),
             "cancel clears the stale conflict copy"
         );
         assert!(
-            shell.app.search_open,
+            shell.app.search_overlay.search_open,
             "Esc during rebind only cancels the rebind"
         );
         let _ = update_shell(&mut shell, UiMessage::App(AppMessage::CloseOverlay));
         assert!(
-            !shell.app.search_open,
+            !shell.app.search_overlay.search_open,
             "inactive capture restores overlay closing"
         );
     }
@@ -921,18 +944,18 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::BeginGlobalHotkeyRebind(
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
                 GlobalHotkeyAction::Capture,
-            )),
+            ))),
         );
         assert_eq!(
-            shell.app.rebinding_global_hotkey,
+            shell.app.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture)
         );
         // Super+Alt+K conflicts with the Search default: capture stays open.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: false,
                     super_key: true,
@@ -940,23 +963,24 @@ mod tests {
                     shift: false,
                     key: "k".to_owned(),
                 },
-            }),
+            })),
         );
         let feedback = shell
             .app
+            .hotkey_rebind
             .global_hotkey_rebind_feedback
             .clone()
             .expect("conflict copy");
         assert!(feedback.contains("SUPER+ALT+K"));
         assert!(feedback.contains("Global Search"));
         assert_eq!(
-            shell.app.rebinding_global_hotkey,
+            shell.app.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture)
         );
         // A free Super+Alt+T commits and clears capture.
         let _ = update_shell(
             &mut shell,
-            UiMessage::App(AppMessage::HotkeyCandidate {
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
                 combo: HotkeyCombo {
                     command: false,
                     super_key: true,
@@ -964,10 +988,16 @@ mod tests {
                     shift: false,
                     key: "t".to_owned(),
                 },
-            }),
+            })),
         );
-        assert_eq!(shell.app.rebinding_global_hotkey, None);
+        assert_eq!(shell.app.hotkey_rebind.rebinding_global_hotkey, None);
         assert_eq!(shell.app.global_hotkey_bindings.capture.key, "t");
-        assert!(shell.app.global_hotkey_rebind_feedback.is_none());
+        assert!(
+            shell
+                .app
+                .hotkey_rebind
+                .global_hotkey_rebind_feedback
+                .is_none()
+        );
     }
 }

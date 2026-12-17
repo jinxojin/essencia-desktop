@@ -1,0 +1,1102 @@
+//! Layer 1 — capture, task, collection, trash, edit, clipboard, media, and audio messages.
+
+use super::super::*;
+
+pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEffect> {
+    let mut effects = Vec::new();
+    match message {
+        CaptureMessage::QuickCaptureTitleChanged(title) => {
+            state.quick_capture.title = title;
+            state.quick_capture_field = QuickCaptureField::Title;
+        }
+        CaptureMessage::QuickCaptureBodyChanged(body) => {
+            state.quick_capture.body = body;
+            state.quick_capture_field = QuickCaptureField::Details;
+        }
+        CaptureMessage::QuickCaptureDueChanged(due) => {
+            state.quick_capture.due_label = due;
+            state.quick_capture_field = QuickCaptureField::Due;
+        }
+        CaptureMessage::QuickCaptureCycleField { reverse } => {
+            // Tab focus cycling inside the Quick Capture modal is pure
+            // presentation state: it never records a pending sync change.
+            if !state.quick_capture_open {
+                return effects;
+            }
+            state.quick_capture_field = match (state.quick_capture_field, reverse) {
+                (QuickCaptureField::Title, false) | (QuickCaptureField::Due, true) => {
+                    QuickCaptureField::Details
+                }
+                (QuickCaptureField::Details, false) | (QuickCaptureField::Title, true) => {
+                    QuickCaptureField::Due
+                }
+                (QuickCaptureField::Details, true) | (QuickCaptureField::Due, false) => {
+                    QuickCaptureField::Title
+                }
+            };
+            debug!(
+                field = ?state.quick_capture_field,
+                "quick capture tab focus cycled"
+            );
+        }
+        CaptureMessage::QuickCaptureSave => {
+            let title = state.quick_capture.title.trim().to_owned();
+            let body = state.quick_capture.body.trim().to_owned();
+            let due = state.quick_capture.due_label.trim().to_owned();
+            if title.is_empty() && body.is_empty() {
+                return effects;
+            }
+            if state.sync_status.connected {
+                if !state.sync_status.capabilities.can_write_todos {
+                    state.mcp_error = Some(
+                        "Essential MCP is connected without todos_write scope; creating todos is disabled."
+                            .to_owned(),
+                    );
+                    return effects;
+                }
+                let content = match (title.is_empty(), body.is_empty()) {
+                    (false, false) => format!("{title} — {body}"),
+                    (false, true) => title,
+                    (true, false) => body,
+                    (true, true) => return effects,
+                };
+                let due_hint = (!due.is_empty()).then_some(due);
+                state.quick_capture = QuickCaptureDraft::default();
+                state.quick_capture_field = QuickCaptureField::Title;
+                state.quick_capture_open = false;
+                state.mcp_error = None;
+                effects.push(AppEffect::Mcp(McpEffect::McpCreateTodo {
+                    content,
+                    due_hint,
+                }));
+                return effects;
+            }
+            let id = new_local_id();
+            let now = now_local();
+            let created_at = Some(format_local_iso(now));
+            let created_label = format_created_label(now, now);
+            let final_title = if title.is_empty() {
+                if state.store_backed {
+                    UNTITLED_NOTE_TITLE.to_owned()
+                } else {
+                    QUICK_CAPTURE_TITLE.to_owned()
+                }
+            } else {
+                title
+            };
+            let summary = if body.is_empty() {
+                final_title.clone()
+            } else {
+                body.chars().take(60).collect()
+            };
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Note,
+                title: final_title.clone(),
+                summary,
+                body,
+                audio_duration: None,
+                image_caption: None,
+                image_asset: None,
+                audio_path: None,
+                transcript: None,
+                ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+                ai_discarded_image: false,
+                tags: Vec::new(),
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label,
+                created_at,
+                deleted_at: None,
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            }));
+            if !due.is_empty() {
+                let task_id = new_local_id();
+                // Parse the natural due input (both word orders) against the
+                // local clock; a due that already lies in the past opens as
+                // Overdue immediately instead of pretending to be upcoming.
+                let parsed_due = parse_due_input(&due, now);
+                let (status, due_label, due_at) = match parsed_due {
+                    Some(due_at) => (
+                        if due_at < now {
+                            TaskStatus::Overdue
+                        } else {
+                            TaskStatus::Upcoming
+                        },
+                        format_relative_label(due_at, now),
+                        Some(format_local_iso(due_at)),
+                    ),
+                    None => (TaskStatus::Upcoming, due.clone(), None),
+                };
+                let task = SpaceTask {
+                    id: task_id,
+                    title: final_title,
+                    due_label,
+                    status,
+                    capture_id: Some(id.clone()),
+                    priority: None,
+                    updated_at: None,
+                    due_at,
+                };
+                // Appending mirrors the store's rowid order so the optimistic
+                // in-memory ordering matches the SQLite reload ordering.
+                state.tasks.push(task.clone());
+                effects.push(AppEffect::Capture(CaptureEffect::StoreSaveTask {
+                    task: Box::new(task),
+                }));
+            }
+            state.quick_capture = QuickCaptureDraft::default();
+            state.quick_capture_field = QuickCaptureField::Title;
+            state.quick_capture_open = false;
+            state.selected_capture = Some(id.clone());
+            record_change(state, "quick-capture", format!("Saved quick capture {id}"));
+            debug!("quick capture saved");
+        }
+        CaptureMessage::CaptureClipboard => {
+            let Some(preview) = state.clipboard_preview.take() else {
+                return effects;
+            };
+            state.clipboard_handled_text = Some(preview.text.clone());
+            let now = now_local();
+            let id = new_local_id();
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Note,
+                title: if state.store_backed {
+                    CLIPBOARD_NOTE_TITLE.to_owned()
+                } else {
+                    CLIPBOARD_CAPTURE_TITLE.to_owned()
+                },
+                summary: preview.text.chars().take(60).collect(),
+                body: preview.text,
+                audio_duration: None,
+                image_caption: None,
+                image_asset: None,
+                audio_path: None,
+                transcript: None,
+                ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
+                ai_discarded_image: false,
+                tags: Vec::new(),
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+                deleted_at: None,
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            }));
+            record_change(
+                state,
+                "clipboard-capture",
+                format!("Captured clipboard to {id}"),
+            );
+            debug!("clipboard captured");
+        }
+        CaptureMessage::SelectCapture(id) => {
+            if let Some(capture) = state.captures.iter().find(|c| c.id == id) {
+                let kind = capture.kind;
+                // Switching to another capture always stops the inline
+                // voice memo player: the inspector belongs to one capture.
+                if state.audio_playback.is_active()
+                    && state.audio_playback.capture_id.as_deref() != Some(id.as_str())
+                {
+                    state.audio_playback.clear();
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+                }
+                state.selected_capture = Some(id.clone());
+                debug!("capture selected for inspector");
+                if state.sync_status.connected
+                    && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
+                {
+                    let needs_fetch = state
+                        .capture_details
+                        .get(&id)
+                        .is_none_or(|d| !d.loaded && !d.loading);
+                    if needs_fetch {
+                        let entry = state.capture_details.entry(id.clone()).or_default();
+                        entry.loading = true;
+                        effects.push(AppEffect::Mcp(McpEffect::McpFetchDetail {
+                            capture_id: id,
+                            kind,
+                        }));
+                    }
+                }
+            }
+        }
+        CaptureMessage::DeselectCapture => {
+            // Closing the inspector always releases the inline player and
+            // any image lightbox opened from it.
+            if state.audio_playback.is_active() {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.image_lightbox = None;
+            state.selected_capture = None;
+        }
+        CaptureMessage::ToggleTaskComplete(id) => {
+            if state.sync_status.connected {
+                if !state.sync_status.capabilities.can_write_todos {
+                    state.mcp_error =
+                        Some("Cannot update todo: todos_write scope was not granted.".to_owned());
+                    return effects;
+                }
+                if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
+                    let currently_completed = task.status == TaskStatus::Completed;
+                    let expected_updated_at = task.updated_at.clone();
+                    task.status = if currently_completed {
+                        TaskStatus::Upcoming
+                    } else {
+                        TaskStatus::Completed
+                    };
+                    // The due label is never rewritten with the completion
+                    // status: tasks keep their real due timestamp display.
+                    effects.push(AppEffect::Mcp(McpEffect::McpToggleTodo {
+                        todo_id: id,
+                        currently_completed,
+                        expected_updated_at,
+                    }));
+                }
+                return effects;
+            }
+            let mut toggled_title: Option<String> = None;
+            let mut toggled_status: Option<TaskStatus> = None;
+            if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
+                task.status = match task.status {
+                    TaskStatus::Completed => {
+                        // Re-opening recomputes Overdue vs Upcoming from the
+                        // structured due timestamp instead of blindly claiming
+                        // Upcoming; the due label is never overwritten.
+                        match task.due_at.as_deref() {
+                            Some(due_at) if is_overdue(due_at, now_local()) => TaskStatus::Overdue,
+                            _ => TaskStatus::Upcoming,
+                        }
+                    }
+                    _ => TaskStatus::Completed,
+                };
+                toggled_title = Some(task.title.clone());
+                toggled_status = Some(task.status);
+            }
+            if let Some(status) = toggled_status {
+                effects.push(AppEffect::Capture(CaptureEffect::StoreToggleTask {
+                    task_id: id,
+                    status,
+                }));
+            }
+            if let Some(title) = toggled_title {
+                record_change(state, "task-toggle", format!("Toggled task {title}"));
+                debug!("task completion toggled");
+            }
+        }
+        CaptureMessage::CreateCollection(name) => {
+            let id = create_collection(state, name);
+            if let Some(collection) = state.collections.iter().find(|c| c.id == id).cloned() {
+                effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCollection {
+                    collection: Box::new(collection),
+                }));
+            }
+        }
+        CaptureMessage::ToggleCollectionMembership {
+            capture_id,
+            collection_id,
+        } => {
+            // Smart collections are rule-driven: a manual membership toggle
+            // would fight the rule, so it is refused.
+            if state
+                .collections
+                .iter()
+                .any(|c| c.id == collection_id && c.smart)
+            {
+                debug!("manual membership toggle refused on smart collection");
+                return effects;
+            }
+            if state.collections.iter().any(|c| c.id == collection_id)
+                && state.captures.iter().any(|c| c.id == capture_id)
+            {
+                if let Some(collection) =
+                    state.collections.iter_mut().find(|c| c.id == collection_id)
+                {
+                    if collection.capture_ids.iter().any(|id| id == &capture_id) {
+                        collection.capture_ids.retain(|id| id != &capture_id);
+                    } else {
+                        collection.capture_ids.push(capture_id.clone());
+                    }
+                }
+                if let Some(capture) = state.captures.iter_mut().find(|c| c.id == capture_id) {
+                    if capture.collection_ids.iter().any(|id| id == &collection_id) {
+                        capture.collection_ids.retain(|id| id != &collection_id);
+                    } else {
+                        capture.collection_ids.push(collection_id.clone());
+                    }
+                }
+                record_change(
+                    state,
+                    "collection-membership",
+                    format!("Toggled {capture_id} in {collection_id}"),
+                );
+                debug!("collection membership toggled");
+                effects.push(AppEffect::Capture(
+                    CaptureEffect::StoreToggleCollectionMembership {
+                        capture_id,
+                        collection_id,
+                    },
+                ));
+            }
+        }
+        CaptureMessage::SelectLibraryFilter(kind) => {
+            state.library_filter = kind;
+        }
+        CaptureMessage::ToggleQuickCapture => {
+            state.quick_capture_open = !state.quick_capture_open;
+            if state.quick_capture_open {
+                state.search_overlay.search_open = false;
+                // A hover-revealed peeking sidebar steps out of the way of
+                // the modal (Docked layouts are never touched).
+                if state.sidebar_mode == SidebarMode::Overlay {
+                    state.sidebar_mode = SidebarMode::Hidden;
+                }
+            }
+            state.quick_capture_field = QuickCaptureField::Title;
+        }
+        CaptureMessage::DismissClipboardBanner => {
+            state.clipboard_handled_text =
+                state.clipboard_preview.take().map(|preview| preview.text);
+        }
+        CaptureMessage::ClipboardProbeRequested => {
+            if !state.clipboard_suggest_enabled {
+                return effects;
+            }
+            state.clipboard_probe_seq += 1;
+            effects.push(AppEffect::Capture(CaptureEffect::ProbeClipboard {
+                seq: state.clipboard_probe_seq,
+            }));
+        }
+        CaptureMessage::ClipboardProbeReady { seq, result } => {
+            if seq != state.clipboard_probe_seq {
+                return effects;
+            }
+            let Ok(text) = result else {
+                return effects;
+            };
+            // Defensive trim: the platform probe already trims, but core
+            // state must never show whitespace-only suggestions.
+            let text = text.trim().to_owned();
+            if text.is_empty() || Some(&text) == state.clipboard_handled_text.as_ref() {
+                return effects;
+            }
+            state.clipboard_preview = Some(ClipboardPreview {
+                text,
+                source_label: "Clipboard".to_owned(),
+            });
+        }
+        CaptureMessage::SetClipboardSuggestEnabled(on) => {
+            state.clipboard_suggest_enabled = on;
+            if !on {
+                state.clipboard_preview = None;
+            }
+            debug!(
+                clipboard_suggest_enabled = on,
+                "clipboard auto-detect toggled"
+            );
+            effects.push(AppEffect::Capture(
+                CaptureEffect::StoreSaveClipboardSuggest { on },
+            ));
+        }
+        CaptureMessage::SelectCollection(id) => {
+            state.selected_collection =
+                id.filter(|id| state.collections.iter().any(|c| &c.id == id));
+        }
+        CaptureMessage::CollectionDraftChanged(value) => {
+            state.collection_draft = value;
+        }
+        CaptureMessage::SubmitCollectionDraft => {
+            let trimmed = state.collection_draft.trim();
+            let name = if trimmed.is_empty() {
+                if state.store_backed {
+                    UNTITLED_COLLECTION_NAME.to_owned()
+                } else {
+                    NEW_COLLECTION_FALLBACK.to_owned()
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            state.collection_draft = String::new();
+            let id = create_collection(state, name);
+            if !id.is_empty() {
+                if let Some(collection) = state.collections.iter().find(|c| c.id == id).cloned() {
+                    effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCollection {
+                        collection: Box::new(collection),
+                    }));
+                }
+                state.selected_collection = Some(id);
+            }
+        }
+        CaptureMessage::DeleteCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            if !state.captures.iter().any(|c| c.id == id) {
+                return effects;
+            }
+            // Deleting the capture whose memo is playing (or loaded) must
+            // release the inline player before its file reference disappears.
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.captures.retain(|c| c.id != id);
+            for collection in &mut state.collections {
+                collection.capture_ids.retain(|cid| cid != &id);
+            }
+            for capture in &mut state.captures {
+                capture.related_ids.retain(|rid| rid != &id);
+            }
+            state
+                .tasks
+                .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
+            if state.selected_capture.as_deref() == Some(id.as_str()) {
+                state.selected_capture = None;
+            }
+            record_change(state, "capture-delete", format!("Deleted capture {id}"));
+            effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
+                capture_id: id,
+            }));
+            debug!("capture deleted across all references");
+        }
+        CaptureMessage::TrashCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            let Some(capture) = state.captures.iter().find(|c| c.id == id).cloned() else {
+                return effects;
+            };
+            // The capture's loaded memo must release the player before its
+            // file reference leaves the active library.
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.captures.retain(|c| c.id != id);
+            let trashed = Capture {
+                deleted_at: Some(format_local_iso(now_local())),
+                ..capture
+            };
+            state.trashed_captures.insert(0, trashed);
+            if state.selected_capture.as_deref() == Some(id.as_str()) {
+                state.selected_capture = None;
+            }
+            cancel_inline_edit(state);
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            // Trash keeps collection memberships and related-link edges
+            // intact so a restore re-presents them; linked tasks stay in
+            // state.tasks but are hidden via [`task_hidden_by_trash`] until
+            // the store reload (and restore) rewrite the active lists.
+            record_change(
+                state,
+                "capture-trash",
+                format!("Moved capture {id} to Trash"),
+            );
+            effects.push(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
+                capture_id: id,
+            }));
+            debug!("capture moved to trash");
+        }
+        CaptureMessage::RestoreCapture(id) => {
+            let Some(pos) = state.trashed_captures.iter().position(|c| c.id == id) else {
+                return effects;
+            };
+            let trashed = state.trashed_captures.remove(pos);
+            let restored = Capture {
+                deleted_at: None,
+                ..trashed
+            };
+            state.captures.insert(0, restored);
+            if state.trashed_captures.is_empty() {
+                state.confirming_empty_trash = false;
+            }
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            record_change(state, "capture-restore", format!("Restored capture {id}"));
+            effects.push(AppEffect::Capture(CaptureEffect::StoreRestoreCapture {
+                capture_id: id,
+            }));
+            debug!("capture restored from trash");
+        }
+        CaptureMessage::PermanentlyDeleteCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            let known = state.captures.iter().any(|c| c.id == id)
+                || state.trashed_captures.iter().any(|c| c.id == id);
+            if !known {
+                return effects;
+            }
+            if state.audio_playback.capture_id.as_deref() == Some(id.as_str()) {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.captures.retain(|c| c.id != id);
+            state.trashed_captures.retain(|c| c.id != id);
+            for collection in &mut state.collections {
+                collection.capture_ids.retain(|cid| cid != &id);
+            }
+            for capture in &mut state.captures {
+                capture.related_ids.retain(|rid| rid != &id);
+            }
+            state
+                .tasks
+                .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
+            if state.selected_capture.as_deref() == Some(id.as_str()) {
+                state.selected_capture = None;
+            }
+            cancel_inline_edit(state);
+            if state.trashed_captures.is_empty() {
+                state.confirming_empty_trash = false;
+            }
+            close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
+            record_change(state, "capture-purge", format!("Purged capture {id}"));
+            effects.push(AppEffect::Capture(
+                CaptureEffect::StorePermanentlyDeleteCapture { capture_id: id },
+            ));
+            debug!("capture permanently deleted");
+        }
+        CaptureMessage::RequestEmptyTrash => {
+            if state.trashed_captures.is_empty() {
+                return effects;
+            }
+            state.confirming_empty_trash = true;
+            debug!("empty-trash confirmation requested");
+        }
+        CaptureMessage::ConfirmEmptyTrash => {
+            if !state.confirming_empty_trash {
+                return effects;
+            }
+            state.confirming_empty_trash = false;
+            state.trashed_captures.clear();
+            cancel_inline_edit(state);
+            state.context_menu = None;
+            record_change(state, "trash-empty", "Emptied the Trash".to_owned());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreEmptyTrash));
+            debug!("trash emptied");
+        }
+        CaptureMessage::CancelEmptyTrash => {
+            state.confirming_empty_trash = false;
+        }
+        CaptureMessage::StartEditCapture(id) => {
+            let Some(capture) = state.captures.iter().find(|c| c.id == id) else {
+                return effects;
+            };
+            let title = capture.title.clone();
+            let body = capture.body.clone();
+            let kind = capture.kind;
+            // Opening inline edit from the right-click context menu must also
+            // open the detail inspector for that capture (and stop any audio
+            // playing for a previously inspected capture).
+            if state.audio_playback.is_active()
+                && state.audio_playback.capture_id.as_deref() != Some(id.as_str())
+            {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.selected_capture = Some(id.clone());
+            state.inline_edit.editing_capture_id = Some(id.clone());
+            state.inline_edit.edit_title_draft = title;
+            state.inline_edit.edit_body_draft = body;
+            state.context_menu = None;
+            debug!("inline capture edit started");
+            if state.sync_status.connected && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
+            {
+                let needs_fetch = state
+                    .capture_details
+                    .get(&id)
+                    .is_none_or(|d| !d.loaded && !d.loading);
+                if needs_fetch {
+                    let entry = state.capture_details.entry(id.clone()).or_default();
+                    entry.loading = true;
+                    effects.push(AppEffect::Mcp(McpEffect::McpFetchDetail {
+                        capture_id: id,
+                        kind,
+                    }));
+                }
+            }
+        }
+        CaptureMessage::EditTitleChanged(title) => {
+            if state.inline_edit.editing_capture_id.is_some() {
+                state.inline_edit.edit_title_draft = title;
+            }
+        }
+        CaptureMessage::EditBodyChanged(body) => {
+            if state.inline_edit.editing_capture_id.is_some() {
+                state.inline_edit.edit_body_draft = body;
+            }
+        }
+        CaptureMessage::SaveCaptureEdit => {
+            let Some(id) = state.inline_edit.editing_capture_id.clone() else {
+                return effects;
+            };
+            let title = state.inline_edit.edit_title_draft.trim().to_owned();
+            let body = state.inline_edit.edit_body_draft.clone();
+            let edited = if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
+                // An empty title draft keeps the stored title honest.
+                if !title.is_empty() {
+                    capture.title = title.clone();
+                }
+                capture.body = body.clone();
+                true
+            } else {
+                false
+            };
+            if edited {
+                record_change(state, "capture-edit", format!("Edited capture {id}"));
+                effects.push(AppEffect::Capture(
+                    CaptureEffect::StoreUpdateCaptureContent {
+                        capture_id: id,
+                        title,
+                        body,
+                    },
+                ));
+            }
+            cancel_inline_edit(state);
+            debug!("inline capture edit saved");
+        }
+        CaptureMessage::CancelCaptureEdit => {
+            cancel_inline_edit(state);
+        }
+        CaptureMessage::CopyCaptureAs { capture_id, format } => {
+            let found = state
+                .captures
+                .iter()
+                .chain(state.trashed_captures.iter())
+                .find(|c| c.id == capture_id)
+                .cloned();
+            let Some(capture) = found else {
+                return effects;
+            };
+            let text = format_capture_share_text(&capture, format);
+            state.context_menu = None;
+            state.status = format!("Copied '{}' as {}", capture.title, format.label());
+            debug!(
+                chars = text.chars().count(),
+                share_format = format.label(),
+                "capture share text formatted (clipboard write runs in the UI shell)"
+            );
+        }
+        CaptureMessage::CopyCollectionAs {
+            collection_id,
+            format,
+        } => {
+            let collection = state
+                .collections
+                .iter()
+                .find(|c| c.id == collection_id)
+                .cloned();
+            let Some(collection) = collection else {
+                return effects;
+            };
+            let members: Vec<Capture> = captures_in_collection(state, &collection_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            let text = format_collection_share_text(&collection, &members, format);
+            state.context_menu = None;
+            state.status = format!("Copied '{}' as {}", collection.name, format.label());
+            debug!(
+                chars = text.chars().count(),
+                share_format = format.label(),
+                "collection share text formatted (clipboard write runs in the UI shell)"
+            );
+        }
+        CaptureMessage::DeleteTask(id) => {
+            if state.sync_status.connected {
+                state.mcp_error = Some(
+                    "Todo deletion while connected uses the Essential MCP todos_delete scope."
+                        .to_owned(),
+                );
+                return effects;
+            }
+            if !state.tasks.iter().any(|t| t.id == id) {
+                return effects;
+            }
+            state.tasks.retain(|t| t.id != id);
+            record_change(state, "task-delete", format!("Deleted task {id}"));
+            effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteTask {
+                task_id: id,
+            }));
+            debug!("task deleted");
+        }
+        CaptureMessage::DeleteEvent(id) => {
+            if state.sync_status.connected {
+                state.mcp_error = Some(
+                    "Event deletion while connected uses the Essential MCP event scopes."
+                        .to_owned(),
+                );
+                return effects;
+            }
+            if !state.events.iter().any(|e| e.id == id) {
+                return effects;
+            }
+            state.events.retain(|e| e.id != id);
+            record_change(state, "event-delete", format!("Deleted event {id}"));
+            effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteEvent {
+                event_id: id,
+            }));
+            debug!("event deleted");
+        }
+        CaptureMessage::DeleteCollection(id) => {
+            if state.sync_status.connected {
+                state.mcp_error =
+                    Some("Essential MCP v1.0 does not expose collection endpoints.".to_owned());
+                return effects;
+            }
+            if !state.collections.iter().any(|c| c.id == id) {
+                return effects;
+            }
+            state.collections.retain(|c| c.id != id);
+            for capture in &mut state.captures {
+                capture.collection_ids.retain(|cid| cid != &id);
+            }
+            if state.selected_collection.as_deref() == Some(id.as_str()) {
+                state.selected_collection = None;
+            }
+            record_change(
+                state,
+                "collection-delete",
+                format!("Deleted collection {id}"),
+            );
+            effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCollection {
+                collection_id: id,
+            }));
+            debug!("collection deleted across all references");
+        }
+        CaptureMessage::EssentialKeyTapText => {
+            open_quick_capture_media(state);
+            state.quick_capture.screen_capturing = true;
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::Capture(CaptureEffect::MediaCaptureScreen {
+                seq,
+                stem: format!("capture-{seq}"),
+            }));
+            debug!("essential key tap: text capture with screen attachment");
+        }
+        CaptureMessage::EssentialKeyHoldVoiceStart => {
+            open_quick_capture_media(state);
+            state.quick_capture.voice_mode = VoiceCaptureMode::HoldRecording;
+            state.quick_capture.screen_capturing = true;
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::Capture(CaptureEffect::MediaCaptureScreen {
+                seq,
+                stem: format!("capture-{seq}"),
+            }));
+            effects.push(AppEffect::Capture(CaptureEffect::MediaStartVoice {
+                stem: format!("voice-{seq}"),
+            }));
+            debug!("essential key hold: hold-recording voice capture started");
+        }
+        CaptureMessage::EssentialKeyHoldVoiceRelease => {
+            if state.quick_capture.voice_mode != VoiceCaptureMode::HoldRecording {
+                return effects;
+            }
+            state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+            state.quick_capture.voice_rms = 0.0;
+            state.quick_capture.voice_elapsed_ms = 0;
+            effects.push(AppEffect::Capture(CaptureEffect::MediaStopVoice {
+                discard: false,
+            }));
+            debug!("essential key release: held recording stopped");
+        }
+        CaptureMessage::ToggleLongVoice => {
+            match state.quick_capture.voice_mode {
+                VoiceCaptureMode::Idle => {
+                    open_quick_capture_media(state);
+                    state.quick_capture.voice_mode = VoiceCaptureMode::LongRecording;
+                    state.media_request_seq += 1;
+                    let seq = state.media_request_seq;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaStartVoice {
+                        stem: format!("voice-{seq}"),
+                    }));
+                }
+                VoiceCaptureMode::LongRecording => {
+                    state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+                    state.quick_capture.voice_rms = 0.0;
+                    state.quick_capture.voice_elapsed_ms = 0;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaStopVoice {
+                        discard: false,
+                    }));
+                }
+                VoiceCaptureMode::HoldRecording => {}
+            }
+            debug!("long-voice toggle applied");
+        }
+        CaptureMessage::QuickCaptureTextChanged(body) => {
+            state.quick_capture.body = body;
+            state.quick_capture_field = QuickCaptureField::Details;
+        }
+        CaptureMessage::QuickCaptureDiscardImage => {
+            state.quick_capture.attached_image = None;
+            state.quick_capture.screen_capturing = false;
+        }
+        CaptureMessage::QuickCapturePasteClipboard => {
+            state.media_request_seq += 1;
+            let seq = state.media_request_seq;
+            effects.push(AppEffect::Capture(CaptureEffect::MediaPasteClipboard {
+                seq,
+                stem: format!("clipboard-{seq}"),
+            }));
+        }
+        CaptureMessage::QuickCaptureScreenReady { seq, result } => {
+            // Drop stale replies: only the latest media request attaches.
+            if seq != state.media_request_seq {
+                return effects;
+            }
+            state.quick_capture.screen_capturing = false;
+            if let Ok(path) = result {
+                state.quick_capture.attached_image = Some(path);
+            }
+        }
+        CaptureMessage::QuickCaptureClipboardReady { seq, result } => {
+            if seq != state.media_request_seq {
+                return effects;
+            }
+            match result {
+                Ok(ClipboardAttach::Image(path)) => {
+                    state.quick_capture.attached_image = Some(path);
+                }
+                Ok(ClipboardAttach::Text(text)) => {
+                    if state.quick_capture.body.trim().is_empty() {
+                        state.quick_capture.body = text;
+                    } else {
+                        state.quick_capture.body.push('\n');
+                        state.quick_capture.body.push_str(&text);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        CaptureMessage::VoiceRecordingStarted(result) => {
+            if result.is_err() {
+                state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+                state.quick_capture.voice_rms = 0.0;
+                state.quick_capture.voice_elapsed_ms = 0;
+            }
+        }
+        CaptureMessage::VoiceRecordingStopped { result, discard } => {
+            state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
+            state.quick_capture.voice_rms = 0.0;
+            state.quick_capture.voice_elapsed_ms = 0;
+            if discard {
+                return effects;
+            }
+            let Ok(clip) = result else {
+                return effects;
+            };
+            let clip = *clip;
+            let now = now_local();
+            let note = state.quick_capture.body.trim().to_owned();
+            let attached = state.quick_capture.attached_image.clone();
+            let title = {
+                let typed = state.quick_capture.title.trim().to_owned();
+                if typed.is_empty() {
+                    VOICE_CAPTURE_TITLE.to_owned()
+                } else {
+                    typed
+                }
+            };
+            let id = new_local_id();
+            let summary = if note.is_empty() {
+                title.clone()
+            } else {
+                note.chars().take(60).collect()
+            };
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Voice,
+                title,
+                summary,
+                body: note.clone(),
+                audio_duration: Some(format_duration_ms(clip.duration_ms)),
+                image_caption: None,
+                image_asset: attached.clone(),
+                audio_path: Some(clip.path.clone()),
+                transcript: None,
+                ai_status: AI_STATUS_PROCESSING.to_owned(),
+                ai_discarded_image: false,
+                tags: Vec::new(),
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+                deleted_at: None,
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            }));
+            state.quick_capture = QuickCaptureDraft::default();
+            state.quick_capture_field = QuickCaptureField::Title;
+            state.quick_capture_open = false;
+            state.selected_capture = Some(id.clone());
+            record_change(state, "voice-capture", format!("Saved voice capture {id}"));
+            effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
+                capture_id: id,
+                text: note,
+                image_path: attached,
+                audio_path: Some(clip.path),
+                config: Box::new(state.managed_ai.ai_config.clone()),
+                managed: Box::new(state.managed_ai.config.clone()),
+            }));
+            debug!("voice recording stopped: capture queued for AI");
+        }
+        CaptureMessage::AudioTogglePlay { capture_id, path } => {
+            if state.audio_playback.playing {
+                state.audio_playback.playing = false;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioPause));
+                debug!("voice memo playback paused");
+            } else if state.audio_playback.path.as_deref() == Some(path.as_str()) {
+                // The same memo is already loaded: resume from position.
+                state.audio_playback.playing = true;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioResume));
+                debug!("voice memo playback resumed");
+            } else {
+                // Different memo (or first play): replace the active player.
+                if state.audio_playback.is_active() {
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+                }
+                state.audio_playback.clear();
+                state.audio_playback.capture_id = Some(capture_id);
+                state.audio_playback.path = Some(path.clone());
+                state.audio_playback.playing = true;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioPlay { path }));
+                debug!("voice memo playback started");
+            }
+        }
+        CaptureMessage::AudioSeek { fraction } => {
+            if state.audio_playback.is_active() {
+                let fraction = fraction.clamp(0.0, 1.0);
+                state.audio_playback.position_ms =
+                    (fraction * state.audio_playback.duration_ms as f32) as u64;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeek {
+                    fraction,
+                }));
+            }
+        }
+        CaptureMessage::AudioStop => {
+            if state.audio_playback.is_active() {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+                debug!("voice memo playback stopped");
+            }
+        }
+        CaptureMessage::OpenImageLightbox {
+            path,
+            title,
+            caption,
+        } => {
+            // Presentation-only: raising the lightbox queues no sync change.
+            state.image_lightbox = Some(ImageLightboxState {
+                path,
+                title,
+                caption,
+            });
+            debug!("image lightbox opened");
+        }
+        CaptureMessage::CloseImageLightbox => {
+            state.image_lightbox = None;
+        }
+        CaptureMessage::AudioPlaybackReady(result) => match result {
+            Ok(duration_ms) => {
+                state.audio_playback.duration_ms = duration_ms;
+                state.audio_playback.playing = true;
+            }
+            Err(reason) => {
+                state.audio_playback.clear();
+                state.status = format!("Voice memo playback failed: {reason}");
+                debug!("voice memo playback failed");
+            }
+        },
+        CaptureMessage::QuickCaptureSubmit => {
+            let title = state.quick_capture.title.trim().to_owned();
+            let note = state.quick_capture.body.trim().to_owned();
+            let attached = state.quick_capture.attached_image.clone();
+            if title.is_empty() && note.is_empty() && attached.is_none() {
+                return effects;
+            }
+            let now = now_local();
+            let id = new_local_id();
+            let final_title = if title.is_empty() {
+                if state.store_backed {
+                    UNTITLED_NOTE_TITLE.to_owned()
+                } else {
+                    QUICK_CAPTURE_TITLE.to_owned()
+                }
+            } else {
+                title
+            };
+            let summary = if note.is_empty() {
+                final_title.clone()
+            } else {
+                note.chars().take(60).collect()
+            };
+            let capture = Capture {
+                id: id.clone(),
+                kind: CaptureKind::Note,
+                title: final_title,
+                summary,
+                body: note.clone(),
+                audio_duration: None,
+                image_caption: None,
+                image_asset: attached.clone(),
+                audio_path: None,
+                transcript: None,
+                ai_status: AI_STATUS_PROCESSING.to_owned(),
+                ai_discarded_image: false,
+                tags: Vec::new(),
+                links: Vec::new(),
+                collection_ids: Vec::new(),
+                related_ids: Vec::new(),
+                created_label: format_created_label(now, now),
+                created_at: Some(format_local_iso(now)),
+                deleted_at: None,
+            };
+            state.captures.push(capture.clone());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture),
+            }));
+            state.quick_capture = QuickCaptureDraft::default();
+            state.quick_capture_field = QuickCaptureField::Title;
+            state.quick_capture_open = false;
+            state.selected_capture = Some(id.clone());
+            record_change(
+                state,
+                "quick-capture",
+                format!("Submitted quick capture {id}"),
+            );
+            effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
+                capture_id: id,
+                text: note,
+                image_path: attached,
+                audio_path: None,
+                config: Box::new(state.managed_ai.ai_config.clone()),
+                managed: Box::new(state.managed_ai.config.clone()),
+            }));
+            debug!("quick capture submitted: capture queued for AI");
+        }
+    }
+    effects
+}

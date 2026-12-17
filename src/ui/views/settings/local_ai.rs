@@ -14,7 +14,7 @@
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
 use crate::app::{
-    AiConfigData, AiCustomPathField, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
+    AiConfigData, AiCustomPathField, AiMessage, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
     EngineRunState, GgufKindData, ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
 };
 use crate::ui::components::controls::{
@@ -167,7 +167,7 @@ fn bin_flag(found: bool) -> &'static str {
 fn hardware_summary<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let mut lines: Vec<Element<'a, AppMessage>> = Vec::new();
-    match &state.managed_ai_status {
+    match &state.managed_ai.managed_ai_status {
         Some(status) => {
             let snapshot = &status.snapshot;
             let gpu = if snapshot.free_vram_mb >= 1024 {
@@ -233,7 +233,7 @@ fn hardware_summary<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             mode,
             ButtonVariant::Ghost,
             "Refresh",
-            Some(AppMessage::AiRefreshManagedStatus),
+            Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
         )
         .into(),
     );
@@ -248,7 +248,7 @@ fn hardware_summary<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let managed = &state.managed_ai;
+    let managed = &state.managed_ai.config;
 
     let mut mode_chips: Vec<Element<'a, AppMessage>> = Vec::new();
     for (label, target_mode) in [
@@ -261,7 +261,7 @@ fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             mode,
             label.to_owned(),
             managed.mode == target_mode,
-            AppMessage::AiManagedConfigChanged(Box::new(next)),
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
         ));
     }
 
@@ -281,10 +281,12 @@ fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 "Keep AI engine always on",
                 managed.keep_warm,
                 move |on| {
-                    AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                        keep_warm: on,
-                        ..warm_config.clone()
-                    }))
+                    AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                        ManagedAiConfigData {
+                            keep_warm: on,
+                            ..warm_config.clone()
+                        },
+                    )))
                 }
             ),
             text("Never unload the models while Essencia is open. Off = unload after 120s idle.")
@@ -304,7 +306,7 @@ fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                             mode,
                             (*label).to_owned(),
                             managed.compute_target == *target,
-                            AppMessage::AiManagedConfigChanged(Box::new(next)),
+                            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -327,12 +329,12 @@ fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 /// explicit engine binary override, Reasoning turned off on a pack that
 /// supports it, or edited external endpoints.
 fn engine_config_is_customised(state: &AppState) -> bool {
-    let managed = &state.managed_ai;
+    let managed = &state.managed_ai.config;
     if managed.custom_llama_bin.is_some() || managed.custom_whisper_bin.is_some() {
         return true;
     }
     if managed.mode == AiRuntimeMode::External {
-        return state.ai_config != AiConfigData::default();
+        return state.managed_ai.ai_config != AiConfigData::default();
     }
     reasoning_is_editable(managed.preset) && !managed.reasoning
 }
@@ -347,8 +349,8 @@ fn engine_config_is_customised(state: &AppState) -> bool {
 fn engine_configuration_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let expanded = state.ai_advanced_expanded;
-    let external = state.managed_ai.mode == AiRuntimeMode::External;
+    let expanded = state.managed_ai.ai_advanced_expanded;
+    let external = state.managed_ai.config.mode == AiRuntimeMode::External;
 
     let header = Row::with_children(vec![
         text("Engine configuration")
@@ -374,7 +376,7 @@ fn engine_configuration_card<'a>(state: &'a AppState) -> Element<'a, AppMessage>
             } else {
                 "Show engine configuration"
             },
-            AppMessage::ToggleAiAdvancedExpanded,
+            AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
         ),
     ])
     .align_y(Alignment::Center)
@@ -428,7 +430,7 @@ fn reasoning_is_editable(preset: ModelPreset) -> bool {
 fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let managed = &state.managed_ai;
+    let managed = &state.managed_ai.config;
     let mut body: Vec<Element<'a, AppMessage>> = Vec::new();
 
     if !reasoning_is_editable(managed.preset) {
@@ -445,10 +447,12 @@ fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> 
         let reasoning_config = managed.clone();
         body.push(
             toggle_switch(mode, "Reasoning", managed.reasoning, move |on| {
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    reasoning: on,
-                    ..reasoning_config.clone()
-                }))
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        reasoning: on,
+                        ..reasoning_config.clone()
+                    },
+                )))
             })
             .into(),
         );
@@ -471,21 +475,21 @@ fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> 
                 mode,
                 ButtonVariant::Primary,
                 "Start engine",
-                Some(AppMessage::AiStartManagedRequested),
+                Some(AppMessage::Ai(AiMessage::AiStartManagedRequested)),
             )
             .into(),
             action_button(
                 mode,
                 ButtonVariant::Secondary,
                 "Stop engine",
-                Some(AppMessage::AiStopManagedRequested),
+                Some(AppMessage::Ai(AiMessage::AiStopManagedRequested)),
             )
             .into(),
             action_button(
                 mode,
                 ButtonVariant::Secondary,
                 "Test local AI",
-                Some(AppMessage::AiCheckHealthRequested),
+                Some(AppMessage::Ai(AiMessage::AiCheckHealthRequested)),
             )
             .into(),
         ])
@@ -542,7 +546,7 @@ fn preset_action<'a>(
                 mode,
                 ButtonVariant::Execute,
                 "Download",
-                Some(AppMessage::AiDownloadPresetRequested(preset)),
+                Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(preset))),
             )
             .into(),
         )
@@ -552,7 +556,7 @@ fn preset_action<'a>(
                 mode,
                 ButtonVariant::Destructive,
                 "Delete",
-                Some(AppMessage::AiDeletePresetRequested(preset)),
+                Some(AppMessage::Ai(AiMessage::AiDeletePresetRequested(preset))),
             )
             .into(),
         )
@@ -569,8 +573,9 @@ fn preset_action<'a>(
 fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let managed = &state.managed_ai;
+    let managed = &state.managed_ai.config;
     let snapshot = state
+        .managed_ai
         .managed_ai_status
         .as_ref()
         .map(|status| &status.snapshot);
@@ -679,7 +684,7 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         mode,
                         preset.label().to_owned(),
                         managed.preset == *preset,
-                        AppMessage::AiManagedConfigChanged(Box::new(next)),
+                        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -704,7 +709,7 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "/home/user/models/model.gguf",
             managed.custom_llm_model.as_ref(),
         ));
-        if let Some(badge) = custom_gguf_kind_badge(state.custom_llm_gguf_kind, false) {
+        if let Some(badge) = custom_gguf_kind_badge(state.managed_ai.custom_llm_gguf_kind, false) {
             card = card.push(mono_line(badge, mode));
         }
         card = card.push(draft_path_field(
@@ -714,7 +719,8 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "/home/user/models/mmproj.gguf",
             managed.custom_mmproj_model.as_ref(),
         ));
-        if let Some(badge) = custom_gguf_kind_badge(state.custom_mmproj_gguf_kind, true) {
+        if let Some(badge) = custom_gguf_kind_badge(state.managed_ai.custom_mmproj_gguf_kind, true)
+        {
             card = card.push(mono_line(badge, mode));
         }
         card = card.push(draft_path_field(
@@ -738,7 +744,7 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     }
 
     // Active download progress (poll-driven; the shell ticks it per frame).
-    if let Some((label, fraction)) = &state.ai_download_active {
+    if let Some((label, fraction)) = &state.managed_ai.ai_download_active {
         card = card.push(divider_subtle(mode));
         card = card.push(ai_processing_badge(mode, "DOWNLOADING"));
         card = card.push(
@@ -753,10 +759,10 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             mode,
             ButtonVariant::Ghost,
             "Cancel",
-            Some(AppMessage::AiCancelDownloadRequested),
+            Some(AppMessage::Ai(AiMessage::AiCancelDownloadRequested)),
         ));
     }
-    if let Some(err) = &state.ai_managed_error {
+    if let Some(err) = &state.managed_ai.ai_managed_error {
         card = card.push(copyable_error_banner(
             mode,
             err,
@@ -842,6 +848,7 @@ fn custom_path_display<'a>(
     persisted: Option<&'a String>,
 ) -> &'a str {
     state
+        .managed_ai
         .ai_path_drafts
         .get(&field)
         .map(String::as_str)
@@ -865,12 +872,12 @@ fn draft_path_field<'a>(
         label,
         placeholder,
         custom_path_display(state, field, persisted),
-        move |value| AppMessage::AiCustomPathDraftEdited { field, value },
+        move |value| AppMessage::Ai(AiMessage::AiCustomPathDraftEdited { field, value }),
         InputExtras {
             hint: None,
             mono: true,
             id: None,
-            on_submit: Some(AppMessage::AiCustomPathDraftApplied(field)),
+            on_submit: Some(AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(field))),
         },
     ))
     .width(Length::Fill)
@@ -887,7 +894,7 @@ fn apply_paths_button<'a>(
 ) -> Option<Element<'a, AppMessage>> {
     let pending = fields
         .iter()
-        .any(|field| state.ai_path_drafts.contains_key(field));
+        .any(|field| state.managed_ai.ai_path_drafts.contains_key(field));
     if !pending {
         return None;
     }
@@ -896,7 +903,7 @@ fn apply_paths_button<'a>(
             state.theme,
             ButtonVariant::Primary,
             label,
-            Some(AppMessage::AiCustomPathDraftsApplied),
+            Some(AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied)),
         )
         .into(),
     )
@@ -938,7 +945,7 @@ fn custom_gguf_kind_badge(kind: Option<GgufKindData>, mmproj_slot: bool) -> Opti
 fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let config = &state.ai_config;
+    let config = &state.managed_ai.ai_config;
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         container(labeled_input_advanced(
@@ -947,10 +954,10 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "http://127.0.0.1:18080/v1",
             &config.llm_base_url,
             |value| {
-                AppMessage::AiConfigChanged(AiConfigData {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
                     llm_base_url: value,
                     ..config.clone()
-                })
+                }))
             },
             InputExtras {
                 hint: None,
@@ -967,10 +974,10 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "gemma-4-e2b",
             &config.llm_model,
             |value| {
-                AppMessage::AiConfigChanged(AiConfigData {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
                     llm_model: value,
                     ..config.clone()
-                })
+                }))
             },
             InputExtras {
                 hint: None,
@@ -987,10 +994,10 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "http://127.0.0.1:18178/v1",
             &config.whisper_base_url,
             |value| {
-                AppMessage::AiConfigChanged(AiConfigData {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
                     whisper_base_url: value,
                     ..config.clone()
-                })
+                }))
             },
             InputExtras {
                 hint: None,
@@ -1007,10 +1014,10 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             "whisper-large-v3-turbo",
             &config.whisper_model,
             |value| {
-                AppMessage::AiConfigChanged(AiConfigData {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
                     whisper_model: value,
                     ..config.clone()
-                })
+                }))
             },
             InputExtras {
                 hint: None,
@@ -1042,9 +1049,9 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     }
 
     body.push(divider_subtle(mode).into());
-    if state.ai_health_checking {
+    if state.managed_ai.ai_health_checking {
         body.push(ai_processing_badge(mode, "CHECKING LOCAL AI"));
-    } else if let Some(health) = &state.ai_health {
+    } else if let Some(health) = &state.managed_ai.ai_health {
         let llm_line = format!(
             "{} · {}",
             if health.llm_ok { "OK" } else { "OFF" },
@@ -1072,7 +1079,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             mode,
             ButtonVariant::Secondary,
             "Test local AI",
-            Some(AppMessage::AiCheckHealthRequested),
+            Some(AppMessage::Ai(AiMessage::AiCheckHealthRequested)),
         )
         .into(),
     );
@@ -1209,73 +1216,90 @@ mod tests {
     fn settings_managed_mode_renders_hardware_download_progress_and_presets() {
         for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(theme);
-            state.managed_ai = ManagedAiConfigData {
+            state.managed_ai.config = ManagedAiConfigData {
                 mode: AiRuntimeMode::Managed,
                 preset: ModelPreset::Balanced,
                 compute_target: ComputeTarget::Auto,
                 keep_warm: true,
                 ..ManagedAiConfigData::default()
             };
-            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+            state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
                 snapshot: managed_snapshot_fixture(),
             });
-            state.ai_download_active = Some(("gemma-4-e2b-it-q4_k_m.gguf".to_owned(), 0.42));
+            state.managed_ai.ai_download_active =
+                Some(("gemma-4-e2b-it-q4_k_m.gguf".to_owned(), 0.42));
             // Collapsed advanced card first, then expanded: both render.
             let _ = settings(&state);
-            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+            );
             let _ = settings(&state);
 
             // The managed error banner renders alongside the readout.
-            state.ai_managed_error = Some("download failed: connection reset".to_owned());
+            state.managed_ai.ai_managed_error =
+                Some("download failed: connection reset".to_owned());
             let _ = settings(&state);
-            update(&mut state, AppMessage::AiCancelDownloadRequested);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::AiCancelDownloadRequested),
+            );
             let _ = settings(&state);
 
             // Probe-incomplete state still constructs (Probing hardware… path).
-            state.managed_ai_status = None;
-            state.ai_managed_error = None;
+            state.managed_ai.managed_ai_status = None;
+            state.managed_ai.ai_managed_error = None;
             let _ = settings(&state);
-            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+            state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
                 snapshot: managed_snapshot_fixture(),
             });
 
             // Selector controls dispatch through the app core exactly as the
             // chips/toggle wire them.
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    compute_target: ComputeTarget::GpuVram,
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        compute_target: ComputeTarget::GpuVram,
+                        ..base
+                    },
+                ))),
             );
-            assert_eq!(state.managed_ai.compute_target, ComputeTarget::GpuVram);
-            let base = state.managed_ai.clone();
+            assert_eq!(
+                state.managed_ai.config.compute_target,
+                ComputeTarget::GpuVram
+            );
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    keep_warm: false,
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        keep_warm: false,
+                        ..base
+                    },
+                ))),
             );
-            assert!(!state.managed_ai.keep_warm);
-            let base = state.managed_ai.clone();
+            assert!(!state.managed_ai.config.keep_warm);
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    preset: ModelPreset::Quality,
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        preset: ModelPreset::Quality,
+                        ..base
+                    },
+                ))),
             );
-            assert_eq!(state.managed_ai.preset, ModelPreset::Quality);
+            assert_eq!(state.managed_ai.config.preset, ModelPreset::Quality);
             let _ = settings(&state);
 
             // Downloading a preset surfaces the live progress bar immediately.
             update(
                 &mut state,
-                AppMessage::AiDownloadPresetRequested(ModelPreset::Balanced),
+                AppMessage::Ai(AiMessage::AiDownloadPresetRequested(ModelPreset::Balanced)),
             );
-            assert!(state.ai_download_active.is_some());
+            assert!(state.managed_ai.ai_download_active.is_some());
             let _ = settings(&state);
         }
     }
@@ -1284,35 +1308,40 @@ mod tests {
     fn settings_external_mode_renders_endpoints_health_and_test_action() {
         for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(theme);
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    mode: AiRuntimeMode::External,
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        mode: AiRuntimeMode::External,
+                        ..base
+                    },
+                ))),
             );
-            assert_eq!(state.managed_ai.mode, AiRuntimeMode::External);
+            assert_eq!(state.managed_ai.config.mode, AiRuntimeMode::External);
             // Collapsed first (the endpoint panel is inside the advanced
             // card), then expanded so endpoints and Test actually render.
             let _ = settings(&state);
-            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
-            assert!(state.ai_advanced_expanded);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+            );
+            assert!(state.managed_ai.ai_advanced_expanded);
             let _ = settings(&state);
 
             // Badge while probing, health readout after a probe, and the
             // quiet "not checked yet" copy all render in external mode.
-            state.ai_health_checking = true;
+            state.managed_ai.ai_health_checking = true;
             let _ = settings(&state);
-            state.ai_health_checking = false;
-            state.ai_health = Some(crate::app::AiHealthData {
+            state.managed_ai.ai_health_checking = false;
+            state.managed_ai.ai_health = Some(crate::app::AiHealthData {
                 llm_ok: true,
                 llm_detail: "1 model · gemma-4-e2b".to_owned(),
                 whisper_ok: false,
                 whisper_detail: "connection refused".to_owned(),
             });
             let _ = settings(&state);
-            state.ai_health = None;
+            state.managed_ai.ai_health = None;
             let _ = settings(&state);
         }
     }
@@ -1345,17 +1374,26 @@ mod tests {
             let mut state = boot_with_theme(mode);
             state.settings_tab = Some(SettingsTab::LocalAi);
             // Mobile parity: the advanced card leads collapsed.
-            assert!(!state.ai_advanced_expanded);
-            let config = state.managed_ai.clone();
+            assert!(!state.managed_ai.ai_advanced_expanded);
+            let config = state.managed_ai.config.clone();
             let _ = settings(&state);
 
-            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
-            assert!(state.ai_advanced_expanded);
-            assert_eq!(state.managed_ai, config, "disclosure never edits config");
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+            );
+            assert!(state.managed_ai.ai_advanced_expanded);
+            assert_eq!(
+                state.managed_ai.config, config,
+                "disclosure never edits config"
+            );
             let _ = settings(&state);
 
-            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
-            assert!(!state.ai_advanced_expanded);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+            );
+            assert!(!state.managed_ai.ai_advanced_expanded);
             let _ = settings(&state);
         }
     }
@@ -1367,31 +1405,31 @@ mod tests {
         assert!(!engine_config_is_customised(&state));
 
         // Reasoning off on a pack that supports it is a deliberate change.
-        state.managed_ai.reasoning = false;
+        state.managed_ai.config.reasoning = false;
         assert!(engine_config_is_customised(&state));
 
         // Lite always runs Reasoning off: that is its fixed behaviour, not a
         // user customisation, so the badge stays "Advanced".
-        state.managed_ai.preset = ModelPreset::Lite;
+        state.managed_ai.config.preset = ModelPreset::Lite;
         assert!(!engine_config_is_customised(&state));
 
-        state.managed_ai.preset = ModelPreset::Quality;
-        state.managed_ai.reasoning = true;
+        state.managed_ai.config.preset = ModelPreset::Quality;
+        state.managed_ai.config.reasoning = true;
         assert!(!engine_config_is_customised(&state));
 
         // An explicit engine binary override is customised in either mode.
-        state.managed_ai.custom_llama_bin = Some("/opt/llama-server".to_owned());
+        state.managed_ai.config.custom_llama_bin = Some("/opt/llama-server".to_owned());
         assert!(engine_config_is_customised(&state));
-        state.managed_ai.custom_llama_bin = None;
-        state.managed_ai.custom_whisper_bin = Some("/opt/whisper-server".to_owned());
+        state.managed_ai.config.custom_llama_bin = None;
+        state.managed_ai.config.custom_whisper_bin = Some("/opt/whisper-server".to_owned());
         assert!(engine_config_is_customised(&state));
-        state.managed_ai.custom_whisper_bin = None;
+        state.managed_ai.config.custom_whisper_bin = None;
         assert!(!engine_config_is_customised(&state));
 
         // External mode badges its own endpoint edits.
-        state.managed_ai.mode = AiRuntimeMode::External;
+        state.managed_ai.config.mode = AiRuntimeMode::External;
         assert!(!engine_config_is_customised(&state));
-        state.ai_config.llm_model = "custom-gguf".to_owned();
+        state.managed_ai.ai_config.llm_model = "custom-gguf".to_owned();
         assert!(engine_config_is_customised(&state));
     }
 
@@ -1418,15 +1456,18 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
             state.settings_tab = Some(SettingsTab::LocalAi);
-            update(&mut state, AppMessage::ToggleAiAdvancedExpanded);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
+            );
 
-            state.managed_ai.preset = ModelPreset::Balanced;
-            state.managed_ai.reasoning = true;
+            state.managed_ai.config.preset = ModelPreset::Balanced;
+            state.managed_ai.config.reasoning = true;
             assert!(!engine_config_is_customised(&state), "Standard defaults ON");
             let _ = settings(&state);
 
-            state.managed_ai.preset = ModelPreset::Lite;
-            state.managed_ai.reasoning = false;
+            state.managed_ai.config.preset = ModelPreset::Lite;
+            state.managed_ai.config.reasoning = false;
             assert!(
                 !engine_config_is_customised(&state),
                 "Lite's forced-off reasoning is not a customisation"
@@ -1530,67 +1571,75 @@ mod tests {
     fn settings_custom_preset_renders_model_fields_and_status() {
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    preset: ModelPreset::Custom,
-                    custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        preset: ModelPreset::Custom,
+                        custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
+                        ..base
+                    },
+                ))),
             );
-            assert_eq!(state.managed_ai.preset, ModelPreset::Custom);
+            assert_eq!(state.managed_ai.config.preset, ModelPreset::Custom);
             assert_eq!(
-                state.managed_ai.custom_llm_model.as_deref(),
+                state.managed_ai.config.custom_llm_model.as_deref(),
                 Some("/home/user/models/custom.gguf")
             );
-            state.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+            state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
                 snapshot: managed_snapshot_fixture(),
             });
             let _ = settings(&state);
 
             // Vision wiring: the optional projector persists alongside the
             // model path through the same message.
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    custom_mmproj_model: Some("/home/user/models/mmproj.gguf".to_owned()),
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        custom_mmproj_model: Some("/home/user/models/mmproj.gguf".to_owned()),
+                        ..base
+                    },
+                ))),
             );
             assert_eq!(
-                state.managed_ai.custom_mmproj_model.as_deref(),
+                state.managed_ai.config.custom_mmproj_model.as_deref(),
                 Some("/home/user/models/mmproj.gguf")
             );
             let _ = settings(&state);
 
             // STT wiring: the optional whisper.cpp GGML `.bin` persists
             // alongside the model paths through the same message.
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    custom_whisper_model: Some("/home/user/models/whisper.bin".to_owned()),
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        custom_whisper_model: Some("/home/user/models/whisper.bin".to_owned()),
+                        ..base
+                    },
+                ))),
             );
             assert_eq!(
-                state.managed_ai.custom_whisper_model.as_deref(),
+                state.managed_ai.config.custom_whisper_model.as_deref(),
                 Some("/home/user/models/whisper.bin")
             );
             let _ = settings(&state);
 
             // Cleared paths keep the block constructing (SET LLM PATH state).
-            let base = state.managed_ai.clone();
+            let base = state.managed_ai.config.clone();
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    custom_llm_model: None,
-                    custom_mmproj_model: None,
-                    custom_whisper_model: None,
-                    ..base
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        custom_llm_model: None,
+                        custom_mmproj_model: None,
+                        custom_whisper_model: None,
+                        ..base
+                    },
+                ))),
             );
             let _ = settings(&state);
         }
@@ -1598,15 +1647,17 @@ mod tests {
 
     #[test]
     fn settings_custom_path_drafts_type_spaces_and_apply_persists_once() {
-        use crate::app::{AppEffect, update_with_effects};
+        use crate::app::{AiEffect, AppEffect, update_with_effects};
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    preset: ModelPreset::Custom,
-                    ..ManagedAiConfigData::default()
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        preset: ModelPreset::Custom,
+                        ..ManagedAiConfigData::default()
+                    },
+                ))),
             );
             // Typing a path containing spaces character by character: every
             // keystroke buffers the raw draft only — no trim, no SQLite save,
@@ -1616,45 +1667,50 @@ mod tests {
                 typed.push(ch);
                 let effects = update_with_effects(
                     &mut state,
-                    AppMessage::AiCustomPathDraftEdited {
+                    AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
                         field: AiCustomPathField::CustomLlmModel,
                         value: typed.clone(),
-                    },
+                    }),
                 );
                 assert!(effects.is_empty(), "no SQLite/disk I/O per keystroke");
             }
-            assert_eq!(state.managed_ai.custom_llm_model, None);
-            assert_eq!(state.custom_llm_gguf_kind, None);
+            assert_eq!(state.managed_ai.config.custom_llm_model, None);
+            assert_eq!(state.managed_ai.custom_llm_gguf_kind, None);
             let _ = settings(&state);
 
             // Apply: the draft is trimmed, persisted, and probed once — now.
-            let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+            let effects = update_with_effects(
+                &mut state,
+                AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+            );
             assert_eq!(
-                state.managed_ai.custom_llm_model.as_deref(),
+                state.managed_ai.config.custom_llm_model.as_deref(),
                 Some("/home/user/My Models/model.gguf")
             );
-            assert!(state.ai_path_drafts.is_empty());
-            assert!(
-                effects
-                    .iter()
-                    .any(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
-            );
+            assert!(state.managed_ai.ai_path_drafts.is_empty());
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+            )));
             let _ = settings(&state);
 
             // Engine-binary override drafts render the pending raw text in
             // the expanded engine card and clear trailing spaces on apply.
-            state.ai_advanced_expanded = true;
+            state.managed_ai.ai_advanced_expanded = true;
             update(
                 &mut state,
-                AppMessage::AiCustomPathDraftEdited {
+                AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
                     field: AiCustomPathField::CustomWhisperBin,
                     value: "/opt/oe bin/whisper server  ".to_owned(),
-                },
+                }),
             );
             let _ = settings(&state);
-            update(&mut state, AppMessage::AiCustomPathDraftsApplied);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+            );
             assert_eq!(
-                state.managed_ai.custom_whisper_bin.as_deref(),
+                state.managed_ai.config.custom_whisper_bin.as_deref(),
                 Some("/opt/oe bin/whisper server")
             );
         }
@@ -1662,26 +1718,28 @@ mod tests {
 
     #[test]
     fn settings_external_whisper_cli_path_buffers_draft_while_typing_and_applies_on_submit() {
-        use crate::app::{AppEffect, update_with_effects};
+        use crate::app::{AiEffect, AppEffect, update_with_effects};
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
-                    mode: AiRuntimeMode::External,
-                    ..ManagedAiConfigData::default()
-                })),
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        mode: AiRuntimeMode::External,
+                        ..ManagedAiConfigData::default()
+                    },
+                ))),
             );
             state.settings_tab = Some(SettingsTab::LocalAi);
-            state.ai_advanced_expanded = true;
+            state.managed_ai.ai_advanced_expanded = true;
             let persisted = "/usr/local/bin/whisper-cli".to_owned();
-            let base = state.ai_config.clone();
+            let base = state.managed_ai.ai_config.clone();
             update(
                 &mut state,
-                AppMessage::AiConfigChanged(AiConfigData {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
                     whisper_cli_path: Some(persisted.clone()),
                     ..base
-                }),
+                })),
             );
 
             // Typing a spaced path character by character in External mode:
@@ -1692,10 +1750,10 @@ mod tests {
                 typed.push(ch);
                 let effects = update_with_effects(
                     &mut state,
-                    AppMessage::AiCustomPathDraftEdited {
+                    AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
                         field: AiCustomPathField::ExternalWhisperCli,
                         value: typed.clone(),
-                    },
+                    }),
                 );
                 assert!(
                     effects.is_empty(),
@@ -1703,11 +1761,12 @@ mod tests {
                 );
             }
             assert_eq!(
-                state.ai_config.whisper_cli_path.as_deref(),
+                state.managed_ai.ai_config.whisper_cli_path.as_deref(),
                 Some(persisted.as_str())
             );
             assert_eq!(
                 state
+                    .managed_ai
                     .ai_path_drafts
                     .get(&AiCustomPathField::ExternalWhisperCli)
                     .map(String::as_str),
@@ -1729,17 +1788,20 @@ mod tests {
             // Enter-submit: the draft is trimmed and persisted exactly once.
             let effects = update_with_effects(
                 &mut state,
-                AppMessage::AiCustomPathDraftApplied(AiCustomPathField::ExternalWhisperCli),
+                AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(
+                    AiCustomPathField::ExternalWhisperCli,
+                )),
             );
             assert_eq!(
-                state.ai_config.whisper_cli_path.as_deref(),
+                state.managed_ai.ai_config.whisper_cli_path.as_deref(),
                 Some("/opt/oe bin/whisper cli")
             );
-            assert!(state.ai_path_drafts.is_empty());
+            assert!(state.managed_ai.ai_path_drafts.is_empty());
             assert!(
-                effects
-                    .iter()
-                    .any(|effect| matches!(effect, AppEffect::StoreSaveAiConfig { .. }))
+                effects.iter().any(|effect| matches!(
+                    effect,
+                    AppEffect::Ai(AiEffect::StoreSaveAiConfig { .. })
+                ))
             );
             assert!(
                 apply_paths_button(

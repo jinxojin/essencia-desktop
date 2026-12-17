@@ -17,7 +17,7 @@ use crate::services::{
 
 use super::domain::{PairedDeviceSummary, PeerSyncSyncOutcome, PendingPairRequest};
 use super::store_runtime::{StoreRuntime, sync_peers_now};
-use super::{AppEffect, AppMessage};
+use super::{AppEffect, AppMessage, CaptureEffect, PeerSyncMessage};
 
 /// Debounce window for silent auto-sync after local writes: bursts of
 /// edits collapse into one LAN sync ~2.5s after the last write.
@@ -28,20 +28,20 @@ const AUTO_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 pub(super) fn is_local_write_effect(effect: &AppEffect) -> bool {
     matches!(
         effect,
-        AppEffect::StoreSaveCapture { .. }
-            | AppEffect::StoreSaveTask { .. }
-            | AppEffect::StoreToggleTask { .. }
-            | AppEffect::StoreDeleteCapture { .. }
-            | AppEffect::StoreTrashCapture { .. }
-            | AppEffect::StoreRestoreCapture { .. }
-            | AppEffect::StorePermanentlyDeleteCapture { .. }
-            | AppEffect::StoreEmptyTrash
-            | AppEffect::StoreUpdateCaptureContent { .. }
-            | AppEffect::StoreDeleteTask { .. }
-            | AppEffect::StoreDeleteEvent { .. }
-            | AppEffect::StoreSaveCollection { .. }
-            | AppEffect::StoreToggleCollectionMembership { .. }
-            | AppEffect::StoreDeleteCollection { .. }
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { .. })
+            | AppEffect::Capture(CaptureEffect::StoreSaveTask { .. })
+            | AppEffect::Capture(CaptureEffect::StoreToggleTask { .. })
+            | AppEffect::Capture(CaptureEffect::StoreDeleteCapture { .. })
+            | AppEffect::Capture(CaptureEffect::StoreTrashCapture { .. })
+            | AppEffect::Capture(CaptureEffect::StoreRestoreCapture { .. })
+            | AppEffect::Capture(CaptureEffect::StorePermanentlyDeleteCapture { .. })
+            | AppEffect::Capture(CaptureEffect::StoreEmptyTrash)
+            | AppEffect::Capture(CaptureEffect::StoreUpdateCaptureContent { .. })
+            | AppEffect::Capture(CaptureEffect::StoreDeleteTask { .. })
+            | AppEffect::Capture(CaptureEffect::StoreDeleteEvent { .. })
+            | AppEffect::Capture(CaptureEffect::StoreSaveCollection { .. })
+            | AppEffect::Capture(CaptureEffect::StoreToggleCollectionMembership { .. })
+            | AppEffect::Capture(CaptureEffect::StoreDeleteCollection { .. })
     )
 }
 
@@ -122,7 +122,9 @@ impl PairRequestHandler for LanPairHandler {
             decision: Some(decision),
         });
         self.runtime
-            .push_lan_event(AppMessage::PeerSyncPairRequestReceived(pending))
+            .push_lan_event(AppMessage::PeerSync(
+                PeerSyncMessage::PeerSyncPairRequestReceived(pending),
+            ))
             .await;
     }
 
@@ -136,13 +138,13 @@ impl PairRequestHandler for LanPairHandler {
             .await
             .map_err(|err| PeerTransportError(err.0))?;
         self.runtime
-            .push_lan_event(AppMessage::PeerSyncPairRequestAccepted(
-                PairedDeviceSummary {
+            .push_lan_event(AppMessage::PeerSync(
+                PeerSyncMessage::PeerSyncPairRequestAccepted(PairedDeviceSummary {
                     device_id: row.device_id,
                     label: row.label,
                     node_id: row.node_id,
                     server_url: row.server_url,
-                },
+                }),
             ))
             .await;
         Ok(())
@@ -198,7 +200,9 @@ impl StoreRuntime {
                 Ok(_) => {
                     let result = sync_peers_now(&service).await;
                     runtime
-                        .push_auto_event(AppMessage::PeerSyncAutoSyncFinished(result.map(Box::new)))
+                        .push_auto_event(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncAutoSyncFinished(result.map(Box::new)),
+                        ))
                         .await;
                 }
                 Err(_) => (),
@@ -314,9 +318,11 @@ impl StoreRuntime {
                             let _ = runtime.reload_unlocked().await;
                         }
                         runtime
-                            .push_lan_event(AppMessage::PeerSyncListenSessionFinished(Ok(
-                                Box::new(outcome),
-                            )))
+                            .push_lan_event(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncListenSessionFinished(Ok(Box::new(
+                                    outcome,
+                                ))),
+                            ))
                             .await;
                         // Auto-listen: stay up across sessions until the
                         // user toggles Listen on LAN off.
@@ -339,7 +345,9 @@ impl StoreRuntime {
                         {
                             *runtime.pending_pair.lock().await = None;
                             runtime
-                                .push_lan_event(AppMessage::PeerSyncPairRequestCleared(device_id))
+                                .push_lan_event(AppMessage::PeerSync(
+                                    PeerSyncMessage::PeerSyncPairRequestCleared(device_id),
+                                ))
                                 .await;
                         }
                         // Keep listening: an accepted phone dials its
@@ -348,9 +356,11 @@ impl StoreRuntime {
                     }
                     Err(error) => {
                         runtime
-                            .push_lan_event(AppMessage::PeerSyncListenSessionFinished(Err(
-                                error.to_string()
-                            )))
+                            .push_lan_event(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncListenSessionFinished(Err(
+                                    error.to_string()
+                                )),
+                            ))
                             .await;
                         // Per-connection failures (wrong ALPN, aborted
                         // handshake) must not tear down auto-listen.

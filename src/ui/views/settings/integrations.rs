@@ -13,7 +13,7 @@
 //! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
-use crate::app::{AppMessage, AppState, McpAuthState};
+use crate::app::{AppMessage, AppState, McpAuthState, McpMessage};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced,
 };
@@ -58,7 +58,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                 mode,
                 ButtonVariant::Ghost,
                 "Dismiss error",
-                Some(AppMessage::McpDismissError),
+                Some(AppMessage::Mcp(McpMessage::McpDismissError)),
             )
             .into(),
         );
@@ -80,14 +80,14 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                         mode,
                         ButtonVariant::Primary,
                         "Connect Essential MCP",
-                        Some(AppMessage::McpConnectBrowser),
+                        Some(AppMessage::Mcp(McpMessage::McpConnectBrowser)),
                     )
                     .into(),
                     action_button(
                         mode,
                         ButtonVariant::Secondary,
                         "Manual OAuth URL",
-                        Some(AppMessage::McpConnectManual),
+                        Some(AppMessage::Mcp(McpMessage::McpConnectManual)),
                     )
                     .into(),
                 ])
@@ -110,7 +110,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                     mode,
                     ButtonVariant::Ghost,
                     "Cancel",
-                    Some(AppMessage::McpCancelAuth),
+                    Some(AppMessage::Mcp(McpMessage::McpCancelAuth)),
                 )
                 .into(),
             );
@@ -142,7 +142,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                     "AUTHORIZATION URL (COPY IF NEEDED)",
                     "",
                     auth_url,
-                    |_| AppMessage::McpDismissError,
+                    |_| AppMessage::Mcp(McpMessage::McpDismissError),
                     InputExtras {
                         hint: None,
                         mono: true,
@@ -159,12 +159,12 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                     "CALLBACK URL",
                     "http://127.0.0.1:49152/callback?code=...&state=...",
                     &state.mcp_callback_draft,
-                    AppMessage::McpCallbackDraftChanged,
+                    |draft| AppMessage::Mcp(McpMessage::McpCallbackDraftChanged(draft)),
                     InputExtras {
                         hint: None,
                         mono: true,
                         id: None,
-                        on_submit: Some(AppMessage::McpSubmitManualCallback),
+                        on_submit: Some(AppMessage::Mcp(McpMessage::McpSubmitManualCallback)),
                     },
                 ))
                 .width(Length::Fill)
@@ -179,7 +179,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                         if state.mcp_callback_draft.trim().is_empty() {
                             None
                         } else {
-                            Some(AppMessage::McpSubmitManualCallback)
+                            Some(AppMessage::Mcp(McpMessage::McpSubmitManualCallback))
                         },
                     )
                     .into(),
@@ -187,7 +187,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                         mode,
                         ButtonVariant::Ghost,
                         "Cancel",
-                        Some(AppMessage::McpCancelAuth),
+                        Some(AppMessage::Mcp(McpMessage::McpCancelAuth)),
                     )
                     .into(),
                 ])
@@ -266,21 +266,21 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                         mode,
                         ButtonVariant::Primary,
                         "Sync now",
-                        Some(AppMessage::McpSyncRequested),
+                        Some(AppMessage::Mcp(McpMessage::McpSyncRequested)),
                     )
                     .into(),
                     action_button(
                         mode,
                         ButtonVariant::Secondary,
                         "Check health",
-                        Some(AppMessage::McpCheckHealth),
+                        Some(AppMessage::Mcp(McpMessage::McpCheckHealth)),
                     )
                     .into(),
                     action_button(
                         mode,
                         ButtonVariant::Destructive,
                         "Disconnect",
-                        Some(AppMessage::McpDisconnect),
+                        Some(AppMessage::Mcp(McpMessage::McpDisconnect)),
                     )
                     .into(),
                 ])
@@ -347,15 +347,21 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ThemeMode, boot_with_theme, update};
+    use crate::app::{CaptureMessage, ThemeMode, boot_with_theme, update};
     use crate::ui::views::settings::settings;
     #[test]
     fn settings_mcp_section_constructs_with_and_without_pending_changes() {
         let mut state = boot_with_theme(ThemeMode::Light);
         let _ = settings(&state);
         let task_id = state.tasks[0].id.clone();
-        update(&mut state, AppMessage::ToggleTaskComplete(task_id));
-        update(&mut state, AppMessage::CaptureClipboard);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::CaptureClipboard),
+        );
         let _ = settings(&state);
         update(&mut state, AppMessage::ResetMockData);
         let _ = settings(&state);

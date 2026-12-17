@@ -136,7 +136,7 @@ pub fn library_filtered_captures(state: &AppState) -> Vec<&Capture> {
 
 /// Library captures matching the current search query (empty query = all).
 pub fn filtered_captures(state: &AppState) -> Vec<&Capture> {
-    let query = state.search_query.trim().to_lowercase();
+    let query = state.search_overlay.search_query.trim().to_lowercase();
     if query.is_empty() {
         return state.captures.iter().collect();
     }
@@ -399,11 +399,11 @@ pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture>
         return Vec::new();
     }
     if state.sync_status.connected
-        && let Some(remote) = state.mcp_search_captures.as_ref()
+        && let Some(remote) = state.search_overlay.mcp_search_captures.as_ref()
     {
         return remote.iter().collect();
     }
-    if let Some(ids) = state.local_search_capture_ids.as_ref() {
+    if let Some(ids) = state.search_overlay.local_search_capture_ids.as_ref() {
         return ids
             .iter()
             .filter_map(|id| state.captures.iter().find(|c| &c.id == id))
@@ -425,11 +425,11 @@ pub fn search_tasks<'a>(state: &'a AppState, query: &str) -> Vec<&'a SpaceTask> 
         return Vec::new();
     }
     if state.sync_status.connected
-        && let Some(remote) = state.mcp_search_tasks.as_ref()
+        && let Some(remote) = state.search_overlay.mcp_search_tasks.as_ref()
     {
         return remote.iter().collect();
     }
-    if let Some(ids) = state.local_search_task_ids.as_ref() {
+    if let Some(ids) = state.search_overlay.local_search_task_ids.as_ref() {
         return ids
             .iter()
             .filter_map(|id| state.tasks.iter().find(|t| &t.id == id))
