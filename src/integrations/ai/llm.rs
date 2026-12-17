@@ -1,10 +1,11 @@
 //! Layer 4 — Gemma 4 E2B multimodal extraction client.
 //!
-//! OpenAI-compatible `POST /chat/completions` with an inline base64 PNG
-//! `image_url` content part, a strict JSON-only system prompt, and the
-//! irrelevant-screen `keep_image` gate from ADR-0005. JSON parsing is a
-//! pure function ([`parse_llm_json`]) so it stays unit-testable without a
-//! running model. No UI, application, service, or persistence imports.
+//! OpenAI-compatible `POST /chat/completions` with an inline base64
+//! `image_url` content part (MIME type sniffed from magic bytes), a strict
+//! JSON-only system prompt, and the irrelevant-screen `keep_image` gate from
+//! ADR-0005. JSON parsing is a pure function ([`parse_llm_json`]) so it stays
+//! unit-testable without a running model. No UI, application, service, or
+//! persistence imports.
 
 use std::path::Path;
 use std::time::Duration;
@@ -77,7 +78,8 @@ pub async fn extract_capture(
     if let Some(path) = image_path
         && let Ok(bytes) = tokio::fs::read(path).await
     {
-        let data_url = format!("data:image/png;base64,{}", BASE64.encode(bytes));
+        let mime = sniff_image_mime(&bytes);
+        let data_url = format!("data:{mime};base64,{}", BASE64.encode(bytes));
         user_content.push(serde_json::json!({
             "type": "image_url",
             "image_url": { "url": data_url },
@@ -149,6 +151,21 @@ pub async fn extract_capture(
 /// rejections (pure, unit-tested).
 fn retriable_rejection(status_code: u16) -> bool {
     status_code == 400 || status_code == 500
+}
+
+/// MIME type sniffed from image magic bytes: JPEG (`FF D8 FF`), PNG
+/// (`89 50 4E 47`), and WEBP (`RIFF....WEBP`), falling back to PNG — the
+/// screenshot format this app produces (pure, unit-tested).
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
 }
 
 /// `true` when a failed request carrying an inline `image_url` part should
@@ -247,6 +264,7 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
 mod tests {
     use super::{
         SYSTEM_PROMPT, chat_payload, parse_llm_json, retriable_rejection, should_retry_text_only,
+        sniff_image_mime,
     };
     use crate::integrations::ai::AiError;
 
@@ -462,5 +480,27 @@ mod tests {
         assert!(!should_retry_text_only(503, true));
         assert!(!should_retry_text_only(400, false));
         assert!(!should_retry_text_only(200, true));
+    }
+
+    #[test]
+    fn image_mime_sniffing_covers_jpeg_png_webp_and_fallback() {
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            "image/jpeg"
+        );
+        assert_eq!(
+            sniff_image_mime(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+            "image/png"
+        );
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x00\x10\x00\x00WEBPVP8 "),
+            "image/webp"
+        );
+        // Too short for a WEBP container, and a RIFF that is not WEBP.
+        assert_eq!(sniff_image_mime(b"RIFFshort"), "image/png");
+        assert_eq!(sniff_image_mime(b"RIFF\x00\x10\x00\x00AVI "), "image/png");
+        // Unknown bytes and empty input fall back to PNG (screenshot default).
+        assert_eq!(sniff_image_mime(b"GIF89a?"), "image/png");
+        assert_eq!(sniff_image_mime(&[]), "image/png");
     }
 }
