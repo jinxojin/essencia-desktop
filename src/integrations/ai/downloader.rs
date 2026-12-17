@@ -192,10 +192,10 @@ async fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, Downloa
 /// counters update per chunk, the shared cancel flag aborts mid-stream,
 /// transient mid-stream disconnects automatically resume via HTTP `Range`, an
 /// optional SHA-256 is verified over the completed bytes, and the part file
-/// is renamed into place only on full success. On cancellation or any
-/// unrecoverable error the part file is removed. A plausible `.part` left by
-/// an earlier cancelled or crashed attempt is kept and resumed via `Range`
-/// when the same `download_file` is called again manually.
+/// is renamed into place only on full success. On cancellation, non-retryable
+/// errors, or checksum/size mismatch the part file is removed; exhausted
+/// retryable failures and earlier crashed/cancelled attempts keep a plausible
+/// `.part` so a later manual `download_file` call can resume via `Range`.
 pub async fn download_file(
     url: &str,
     dest: &Path,
@@ -291,7 +291,9 @@ async fn download_file_with_backoff(
                     }
                     continue;
                 }
-                remove_part(&part).await;
+                if !is_retryable_http_error(&err) {
+                    remove_part(&part).await;
+                }
                 return Err(DownloadError::Http(err));
             }
         };
@@ -300,7 +302,17 @@ async fn download_file_with_backoff(
         // If we asked for a Range past the end because the previous attempt
         // finished right before a socket close, accept the completed file.
         if status == StatusCode::RANGE_NOT_SATISFIABLE && written > 0 {
-            let known_total = progress.total_bytes.load(Ordering::Relaxed);
+            let mut known_total = progress.total_bytes.load(Ordering::Relaxed);
+            if known_total == 0
+                && let Some(total) = response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+            {
+                progress.total_bytes.store(total, Ordering::Relaxed);
+                known_total = total;
+            }
             if known_total > 0 && written == known_total {
                 break;
             }
@@ -333,7 +345,9 @@ async fn download_file_with_backoff(
                     }
                     continue;
                 }
-                remove_part(&part).await;
+                if !is_retryable_http_error(&err) {
+                    remove_part(&part).await;
+                }
                 return Err(DownloadError::Http(err));
             }
         };
@@ -384,6 +398,10 @@ async fn download_file_with_backoff(
                     remove_part(&part).await;
                     return Err(cancel_err);
                 }
+            }
+            Err(DownloadError::Http(err)) if is_retryable_http_error(&err) => {
+                let _ = file.shutdown().await;
+                return Err(DownloadError::Http(err));
             }
             Err(err) => {
                 let _ = file.shutdown().await;
@@ -453,6 +471,7 @@ pub async fn delete_file(path: &Path) -> Result<(), DownloadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -862,5 +881,125 @@ mod tests {
         assert_eq!(tokio::fs::read(&dest2).await.unwrap(), body);
         assert!(!part2.exists());
         let _ = tokio::fs::remove_file(&dest2).await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_retryable_drops_preserve_part_for_manual_retry() {
+        let body: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let digest = to_hex(&Sha256::digest(&body));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let drop_mode = Arc::new(AtomicBool::new(true));
+        let server_drop_mode = drop_mode.clone();
+        let server_body = body.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let range_start = req_text
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")
+                            .and_then(|rest| rest.split('-').next())
+                            .and_then(|num| num.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if server_drop_mode.load(Ordering::SeqCst) {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&server_body[..4_096]).await;
+                } else {
+                    let slice = &server_body[range_start..];
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        range_start,
+                        server_body.len() - 1,
+                        server_body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dest = temp_dest("exhausted-retryable.bin");
+        let part = part_path(&dest);
+        let _ = tokio::fs::remove_file(&dest).await;
+        let _ = tokio::fs::remove_file(&part).await;
+
+        let progress = DownloadProgress::new();
+        let err = download_file_with_backoff(&url, &dest, Some(&digest), progress, 5, 20)
+            .await
+            .expect_err("exhausted retryable drops must fail the download");
+        assert!(matches!(err, DownloadError::Http(_)));
+        assert!(
+            part.exists(),
+            ".part must survive exhausted retryable HTTP errors"
+        );
+        assert_eq!(tokio::fs::metadata(&part).await.unwrap().len(), 4_096);
+
+        drop_mode.store(false, Ordering::SeqCst);
+
+        let progress2 = DownloadProgress::new();
+        download_file_with_backoff(&url, &dest, Some(&digest), progress2, 5, 20)
+            .await
+            .expect("manual retry must resume preserved .part via Range 206");
+        assert!(!part.exists());
+        assert_eq!(
+            to_hex(&Sha256::digest(tokio::fs::read(&dest).await.unwrap())),
+            digest
+        );
+        let _ = tokio::fs::remove_file(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn http_416_with_content_range_accepts_completed_part_on_fresh_progress() {
+        let body: Vec<u8> = (0..16_384).map(|i| ((i * 11) % 251) as u8).collect();
+        let digest = to_hex(&Sha256::digest(&body));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let total = body.len();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0_u8; 2048];
+                let _ = socket.read(&mut req_buf).await;
+                let headers = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dest = temp_dest("fresh-progress-416.bin");
+        let part = part_path(&dest);
+        let _ = tokio::fs::remove_file(&dest).await;
+        tokio::fs::write(&part, &body).await.unwrap();
+        let progress = DownloadProgress::new();
+
+        let out = download_file_with_backoff(&url, &dest, Some(&digest), progress.clone(), 5, 20)
+            .await
+            .expect("completed .part must be accepted via HTTP 416 Content-Range");
+        assert_eq!(out, dest);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert_eq!(progress.total_bytes.load(Ordering::Relaxed), total as u64);
+        assert_eq!(
+            progress.downloaded_bytes.load(Ordering::Relaxed),
+            total as u64
+        );
+        assert!(!part.exists());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let _ = tokio::fs::remove_file(&dest).await;
     }
 }
