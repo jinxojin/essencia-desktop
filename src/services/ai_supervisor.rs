@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::process::Child;
+use tokio::sync::Notify;
 
 use crate::integrations::ai::catalog::{
     ArtifactKind, ComputeTarget, LEGACY_LITE_LLM_FILENAME, ModelPreset, artifacts_for_preset,
@@ -521,6 +522,23 @@ pub struct RunningEngineConfig {
     pub llama_bin: PathBuf,
 }
 
+/// Fingerprint of the configuration the live `whisper-server` child was
+/// launched with — the Whisper counterpart of [`RunningEngineConfig`]. A
+/// capture whose desired fingerprint differs (different STT model, port,
+/// GPU flag, or binary) restarts the engine instead of reusing a
+/// warm-but-wrong server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningWhisperConfig {
+    /// Resolved `whisper-server` binary path.
+    pub whisper_bin: PathBuf,
+    /// Resolved whisper.cpp GGML `.bin` STT model passed as `-m`.
+    pub model: PathBuf,
+    /// Port the server was bound to.
+    pub port: u16,
+    /// GPU flag the engine was launched with (`--no-gpu` when `false`).
+    pub use_gpu: bool,
+}
+
 /// RAII guard marking exactly one in-flight inference request. While any
 /// guard is alive the idle watcher must not unload engines — a mid-inference
 /// kill would abort the request. Dropping the guard decrements the count and
@@ -570,24 +588,26 @@ enum WatcherAction {
 
 /// Pure decision behind [`AiSupervisor::spawn_idle_watcher`] for one tick:
 /// `idle_for` is how long the engines have been unused (`None` after
-/// [`AiSupervisor::stop_all`]), `keep_warm` mirrors the live config flag, and
-/// `in_flight_requests` counts requests holding the engines open.
+/// [`AiSupervisor::stop_all`]), `keep_warm` mirrors the live config flag,
+/// `in_flight_requests` counts requests holding the engines open, and
+/// `unload_timeout` is the idle window in force ([`IDLE_UNLOAD_TIMEOUT`] in
+/// production, shortened only by tests).
 fn watcher_action(
     idle_for: Option<Duration>,
     keep_warm: bool,
     in_flight_requests: usize,
+    unload_timeout: Duration,
 ) -> WatcherAction {
     match idle_for {
         None => WatcherAction::Exit,
         Some(_) if keep_warm => WatcherAction::Exit,
         Some(_) if in_flight_requests > 0 => WatcherAction::Continue,
-        Some(elapsed) if elapsed >= IDLE_UNLOAD_TIMEOUT => WatcherAction::Expire,
+        Some(elapsed) if elapsed >= unload_timeout => WatcherAction::Expire,
         Some(_) => WatcherAction::Continue,
     }
 }
 
 /// Mutable supervisor state behind one `Arc<Mutex<_>>` shared by all clones.
-#[derive(Default)]
 struct SupervisorState {
     llm_state: EngineRunState,
     whisper_state: EngineRunState,
@@ -595,17 +615,47 @@ struct SupervisorState {
     whisper_child: Option<Child>,
     /// Fingerprint the warm LLM engine was launched with (see [`RunningEngineConfig`]).
     llm_config: Option<RunningEngineConfig>,
+    /// Fingerprint the warm Whisper engine was launched with (see [`RunningWhisperConfig`]).
+    whisper_config: Option<RunningWhisperConfig>,
     last_used: Option<Instant>,
     /// Mirror of the latest [`ManagedAiConfig::keep_warm`]; lets a running
     /// idle watcher exit when the user flips the flag on mid-timer.
     keep_warm: bool,
     /// `true` while exactly one idle-watcher task is alive (no duplicate spawns).
     idle_watcher_running: bool,
+    /// Idle-unload window in force: [`IDLE_UNLOAD_TIMEOUT`] in production,
+    /// shortened only by tests so watcher races are observable in milliseconds.
+    idle_unload_timeout: Duration,
+    /// Wake handle of the idle watcher; [`AiSupervisor::set_keep_warm`]
+    /// notifies it so enabling warmth stops the watcher immediately, and tests
+    /// use it to drive a tick on demand.
+    watcher_wake: Arc<Notify>,
     /// In-flight inference requests; engines are never killed while > 0.
     in_flight_requests: usize,
     /// `true` while `download_preset` owns the download slot (no concurrent installs).
     download_active: bool,
     download: Option<(String, DownloadProgress)>,
+}
+
+impl Default for SupervisorState {
+    fn default() -> Self {
+        Self {
+            llm_state: EngineRunState::default(),
+            whisper_state: EngineRunState::default(),
+            llm_child: None,
+            whisper_child: None,
+            llm_config: None,
+            whisper_config: None,
+            last_used: None,
+            keep_warm: false,
+            idle_watcher_running: false,
+            idle_unload_timeout: IDLE_UNLOAD_TIMEOUT,
+            watcher_wake: Arc::new(Notify::new()),
+            in_flight_requests: 0,
+            download_active: false,
+            download: None,
+        }
+    }
 }
 
 /// Cloneable handle owning managed `llama-server` / `whisper-server`
@@ -683,19 +733,54 @@ impl AiSupervisor {
             .unwrap_or(0)
     }
 
-    /// Claim the single idle-watcher slot: `true` only when the caller must
-    /// spawn the watcher task, so repeated captures never leak watcher tasks.
-    fn claim_watcher_slot(&self) -> bool {
+    /// Claim the single idle-watcher slot: `Some(wake_handle)` only when the
+    /// caller must spawn the watcher task, so repeated captures never leak
+    /// watcher tasks. The wake handle ends the watcher's sleep when warmth is
+    /// enabled or a decision is due.
+    fn claim_watcher_slot(&self) -> Option<Arc<Notify>> {
         let mut st = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if st.idle_watcher_running {
-            false
-        } else {
-            st.idle_watcher_running = true;
-            true
+            return None;
         }
+        st.idle_watcher_running = true;
+        Some(Arc::clone(&st.watcher_wake))
+    }
+
+    /// Mirror the settings `keep_warm` flag into the live supervisor.
+    ///
+    /// Enabling warmth wakes the running idle watcher so it exits on its next
+    /// decision without killing anything — the user never has to run a capture
+    /// first. Disabling warmth re-arms the watcher when engines are still
+    /// loaded, so they unload after [`IDLE_UNLOAD_TIMEOUT`] again.
+    pub fn set_keep_warm(&self, enabled: bool) {
+        let rearm_watcher = {
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.keep_warm = enabled;
+            if enabled {
+                // Stop a ticking watcher at once instead of waiting for its
+                // next 30s tick.
+                st.watcher_wake.notify_one();
+            }
+            !enabled
+                && st.last_used.is_some()
+                && (matches!(st.llm_state, EngineRunState::Running { .. })
+                    || matches!(st.whisper_state, EngineRunState::Running { .. }))
+        };
+        if rearm_watcher && tokio::runtime::Handle::try_current().is_ok() {
+            self.spawn_idle_watcher();
+        }
+    }
+
+    /// Live `keep_warm` mirror, so callers (Settings, tests) can confirm the
+    /// supervisor picked up the latest [`ManagedAiConfig::keep_warm`].
+    pub fn keep_warm_enabled(&self) -> bool {
+        self.inner.lock().map(|st| st.keep_warm).unwrap_or(false)
     }
 
     /// Claim the single download slot (see [`AiSupervisor::download_preset`]);
@@ -751,6 +836,31 @@ impl AiSupervisor {
         reap_child(child).await;
     }
 
+    /// `true` when the warm `whisper-server` engine must be torn down before
+    /// launching: its child already exited (`child.try_wait()` says so) or the
+    /// stored [`RunningWhisperConfig`] fingerprint differs from `desired` —
+    /// the same liveness/parity check [`AiSupervisor::llm_needs_restart`]
+    /// applies to `llama-server`.
+    fn whisper_needs_restart(&self, desired: &RunningWhisperConfig) -> bool {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(st.whisper_state, EngineRunState::Running { .. }) {
+            return false;
+        }
+        match st.whisper_child.as_mut() {
+            None => true,
+            Some(child) => match child.try_wait() {
+                Ok(None) => st
+                    .whisper_config
+                    .as_ref()
+                    .is_none_or(|running| running != desired),
+                Ok(Some(_)) | Err(_) => true,
+            },
+        }
+    }
+
     /// Probe live hardware, discover engine binaries, inspect all three
     /// curated presets in the default models directory, and report the
     /// current engine lifecycle states.
@@ -764,6 +874,9 @@ impl AiSupervisor {
         );
         let models_dir = default_models_dir();
         let (llm_state, whisper_state) = self.engine_states();
+        // A status refresh always mirrors the latest settings flag, so the
+        // idle watcher agrees with `keep_warm` even without a capture.
+        self.set_keep_warm(cfg.keep_warm);
         ManagedAiSnapshot {
             total_ram_mb: hw.total_ram_mb,
             available_ram_mb: hw.available_ram_mb,
@@ -949,50 +1062,52 @@ impl AiSupervisor {
             let whisper_bin = bins.whisper_server.ok_or(
                 "whisper-server binary not found — install the runtime or set a custom path",
             )?;
-            if !self.whisper_running() {
-                if cfg.preset == ModelPreset::Custom {
-                    // Custom STT uses the validated user `.bin`; a blank
-                    // `custom_whisper_model` runs text-only/vision and
-                    // skips STT startup cleanly (no engine launched).
-                    if let Some(model_path) = &custom_whisper {
-                        let port =
-                            port_from_base_url(&base_ai_cfg.whisper_base_url, DEFAULT_WHISPER_PORT);
-                        let args = whisper_server_args(model_path, port, use_gpu);
-                        let label = model_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| model_path.display().to_string());
-                        self.launch_whisper(&whisper_bin, &args, &label, base_ai_cfg)
-                            .await?;
-                    }
-                } else {
-                    let whisper_name = artifacts
-                        .iter()
-                        .find(|a| a.kind == ArtifactKind::Whisper)
-                        .map(|a| a.filename)
-                        .ok_or("preset has no Whisper artifact")?;
-                    let port =
-                        port_from_base_url(&base_ai_cfg.whisper_base_url, DEFAULT_WHISPER_PORT);
-                    let args = whisper_server_args(&models_dir.join(whisper_name), port, use_gpu);
-                    self.launch_whisper(&whisper_bin, &args, whisper_name, base_ai_cfg)
+            // Custom STT uses the validated user `.bin`; a blank
+            // `custom_whisper_model` runs text-only/vision and skips STT
+            // startup cleanly (no engine launched).
+            let whisper_model = if cfg.preset == ModelPreset::Custom {
+                custom_whisper.clone()
+            } else {
+                let whisper_name = artifacts
+                    .iter()
+                    .find(|a| a.kind == ArtifactKind::Whisper)
+                    .map(|a| a.filename)
+                    .ok_or("preset has no Whisper artifact")?;
+                Some(models_dir.join(whisper_name))
+            };
+            if let Some(model_path) = whisper_model {
+                let port = port_from_base_url(&base_ai_cfg.whisper_base_url, DEFAULT_WHISPER_PORT);
+                // Launch fingerprint, mirrored exactly like `llama-server`:
+                // a warm engine whose child died or whose model, port, GPU
+                // flag, or binary changed is torn down before the relaunch.
+                let desired_whisper = RunningWhisperConfig {
+                    whisper_bin: whisper_bin.clone(),
+                    model: model_path.clone(),
+                    port,
+                    use_gpu,
+                };
+                if self.whisper_needs_restart(&desired_whisper) {
+                    tracing::info!(
+                        "restarting warm whisper-server: child exited or config changed"
+                    );
+                    self.stop_whisper().await;
+                }
+                if !self.whisper_running() {
+                    let args = whisper_server_args(&model_path, port, use_gpu);
+                    let label = model_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| model_path.display().to_string());
+                    self.launch_whisper(&whisper_bin, &args, &label, base_ai_cfg, &desired_whisper)
                         .await?;
                 }
             }
         }
 
         self.touch_last_used();
-        {
-            // Mirror the live keep_warm flag so an already-running idle
-            // watcher exits on its next tick when the user enables warmth.
-            let mut st = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.keep_warm = cfg.keep_warm;
-        }
-        if !cfg.keep_warm {
-            self.spawn_idle_watcher();
-        }
+        // Mirror the live keep_warm flag (and re-arm or stop the idle watcher
+        // to match) so a Settings toggle takes effect without another capture.
+        self.set_keep_warm(cfg.keep_warm);
         Ok(config)
     }
 
@@ -1007,6 +1122,7 @@ impl AiSupervisor {
             st.whisper_state = EngineRunState::Idle;
             st.last_used = None;
             st.llm_config = None;
+            st.whisper_config = None;
             (st.llm_child.take(), st.whisper_child.take())
         };
         reap_child(llm_child).await;
@@ -1021,6 +1137,7 @@ impl AiSupervisor {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st.whisper_state = EngineRunState::Idle;
+            st.whisper_config = None;
             st.whisper_child.take()
         };
         reap_child(child).await;
@@ -1341,41 +1458,59 @@ impl AiSupervisor {
     /// most one task at a time ([`AiSupervisor::claim_watcher_slot`]) and
     /// exits without killing whenever `last_used` is cleared (engines were
     /// stopped) or `keep_warm` is enabled; a tick with in-flight requests
-    /// merely postpones the unload.
+    /// merely postpones the unload. [`AiSupervisor::set_keep_warm`] wakes the
+    /// sleep early so a Settings toggle takes effect without a capture.
     fn spawn_idle_watcher(&self) {
-        if !self.claim_watcher_slot() {
+        let Some(wake) = self.claim_watcher_slot() else {
             return;
-        }
-        let inner = Arc::clone(&self.inner);
+        };
+        let supervisor = self.clone();
         tokio::spawn(async move {
+            let inner = Arc::clone(&supervisor.inner);
             loop {
-                tokio::time::sleep(IDLE_WATCHER_TICK).await;
-                let action = {
-                    let st = inner
+                tokio::select! {
+                    () = tokio::time::sleep(IDLE_WATCHER_TICK) => {}
+                    () = wake.notified() => {}
+                }
+                // Decide *and* hand over the engines under one lock
+                // acquisition: releasing it between `watcher_action` and the
+                // Idle transition let `begin_inference` slip into the gap and
+                // have its engines killed mid-request.
+                let teardown = {
+                    let mut st = inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    watcher_action(
+                    match watcher_action(
                         st.last_used.map(|last| last.elapsed()),
                         st.keep_warm,
                         st.in_flight_requests,
-                    )
+                        st.idle_unload_timeout,
+                    ) {
+                        WatcherAction::Continue => continue,
+                        WatcherAction::Exit => {
+                            st.idle_watcher_running = false;
+                            break;
+                        }
+                        WatcherAction::Expire => {
+                            st.idle_watcher_running = false;
+                            st.llm_state = EngineRunState::Idle;
+                            st.whisper_state = EngineRunState::Idle;
+                            st.last_used = None;
+                            st.llm_config = None;
+                            st.whisper_config = None;
+                            // Taking the children out of the state lets the
+                            // lock go before the kill+wait below; holding it
+                            // through the reap would block `begin_inference`
+                            // for the whole engine shutdown.
+                            (st.llm_child.take(), st.whisper_child.take())
+                        }
+                    }
                 };
-                if action == WatcherAction::Continue {
-                    continue;
-                }
-                let mut st = inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.idle_watcher_running = false;
-                if action == WatcherAction::Expire {
-                    st.llm_state = EngineRunState::Idle;
-                    st.whisper_state = EngineRunState::Idle;
-                    st.last_used = None;
-                    st.llm_config = None;
-                    // Dropping the children kills them (kill_on_drop).
-                    st.llm_child = None;
-                    st.whisper_child = None;
-                }
+                // Reaping happens outside the lock so a slow engine exit never
+                // blocks `begin_inference`, a launch, or a status poll.
+                let (llm_child, whisper_child) = teardown;
+                reap_child(llm_child).await;
+                reap_child(whisper_child).await;
                 break;
             }
         });
@@ -1438,6 +1573,7 @@ impl AiSupervisor {
         args: &[String],
         model_label: &str,
         base_ai_cfg: &AiConfig,
+        fingerprint: &RunningWhisperConfig,
     ) -> Result<(), String> {
         {
             let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1466,6 +1602,7 @@ impl AiSupervisor {
                     label: format!("{model_label} ({detail})"),
                     ngl: 0,
                 };
+                st.whisper_config = Some(fingerprint.clone());
                 if let Some(old) = st.whisper_child.replace(child) {
                     drop(old);
                 }
@@ -2870,23 +3007,31 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     #[test]
     fn idle_watcher_action_exits_on_stop_and_keep_warm_and_holds_for_in_flight() {
         // Engines stopped (`last_used` cleared) or warmth enabled: exit.
-        assert_eq!(watcher_action(None, false, 0), WatcherAction::Exit);
         assert_eq!(
-            watcher_action(Some(Duration::from_secs(300)), true, 0),
+            watcher_action(None, false, 0, IDLE_UNLOAD_TIMEOUT),
+            WatcherAction::Exit
+        );
+        assert_eq!(
+            watcher_action(Some(Duration::from_secs(300)), true, 0, IDLE_UNLOAD_TIMEOUT),
             WatcherAction::Exit
         );
         // Mid-inference must never be killed, even past the idle timeout.
         assert_eq!(
-            watcher_action(Some(Duration::from_secs(300)), false, 1),
+            watcher_action(
+                Some(Duration::from_secs(300)),
+                false,
+                1,
+                IDLE_UNLOAD_TIMEOUT
+            ),
             WatcherAction::Continue
         );
         // Expire only once the idle window elapsed with nothing in flight.
         assert_eq!(
-            watcher_action(Some(IDLE_UNLOAD_TIMEOUT), false, 0),
+            watcher_action(Some(IDLE_UNLOAD_TIMEOUT), false, 0, IDLE_UNLOAD_TIMEOUT),
             WatcherAction::Expire
         );
         assert_eq!(
-            watcher_action(Some(Duration::from_secs(60)), false, 0),
+            watcher_action(Some(Duration::from_secs(60)), false, 0, IDLE_UNLOAD_TIMEOUT),
             WatcherAction::Continue
         );
     }
@@ -2915,18 +3060,21 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     fn idle_watcher_slot_is_claimed_only_once() {
         let supervisor = AiSupervisor::new();
         assert!(
-            supervisor.claim_watcher_slot(),
+            supervisor.claim_watcher_slot().is_some(),
             "first spawn claims the slot"
         );
         assert!(
-            !supervisor.claim_watcher_slot(),
+            supervisor.claim_watcher_slot().is_none(),
             "a second capture must not spawn a duplicate watcher"
         );
         {
             let mut st = supervisor.inner.lock().unwrap();
             st.idle_watcher_running = false; // the watcher releases the slot on exit
         }
-        assert!(supervisor.claim_watcher_slot());
+        assert!(
+            supervisor.claim_watcher_slot().is_some(),
+            "the slot is reusable once the watcher exits"
+        );
     }
 
     #[tokio::test]
@@ -3129,5 +3277,275 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
             .downloaded_bytes
             .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
         assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    fn sample_whisper_config() -> RunningWhisperConfig {
+        RunningWhisperConfig {
+            whisper_bin: PathBuf::from("/usr/local/bin/whisper-server"),
+            model: PathBuf::from("/models/ggml-small-q5_1.bin"),
+            port: DEFAULT_WHISPER_PORT,
+            use_gpu: false,
+        }
+    }
+
+    #[test]
+    fn running_whisper_config_fingerprint_detects_config_changes() {
+        let base = sample_whisper_config();
+        assert_eq!(base, base.clone());
+        assert_ne!(
+            base,
+            RunningWhisperConfig {
+                whisper_bin: PathBuf::from("/opt/custom/whisper-server"),
+                ..base.clone()
+            },
+            "a custom whisper binary must restart the engine"
+        );
+        assert_ne!(
+            base,
+            RunningWhisperConfig {
+                model: PathBuf::from("/models/ggml-large-v3-turbo-q8_0.bin"),
+                ..base.clone()
+            },
+            "a different STT model must restart the engine"
+        );
+        assert_ne!(
+            base,
+            RunningWhisperConfig {
+                port: DEFAULT_WHISPER_PORT + 1,
+                ..base.clone()
+            },
+            "a different port must restart the engine"
+        );
+        assert_ne!(
+            base.clone(),
+            RunningWhisperConfig {
+                use_gpu: true,
+                ..base
+            },
+            "a GPU/CPU flip must restart the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_whisper_survives_while_child_lives_and_fingerprint_matches() {
+        let supervisor = AiSupervisor::new();
+        let desired = sample_whisper_config();
+        assert!(
+            !supervisor.whisper_needs_restart(&desired),
+            "an idle supervisor never restarts whisper"
+        );
+
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("spawn live fake whisper-server");
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.whisper_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.whisper_config = Some(desired.clone());
+            st.whisper_child = Some(child);
+        }
+        assert!(
+            !supervisor.whisper_needs_restart(&desired),
+            "a live child with the matching fingerprint stays warm"
+        );
+        assert!(
+            supervisor.whisper_needs_restart(&RunningWhisperConfig {
+                use_gpu: true,
+                ..desired.clone()
+            }),
+            "a whisper config change must restart the warm engine"
+        );
+        supervisor.stop_whisper().await;
+        assert!(
+            supervisor.inner.lock().unwrap().whisper_config.is_none(),
+            "tearing whisper down clears its stored fingerprint, like stop_llm"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_whisper_restarts_once_its_child_has_exited() {
+        let supervisor = AiSupervisor::new();
+        let desired = sample_whisper_config();
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn exiting fake whisper-server");
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.whisper_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.whisper_config = Some(desired.clone());
+            st.whisper_child = Some(child);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            supervisor.whisper_needs_restart(&desired),
+            "a dead whisper child must restart even with the same fingerprint"
+        );
+        supervisor.stop_whisper().await;
+    }
+
+    #[tokio::test]
+    async fn keep_warm_enabled_never_unloads_warm_engines_on_a_tick() {
+        let supervisor = AiSupervisor::new();
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.last_used = Some(Instant::now());
+            st.idle_unload_timeout = Duration::from_millis(0);
+        }
+        supervisor.spawn_idle_watcher();
+        let wake = Arc::clone(&supervisor.inner.lock().unwrap().watcher_wake);
+
+        supervisor.set_keep_warm(true);
+        wake.notify_one();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let st = supervisor.inner.lock().unwrap();
+        assert!(!st.idle_watcher_running, "warmth releases the watcher slot");
+        assert!(
+            matches!(st.llm_state, EngineRunState::Running { .. }),
+            "an enabled keep_warm toggle must never unload the engines"
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_keep_warm_stops_a_ticking_watcher_without_waiting_for_a_capture() {
+        let supervisor = AiSupervisor::new();
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.keep_warm = false;
+            st.last_used = Some(Instant::now());
+        }
+        supervisor.spawn_idle_watcher();
+        assert!(
+            supervisor.inner.lock().unwrap().idle_watcher_running,
+            "the idle watcher is ticking before the toggle"
+        );
+
+        supervisor.set_keep_warm(true);
+
+        let started = Instant::now();
+        while supervisor.inner.lock().unwrap().idle_watcher_running {
+            assert!(
+                started.elapsed() < IDLE_WATCHER_TICK / 2,
+                "toggling keep_warm on must stop the running watcher at once, \
+                 not only when the next capture mirrors the flag"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let st = supervisor.inner.lock().unwrap();
+        assert!(st.keep_warm, "the live flag mirrors the settings toggle");
+        assert!(
+            matches!(st.llm_state, EngineRunState::Running { .. }),
+            "the stopped watcher must leave the warm engine loaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_keep_warm_rearms_the_idle_watcher_for_warm_engines() {
+        let supervisor = AiSupervisor::new();
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.keep_warm = true;
+            st.last_used = Some(Instant::now());
+        }
+        supervisor.set_keep_warm(false);
+        assert!(
+            supervisor.inner.lock().unwrap().idle_watcher_running,
+            "un-warming a live engine needs a watcher again, without a capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_keep_warm_without_warm_engines_starts_no_watcher() {
+        let supervisor = AiSupervisor::new();
+        supervisor.set_keep_warm(false);
+        let st = supervisor.inner.lock().unwrap();
+        assert!(!st.keep_warm);
+        assert!(
+            !st.idle_watcher_running,
+            "nothing is loaded, so there is nothing to unload: no watcher"
+        );
+    }
+
+    /// Holding the state lock across `watcher_action` and child extraction
+    /// guarantees `begin_inference()` and watcher expiry never interleave into
+    /// a torn state (`Running` with `None` children): an active `InFlightGuard`
+    /// postpones expiry and keeps the live child running, while once dropped,
+    /// expiry transitions states to `Idle` in the exact lock step that takes
+    /// the child out for reaping.
+    #[tokio::test]
+    async fn idle_watcher_holds_lock_across_expiry_decision_and_child_extraction() {
+        let supervisor = AiSupervisor::new();
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 0.5"])
+            .spawn()
+            .expect("spawn fake engine");
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.llm_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.whisper_state = EngineRunState::Running {
+                label: "fake".to_owned(),
+                ngl: 0,
+            };
+            st.llm_config = Some(sample_engine_config());
+            st.llm_child = Some(child);
+            st.last_used = Some(Instant::now());
+            st.idle_unload_timeout = Duration::ZERO;
+        }
+
+        let guard = supervisor.begin_inference();
+        supervisor.spawn_idle_watcher();
+        let wake = Arc::clone(&supervisor.inner.lock().unwrap().watcher_wake);
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        {
+            let st = supervisor.inner.lock().unwrap();
+            assert_eq!(st.in_flight_requests, 1);
+            assert!(st.idle_watcher_running);
+            assert!(matches!(st.llm_state, EngineRunState::Running { .. }));
+            assert!(st.llm_child.is_some());
+        }
+
+        drop(guard);
+        wake.notify_one();
+        let started = Instant::now();
+        while supervisor.inner.lock().unwrap().idle_watcher_running {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "watcher must expire and release slot once idle and no longer in flight"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let st = supervisor.inner.lock().unwrap();
+        assert_eq!(st.llm_state, EngineRunState::Idle);
+        assert_eq!(st.whisper_state, EngineRunState::Idle);
+        assert!(st.last_used.is_none());
+        assert!(st.llm_child.is_none());
+        assert!(st.llm_config.is_none());
+        assert!(st.whisper_config.is_none());
     }
 }

@@ -1123,6 +1123,7 @@ impl StoreRuntime {
             | AppEffect::AiDeletePreset { .. }
             | AppEffect::AiStartManaged { .. }
             | AppEffect::AiStopManaged { .. }
+            | AppEffect::AiSetKeepWarm { .. }
             | AppEffect::OpenGlobalShortcutPortal
             | AppEffect::ApplyNiriGlobalHotkeys { .. }
             | AppEffect::NotifyTaskDue { .. } => {

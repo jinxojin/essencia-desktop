@@ -1119,6 +1119,13 @@ pub enum AppEffect {
         /// Managed configuration context for the follow-up status refresh.
         config: Box<ManagedAiConfigData>,
     },
+    /// Mirror the Settings `keep_warm` toggle into the live supervisor: an
+    /// idle watcher already ticking must stop (or re-arm) the moment the flag
+    /// changes, not only on the next capture.
+    AiSetKeepWarm {
+        /// `true` when engines stay loaded after use.
+        enabled: bool,
+    },
     /// Ask the user to open the XDG portal GlobalShortcuts configuration
     /// dialog (Tier 2; the portal keeps shortcuts user-owned — ADR-0007).
     OpenGlobalShortcutPortal,
@@ -1246,7 +1253,8 @@ impl AppEffect {
             | Self::AiCancelDownload
             | Self::AiDeletePreset { .. }
             | Self::AiStartManaged { .. }
-            | Self::AiStopManaged { .. } => EffectFamily::Ai,
+            | Self::AiStopManaged { .. }
+            | Self::AiSetKeepWarm { .. } => EffectFamily::Ai,
             Self::OpenGlobalShortcutPortal | Self::ApplyNiriGlobalHotkeys { .. } => {
                 EffectFamily::Hotkey
             }
@@ -3824,7 +3832,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.ai_managed_error = None;
             debug!("managed AI configuration updated");
             effects.push(AppEffect::StoreSaveManagedAiConfig {
-                config: Box::new(managed),
+                config: Box::new(managed.clone()),
+            });
+            // Live mirror: an idle watcher ticking right now must respect the
+            // new flag instead of unloading engines the user just warmed.
+            effects.push(AppEffect::AiSetKeepWarm {
+                enabled: managed.keep_warm,
             });
         }
         AppMessage::AiRefreshManagedStatus => {
@@ -9581,8 +9594,30 @@ mod tests {
         );
         assert!(matches!(
             fx.as_slice(),
-            [AppEffect::StoreSaveManagedAiConfig { .. }]
+            [
+                AppEffect::StoreSaveManagedAiConfig { .. },
+                AppEffect::AiSetKeepWarm { .. }
+            ]
         ));
+    }
+
+    #[test]
+    fn managed_keep_warm_toggle_reaches_the_live_supervisor_without_a_capture() {
+        let mut state = boot();
+        let fx = update_with_effects(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                keep_warm: true,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        assert!(state.managed_ai.keep_warm);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { enabled: true })),
+            "the Settings keep_warm toggle must mirror into the supervisor immediately, \
+             so a ticking idle watcher stops before the next capture"
+        );
     }
 
     #[test]

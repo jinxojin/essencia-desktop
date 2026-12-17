@@ -285,6 +285,7 @@ impl AiRuntime {
             | AppEffect::AiDeletePreset { .. }
             | AppEffect::AiStartManaged { .. }
             | AppEffect::AiStopManaged { .. }
+            | AppEffect::AiSetKeepWarm { .. }
             | AppEffect::McpStartOAuth { .. }
             | AppEffect::McpCompleteManualCallback(_)
             | AppEffect::McpCancelOAuth
@@ -417,6 +418,14 @@ impl AiRuntime {
                     ManagedAiStatusData::from(snapshot),
                 )))
             }
+            AppEffect::AiSetKeepWarm { enabled } => {
+                // Mirrors the Settings toggle into the live supervisor: a
+                // ticking idle watcher stops at once (or re-arms when warmth
+                // is switched off) without waiting for another capture.
+                self.supervisor.set_keep_warm(enabled);
+                debug!(keep_warm = enabled, "managed keep_warm mirrored");
+                None
+            }
             // Media/Store/MCP effects were filtered by the `EffectFamily::Ai`
             // gate above; the exhaustive or-pattern keeps a future variant a
             // compile error until it is routed.
@@ -494,9 +503,34 @@ impl AiRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::ManagedAiConfig;
+    use super::{AiRuntime, AppEffect, ManagedAiConfig};
     use crate::app::ManagedAiConfigData;
     use crate::services::ModelPreset;
+
+    /// Toggling `keep_warm` in Settings dispatches `AppEffect::AiSetKeepWarm`;
+    /// it must mirror into the live [`AiSupervisor`](crate::services::AiSupervisor)
+    /// right away — an idle watcher already ticking has to stop without
+    /// waiting for the next capture to sync the flag.
+    #[tokio::test]
+    async fn keep_warm_effect_syncs_the_supervisor_immediately() {
+        let runtime = AiRuntime::new();
+        assert!(
+            !runtime.supervisor.keep_warm_enabled(),
+            "a fresh supervisor starts un-warmed"
+        );
+        let message = runtime
+            .clone()
+            .execute_ai(AppEffect::AiSetKeepWarm { enabled: true })
+            .await;
+        assert!(
+            message.is_none(),
+            "mirroring keep_warm emits no app message"
+        );
+        assert!(
+            runtime.supervisor.keep_warm_enabled(),
+            "the toggle reaches the live supervisor without a capture"
+        );
+    }
 
     /// The app-domain config crosses into the `AiSupervisor` by value:
     /// a Custom-preset whisper.cpp GGML `.bin` set in Settings -> Local AI
