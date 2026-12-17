@@ -3865,7 +3865,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::AiCustomPathDraftApplied(field) => {
             if let Some(draft) = state.ai_path_drafts.remove(&field) {
                 commit_custom_path_draft(state, field, &draft);
-                persist_managed_ai_config(state, &mut effects);
+                persist_committed_path_drafts(state, &[field], &mut effects);
             }
         }
         AppMessage::AiCustomPathDraftsApplied => {
@@ -3874,10 +3874,12 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     .into_iter()
                     .collect();
             if !drafts.is_empty() {
+                let fields: Vec<AiCustomPathField> =
+                    drafts.iter().map(|(field, _)| *field).collect();
                 for (field, draft) in drafts {
                     commit_custom_path_draft(state, field, &draft);
                 }
-                persist_managed_ai_config(state, &mut effects);
+                persist_committed_path_drafts(state, &fields, &mut effects);
             }
         }
         AppMessage::AiRefreshManagedStatus => {
@@ -4618,19 +4620,46 @@ pub fn show_error_toast(state: &mut AppState, text: String) {
     });
 }
 
-/// Trim a pending custom-path draft and commit it into `state.managed_ai`.
-/// A draft that is blank after trimming clears the field (`None`). Trimming
-/// happens here — never mid-keystroke — so interior spaces in real file
-/// paths survive while leading/trailing whitespace is dropped.
+/// Trim a pending path draft and commit it into the configuration that owns
+/// the field: managed presets into `state.managed_ai`, the external-mode
+/// Whisper CLI fallback into `state.ai_config`. A draft that is blank after
+/// trimming clears the field (`None`). Trimming happens here — never
+/// mid-keystroke — so interior spaces in real file paths survive while
+/// leading/trailing whitespace is dropped.
 fn commit_custom_path_draft(state: &mut AppState, field: AiCustomPathField, draft: &str) {
     let value = (!draft.trim().is_empty()).then(|| draft.trim().to_owned());
-    let managed = &mut state.managed_ai;
     match field {
-        AiCustomPathField::CustomLlmModel => managed.custom_llm_model = value,
-        AiCustomPathField::CustomMmprojModel => managed.custom_mmproj_model = value,
-        AiCustomPathField::CustomWhisperModel => managed.custom_whisper_model = value,
-        AiCustomPathField::CustomLlamaBin => managed.custom_llama_bin = value,
-        AiCustomPathField::CustomWhisperBin => managed.custom_whisper_bin = value,
+        AiCustomPathField::CustomLlmModel => state.managed_ai.custom_llm_model = value,
+        AiCustomPathField::CustomMmprojModel => state.managed_ai.custom_mmproj_model = value,
+        AiCustomPathField::CustomWhisperModel => state.managed_ai.custom_whisper_model = value,
+        AiCustomPathField::CustomLlamaBin => state.managed_ai.custom_llama_bin = value,
+        AiCustomPathField::CustomWhisperBin => state.managed_ai.custom_whisper_bin = value,
+        AiCustomPathField::ExternalWhisperCli => state.ai_config.whisper_cli_path = value,
+    }
+}
+
+/// Persist whatever the just-committed `fields` wrote: managed paths go
+/// through [`persist_managed_ai_config`] (SQLite save + GGUF probe + keep-warm
+/// mirror), the external Whisper CLI path through the external `AiConfig`
+/// save. Shared by the single-field and batch applies so a SQLite write
+/// happens only on an explicit apply, and applying one tab's field never
+/// rewrites the other tab's configuration.
+fn persist_committed_path_drafts(
+    state: &mut AppState,
+    fields: &[AiCustomPathField],
+    effects: &mut Vec<AppEffect>,
+) {
+    if fields.contains(&AiCustomPathField::ExternalWhisperCli) {
+        debug!("external AI configuration updated");
+        effects.push(AppEffect::StoreSaveAiConfig {
+            config: Box::new(state.ai_config.clone()),
+        });
+    }
+    if fields
+        .iter()
+        .any(|field| *field != AiCustomPathField::ExternalWhisperCli)
+    {
+        persist_managed_ai_config(state, effects);
     }
 }
 
@@ -6833,6 +6862,120 @@ mod tests {
         );
         assert!(state.ai_path_drafts.is_empty());
         assert_eq!(state.managed_ai.custom_whisper_bin, None);
+    }
+
+    #[test]
+    fn external_whisper_cli_path_draft_buffers_spaces_and_persists_on_apply() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                mode: crate::services::AiRuntimeMode::External,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        let managed_before = state.managed_ai.clone();
+
+        // Per-keystroke typing of a spaced path (trailing spaces included):
+        // the draft is buffered verbatim with zero effects — no trim, no
+        // `AiConfigChanged`, no SQLite save, and the managed config is
+        // untouched.
+        let typed = " /opt/oe bin/whisper cli  ";
+        let mut partial = String::new();
+        for ch in typed.chars() {
+            partial.push(ch);
+            let effects = update_with_effects(
+                &mut state,
+                AppMessage::AiCustomPathDraftEdited {
+                    field: AiCustomPathField::ExternalWhisperCli,
+                    value: partial.clone(),
+                },
+            );
+            assert!(effects.is_empty(), "keystroke must not persist or trim");
+        }
+        assert_eq!(
+            state
+                .ai_path_drafts
+                .get(&AiCustomPathField::ExternalWhisperCli)
+                .map(String::as_str),
+            Some(typed)
+        );
+        assert_eq!(state.ai_config.whisper_cli_path, None);
+        assert_eq!(state.managed_ai, managed_before);
+
+        // Enter-submit on the field: trim into `state.ai_config` and save the
+        // external configuration only — no managed save, no keep-warm mirror.
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::AiCustomPathDraftApplied(AiCustomPathField::ExternalWhisperCli),
+        );
+        assert_eq!(
+            state.ai_config.whisper_cli_path.as_deref(),
+            Some("/opt/oe bin/whisper cli")
+        );
+        assert!(state.ai_path_drafts.is_empty());
+        assert_eq!(
+            effects.len(),
+            1,
+            "the external path applies exactly one save, no managed effects"
+        );
+        assert!(matches!(effects[0], AppEffect::StoreSaveAiConfig { .. }));
+
+        // An all-whitespace draft clears the field on Apply.
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::ExternalWhisperCli,
+                value: "   ".to_owned(),
+            },
+        );
+        update(&mut state, AppMessage::AiCustomPathDraftsApplied);
+        assert_eq!(state.ai_config.whisper_cli_path, None);
+        assert!(state.ai_path_drafts.is_empty());
+    }
+
+    #[test]
+    fn path_drafts_apply_all_saves_external_and_managed_configs_once_each() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::ExternalWhisperCli,
+                value: "/opt/oe bin/whisper cli ".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomWhisperBin,
+                value: " /opt/oe bin/whisper server".to_owned(),
+            },
+        );
+        let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+        assert_eq!(
+            state.ai_config.whisper_cli_path.as_deref(),
+            Some("/opt/oe bin/whisper cli")
+        );
+        assert_eq!(
+            state.managed_ai.custom_whisper_bin.as_deref(),
+            Some("/opt/oe bin/whisper server")
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, AppEffect::StoreSaveAiConfig { .. }))
+                .count(),
+            1,
+            "one external save for the whisper-cli draft"
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+                .count(),
+            1,
+            "one managed save for the custom binary draft"
+        );
     }
 
     /// Attach a local WAV path to the boot voice memo.

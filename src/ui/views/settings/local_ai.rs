@@ -931,13 +931,14 @@ fn custom_gguf_kind_badge(kind: Option<GgufKindData>, mmproj_slot: bool) -> Opti
 
 /// External-server mode body (Milestone B2b, preserved for `External`):
 /// editable Gemma 4 E2B / Whisper endpoints, the optional `whisper-cli`
-/// fallback path, the live health readout (badge while probing), and the
-/// `Test local AI` action. Every edit persists via `AiConfigChanged`.
+/// fallback path (draft-buffered like the managed paths: trimmed and
+/// persisted only on submit/Apply), the live health readout (badge while
+/// probing), and the `Test local AI` action. Endpoint/model edits persist
+/// via `AiConfigChanged`.
 fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
     let config = &state.ai_config;
-    let cli_value = config.whisper_cli_path.as_deref().unwrap_or("");
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         container(labeled_input_advanced(
@@ -1020,28 +1021,25 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         ))
         .width(Length::Fill)
         .into(),
-        container(labeled_input_advanced(
-            mode,
+        draft_path_field(
+            state,
+            AiCustomPathField::ExternalWhisperCli,
             "WHISPER CLI PATH (OPTIONAL)",
             "/usr/local/bin/whisper-cli",
-            cli_value,
-            |value| {
-                let path = value.trim().to_owned();
-                AppMessage::AiConfigChanged(AiConfigData {
-                    whisper_cli_path: (!path.is_empty()).then_some(path),
-                    ..config.clone()
-                })
-            },
-            InputExtras {
-                hint: None,
-                mono: true,
-                id: None,
-                on_submit: None,
-            },
-        ))
-        .width(Length::Fill)
-        .into(),
+            config.whisper_cli_path.as_ref(),
+        ),
     ];
+
+    // Same buffering as the managed/Custom path fields: raw typing (spaces
+    // included) stays in `ai_path_drafts`, and only Enter-submit or this
+    // Apply button trims and persists the `whisper-cli` fallback path.
+    if let Some(button) = apply_paths_button(
+        state,
+        "Apply path override",
+        &[AiCustomPathField::ExternalWhisperCli],
+    ) {
+        body.push(button);
+    }
 
     body.push(divider_subtle(mode).into());
     if state.ai_health_checking {
@@ -1659,6 +1657,100 @@ mod tests {
                 state.managed_ai.custom_whisper_bin.as_deref(),
                 Some("/opt/oe bin/whisper server")
             );
+        }
+    }
+
+    #[test]
+    fn settings_external_whisper_cli_path_buffers_draft_while_typing_and_applies_on_submit() {
+        use crate::app::{AppEffect, update_with_effects};
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    mode: AiRuntimeMode::External,
+                    ..ManagedAiConfigData::default()
+                })),
+            );
+            state.settings_tab = Some(SettingsTab::LocalAi);
+            state.ai_advanced_expanded = true;
+            let persisted = "/usr/local/bin/whisper-cli".to_owned();
+            let base = state.ai_config.clone();
+            update(
+                &mut state,
+                AppMessage::AiConfigChanged(AiConfigData {
+                    whisper_cli_path: Some(persisted.clone()),
+                    ..base
+                }),
+            );
+
+            // Typing a spaced path character by character in External mode:
+            // raw text only — no trim, no `AiConfigChanged`, no SQLite save,
+            // and the persisted value stays untouched while typing.
+            let mut typed = String::new();
+            for ch in "/opt/oe bin/whisper cli  ".chars() {
+                typed.push(ch);
+                let effects = update_with_effects(
+                    &mut state,
+                    AppMessage::AiCustomPathDraftEdited {
+                        field: AiCustomPathField::ExternalWhisperCli,
+                        value: typed.clone(),
+                    },
+                );
+                assert!(
+                    effects.is_empty(),
+                    "no trim, persistence, or AiConfigChanged per keystroke"
+                );
+            }
+            assert_eq!(
+                state.ai_config.whisper_cli_path.as_deref(),
+                Some(persisted.as_str())
+            );
+            assert_eq!(
+                state
+                    .ai_path_drafts
+                    .get(&AiCustomPathField::ExternalWhisperCli)
+                    .map(String::as_str),
+                Some("/opt/oe bin/whisper cli  ")
+            );
+            // The expanded external card builds with the pending raw draft
+            // and offers the Apply affordance.
+            assert!(
+                apply_paths_button(
+                    &state,
+                    "Apply path override",
+                    &[AiCustomPathField::ExternalWhisperCli],
+                )
+                .is_some(),
+                "a pending external draft shows Apply"
+            );
+            let _ = settings(&state);
+
+            // Enter-submit: the draft is trimmed and persisted exactly once.
+            let effects = update_with_effects(
+                &mut state,
+                AppMessage::AiCustomPathDraftApplied(AiCustomPathField::ExternalWhisperCli),
+            );
+            assert_eq!(
+                state.ai_config.whisper_cli_path.as_deref(),
+                Some("/opt/oe bin/whisper cli")
+            );
+            assert!(state.ai_path_drafts.is_empty());
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, AppEffect::StoreSaveAiConfig { .. }))
+            );
+            assert!(
+                apply_paths_button(
+                    &state,
+                    "Apply path override",
+                    &[AiCustomPathField::ExternalWhisperCli],
+                )
+                .is_none(),
+                "no Apply once the draft is committed"
+            );
+            let _ = settings(&state);
         }
     }
 }

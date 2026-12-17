@@ -552,8 +552,8 @@ impl From<ManagedAiConfig> for ManagedAiConfigData {
     }
 }
 
-/// One of the five custom-AI path fields whose in-progress text is buffered
-/// as a session-only draft while typing ([`crate::AppState::ai_path_drafts`]).
+/// One of the six AI path fields whose in-progress text is buffered as a
+/// session-only draft while typing ([`crate::AppState::ai_path_drafts`]).
 /// Drafts are never trimmed mid-edit — file paths may contain spaces — and
 /// are trimmed, persisted, and re-probed only when explicitly applied
 /// (Enter-submit or the Apply button).
@@ -573,6 +573,10 @@ pub enum AiCustomPathField {
     /// Explicit `whisper-server`/`whisper-cli` binary override
     /// (`ManagedAiConfigData::custom_whisper_bin`).
     CustomWhisperBin,
+    /// External-mode `whisper-cli` fallback path
+    /// (`AiConfigData::whisper_cli_path`). Buffered like every other path
+    /// field but persisted into the external `AiConfig`, not the managed one.
+    ExternalWhisperCli,
 }
 
 /// App-domain mirror of the service-layer [`GgufKind`] probe outcome for a
