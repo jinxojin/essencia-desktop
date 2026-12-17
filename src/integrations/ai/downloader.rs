@@ -193,7 +193,9 @@ async fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, Downloa
 /// transient mid-stream disconnects automatically resume via HTTP `Range`, an
 /// optional SHA-256 is verified over the completed bytes, and the part file
 /// is renamed into place only on full success. On cancellation or any
-/// unrecoverable error the part file is removed.
+/// unrecoverable error the part file is removed. A plausible `.part` left by
+/// an earlier cancelled or crashed attempt is kept and resumed via `Range`
+/// when the same `download_file` is called again manually.
 pub async fn download_file(
     url: &str,
     dest: &Path,
@@ -246,9 +248,21 @@ async fn download_file_with_backoff(
 
     let mut written: u64 = 0;
     let mut attempt: u32 = 0;
-    // Start fresh so stale leftover .part files from prior crashed runs never
-    // corrupt a new download.
-    remove_part(&part).await;
+    // Keep a plausible leftover `.part` from an earlier cancelled or crashed
+    // attempt so a manual retry resumes via `Range` instead of re-downloading
+    // from byte 0; remove it only when it is obviously not resumable (empty,
+    // or longer than the expected total — a stale `Range` past EOF is handled
+    // as HTTP 416 inside the loop).
+    if let Ok(meta) = fs::metadata(&part).await {
+        let part_len = meta.len();
+        let expected_total = progress.total_bytes.load(Ordering::Relaxed);
+        if part_len == 0 || (expected_total > 0 && part_len > expected_total) {
+            remove_part(&part).await;
+        } else {
+            written = part_len;
+            progress.downloaded_bytes.store(part_len, Ordering::Relaxed);
+        }
+    }
 
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -485,6 +499,59 @@ mod tests {
         url
     }
 
+    /// Server that honors `Range: bytes=<offset>-` with `206 Partial Content`
+    /// on every request (and answers plain `200 OK` for no `Range`), like a
+    /// Hugging Face CDN that kept a fully downloaded `.part` between separate
+    /// manual `download_file` calls.
+    async fn serve_range_always(body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let range_start = req_text
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")
+                            .and_then(|rest| rest.split('-').next())
+                            .and_then(|num| num.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if range_start > 0 && range_start < body.len() {
+                    let slice = &body[range_start..];
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        range_start,
+                        body.len() - 1,
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else if range_start >= body.len() {
+                    let headers = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                } else {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        url
+    }
+
     fn temp_dest(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("oe-downloader-test-{name}"))
     }
@@ -713,5 +780,87 @@ mod tests {
         );
         assert!(!part_path(&dest).exists());
         let _ = tokio::fs::remove_file(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn manual_retry_resumes_pre_existing_part_file_via_range() {
+        let body: Vec<u8> = (0..16_384).map(|i| (i % 253) as u8).collect();
+        let digest = to_hex(&Sha256::digest(&body));
+        let url = serve_range_always(body.clone()).await;
+        let dest = temp_dest("manual-resume.bin");
+        let part = part_path(&dest);
+        let _ = tokio::fs::remove_file(&dest).await;
+
+        // Simulate a prior attempt that was interrupted at 4 KiB: the valid
+        // prefix `.part` must survive and be resumed, not removed.
+        tokio::fs::write(&part, &body[..4_096]).await.unwrap();
+        let progress = DownloadProgress::new();
+        let out = download_file_with_backoff(&url, &dest, Some(&digest), progress.clone(), 5, 20)
+            .await
+            .expect("pre-existing .part must resume via Range 206");
+        assert_eq!(out, dest);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert_eq!(
+            progress.downloaded_bytes.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert_eq!(
+            progress.total_bytes.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert!(!part.exists());
+
+        // A complete `.part` (crashed just before the rename) is accepted via
+        // HTTP 416 without re-downloading a single byte.
+        let dest2 = temp_dest("manual-resume-complete.bin");
+        let part2 = part_path(&dest2);
+        let _ = tokio::fs::remove_file(&dest2).await;
+        tokio::fs::write(&part2, &body).await.unwrap();
+        let progress2 = DownloadProgress {
+            total_bytes: progress.total_bytes.clone(),
+            ..DownloadProgress::new()
+        };
+        let out2 = download_file_with_backoff(&url, &dest2, Some(&digest), progress2, 5, 20)
+            .await
+            .expect("complete .part must be accepted via 416");
+        assert_eq!(out2, dest2);
+        assert_eq!(tokio::fs::read(&dest2).await.unwrap(), body);
+        assert!(!part2.exists());
+        let _ = tokio::fs::remove_file(&dest2).await;
+    }
+
+    #[tokio::test]
+    async fn manual_retry_removes_part_oversized_and_empty() {
+        let body = b"tiny-body".to_vec();
+        let url = serve_range_always(body.clone()).await;
+        let digest = to_hex(&Sha256::digest(&body));
+
+        // Oversized part (longer than the reported total) is obviously stale
+        // and must be removed, then the fresh download completes from byte 0.
+        let dest = temp_dest("oversized.bin");
+        let part = part_path(&dest);
+        let _ = tokio::fs::remove_file(&dest).await;
+        tokio::fs::write(&part, vec![0_u8; 4_096]).await.unwrap();
+        let progress = DownloadProgress {
+            total_bytes: Arc::new(AtomicU64::new(body.len() as u64)),
+            ..DownloadProgress::new()
+        };
+        download_file_with_backoff(&url, &dest, Some(&digest), progress, 5, 20)
+            .await
+            .expect("oversized part must be discarded and re-downloaded");
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert!(!part.exists());
+
+        // An empty part is removed up front too.
+        let dest2 = temp_dest("empty-part.bin");
+        let part2 = part_path(&dest2);
+        let _ = tokio::fs::remove_file(&dest2).await;
+        tokio::fs::write(&part2, b"").await.unwrap();
+        download_file_with_backoff(&url, &dest2, Some(&digest), DownloadProgress::new(), 5, 20)
+            .await
+            .expect("empty part must be discarded and re-downloaded");
+        assert_eq!(tokio::fs::read(&dest2).await.unwrap(), body);
+        assert!(!part2.exists());
+        let _ = tokio::fs::remove_file(&dest2).await;
     }
 }
