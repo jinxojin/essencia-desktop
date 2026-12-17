@@ -552,6 +552,29 @@ impl From<ManagedAiConfig> for ManagedAiConfigData {
     }
 }
 
+/// One of the five custom-AI path fields whose in-progress text is buffered
+/// as a session-only draft while typing ([`crate::AppState::ai_path_drafts`]).
+/// Drafts are never trimmed mid-edit — file paths may contain spaces — and
+/// are trimmed, persisted, and re-probed only when explicitly applied
+/// (Enter-submit or the Apply button).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AiCustomPathField {
+    /// Custom preset LLM `.gguf` model path (`ManagedAiConfigData::custom_llm_model`).
+    CustomLlmModel,
+    /// Custom preset vision projector `.gguf` path
+    /// (`ManagedAiConfigData::custom_mmproj_model`).
+    CustomMmprojModel,
+    /// Custom preset whisper.cpp GGML `.bin` STT path
+    /// (`ManagedAiConfigData::custom_whisper_model`).
+    CustomWhisperModel,
+    /// Explicit `llama-server` binary override
+    /// (`ManagedAiConfigData::custom_llama_bin`).
+    CustomLlamaBin,
+    /// Explicit `whisper-server`/`whisper-cli` binary override
+    /// (`ManagedAiConfigData::custom_whisper_bin`).
+    CustomWhisperBin,
+}
+
 /// App-domain mirror of the service-layer [`GgufKind`] probe outcome for a
 /// Custom preset file (Layer 5 probes the header; Layer 1 only carries the
 /// verdict into state so Settings can badge the LLM/mmproj fields).

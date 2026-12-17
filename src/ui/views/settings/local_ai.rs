@@ -14,8 +14,8 @@
 //! Light/Dark pill selector that dispatches `ToggleTheme`.
 
 use crate::app::{
-    AiConfigData, AiRuntimeMode, AppMessage, AppState, ComputeTarget, EngineRunState, GgufKindData,
-    ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
+    AiConfigData, AiCustomPathField, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
+    EngineRunState, GgufKindData, ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
 };
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, clickable_chip, expand_collapse_button,
@@ -497,52 +497,30 @@ fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> 
     body.push(divider_subtle(mode).into());
 
     body.push(section_label(mode, "ENGINE BINARY OVERRIDES"));
-    let llama_value = managed.custom_llama_bin.as_deref().unwrap_or("");
-    body.push(
-        container(labeled_input_advanced(
-            mode,
-            "LLAMA-SERVER PATH (OPTIONAL)",
-            "/usr/bin/llama-server",
-            llama_value,
-            |value| {
-                let path = value.trim().to_owned();
-                let mut next = managed.clone();
-                next.custom_llama_bin = (!path.is_empty()).then_some(path);
-                AppMessage::AiManagedConfigChanged(Box::new(next))
-            },
-            InputExtras {
-                hint: None,
-                mono: true,
-                id: None,
-                on_submit: None,
-            },
-        ))
-        .width(Length::Fill)
-        .into(),
-    );
-    let whisper_value = managed.custom_whisper_bin.as_deref().unwrap_or("");
-    body.push(
-        container(labeled_input_advanced(
-            mode,
-            "WHISPER PATH (OPTIONAL)",
-            "/usr/bin/whisper-server",
-            whisper_value,
-            |value| {
-                let path = value.trim().to_owned();
-                let mut next = managed.clone();
-                next.custom_whisper_bin = (!path.is_empty()).then_some(path);
-                AppMessage::AiManagedConfigChanged(Box::new(next))
-            },
-            InputExtras {
-                hint: None,
-                mono: true,
-                id: None,
-                on_submit: None,
-            },
-        ))
-        .width(Length::Fill)
-        .into(),
-    );
+    body.push(draft_path_field(
+        state,
+        AiCustomPathField::CustomLlamaBin,
+        "LLAMA-SERVER PATH (OPTIONAL)",
+        "/usr/bin/llama-server",
+        managed.custom_llama_bin.as_ref(),
+    ));
+    body.push(draft_path_field(
+        state,
+        AiCustomPathField::CustomWhisperBin,
+        "WHISPER PATH (OPTIONAL)",
+        "/usr/bin/whisper-server",
+        managed.custom_whisper_bin.as_ref(),
+    ));
+    if let Some(button) = apply_paths_button(
+        state,
+        "Apply path overrides",
+        &[
+            AiCustomPathField::CustomLlamaBin,
+            AiCustomPathField::CustomWhisperBin,
+        ],
+    ) {
+        body.push(button);
+    }
     body
 }
 
@@ -719,78 +697,44 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     // path as every other managed edit.
     if managed.preset == ModelPreset::Custom {
         card = card.push(container(divider_subtle(mode)).width(Length::Fill));
-        let llm_value = managed.custom_llm_model.as_deref().unwrap_or("");
-        card = card.push(
-            container(labeled_input_advanced(
-                mode,
-                "LLM model (.gguf)",
-                "/home/user/models/model.gguf",
-                llm_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    let mut next = managed.clone();
-                    next.custom_llm_model = (!path.is_empty()).then_some(path);
-                    AppMessage::AiManagedConfigChanged(Box::new(next))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill),
-        );
+        card = card.push(draft_path_field(
+            state,
+            AiCustomPathField::CustomLlmModel,
+            "LLM model (.gguf)",
+            "/home/user/models/model.gguf",
+            managed.custom_llm_model.as_ref(),
+        ));
         if let Some(badge) = custom_gguf_kind_badge(state.custom_llm_gguf_kind, false) {
             card = card.push(mono_line(badge, mode));
         }
-        let mmproj_value = managed.custom_mmproj_model.as_deref().unwrap_or("");
-        card = card.push(
-            container(labeled_input_advanced(
-                mode,
-                "Vision projector (.gguf, optional)",
-                "/home/user/models/mmproj.gguf",
-                mmproj_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    let mut next = managed.clone();
-                    next.custom_mmproj_model = (!path.is_empty()).then_some(path);
-                    AppMessage::AiManagedConfigChanged(Box::new(next))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill),
-        );
+        card = card.push(draft_path_field(
+            state,
+            AiCustomPathField::CustomMmprojModel,
+            "Vision projector (.gguf, optional)",
+            "/home/user/models/mmproj.gguf",
+            managed.custom_mmproj_model.as_ref(),
+        ));
         if let Some(badge) = custom_gguf_kind_badge(state.custom_mmproj_gguf_kind, true) {
             card = card.push(mono_line(badge, mode));
         }
-        let stt_value = managed.custom_whisper_model.as_deref().unwrap_or("");
-        card = card.push(
-            container(labeled_input_advanced(
-                mode,
-                "STT model (.bin, whisper.cpp GGML, optional)",
-                "/home/user/models/whisper.bin",
-                stt_value,
-                |value| {
-                    let path = value.trim().to_owned();
-                    let mut next = managed.clone();
-                    next.custom_whisper_model = (!path.is_empty()).then_some(path);
-                    AppMessage::AiManagedConfigChanged(Box::new(next))
-                },
-                InputExtras {
-                    hint: None,
-                    mono: true,
-                    id: None,
-                    on_submit: None,
-                },
-            ))
-            .width(Length::Fill),
-        );
+        card = card.push(draft_path_field(
+            state,
+            AiCustomPathField::CustomWhisperModel,
+            "STT model (.bin, whisper.cpp GGML, optional)",
+            "/home/user/models/whisper.bin",
+            managed.custom_whisper_model.as_ref(),
+        ));
+        if let Some(button) = apply_paths_button(
+            state,
+            "Apply custom paths",
+            &[
+                AiCustomPathField::CustomLlmModel,
+                AiCustomPathField::CustomMmprojModel,
+                AiCustomPathField::CustomWhisperModel,
+            ],
+        ) {
+            card = card.push(button);
+        }
     }
 
     // Active download progress (poll-driven; the shell ticks it per frame).
@@ -886,6 +830,76 @@ fn custom_model_status_line(
         ("READY", Some(stt)) => format!("READY · {stt}"),
         (llm, _) => llm.to_owned(),
     }
+}
+
+/// Text shown by a custom-AI path field: the pending raw draft while the
+/// user is mid-edit, else the persisted (already trimmed) value. The draft
+/// keeps interior/trailing spaces exactly as typed — trimming happens only
+/// when the draft is applied.
+fn custom_path_display<'a>(
+    state: &'a AppState,
+    field: AiCustomPathField,
+    persisted: Option<&'a String>,
+) -> &'a str {
+    state
+        .ai_path_drafts
+        .get(&field)
+        .map(String::as_str)
+        .or(persisted.map(String::as_str))
+        .unwrap_or("")
+}
+
+/// Draft-backed custom path field: every keystroke buffers the raw text in
+/// `AppState::ai_path_drafts` (no trim, no persistence, no disk probe), and
+/// Enter submits just this field through `AiCustomPathDraftApplied`.
+fn draft_path_field<'a>(
+    state: &'a AppState,
+    field: AiCustomPathField,
+    label: &'static str,
+    placeholder: &'static str,
+    persisted: Option<&'a String>,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    container(labeled_input_advanced(
+        mode,
+        label,
+        placeholder,
+        custom_path_display(state, field, persisted),
+        move |value| AppMessage::AiCustomPathDraftEdited { field, value },
+        InputExtras {
+            hint: None,
+            mono: true,
+            id: None,
+            on_submit: Some(AppMessage::AiCustomPathDraftApplied(field)),
+        },
+    ))
+    .width(Length::Fill)
+    .into()
+}
+
+/// "Apply paths" action, rendered only while at least one of `fields` still
+/// has a pending draft: the explicit submit is the single moment custom
+/// paths are trimmed, persisted to SQLite, and (for GGUF paths) probed.
+fn apply_paths_button<'a>(
+    state: &'a AppState,
+    label: &'static str,
+    fields: &[AiCustomPathField],
+) -> Option<Element<'a, AppMessage>> {
+    let pending = fields
+        .iter()
+        .any(|field| state.ai_path_drafts.contains_key(field));
+    if !pending {
+        return None;
+    }
+    Some(
+        action_button(
+            state.theme,
+            ButtonVariant::Primary,
+            label,
+            Some(AppMessage::AiCustomPathDraftsApplied),
+        )
+        .into(),
+    )
 }
 
 /// Kind badge line under a Custom GGUF path field, from the Layer-5 header
@@ -1581,6 +1595,70 @@ mod tests {
                 })),
             );
             let _ = settings(&state);
+        }
+    }
+
+    #[test]
+    fn settings_custom_path_drafts_type_spaces_and_apply_persists_once() {
+        use crate::app::{AppEffect, update_with_effects};
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                    preset: ModelPreset::Custom,
+                    ..ManagedAiConfigData::default()
+                })),
+            );
+            // Typing a path containing spaces character by character: every
+            // keystroke buffers the raw draft only — no trim, no SQLite save,
+            // no disk probe while typing.
+            let mut typed = String::new();
+            for ch in "/home/user/My Models/model.gguf".chars() {
+                typed.push(ch);
+                let effects = update_with_effects(
+                    &mut state,
+                    AppMessage::AiCustomPathDraftEdited {
+                        field: AiCustomPathField::CustomLlmModel,
+                        value: typed.clone(),
+                    },
+                );
+                assert!(effects.is_empty(), "no SQLite/disk I/O per keystroke");
+            }
+            assert_eq!(state.managed_ai.custom_llm_model, None);
+            assert_eq!(state.custom_llm_gguf_kind, None);
+            let _ = settings(&state);
+
+            // Apply: the draft is trimmed, persisted, and probed once — now.
+            let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+            assert_eq!(
+                state.managed_ai.custom_llm_model.as_deref(),
+                Some("/home/user/My Models/model.gguf")
+            );
+            assert!(state.ai_path_drafts.is_empty());
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+            );
+            let _ = settings(&state);
+
+            // Engine-binary override drafts render the pending raw text in
+            // the expanded engine card and clear trailing spaces on apply.
+            state.ai_advanced_expanded = true;
+            update(
+                &mut state,
+                AppMessage::AiCustomPathDraftEdited {
+                    field: AiCustomPathField::CustomWhisperBin,
+                    value: "/opt/oe bin/whisper server  ".to_owned(),
+                },
+            );
+            let _ = settings(&state);
+            update(&mut state, AppMessage::AiCustomPathDraftsApplied);
+            assert_eq!(
+                state.managed_ai.custom_whisper_bin.as_deref(),
+                Some("/opt/oe bin/whisper server")
+            );
         }
     }
 }

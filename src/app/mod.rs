@@ -29,18 +29,19 @@ use uuid::Uuid;
 
 pub use ai_runtime::AiRuntime;
 pub use domain::{
-    AiConfigData, AiExtractedTask, AiHealthData, AiProcessedCapture, BackupExportOutcome,
-    BackupImportOutcome, Capture, CaptureDetail, CaptureDetailData, CaptureKind, ClipboardAttach,
-    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink, GgufKindData,
-    GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
-    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, ImageLightboxState,
-    LanFirewallInfoData, LanFirewallKindData, LocalSearchHits, LocalWorkspaceData,
-    ManagedAiConfigData, ManagedAiStatusData, McpAuthState, McpSyncData, NavDestination,
-    PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState,
-    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingChange, PendingPairRequest,
-    QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget,
-    SyncStatus, TaskStatus, ToastState, ToastTone, TodoSuggestion, TranscriptChunkData,
-    VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+    AiConfigData, AiCustomPathField, AiExtractedTask, AiHealthData, AiProcessedCapture,
+    BackupExportOutcome, BackupImportOutcome, Capture, CaptureDetail, CaptureDetailData,
+    CaptureKind, ClipboardAttach, ClipboardPreview, Collection, ContextMenuState,
+    ContextMenuTarget, ExtractedLink, GgufKindData, GlobalHotkeyAction, GlobalHotkeyBackend,
+    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
+    INFO_TOAST_TTL_MS, ImageLightboxState, LanFirewallInfoData, LanFirewallKindData,
+    LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState,
+    McpSyncData, NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync,
+    PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome,
+    PendingChange, PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab,
+    SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone,
+    TodoSuggestion, TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
@@ -619,6 +620,22 @@ pub enum AppMessage {
     /// advanced card (Mobile `SettingsLocalAiPage.kt` parity: collapsed by
     /// default). Pure view state — no effect, nothing is persisted.
     ToggleAiAdvancedExpanded,
+    /// User typed into one custom-AI path field: buffer the raw text as-is
+    /// (spaces included) in the session-only draft map. View-only — never
+    /// persists, never probes disk, emits no effects per keystroke.
+    AiCustomPathDraftEdited {
+        /// Field being edited.
+        field: AiCustomPathField,
+        /// Raw input text, untrimmed.
+        value: String,
+    },
+    /// Enter pressed inside one custom-AI path field: trim its draft, commit
+    /// it into the managed configuration, persist once, and re-probe the
+    /// Custom GGUF kinds. A blank draft clears the field.
+    AiCustomPathDraftApplied(AiCustomPathField),
+    /// "Apply paths" pressed: trim and commit every pending custom-AI path
+    /// draft at once, persisting exactly one managed-config save.
+    AiCustomPathDraftsApplied,
     /// 1-click workspace backup: export every capture (with tags,
     /// transcripts, links, and tasks), tasks, collections, and events to
     /// portable Markdown files plus a lossless `backup.json` inside a
@@ -1475,6 +1492,12 @@ pub struct AppState {
     /// the runtime switches and model packs lead the tab, engine tuning stays
     /// one tap away.
     pub ai_advanced_expanded: bool,
+    /// Raw (untrimmed) text typed into a custom-AI path field while the user
+    /// is mid-edit (`field -> draft`, `AiCustomPathField`). Session-only:
+    /// never persisted, never disk-probed. Applying a draft trims it into
+    /// [`AppState::managed_ai`] and removes the entry; an external
+    /// `AiManagedConfigChanged` drops every pending draft.
+    pub ai_path_drafts: BTreeMap<AiCustomPathField, String>,
     /// Monotonic sequence number for dropping stale media capture replies.
     pub media_request_seq: u64,
     /// `true` while a workspace backup export is in flight; re-requests are
@@ -1680,6 +1703,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         ai_download_active: None,
         ai_managed_error: None,
         ai_advanced_expanded: false,
+        ai_path_drafts: BTreeMap::new(),
         media_request_seq: 0,
         export_in_progress: false,
         last_export_result: None,
@@ -3827,19 +3851,34 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             });
         }
         AppMessage::AiManagedConfigChanged(config) => {
-            let managed = *config;
-            state.managed_ai = managed.clone();
-            refresh_custom_gguf_kinds(state);
-            state.ai_managed_error = None;
-            debug!("managed AI configuration updated");
-            effects.push(AppEffect::StoreSaveManagedAiConfig {
-                config: Box::new(managed.clone()),
-            });
-            // Live mirror: an idle watcher ticking right now must respect the
-            // new flag instead of unloading engines the user just warmed.
-            effects.push(AppEffect::AiSetKeepWarm {
-                enabled: managed.keep_warm,
-            });
+            state.managed_ai = *config;
+            // Freshly persisted values supersede any half-typed draft text.
+            state.ai_path_drafts.clear();
+            persist_managed_ai_config(state, &mut effects);
+        }
+        AppMessage::AiCustomPathDraftEdited { field, value } => {
+            // Per-keystroke draft buffering: keep the raw text verbatim (so
+            // paths containing spaces stay typeable) and emit zero effects —
+            // no SQLite write and no disk probe until an explicit apply.
+            state.ai_path_drafts.insert(field, value);
+        }
+        AppMessage::AiCustomPathDraftApplied(field) => {
+            if let Some(draft) = state.ai_path_drafts.remove(&field) {
+                commit_custom_path_draft(state, field, &draft);
+                persist_managed_ai_config(state, &mut effects);
+            }
+        }
+        AppMessage::AiCustomPathDraftsApplied => {
+            let drafts: Vec<(AiCustomPathField, String)> =
+                std::mem::take(&mut state.ai_path_drafts)
+                    .into_iter()
+                    .collect();
+            if !drafts.is_empty() {
+                for (field, draft) in drafts {
+                    commit_custom_path_draft(state, field, &draft);
+                }
+                persist_managed_ai_config(state, &mut effects);
+            }
         }
         AppMessage::AiRefreshManagedStatus => {
             effects.push(AppEffect::AiRefreshManagedStatus {
@@ -4576,6 +4615,41 @@ pub fn show_error_toast(state: &mut AppState, text: String) {
         id: state.toast_seq,
         text,
         tone: ToastTone::Error,
+    });
+}
+
+/// Trim a pending custom-path draft and commit it into `state.managed_ai`.
+/// A draft that is blank after trimming clears the field (`None`). Trimming
+/// happens here — never mid-keystroke — so interior spaces in real file
+/// paths survive while leading/trailing whitespace is dropped.
+fn commit_custom_path_draft(state: &mut AppState, field: AiCustomPathField, draft: &str) {
+    let value = (!draft.trim().is_empty()).then(|| draft.trim().to_owned());
+    let managed = &mut state.managed_ai;
+    match field {
+        AiCustomPathField::CustomLlmModel => managed.custom_llm_model = value,
+        AiCustomPathField::CustomMmprojModel => managed.custom_mmproj_model = value,
+        AiCustomPathField::CustomWhisperModel => managed.custom_whisper_model = value,
+        AiCustomPathField::CustomLlamaBin => managed.custom_llama_bin = value,
+        AiCustomPathField::CustomWhisperBin => managed.custom_whisper_bin = value,
+    }
+}
+
+/// Single persistence/probing path for a committed managed-AI configuration:
+/// re-probe the Custom GGUF kinds, clear the error banner, queue the SQLite
+/// save, and mirror `keep_warm` into the live supervisor. Shared by
+/// `AiManagedConfigChanged` and the custom-path draft applies so disk/SQLite
+/// work happens only on explicit edits — never per keystroke.
+fn persist_managed_ai_config(state: &mut AppState, effects: &mut Vec<AppEffect>) {
+    state.ai_managed_error = None;
+    refresh_custom_gguf_kinds(state);
+    debug!("managed AI configuration updated");
+    effects.push(AppEffect::StoreSaveManagedAiConfig {
+        config: Box::new(state.managed_ai.clone()),
+    });
+    // Live mirror: an idle watcher ticking right now must respect the
+    // new flag instead of unloading engines the user just warmed.
+    effects.push(AppEffect::AiSetKeepWarm {
+        enabled: state.managed_ai.keep_warm,
     });
 }
 
@@ -6555,6 +6629,210 @@ mod tests {
 
         let _ = (llm, mmproj);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_custom_path_draft_buffers_spaces_without_persisting_or_probing() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        // Per-keystroke typing of a path containing spaces: every edit only
+        // buffers raw text — zero SQLite saves, zero engine mirrors, zero
+        // disk probes while typing.
+        let typed = "/home/user/My Models/model.gguf";
+        let mut partial = String::new();
+        for ch in typed.chars() {
+            partial.push(ch);
+            let effects = update_with_effects(
+                &mut state,
+                AppMessage::AiCustomPathDraftEdited {
+                    field: AiCustomPathField::CustomLlmModel,
+                    value: partial.clone(),
+                },
+            );
+            assert!(effects.is_empty(), "keystroke must not persist or probe");
+        }
+        assert_eq!(
+            state
+                .ai_path_drafts
+                .get(&AiCustomPathField::CustomLlmModel)
+                .map(String::as_str),
+            Some(typed)
+        );
+        assert_eq!(state.managed_ai.custom_llm_model, None);
+        assert_eq!(state.custom_llm_gguf_kind, None);
+
+        // Leading/trailing spaces are buffered verbatim too — no mid-edit
+        // trim blocks typing or erases in-progress text.
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlamaBin,
+                value: " /opt/oe bin/llama-server  ".to_owned(),
+            },
+        );
+        assert_eq!(
+            state
+                .ai_path_drafts
+                .get(&AiCustomPathField::CustomLlamaBin)
+                .map(String::as_str),
+            Some(" /opt/oe bin/llama-server  ")
+        );
+    }
+
+    #[test]
+    fn managed_custom_path_draft_applies_trims_persists_and_probes_on_submit() {
+        let dir = std::env::temp_dir().join(format!("essencia-app-draft-{}", std::process::id()));
+        let spaced = dir.join("My Models");
+        std::fs::create_dir_all(&spaced).expect("create spaced temp dir");
+        let model = spaced.join("model.gguf");
+        std::fs::write(&model, synthetic_gguf_header(&["token_embd.weight"]))
+            .expect("write text gguf fixture");
+        let path = model.to_string_lossy().into_owned();
+
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        let draft = format!("  {path}  ");
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlmModel,
+                value: draft,
+            },
+        );
+        assert!(effects.is_empty());
+        assert_eq!(state.custom_llm_gguf_kind, None);
+
+        // Enter/Apply on the field: trim, persist, and probe in one pass.
+        let effects = update_with_effects(
+            &mut state,
+            AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+        );
+        assert_eq!(
+            state.managed_ai.custom_llm_model.as_deref(),
+            Some(path.as_str())
+        );
+        assert_eq!(state.custom_llm_gguf_kind, Some(GgufKindData::Text));
+        assert!(
+            !state
+                .ai_path_drafts
+                .contains_key(&AiCustomPathField::CustomLlmModel)
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, AppEffect::AiSetKeepWarm { .. }))
+        );
+
+        // An all-whitespace draft clears the field and its badge on apply.
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlmModel,
+                value: "   ".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftApplied(AiCustomPathField::CustomLlmModel),
+        );
+        assert_eq!(state.managed_ai.custom_llm_model, None);
+        assert_eq!(state.custom_llm_gguf_kind, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_custom_path_drafts_apply_all_persists_once_and_clears_drafts() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                preset: ModelPreset::Custom,
+                custom_llm_model: Some("/keep/old.gguf".to_owned()),
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlmModel,
+                value: "/home/user/My Models/new model.gguf ".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomWhisperModel,
+                value: " /home/user/My Models/whisper.bin".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomLlamaBin,
+                value: "/opt/oe bin/llama-server".to_owned(),
+            },
+        );
+        let effects = update_with_effects(&mut state, AppMessage::AiCustomPathDraftsApplied);
+        assert_eq!(
+            state.managed_ai.custom_llm_model.as_deref(),
+            Some("/home/user/My Models/new model.gguf")
+        );
+        assert_eq!(
+            state.managed_ai.custom_whisper_model.as_deref(),
+            Some("/home/user/My Models/whisper.bin")
+        );
+        assert_eq!(
+            state.managed_ai.custom_llama_bin.as_deref(),
+            Some("/opt/oe bin/llama-server")
+        );
+        assert!(state.ai_path_drafts.is_empty());
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, AppEffect::StoreSaveManagedAiConfig { .. }))
+                .count(),
+            1,
+            "Apply commits exactly one persistence save for all drafts"
+        );
+    }
+
+    #[test]
+    fn managed_external_config_change_drops_pending_custom_path_drafts() {
+        let mut state = boot();
+        update(
+            &mut state,
+            AppMessage::AiCustomPathDraftEdited {
+                field: AiCustomPathField::CustomWhisperBin,
+                value: "/typed/partial path".to_owned(),
+            },
+        );
+        update(
+            &mut state,
+            AppMessage::AiManagedConfigChanged(Box::new(ManagedAiConfigData {
+                keep_warm: true,
+                ..ManagedAiConfigData::default()
+            })),
+        );
+        assert!(state.ai_path_drafts.is_empty());
+        assert_eq!(state.managed_ai.custom_whisper_bin, None);
     }
 
     /// Attach a local WAV path to the boot voice memo.
