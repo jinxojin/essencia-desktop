@@ -8,7 +8,7 @@ use crate::integrations::ai::catalog::{ArtifactKind, ModelPreset, artifacts_for_
 use crate::integrations::ai::downloader::DownloadProgress;
 use crate::platform::default_bin_dir;
 
-use super::AiSupervisor;
+use super::{AiSupervisor, StepProgress};
 
 impl AiSupervisor {
     /// 1-click Whisper binary builder (folded into the model package
@@ -36,21 +36,21 @@ impl AiSupervisor {
         if src.exists() {
             std::fs::remove_dir_all(&src).map_err(|err| err.to_string())?;
         }
-        self.report_whisper_step(progress, 0);
-        whisper_step_cancelled(progress)?;
+        self.report_step(&WHISPER_STEP_PROGRESS, progress, 0);
+        WHISPER_STEP_PROGRESS.cancelled(progress)?;
         run_build_tool(
             "git",
             &whisper_clone_args(WHISPER_CPP_GIT_URL, &src),
             "git clone whisper.cpp",
         )
         .await?;
-        self.report_whisper_step(progress, 1);
-        whisper_step_cancelled(progress)?;
+        self.report_step(&WHISPER_STEP_PROGRESS, progress, 1);
+        WHISPER_STEP_PROGRESS.cancelled(progress)?;
         run_build_tool("cmake", &whisper_configure_args(&src), "cmake configure").await?;
-        self.report_whisper_step(progress, 2);
-        whisper_step_cancelled(progress)?;
+        self.report_step(&WHISPER_STEP_PROGRESS, progress, 2);
+        WHISPER_STEP_PROGRESS.cancelled(progress)?;
         run_build_tool("cmake", &whisper_build_args(&src), "cmake build").await?;
-        whisper_step_cancelled(progress)?;
+        WHISPER_STEP_PROGRESS.cancelled(progress)?;
         let build_bin = src.join("build").join("bin");
         let mut installed = 0;
         for name in WHISPER_INSTALL_BINARIES {
@@ -69,22 +69,8 @@ impl AiSupervisor {
         let _ = std::fs::remove_dir_all(&src);
         progress
             .downloaded_bytes
-            .store(WHISPER_BUILD_STEPS.len() as u64, Ordering::Relaxed);
+            .store(WHISPER_STEP_PROGRESS.len(), Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Advance the Whisper build to step `index`: bumps the shared step
-    /// counter and relabels the live download slot so the UI shows
-    /// `clone -> configure -> build` in place of the last artifact name.
-    fn report_whisper_step(&self, progress: &DownloadProgress, index: usize) {
-        progress
-            .downloaded_bytes
-            .store(index as u64, Ordering::Relaxed);
-        if let Ok(mut st) = self.inner.lock()
-            && let Some((label, _)) = st.download.as_mut()
-        {
-            *label = whisper_step_label(index);
-        }
     }
 }
 
@@ -96,30 +82,22 @@ pub const WHISPER_INSTALL_BINARIES: [&str; 2] = ["whisper-server", "whisper-cli"
 /// download progress handle in this order: `clone -> configure -> build`.
 pub const WHISPER_BUILD_STEPS: [&str; 3] = ["clone", "configure", "build"];
 
+const WHISPER_STEP_PROGRESS: StepProgress = StepProgress::new(
+    "Whisper engine",
+    &WHISPER_BUILD_STEPS,
+    "Whisper build cancelled",
+);
+
 /// Fresh step-progress handle for the Whisper build: the byte counters are
 /// reused as step counters (`total_bytes` = number of [`WHISPER_BUILD_STEPS`]),
 /// so [`DownloadProgress::fraction`] reads as step completion.
 pub fn whisper_step_progress() -> DownloadProgress {
-    let progress = DownloadProgress::new();
-    progress
-        .total_bytes
-        .store(WHISPER_BUILD_STEPS.len() as u64, Ordering::Relaxed);
-    progress
+    WHISPER_STEP_PROGRESS.progress()
 }
 
 /// Live UI label for Whisper build step `index`, e.g. `"Whisper engine (clone)"`.
 pub fn whisper_step_label(index: usize) -> String {
-    format!("Whisper engine ({})", WHISPER_BUILD_STEPS[index])
-}
-
-/// `Err` when the shared cancel flag was set between build steps, so the
-/// download cancel button also aborts the engine build coarsely.
-fn whisper_step_cancelled(progress: &DownloadProgress) -> Result<(), String> {
-    if progress.cancel.load(Ordering::Relaxed) {
-        Err("Whisper build cancelled".to_owned())
-    } else {
-        Ok(())
-    }
+    WHISPER_STEP_PROGRESS.label(index)
 }
 
 /// Checkout directory the installer builds inside (pure).
@@ -307,10 +285,10 @@ mod tests {
     #[test]
     fn whisper_build_cancel_flag_is_actionable() {
         let progress = whisper_step_progress();
-        assert!(whisper_step_cancelled(&progress).is_ok());
+        assert!(WHISPER_STEP_PROGRESS.cancelled(&progress).is_ok());
         progress.cancel();
         assert_eq!(
-            whisper_step_cancelled(&progress),
+            WHISPER_STEP_PROGRESS.cancelled(&progress),
             Err("Whisper build cancelled".to_owned())
         );
     }

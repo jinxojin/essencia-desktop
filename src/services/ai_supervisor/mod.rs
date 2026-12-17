@@ -20,6 +20,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,65 @@ pub use whisper_installer::{
     preset_needs_whisper_install, whisper_build_args, whisper_clone_args, whisper_configure_args,
     whisper_source_dir, whisper_step_label, whisper_step_progress,
 };
+
+/// Shared coarse step-progress descriptor for managed engine installs/builds.
+/// Reuses the byte counters of a [`DownloadProgress`] as step counters:
+/// `total_bytes` = number of steps, `downloaded_bytes` = current step index,
+/// so [`DownloadProgress::fraction`] reads as step completion.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StepProgress {
+    engine_label: &'static str,
+    steps: &'static [&'static str],
+    cancel_message: &'static str,
+}
+
+impl StepProgress {
+    pub(super) const fn new(
+        engine_label: &'static str,
+        steps: &'static [&'static str],
+        cancel_message: &'static str,
+    ) -> Self {
+        Self {
+            engine_label,
+            steps,
+            cancel_message,
+        }
+    }
+
+    /// Fresh step-progress handle with `total_bytes` set to the step count.
+    pub(super) fn progress(&self) -> DownloadProgress {
+        let progress = DownloadProgress::new();
+        self.reset_total(&progress);
+        progress
+    }
+
+    /// Restore step-count totals after a byte-counted download overwrote them.
+    pub(super) fn reset_total(&self, progress: &DownloadProgress) {
+        progress
+            .total_bytes
+            .store(self.steps.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Number of coarse steps in this install/build.
+    pub(super) fn len(&self) -> u64 {
+        self.steps.len() as u64
+    }
+
+    /// Live UI label for step `index`, e.g. `"Whisper engine (clone)"`.
+    pub(super) fn label(&self, index: usize) -> String {
+        format!("{} ({})", self.engine_label, self.steps[index])
+    }
+
+    /// `Err` when the shared cancel flag was set between steps, so the
+    /// download cancel button also aborts the engine install/build coarsely.
+    pub(super) fn cancelled(&self, progress: &DownloadProgress) -> Result<(), String> {
+        if progress.cancel.load(Ordering::Relaxed) {
+            Err(self.cancel_message.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// How the app reaches the inference engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1334,6 +1394,50 @@ impl AiSupervisor {
         });
     }
 
+    /// Advance a coarse engine step to `index`: bumps the shared step counter
+    /// and relabels the live download slot so the UI shows the engine's steps.
+    fn report_step(&self, step: &StepProgress, progress: &DownloadProgress, index: usize) {
+        progress
+            .downloaded_bytes
+            .store(index as u64, Ordering::Relaxed);
+        if let Ok(mut st) = self.inner.lock()
+            && let Some((label, _)) = st.download.as_mut()
+        {
+            *label = step.label(index);
+        }
+    }
+
+    /// Shared child-launch + readiness-wait routine for both managed engines.
+    async fn launch_engine_child(
+        &self,
+        binary: &Path,
+        args: &[String],
+        want_llm: bool,
+        engine_label: &str,
+        base_ai_cfg: &AiConfig,
+    ) -> Result<(Child, String), String> {
+        let (mut child, stderr_tail) = spawn_engine(binary, args)?;
+        match wait_engine_ready(
+            base_ai_cfg,
+            want_llm,
+            &mut child,
+            &stderr_tail,
+            engine_label,
+        )
+        .await
+        {
+            EngineWait::Ready(detail) => Ok((child, detail)),
+            EngineWait::Exited(detail) => Err(detail),
+            EngineWait::TimedOut => {
+                drop(child); // kill_on_drop reaps the unresponsive engine
+                Err(format!(
+                    "{engine_label} did not answer within {}s",
+                    HEALTH_WAIT_TIMEOUT.as_secs()
+                ))
+            }
+        }
+    }
+
     async fn launch_llm(
         &self,
         binary: &Path,
@@ -1347,15 +1451,11 @@ impl AiSupervisor {
             let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             st.llm_state = EngineRunState::Starting;
         }
-        let (mut child, stderr_tail) = match spawn_engine(binary, args) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.set_llm_error(err.clone());
-                return Err(err);
-            }
-        };
-        match wait_engine_ready(base_ai_cfg, true, &mut child, &stderr_tail, "llama-server").await {
-            EngineWait::Ready(detail) => {
+        match self
+            .launch_engine_child(binary, args, true, "llama-server", base_ai_cfg)
+            .await
+        {
+            Ok((child, detail)) => {
                 let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 st.llm_state = EngineRunState::Running {
                     label: format!("{model_label} ({detail})"),
@@ -1367,18 +1467,7 @@ impl AiSupervisor {
                 }
                 Ok(())
             }
-            EngineWait::Exited(detail) => {
-                // Fail fast: the child died on startup (missing shared
-                // library, bad flags) — report exit status + stderr.
-                self.set_llm_error(detail.clone());
-                Err(detail)
-            }
-            EngineWait::TimedOut => {
-                drop(child); // kill_on_drop reaps the unresponsive engine
-                let err = format!(
-                    "llama-server did not answer within {}s",
-                    HEALTH_WAIT_TIMEOUT.as_secs()
-                );
+            Err(err) => {
                 self.set_llm_error(err.clone());
                 Err(err)
             }
@@ -1397,24 +1486,11 @@ impl AiSupervisor {
             let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             st.whisper_state = EngineRunState::Starting;
         }
-        let (mut child, stderr_tail) = match spawn_engine(binary, args) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                st.whisper_state = EngineRunState::Error(err.clone());
-                return Err(err);
-            }
-        };
-        match wait_engine_ready(
-            base_ai_cfg,
-            false,
-            &mut child,
-            &stderr_tail,
-            "whisper-server",
-        )
-        .await
+        match self
+            .launch_engine_child(binary, args, false, "whisper-server", base_ai_cfg)
+            .await
         {
-            EngineWait::Ready(detail) => {
+            Ok((child, detail)) => {
                 let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 st.whisper_state = EngineRunState::Running {
                     label: format!("{model_label} ({detail})"),
@@ -1426,21 +1502,8 @@ impl AiSupervisor {
                 }
                 Ok(())
             }
-            EngineWait::Exited(detail) => {
-                // Fail fast: the child died on startup (missing shared
-                // library, bad flags) — report exit status + stderr.
-                let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                st.whisper_state = EngineRunState::Error(detail.clone());
-                Err(detail)
-            }
-            EngineWait::TimedOut => {
-                drop(child); // kill_on_drop reaps the unresponsive engine
-                let err = format!(
-                    "whisper-server did not answer within {}s",
-                    HEALTH_WAIT_TIMEOUT.as_secs()
-                );
-                let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                st.whisper_state = EngineRunState::Error(err.clone());
+            Err(err) => {
+                self.set_whisper_error(err.clone());
                 Err(err)
             }
         }
@@ -1449,6 +1512,11 @@ impl AiSupervisor {
     fn set_llm_error(&self, message: String) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.llm_state = EngineRunState::Error(message);
+    }
+
+    fn set_whisper_error(&self, message: String) {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.whisper_state = EngineRunState::Error(message);
     }
 }
 
@@ -1567,6 +1635,41 @@ async fn wait_engine_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_progress_tracks_labels_counters_and_cancel() {
+        const STEPS: &[&str] = &["fetch", "install"];
+        let step = StepProgress::new("Test engine", STEPS, "Test cancelled");
+        let progress = step.progress();
+        assert_eq!(step.len(), 2);
+        assert_eq!(progress.fraction(), 0.0);
+        assert_eq!(step.label(0), "Test engine (fetch)");
+        assert_eq!(step.label(1), "Test engine (install)");
+        progress.total_bytes.store(99, Ordering::Relaxed);
+        step.reset_total(&progress);
+        assert_eq!(progress.total_bytes.load(Ordering::Relaxed), 2);
+        assert!(step.cancelled(&progress).is_ok());
+        progress.cancel();
+        assert_eq!(step.cancelled(&progress), Err("Test cancelled".to_owned()));
+    }
+
+    #[test]
+    fn report_step_updates_live_download_label() {
+        const STEPS: &[&str] = &["fetch", "install"];
+        let step = StepProgress::new("Test engine", STEPS, "Test cancelled");
+        let supervisor = AiSupervisor::new();
+        let progress = step.progress();
+        {
+            let mut st = supervisor.inner.lock().unwrap();
+            st.download = Some(("initial".to_owned(), progress.clone()));
+        }
+        supervisor.report_step(&step, &progress, 1);
+        assert_eq!(progress.downloaded_bytes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            supervisor.live_download_progress(),
+            Some(("Test engine (install)".to_owned(), 0.5))
+        );
+    }
 
     fn hw(total_ram_mb: u64, available_ram_mb: u64, free_vram_mb: u64) -> SystemHardware {
         SystemHardware {

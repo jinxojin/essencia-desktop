@@ -10,7 +10,7 @@ use crate::integrations::ai::catalog::{
 use crate::integrations::ai::downloader::{DownloadProgress, download_file};
 use crate::platform::default_bin_dir;
 
-use super::AiSupervisor;
+use super::{AiSupervisor, StepProgress};
 
 impl AiSupervisor {
     /// 1-click llama.cpp binary installer (folded into the model package
@@ -37,8 +37,8 @@ impl AiSupervisor {
         progress: &DownloadProgress,
         has_gpu: bool,
     ) -> Result<(), String> {
-        self.report_llama_step(progress, 0);
-        llama_step_cancelled(progress)?;
+        self.report_step(&LLAMA_STEP_PROGRESS, progress, 0);
+        LLAMA_STEP_PROGRESS.cancelled(progress)?;
         let client = reqwest::Client::builder()
             .user_agent(GITHUB_USER_AGENT)
             .build()
@@ -63,8 +63,8 @@ impl AiSupervisor {
         let asset = select_llama_release_asset(&assets, has_gpu, arch).ok_or_else(|| {
             format!("no official llama.cpp release archive matches this machine ({arch})")
         })?;
-        self.report_llama_step(progress, 1);
-        llama_step_cancelled(progress)?;
+        self.report_step(&LLAMA_STEP_PROGRESS, progress, 1);
+        LLAMA_STEP_PROGRESS.cancelled(progress)?;
         let bin_dir = default_bin_dir();
         std::fs::create_dir_all(&bin_dir).map_err(|err| err.to_string())?;
         let archive = bin_dir.join(&asset.name);
@@ -74,11 +74,9 @@ impl AiSupervisor {
         // The archive download overwrote the counters with live byte counts;
         // switch back to step semantics before reporting the extract step so
         // the shared progress bar never drops from ~100% to ~0% mid-extract.
-        progress
-            .total_bytes
-            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
-        self.report_llama_step(progress, 2);
-        llama_step_cancelled(progress)?;
+        LLAMA_STEP_PROGRESS.reset_total(progress);
+        self.report_step(&LLAMA_STEP_PROGRESS, progress, 2);
+        LLAMA_STEP_PROGRESS.cancelled(progress)?;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.subsec_nanos())
@@ -112,26 +110,10 @@ impl AiSupervisor {
         let _ = std::fs::remove_file(&archive);
         let _ = std::fs::remove_dir_all(&extract_dir);
         install_result?;
-        progress.downloaded_bytes.store(
-            progress.total_bytes.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        Ok(())
-    }
-
-    /// Advance the llama.cpp install to step `index`: bumps the shared
-    /// step counter and relabels the live download slot so the UI shows
-    /// `release lookup -> download archive -> extract` in place of the
-    /// last artifact name.
-    fn report_llama_step(&self, progress: &DownloadProgress, index: usize) {
         progress
             .downloaded_bytes
-            .store(index as u64, Ordering::Relaxed);
-        if let Ok(mut st) = self.inner.lock()
-            && let Some((label, _)) = st.download.as_mut()
-        {
-            *label = llama_step_label(index);
-        }
+            .store(LLAMA_STEP_PROGRESS.len(), Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -152,33 +134,25 @@ pub const LLAMA_INSTALL_BINARIES: [&str; 1] = ["llama-server"];
 /// `release lookup -> download archive -> extract`.
 pub const LLAMA_INSTALL_STEPS: [&str; 3] = ["release lookup", "download archive", "extract"];
 
+const LLAMA_STEP_PROGRESS: StepProgress = StepProgress::new(
+    "llama.cpp engine",
+    &LLAMA_INSTALL_STEPS,
+    "llama.cpp install cancelled",
+);
+
 /// Fresh step-progress handle for the llama.cpp install: the byte counters
 /// are reused as step counters (`total_bytes` = number of
 /// [`LLAMA_INSTALL_STEPS`]), so [`DownloadProgress::fraction`] reads as step
 /// completion (the archive download overwrites them with live byte counts
 /// while it streams).
 pub fn llama_step_progress() -> DownloadProgress {
-    let progress = DownloadProgress::new();
-    progress
-        .total_bytes
-        .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
-    progress
+    LLAMA_STEP_PROGRESS.progress()
 }
 
 /// Live UI label for llama.cpp install step `index`,
 /// e.g. `"llama.cpp engine (release lookup)"`.
 pub fn llama_step_label(index: usize) -> String {
-    format!("llama.cpp engine ({})", LLAMA_INSTALL_STEPS[index])
-}
-
-/// `Err` when the shared cancel flag was set between install steps, so the
-/// download cancel button also aborts the llama.cpp install coarsely.
-fn llama_step_cancelled(progress: &DownloadProgress) -> Result<(), String> {
-    if progress.cancel.load(Ordering::Relaxed) {
-        Err("llama.cpp install cancelled".to_owned())
-    } else {
-        Ok(())
-    }
+    LLAMA_STEP_PROGRESS.label(index)
 }
 
 /// Pure decision helper behind the automatic llama.cpp engine install in
@@ -672,10 +646,10 @@ mod tests {
     #[test]
     fn llama_install_cancel_flag_is_actionable() {
         let progress = llama_step_progress();
-        assert!(llama_step_cancelled(&progress).is_ok());
+        assert!(LLAMA_STEP_PROGRESS.cancelled(&progress).is_ok());
         progress.cancel();
         assert_eq!(
-            llama_step_cancelled(&progress),
+            LLAMA_STEP_PROGRESS.cancelled(&progress),
             Err("llama.cpp install cancelled".to_owned())
         );
     }
@@ -693,15 +667,13 @@ mod tests {
             .store(4_000_000_000, Ordering::Relaxed);
         assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
 
-        progress
-            .total_bytes
-            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
-        supervisor.report_llama_step(&progress, 2);
+        LLAMA_STEP_PROGRESS.reset_total(&progress);
+        supervisor.report_step(&LLAMA_STEP_PROGRESS, &progress, 2);
         assert!((progress.fraction() - 2.0 / 3.0).abs() < 1e-6);
 
         progress
             .downloaded_bytes
-            .store(LLAMA_INSTALL_STEPS.len() as u64, Ordering::Relaxed);
+            .store(LLAMA_STEP_PROGRESS.len(), Ordering::Relaxed);
         assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
     }
 }
