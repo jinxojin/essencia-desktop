@@ -610,10 +610,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                         Some("No firewall command preview is available to copy yet.".to_owned());
                 }
             }
-        } // Deliberately inert here: the clipboard write is a UI-shell side
-          // effect executed via `iced::clipboard::write` in
-          // `crate::ui::update_app`, which also raises the "Copied" info
-          // toast — the core transition itself stays effect-free.
+        }
     }
     effects
 }

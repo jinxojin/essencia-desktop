@@ -407,13 +407,10 @@ impl PeerSyncService {
             .list_captures(LOCAL_SOURCE_ID)
             .await
             .map_err(db_err)?;
-        let sample_ids: Vec<String> = crate::integrations::mock::sample_captures()
-            .into_iter()
-            .map(|capture| capture.id)
-            .collect();
+        const LEGACY_SAMPLE_CAPTURE_UUID: &str = "0192f1a2-3b4c-4d5e-8f90-1234567890ab";
         if captures.iter().any(|capture| {
             EntityId::parse(&capture.capture_id).is_ok()
-                && !sample_ids.contains(&capture.capture_id)
+                && capture.capture_id != LEGACY_SAMPLE_CAPTURE_UUID
         }) {
             return Ok(true);
         }

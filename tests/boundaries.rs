@@ -4,16 +4,14 @@
 //! Essential Space mock flows work end-to-end.
 
 use essencia::app::{
-    self, AppMessage, CaptureKind, CaptureMessage, ThemeMode, WorkspaceView, boot,
-    captures_in_collection, library_filtered_captures, open_task_count, search_captures,
-    search_tasks, selected_capture, update,
+    self, AppMessage, Capture, CaptureKind, CaptureMessage, ClipboardPreview, ThemeMode,
+    WorkspaceView, boot, captures_in_collection, library_filtered_captures, open_task_count,
+    search_captures, search_tasks, selected_capture, update,
 };
 use essencia::database::DatabaseConfig;
-use essencia::integrations::{IntegrationRegistry, sample_captures, sync_info};
+use essencia::integrations::IntegrationRegistry;
 use essencia::platform::PlatformTarget;
-use essencia::services::{
-    OfflineMcpAdapter, ServiceRegistry, ServiceTaskStatus, SpaceService, SyncAdapter,
-};
+use essencia::services::{OfflineMcpAdapter, ServiceRegistry, SpaceService, SyncAdapter};
 use essencia::ui::theme::{DARK_TOKENS, EXTRA_DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for};
 
 #[test]
@@ -350,91 +348,50 @@ fn ui_layer_touches_only_app_and_iced() {
 
 #[test]
 fn offline_sync_metadata_is_honest() {
-    let info = sync_info();
+    let info = OfflineMcpAdapter.status();
     assert!(!info.connected);
     assert_eq!(info.mode_label, "LOCAL · MCP OFFLINE");
     assert!(info.note.contains("No Essential Space MCP server"));
-    assert!(info.note.contains("synthetic"));
+    assert!(info.note.contains("stays on this device"));
+}
+
+fn fixture_capture(id: &str, kind: CaptureKind, title: &str) -> Capture {
+    Capture {
+        id: id.to_owned(),
+        kind,
+        title: title.to_owned(),
+        summary: title.to_owned(),
+        body: String::new(),
+        audio_duration: None,
+        image_caption: None,
+        image_asset: None,
+        audio_path: None,
+        transcript: None,
+        ai_status: essencia::services::DEFAULT_AI_STATUS.to_owned(),
+        ai_discarded_image: false,
+        tags: Vec::new(),
+        links: Vec::new(),
+        collection_ids: Vec::new(),
+        related_ids: Vec::new(),
+        created_label: "just now".to_owned(),
+        created_at: None,
+        deleted_at: None,
+    }
 }
 
 #[test]
-fn mock_sample_data_is_synthetic_and_covers_all_kinds() {
-    let captures = sample_captures();
-    assert_eq!(captures.len(), 28);
-    for (kind, expected) in [("note", 8), ("voice", 6), ("screenshot", 7), ("web", 7)] {
-        assert_eq!(
-            captures.iter().filter(|c| c.kind == kind).count(),
-            expected,
-            "sample {kind} count"
-        );
-    }
-    assert_eq!(
-        captures
-            .iter()
-            .filter(|c| c.audio_duration.is_some())
-            .count(),
-        6
-    );
-    assert!(captures.iter().any(|c| c.image_caption.is_some()));
-    assert!(captures.iter().any(|c| !c.links.is_empty()));
-    assert!(
-        captures
-            .iter()
-            .filter(|c| c.kind == "web")
-            .all(|c| c.links.iter().any(|l| l.domain == "example.com"))
-    );
-    assert!(captures.iter().any(|c| !c.collection_ids.is_empty()));
-    assert!(captures.iter().any(|c| !c.related_ids.is_empty()));
-    let image_keys: Vec<&str> = captures
-        .iter()
-        .filter_map(|c| c.image_asset.as_deref())
-        .collect();
-    assert_eq!(image_keys.len(), 9, "captures carrying sample images");
-    for key in [
-        "calendar_invite",
-        "code_snippet",
-        "espresso_recipe",
-        "benchmark_chart",
-        "desk_blueprint",
-    ] {
-        assert!(image_keys.contains(&key), "missing sample image key: {key}");
-    }
-    assert!(
-        captures
-            .iter()
-            .all(|c| c.title.contains("Sample") || c.title.contains("sample"))
-    );
-
-    assert_eq!(essencia::integrations::sample_tasks().len(), 12);
-    assert_eq!(essencia::integrations::sample_events().len(), 6);
-    let collections = essencia::integrations::sample_collections();
-    assert_eq!(collections.len(), 5);
-    assert_eq!(collections.iter().filter(|c| c.kind == "manual").count(), 3);
-    assert_eq!(collections.iter().filter(|c| c.kind == "smart").count(), 2);
-    assert!(collections.iter().all(|c| c.name.contains("Sample")));
-    assert!(
-        collections
-            .iter()
-            .all(|c| (c.kind == "smart") == c.rule.is_some())
-    );
-}
-
-#[test]
-fn space_service_delegates_sample_data_to_app_state() {
+fn space_service_and_boot_start_empty() {
     let service = SpaceService::new();
     let state = boot();
-    assert_eq!(state.captures.len(), service.captures().len());
-    assert_eq!(state.tasks.len(), service.tasks().len());
-    assert_eq!(state.events.len(), service.events().len());
-    assert_eq!(state.collections.len(), service.collections().len());
-    assert_eq!(
-        open_task_count(&state),
-        service
-            .tasks()
-            .iter()
-            .filter(|t| t.status != ServiceTaskStatus::Completed)
-            .count()
-    );
+    assert!(service.captures().is_empty());
+    assert!(service.tasks().is_empty());
+    assert!(service.events().is_empty());
+    assert!(service.collections().is_empty());
+    assert!(state.captures.is_empty());
+    assert!(state.tasks.is_empty());
+    assert!(state.events.is_empty());
+    assert!(state.collections.is_empty());
+    assert!(state.clipboard_preview.is_none());
 }
 
 #[test]
@@ -452,7 +409,7 @@ fn sync_adapter_boundary_is_pluggable_and_honestly_offline() {
 fn end_to_end_essential_space_flow() {
     let mut state = boot();
 
-    // Quick capture.
+    // Quick capture with an explicit linked task fixture.
     update(&mut state, AppMessage::SelectNav(WorkspaceView::ForYou));
     update(
         &mut state,
@@ -468,25 +425,38 @@ fn end_to_end_essential_space_flow() {
     );
     update(
         &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureDueChanged(
+            "Tomorrow 14:00".to_owned(),
+        )),
+    );
+    update(
+        &mut state,
         AppMessage::Capture(CaptureMessage::QuickCaptureSave),
     );
-    assert_eq!(state.captures.len(), 29);
+    assert_eq!(state.captures.len(), 1);
     assert_eq!(state.captures.last().unwrap().kind, CaptureKind::Note);
+    let capture_id = state.captures.last().unwrap().id.clone();
+    let task_id = state.tasks.last().expect("linked task").id.clone();
 
-    // Clipboard capture.
+    // Clipboard capture with an explicit preview fixture.
+    state.clipboard_preview = Some(ClipboardPreview {
+        text: "Generic clipboard snippet".to_owned(),
+        source_label: "Clipboard · test".to_owned(),
+    });
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::CaptureClipboard),
     );
-    assert_eq!(state.captures.len(), 30);
+    assert_eq!(state.captures.len(), 2);
     assert!(state.clipboard_preview.is_none());
+    let clipboard_capture_id = state.captures.last().unwrap().id.clone();
 
     // Task toggle.
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::ToggleTaskComplete("task-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
     );
-    assert_eq!(open_task_count(&state), 7);
+    assert_eq!(open_task_count(&state), 0);
 
     // Collection create + membership toggle.
     update(
@@ -497,38 +467,38 @@ fn end_to_end_essential_space_flow() {
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            capture_id: capture_id.clone(),
             collection_id: collection_id.clone(),
         }),
     );
     assert!(
         captures_in_collection(&state, &collection_id)
             .iter()
-            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            .any(|c| c.id == capture_id)
     );
 
     // Search + inspector selection.
     update(
         &mut state,
-        AppMessage::SearchQueryChanged("voice".to_owned()),
+        AppMessage::SearchQueryChanged("Sample".to_owned()),
     );
-    assert!(!search_captures(&state, "voice").is_empty());
-    assert!(!search_tasks(&state, "sample").is_empty());
+    assert!(!search_captures(&state, "Sample").is_empty());
+    assert!(!search_tasks(&state, "Sample").is_empty());
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("cap-web-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.clone())),
     );
     assert_eq!(
         selected_capture(&state).map(|c| c.id.as_str()),
-        Some("cap-web-1")
+        Some(capture_id.as_str())
     );
 
     // Delete a capture.
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::DeleteCapture("cap-shot-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::DeleteCapture(clipboard_capture_id)),
     );
-    assert_eq!(state.captures.len(), 29);
+    assert_eq!(state.captures.len(), 1);
 
     // Sync stays honest and offline through every local mutation.
     assert!(!state.sync_status.connected);
@@ -555,6 +525,18 @@ fn search_typing_stays_honestly_offline() {
 #[test]
 fn library_filter_helper_narrows_grid_from_pure_state() {
     let mut state = boot();
+    for index in 0..7 {
+        state.captures.push(fixture_capture(
+            &format!("cap-shot-{index}"),
+            CaptureKind::Screenshot,
+            &format!("Sample shot {index}"),
+        ));
+    }
+    state.captures.push(fixture_capture(
+        "cap-note-1",
+        CaptureKind::Note,
+        "Sample note",
+    ));
     assert_eq!(
         library_filtered_captures(&state).len(),
         state.captures.len()

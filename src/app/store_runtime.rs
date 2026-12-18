@@ -700,34 +700,9 @@ impl StoreRuntime {
                 )))
             }
 
-            AppEffect::PeerSync(_) | AppEffect::Mcp(_) | AppEffect::NotifyTaskDue { .. } => None,
-            AppEffect::Capture(
-                CaptureEffect::MediaCaptureScreen { .. }
-                | CaptureEffect::MediaPasteClipboard { .. }
-                | CaptureEffect::ProbeClipboard { .. }
-                | CaptureEffect::MediaStartVoice { .. }
-                | CaptureEffect::MediaStopVoice { .. }
-                | CaptureEffect::MediaAudioPlay { .. }
-                | CaptureEffect::MediaAudioPause
-                | CaptureEffect::MediaAudioResume
-                | CaptureEffect::MediaAudioSeek { .. }
-                | CaptureEffect::MediaAudioStop,
-            )
-            | AppEffect::Ai(
-                AiEffect::AiProcessCapture { .. }
-                | AiEffect::AiCheckHealth { .. }
-                | AiEffect::AiRefreshManagedStatus { .. }
-                | AiEffect::AiDownloadPreset { .. }
-                | AiEffect::AiCancelDownload
-                | AiEffect::AiDeletePreset { .. }
-                | AiEffect::AiStartManaged { .. }
-                | AiEffect::AiStopManaged { .. }
-                | AiEffect::AiSetKeepWarm { .. },
-            )
-            | AppEffect::Hotkey(
-                HotkeyEffect::OpenGlobalShortcutPortal
-                | HotkeyEffect::ApplyNiriGlobalHotkeys { .. },
-            ) => None,
+            // Non-store effects (peer-sync, MCP, task notifications, media,
+            // AI-runtime, and hotkey-runtime) already returned above.
+            _ => None,
         };
         // Debounced silent auto-sync after successful local writes
         // (`None` = quiet success; a workspace reload = landed write).
@@ -925,28 +900,35 @@ mod tests {
         )
     }
 
+    async fn seeded_runtime() -> StoreRuntime {
+        let runtime = runtime();
+        runtime
+            .store()
+            .await
+            .unwrap()
+            .ensure_seeded()
+            .await
+            .unwrap();
+        runtime
+    }
+
     #[tokio::test]
-    async fn boot_load_seeds_and_reports_location() {
+    async fn boot_load_starts_empty_and_reports_location() {
         let data = loaded(runtime().boot_load().await);
-        assert_eq!(data.captures.len(), 28);
-        assert_eq!(data.tasks.len(), 12);
-        assert!(data.events.is_empty(), "demo events are no longer seeded");
-        assert_eq!(data.collections.len(), 3);
+        assert!(data.captures.is_empty());
+        assert!(data.tasks.is_empty());
+        assert!(data.events.is_empty());
+        assert!(data.collections.is_empty());
         assert_eq!(data.db_location, "in-memory");
         assert_eq!(data.theme, ThemeMode::Light);
         assert_eq!(data.sidebar_mode, SidebarMode::Docked);
         assert!(!data.reduced_motion);
         assert!(data.clipboard_preview.is_none());
-        assert!(
-            data.captures
-                .iter()
-                .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
-        );
     }
 
     #[tokio::test]
     async fn clone_shares_one_lazily_opened_store() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         let first = runtime.clone().boot_load().await;
         assert_eq!(loaded(first).captures.len(), 28);
         // A second handle on the same Arc sees the same (seeded) store.
@@ -956,7 +938,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_delete_and_toggle_round_trip_through_sqlite() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         assert_eq!(
             runtime
                 .clone()
@@ -1151,7 +1133,7 @@ mod tests {
 
     #[tokio::test]
     async fn fts_search_returns_bm25_hits_and_echoes_seq() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         let message = runtime
             .clone()
             .execute(AppEffect::StoreSearch {
@@ -1352,7 +1334,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_task_and_collection_persist_end_to_end() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         assert_eq!(
             runtime
                 .clone()
@@ -1415,7 +1397,7 @@ mod tests {
 
     #[tokio::test]
     async fn quick_capture_ordering_matches_sqlite_reload() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         let mut state = crate::app::boot();
         crate::app::update(
             &mut state,
@@ -1545,7 +1527,8 @@ mod tests {
     #[tokio::test]
     async fn backup_export_effect_writes_full_tree_into_isolated_tempdir() {
         let root = isolated_exports_root("ok");
-        let message = runtime()
+        let message = seeded_runtime()
+            .await
             .execute(AppEffect::Backup(BackupEffect::StoreExportBackup {
                 exports_root: Some(root.display().to_string()),
                 include_media: true,
@@ -1605,7 +1588,7 @@ mod tests {
 
     #[tokio::test]
     async fn trash_reply_hides_capture_and_linked_tasks_restore_reveals_them() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         let reply = runtime
             .clone()
             .execute(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
@@ -1645,7 +1628,7 @@ mod tests {
 
     #[tokio::test]
     async fn permanent_delete_and_empty_trash_purge_for_real() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         for id in ["cap-shot-1", "cap-web-1"] {
             runtime
                 .clone()
@@ -1681,7 +1664,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_ids_and_untrashed_restores_stay_quiet() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         assert_eq!(
             runtime
                 .clone()
@@ -2313,7 +2296,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_capture_content_persists_inline_edit() {
-        let runtime = runtime();
+        let runtime = seeded_runtime().await;
         assert_eq!(
             runtime
                 .clone()

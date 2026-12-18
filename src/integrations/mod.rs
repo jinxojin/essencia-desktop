@@ -5,6 +5,7 @@
 pub mod ai;
 pub mod lan_firewall;
 pub mod mcp;
+#[cfg(test)]
 pub mod mock;
 pub mod peer_sync;
 pub mod peer_transport;
@@ -26,6 +27,7 @@ pub use peer_transport::{
     send_pair_request,
 };
 
+#[cfg(test)]
 pub use mock::{
     KIND_NOTE, KIND_SCREENSHOT, KIND_VOICE, KIND_WEB, MOCK_CLIPBOARD_TEXT, MOCK_SYNC_MODE_LABEL,
     MOCK_SYNC_NOTE, MockCapture, MockClipboardPreview, MockCollection, MockExtractedLink,

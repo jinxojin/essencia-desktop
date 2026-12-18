@@ -77,7 +77,7 @@ pub(super) fn update(state: &mut AppState, message: BackupMessage) -> Vec<AppEff
                     debug!("workspace backup import failed");
                 }
             }
-        } // -- Phase B4a / D11: peer sync (separate from MCP sync_status) -----
+        }
     }
     effects
 }

@@ -1809,7 +1809,10 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
             .into_iter()
             .map(Collection::from)
             .collect(),
-        clipboard_preview: Some(ClipboardPreview::from(service.clipboard_preview())),
+        clipboard_preview: {
+            let preview = ClipboardPreview::from(service.clipboard_preview());
+            (!preview.text.trim().is_empty()).then_some(preview)
+        },
         clipboard_suggest_enabled: true,
         task_reminders_enabled: false,
         task_reminders_fired: BTreeSet::new(),

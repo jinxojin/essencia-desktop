@@ -3,8 +3,9 @@
 //! [`SpaceService`] is the synchronous Essential Space facade the app core
 //! uses in pure unit tests, while [`store::SpaceStore`] provides the async
 //! SQLite + FTS5 persistence facade above `crate::database`, `crate::platform`,
-//! and `crate::integrations::mock`. No `iced`, `ui`, or `app` imports.
+//! and the offline integration layer. No `iced`, `ui`, or `app` imports.
 
+#[cfg(test)]
 use crate::integrations::mock;
 use serde::{Deserialize, Serialize};
 
@@ -332,6 +333,13 @@ pub trait SyncAdapter {
     fn status(&self) -> SyncInfo;
 }
 
+/// Sync mode label used while no MCP server exists.
+pub const OFFLINE_SYNC_MODE_LABEL: &str = "LOCAL · MCP OFFLINE";
+
+/// Honest explanation shown next to the sync mode label.
+pub const OFFLINE_SYNC_NOTE: &str =
+    "No Essential Space MCP server is connected yet; all data stays on this device.";
+
 /// The honest offline adapter: never connected, changes stay local only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OfflineMcpAdapter;
@@ -340,16 +348,16 @@ impl SyncAdapter for OfflineMcpAdapter {
     fn status(&self) -> SyncInfo {
         SyncInfo {
             connected: false,
-            mode_label: mock::MOCK_SYNC_MODE_LABEL,
-            note: mock::MOCK_SYNC_NOTE,
+            mode_label: OFFLINE_SYNC_MODE_LABEL,
+            note: OFFLINE_SYNC_NOTE,
             capabilities: WorkspaceCapabilities::offline_local(),
         }
     }
 }
 
-/// Essential Space facade: seeds synthetic captures, events, tasks,
-/// collections, and the clipboard preview from the honest mock layer, and
-/// exposes the sync status through the [`SyncAdapter`] boundary.
+/// Essential Space facade: production opens an empty workspace; unit tests
+/// seed captures, events, tasks, collections, and clipboard preview from the
+/// honest mock layer, and the sync status flows through [`SyncAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceService {
     adapter: OfflineMcpAdapter,
@@ -361,8 +369,20 @@ pub struct SpaceService {
 }
 
 impl SpaceService {
-    /// A fresh facade seeded from the honest mock sample data.
+    /// A fresh facade: empty in production, synthetic sample data in tests.
     pub fn new() -> Self {
+        #[cfg(test)]
+        {
+            Self::seeded()
+        }
+        #[cfg(not(test))]
+        {
+            Self::empty()
+        }
+    }
+
+    #[cfg(test)]
+    fn seeded() -> Self {
         Self {
             adapter: OfflineMcpAdapter,
             captures: mock::sample_captures()
@@ -399,6 +419,18 @@ impl SpaceService {
         }
     }
 
+    #[cfg(not(test))]
+    fn empty() -> Self {
+        Self {
+            adapter: OfflineMcpAdapter,
+            captures: Vec::new(),
+            events: Vec::new(),
+            tasks: Vec::new(),
+            collections: Vec::new(),
+            clipboard: ClipboardRecord::default(),
+        }
+    }
+
     /// Clone of the seeded synthetic captures.
     pub fn captures(&self) -> Vec<CaptureRecord> {
         self.captures.clone()
@@ -429,6 +461,7 @@ impl SpaceService {
         self.adapter.status()
     }
 
+    #[cfg(test)]
     fn to_capture_record(capture: mock::MockCapture) -> CaptureRecord {
         CaptureRecord {
             id: capture.id,
@@ -466,6 +499,7 @@ impl SpaceService {
         }
     }
 
+    #[cfg(test)]
     fn to_task_record(task: mock::MockSpaceTask) -> TaskRecord {
         TaskRecord {
             id: task.id,
