@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 pub enum ModelPreset {
     /// Small text model + base Whisper (~904 MB total, Q6_K since ADR-0098).
     Lite,
-    /// Gemma 4 E2B Q4 + fp16 vision projector + turbo Whisper (~4.1 GB).
+    /// Qwen 3.5 2B Q4_K_M + fp16 vision projector + Whisper small (~2.1 GB).
     Balanced,
-    /// Gemma 4 E2B Q8 + fp16 vision projector + turbo Whisper Q8 (~5.5 GB).
+    /// Qwen 3.5 4B Q4_K_M + fp16 vision projector + Whisper turbo Q8 (~4.25 GB).
     Quality,
     /// Nothing curated: the user supplies model paths or URLs manually.
     Custom,
@@ -57,7 +57,9 @@ impl ModelPreset {
         match self {
             Self::Lite => "Qwen 3.5 0.8B Q6_K + Whisper base — runs on 4 GB machines",
             Self::Balanced => "Qwen 3.5 2B Q4_K_M + vision + Whisper small",
-            Self::Quality => "Qwen 3.5 2B Q8_0 + vision + Whisper turbo Q8 — 8 GB+ VRAM",
+            Self::Quality => {
+                "Qwen 3.5 4B Q4_K_M + vision + Whisper turbo Q8 — ~4.25 GB, 8 GB+ VRAM"
+            }
             Self::Custom => "Bring your own model files or URLs",
         }
     }
@@ -159,6 +161,17 @@ const QWEN_2B_MMPROJ_SHA256: &str =
 const WHISPER_SMALL_Q5_BYTES: u64 = 190_085_487;
 const WHISPER_SMALL_Q5_SHA256: &str =
     "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb";
+const WHISPER_BASE_Q5_SHA256: &str =
+    "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898";
+
+/// Quality pack (`ModelPreset::Quality`) verified sizes and SHA-256s —
+/// `Qwen 3.5 4B Q4_K_M` + `mmproj-F16.gguf` + `ggml-large-v3-turbo-q8_0.bin`
+/// (~4.25 GB total, 8 GB+ VRAM recommended).
+const QWEN_4B_Q4_BYTES: u64 = 2_740_937_888;
+const QWEN_4B_Q4_SHA256: &str = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4";
+const QWEN_4B_MMPROJ_BYTES: u64 = 672_423_616;
+const QWEN_4B_MMPROJ_SHA256: &str =
+    "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864";
 
 /// Lite LLM filename retired when Lite moved from Q4_K_M to Q6_K. An
 /// already-downloaded copy is still recognized (see
@@ -194,7 +207,7 @@ pub fn artifacts_for_preset(preset: ModelPreset) -> Vec<ModelArtifact> {
                 filename: "ggml-base-q5_1.bin",
                 url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
                 size_mb: 57,
-                sha256: None,
+                sha256: Some(WHISPER_BASE_Q5_SHA256),
                 kind: ArtifactKind::Whisper,
             },
         ],
@@ -229,21 +242,21 @@ pub fn artifacts_for_preset(preset: ModelPreset) -> Vec<ModelArtifact> {
         ],
         ModelPreset::Quality => vec![
             ModelArtifact {
-                id: "qwen3.5-2b-q8",
-                display_name: "Qwen 3.5 2B Q8_0",
-                filename: "Qwen3.5-2B-Q8_0.gguf",
-                url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q8_0.gguf",
-                size_mb: 2010,
-                sha256: None,
+                id: "qwen3.5-4b-q4",
+                display_name: "Qwen 3.5 4B Q4_K_M",
+                filename: "Qwen3.5-4B-Q4_K_M.gguf",
+                url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+                size_mb: QWEN_4B_Q4_BYTES.div_ceil(1_048_576),
+                sha256: Some(QWEN_4B_Q4_SHA256),
                 kind: ArtifactKind::Llm,
             },
             ModelArtifact {
-                id: "qwen3.5-2b-mmproj-f16",
-                display_name: "Qwen 3.5 2B vision projector (fp16)",
-                filename: "mmproj-Qwen3.5-2B-F16.gguf",
-                url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
-                size_mb: QWEN_2B_MMPROJ_BYTES.div_ceil(1_048_576),
-                sha256: Some(QWEN_2B_MMPROJ_SHA256),
+                id: "qwen3.5-4b-mmproj-f16",
+                display_name: "Qwen 3.5 4B vision projector (fp16)",
+                filename: "mmproj-Qwen3.5-4B-F16.gguf",
+                url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+                size_mb: QWEN_4B_MMPROJ_BYTES.div_ceil(1_048_576),
+                sha256: Some(QWEN_4B_MMPROJ_SHA256),
                 kind: ArtifactKind::Mmproj,
             },
             ModelArtifact {
@@ -599,9 +612,12 @@ mod tests {
 
         let quality = artifacts_for_preset(ModelPreset::Quality);
         assert_eq!(quality.len(), 3);
-        assert_eq!(quality[0].filename, "Qwen3.5-2B-Q8_0.gguf");
-        assert_eq!(quality[1].filename, "mmproj-Qwen3.5-2B-F16.gguf");
+        assert_eq!(quality[0].filename, "Qwen3.5-4B-Q4_K_M.gguf");
+        assert_eq!(quality[0].sha256, Some(QWEN_4B_Q4_SHA256));
+        assert_eq!(quality[1].filename, "mmproj-Qwen3.5-4B-F16.gguf");
+        assert_eq!(quality[1].sha256, Some(QWEN_4B_MMPROJ_SHA256));
         assert_eq!(quality[2].filename, "ggml-large-v3-turbo-q8_0.bin");
+        assert_eq!(quality[2].sha256, None);
 
         assert!(artifacts_for_preset(ModelPreset::Custom).is_empty());
         for artifact in artifacts_for_preset(ModelPreset::Quality)

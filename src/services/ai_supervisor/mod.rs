@@ -158,7 +158,7 @@ pub struct ManagedAiConfig {
     pub compute_target: ComputeTarget,
     /// Keep engines warm after use instead of auto-unloading them.
     pub keep_warm: bool,
-    /// Enable low-effort reasoning (`--reasoning on --reasoning-effort low
+    /// Enable low-effort reasoning (`--reasoning auto --reasoning-effort low
     /// --reasoning-budget 192`) for non-Lite presets. Default `false` on
     /// desktop (opt-in); always forced `false` for `ModelPreset::Lite`.
     pub reasoning: bool,
@@ -339,7 +339,7 @@ pub fn llama_server_args(
 }
 
 /// Build the `llama-server` argument vector including explicit reasoning
-/// flags: `--reasoning on --reasoning-effort low --reasoning-budget 192`
+/// flags: `--reasoning auto --reasoning-effort low --reasoning-budget 192`
 /// when `reasoning` is true, or `--reasoning off` when false.
 pub fn llama_server_args_with_reasoning(
     model: &Path,
@@ -353,7 +353,7 @@ pub fn llama_server_args_with_reasoning(
     if reasoning {
         args.extend([
             "--reasoning".to_owned(),
-            "on".to_owned(),
+            "auto".to_owned(),
             "--reasoning-effort".to_owned(),
             "low".to_owned(),
             "--reasoning-budget".to_owned(),
@@ -544,12 +544,15 @@ fn preset_status(preset: ModelPreset, models_dir: &Path) -> PresetStatusSummary 
     }
 }
 
+/// Quality LLM filename retired when Quality moved from `Qwen3.5-2B-Q8_0`
+/// to `Qwen3.5-4B-Q4_K_M`. Deleting the Quality preset sweeps a leftover
+/// copy (mirrors [`LEGACY_LITE_LLM_FILENAME`]).
+pub const LEGACY_QUALITY_LLM_FILENAME: &str = "Qwen3.5-2B-Q8_0.gguf";
+
 /// Curated files to remove from `models_dir` when deleting `preset` (pure,
-/// unit-tested): an artifact shared with another preset that is still
-/// installed on disk (e.g. `mmproj-Qwen3.5-2B-F16.gguf`, bundled by both
-/// Standard and Quality) is preserved, and deleting Lite also sweeps the
-/// retired [`LEGACY_LITE_LLM_FILENAME`] left over from the pre-Q6_K install
-/// (see [`present_llm_path`]).
+/// unit-tested): Lite deletion also sweeps the retired [`LEGACY_LITE_LLM_FILENAME`]
+/// left over from the pre-Q6_K install, and Quality deletion sweeps the
+/// retired [`LEGACY_QUALITY_LLM_FILENAME`] from the pre-4B install.
 pub fn delete_plan(preset: ModelPreset, models_dir: &Path) -> Vec<PathBuf> {
     let mut plan = Vec::new();
     for artifact in artifacts_for_preset(preset) {
@@ -573,6 +576,9 @@ pub fn delete_plan(preset: ModelPreset, models_dir: &Path) -> Vec<PathBuf> {
     if preset == ModelPreset::Lite {
         plan.push(models_dir.join(LEGACY_LITE_LLM_FILENAME));
     }
+    if preset == ModelPreset::Quality {
+        plan.push(models_dir.join(LEGACY_QUALITY_LLM_FILENAME));
+    }
     plan
 }
 
@@ -591,7 +597,7 @@ pub struct RunningEngineConfig {
     pub mmproj: Option<PathBuf>,
     /// Compute target the engine was launched with.
     pub compute_target: ComputeTarget,
-    /// Effective reasoning flag (`--reasoning on/off`).
+    /// Effective reasoning flag (`--reasoning auto/off`).
     pub reasoning: bool,
     /// Resolved `llama-server` binary path.
     pub llama_bin: PathBuf,
@@ -1710,7 +1716,7 @@ mod tests {
             4096,
             true,
         );
-        assert!(on.windows(2).any(|w| w == ["--reasoning", "on"]));
+        assert!(on.windows(2).any(|w| w == ["--reasoning", "auto"]));
         assert!(on.windows(2).any(|w| w == ["--reasoning-effort", "low"]));
         assert!(on.windows(2).any(|w| w == ["--reasoning-budget", "192"]));
 
@@ -2287,7 +2293,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
         assert_ne!(
             base,
             RunningEngineConfig {
-                llm_model: PathBuf::from("/models/Qwen3.5-2B-Q8_0.gguf"),
+                llm_model: PathBuf::from("/models/Qwen3.5-4B-Q4_K_M.gguf"),
                 ..base.clone()
             }
         );
@@ -2384,29 +2390,30 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     }
 
     #[test]
-    fn delete_plan_preserves_shared_mmproj_and_sweeps_legacy_lite_file() {
+    fn delete_plan_sweeps_retired_quality_file_and_curated_artifacts() {
         let dir = temp_test_dir("delete-plan");
         std::fs::write(dir.join("Qwen3.5-2B-Q4_K_M.gguf"), b"fake").expect("write q4");
         std::fs::write(dir.join("mmproj-Qwen3.5-2B-F16.gguf"), b"fake").expect("write mmproj");
         std::fs::write(dir.join("ggml-small-q5_1.bin"), b"fake").expect("write whisper small");
-        std::fs::write(dir.join("Qwen3.5-2B-Q8_0.gguf"), b"fake").expect("write q8");
+        std::fs::write(dir.join("Qwen3.5-4B-Q4_K_M.gguf"), b"fake").expect("write 4b");
+        std::fs::write(dir.join("mmproj-Qwen3.5-4B-F16.gguf"), b"fake").expect("write 4b mmproj");
         std::fs::write(dir.join("ggml-large-v3-turbo-q8_0.bin"), b"fake")
             .expect("write whisper turbo");
+        std::fs::write(dir.join(LEGACY_QUALITY_LLM_FILENAME), b"legacy").expect("write legacy q8");
 
-        // Quality still installed: the shared 2B mmproj survives Balanced deletion.
+        // Standard (2B) and Quality (4B) no longer share an mmproj: every
+        // Balanced artifact is swept even with Quality installed.
         let plan = delete_plan(ModelPreset::Balanced, &dir);
-        assert!(
-            !plan.contains(&dir.join("mmproj-Qwen3.5-2B-F16.gguf")),
-            "shared mmproj must survive while Quality is installed"
-        );
         assert!(plan.contains(&dir.join("Qwen3.5-2B-Q4_K_M.gguf")));
+        assert!(plan.contains(&dir.join("mmproj-Qwen3.5-2B-F16.gguf")));
         assert!(plan.contains(&dir.join("ggml-small-q5_1.bin")));
 
-        // Quality removed: nothing else needs the mmproj, so Balanced deletion takes it.
-        std::fs::remove_file(dir.join("Qwen3.5-2B-Q8_0.gguf")).expect("remove q8");
-        std::fs::remove_file(dir.join("ggml-large-v3-turbo-q8_0.bin")).expect("remove turbo");
-        let plan = delete_plan(ModelPreset::Balanced, &dir);
-        assert!(plan.contains(&dir.join("mmproj-Qwen3.5-2B-F16.gguf")));
+        // Quality deletion takes its own 4B artifacts plus the retired 2B-Q8_0.
+        let plan = delete_plan(ModelPreset::Quality, &dir);
+        assert!(plan.contains(&dir.join("Qwen3.5-4B-Q4_K_M.gguf")));
+        assert!(plan.contains(&dir.join("mmproj-Qwen3.5-4B-F16.gguf")));
+        assert!(plan.contains(&dir.join("ggml-large-v3-turbo-q8_0.bin")));
+        assert!(plan.contains(&dir.join(LEGACY_QUALITY_LLM_FILENAME)));
 
         // Lite deletion also sweeps the retired legacy Q4_K_M file.
         std::fs::write(dir.join("Qwen3.5-0.8B-Q6_K.gguf"), b"fake").expect("write q6");

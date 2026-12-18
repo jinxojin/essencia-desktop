@@ -950,7 +950,7 @@ fn custom_gguf_kind_badge(kind: Option<GgufKindData>, mmproj_slot: bool) -> Opti
 }
 
 /// External-server mode body (Milestone B2b, preserved for `External`):
-/// editable Gemma 4 E2B / Whisper endpoints, the optional `whisper-cli`
+/// editable local LLM / Whisper endpoints, the optional `whisper-cli`
 /// fallback path (draft-buffered like the managed paths: trimmed and
 /// persisted only on submit/Apply), the live health readout (badge while
 /// probing), and the `Test local AI` action. Endpoint/model edits persist
@@ -1185,7 +1185,7 @@ mod tests {
             llama_bin_found: true,
             whisper_bin_found: false,
             llm_state: EngineRunState::Running {
-                label: "gemma-4-e2b-it-q4_k_m.gguf".to_owned(),
+                label: "Qwen3.5-2B-Q4_K_M.gguf".to_owned(),
                 ngl: 99,
             },
             whisper_state: EngineRunState::Idle,
@@ -1203,7 +1203,7 @@ mod tests {
                 PresetStatusSummary {
                     preset_id: "balanced".to_owned(),
                     label: "Balanced".to_owned(),
-                    description: "Gemma 4 E2B Q4_K_M + vision + Whisper turbo".to_owned(),
+                    description: "Qwen 3.5 2B Q4_K_M + vision + Whisper small".to_owned(),
                     installed_files: 0,
                     total_files: 3,
                     total_size_mb: 4_074,
@@ -1213,7 +1213,7 @@ mod tests {
                 PresetStatusSummary {
                     preset_id: "quality".to_owned(),
                     label: "Quality".to_owned(),
-                    description: "Gemma 4 E2B Q8_K_M quant + vision + Whisper turbo Q8".to_owned(),
+                    description: "Qwen 3.5 4B Q4_K_M + vision + Whisper turbo Q8".to_owned(),
                     installed_files: 1,
                     total_files: 3,
                     total_size_mb: 5_540,
@@ -1239,8 +1239,7 @@ mod tests {
             state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
                 snapshot: managed_snapshot_fixture(),
             });
-            state.managed_ai.ai_download_active =
-                Some(("gemma-4-e2b-it-q4_k_m.gguf".to_owned(), 0.42));
+            state.managed_ai.ai_download_active = Some(("Qwen3.5-4B-Q4_K_M.gguf".to_owned(), 0.42));
             // Collapsed advanced card first, then expanded: both render.
             let _ = settings(&state);
             update(
@@ -1371,7 +1370,7 @@ mod tests {
             state.managed_ai.ai_health_checking = false;
             state.managed_ai.ai_health = Some(crate::app::AiHealthData {
                 llm_ok: true,
-                llm_detail: "1 model · gemma-4-e2b".to_owned(),
+                llm_detail: "1 model · qwen3.5-4b".to_owned(),
                 whisper_ok: false,
                 whisper_detail: "connection refused".to_owned(),
             });
