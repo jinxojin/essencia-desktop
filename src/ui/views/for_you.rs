@@ -405,7 +405,9 @@ mod tests {
             );
             update(
                 &mut toggled,
-                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+                AppMessage::Capture(CaptureMessage::SelectCapture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             let _element: Element<'static, AppMessage> = for_you(&toggled);
         }
@@ -583,7 +585,7 @@ mod tests {
                 "Structured due",
                 TaskStatus::Upcoming,
                 Some(PAST_DUE),
-                Some("cap-note-1"),
+                Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab"),
             )],
         );
         let snapshot = for_you_snapshot(&state);
@@ -663,7 +665,7 @@ mod tests {
                     "",
                     TaskStatus::Upcoming,
                     Some(PAST_DUE),
-                    Some("cap-note-1"),
+                    Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab"),
                 ),
                 fixture_task("spaces", "   ", TaskStatus::Completed, Some(PAST_DUE), None),
             ],

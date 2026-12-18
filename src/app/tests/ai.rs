@@ -994,7 +994,7 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
     let untagged = capture("cap-delta", "Delta");
     let mut target = capture("cap-target", "Target");
     target.tags = vec!["stale".to_owned()];
-    target.related_ids = vec!["cap-note-1".to_owned()];
+    target.related_ids = vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()];
     for candidate in [zeta, alpha, beta, gamma, untagged, target.clone()] {
         state.captures.push(candidate);
     }
@@ -1026,7 +1026,7 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
     assert_eq!(
         target.related_ids,
         vec![
-            "cap-note-1".to_owned(),
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             "cap-zeta".to_owned(),
             "cap-alpha".to_owned(),
             "cap-beta".to_owned(),

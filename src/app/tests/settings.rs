@@ -93,7 +93,6 @@ fn toggle_sidebar_flips_docked_to_hidden_and_back() {
     assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
     update(&mut state, AppMessage::ToggleSidebar);
     assert_eq!(state.sidebar_mode, SidebarMode::Docked);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -114,16 +113,14 @@ fn opening_search_or_quick_capture_auto_hides_a_peeking_overlay() {
     );
     assert!(state.quick_capture_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
-    // A Docked layout is never auto-hidden by opening a modal, and no
-    // sidebar transition records a pending sync change.
+    // A Docked layout is never auto-hidden by opening a modal.
     let mut docked = boot();
     update(&mut docked, AppMessage::ToggleSearch);
     assert_eq!(docked.sidebar_mode, SidebarMode::Docked);
-    assert!(docked.pending_changes.is_empty());
 }
 
 #[test]
-fn sidebar_explicit_transitions_and_reduced_motion_record_no_pending_changes() {
+fn sidebar_explicit_transitions_and_reduced_motion_round_trip() {
     let mut state = boot();
     update(&mut state, AppMessage::OpenSidebarOverlay);
     assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
@@ -137,19 +134,6 @@ fn sidebar_explicit_transitions_and_reduced_motion_record_no_pending_changes() {
     assert!(state.reduced_motion);
     update(&mut state, AppMessage::ToggleReducedMotion);
     assert!(!state.reduced_motion);
-    assert!(state.pending_changes.is_empty());
-}
-
-#[test]
-fn reset_restores_sidebar_and_reduced_motion_defaults() {
-    let mut state = boot();
-    update(&mut state, AppMessage::ToggleSidebar);
-    update(&mut state, AppMessage::ToggleSidebar);
-    update(&mut state, AppMessage::ToggleReducedMotion);
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state.sidebar_mode, SidebarMode::Docked);
-    assert!(!state.reduced_motion);
-    assert_eq!(state, boot());
 }
 
 #[test]

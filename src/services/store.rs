@@ -7,11 +7,12 @@
 //! second so `foreign_keys = ON` is never violated), guarded by the
 //! `workspace_seeded` setting.
 //!
-//! The quiet local-only outbox rule lives here: mutations on
-//! [`LOCAL_SOURCE_ID`] keep rows at `sync_state = 'local_only'` and never
-//! queue `pending_changes`; mutations on any other (MCP) source row are
-//! marked `sync_state = 'pending_push'` and appended to that source's
-//! outbox. Every query is strictly scoped by `source_id`.
+//! Source-scoped sync-state rule lives here: mutations on
+//! [`LOCAL_SOURCE_ID`] keep rows at `sync_state = 'local_only'` while local
+//! UUID-ID rows also dual-write sealed events into the peer-sync log;
+//! mutations on any other (MCP) source row are marked
+//! `sync_state = 'pending_push'`. Every query is strictly scoped by
+//! `source_id`.
 //!
 //! Imports only `crate::database`, `crate::integrations`, `crate::platform`,
 //! `serde`, and `sqlx` — never `iced`, `ui`, or `app`.
@@ -443,8 +444,8 @@ fn identity_db_error(err: PeerSyncError) -> DbError {
 }
 
 /// A mutation qualifies for the sync dual write when it targets the local
-/// workspace with a UUID entity id — sample/mock rows (`cap-note-1`…) and
-/// MCP-sourced rows stay out of the event log.
+/// workspace with a UUID entity id — legacy non-UUID rows and MCP-sourced
+/// rows stay out of the event log.
 fn dual_sync_target(source_id: &str, entity_id: &str) -> bool {
     source_id == LOCAL_SOURCE_ID && EntityId::parse(entity_id).is_ok()
 }
@@ -1397,7 +1398,7 @@ impl SpaceStore {
                         .await?
                 };
                 sqlx::query(COLLECTION_SYNC_STATE_SQL)
-                    .bind(outbox_sync_state(source_id))
+                    .bind(mutation_sync_state(source_id))
                     .bind(source_id)
                     .bind(collection_id)
                     .execute(&mut *tx)
@@ -1552,7 +1553,7 @@ impl SpaceStore {
                     return Ok(false);
                 }
                 sqlx::query(TASK_SYNC_STATE_SQL)
-                    .bind(outbox_sync_state(source_id))
+                    .bind(mutation_sync_state(source_id))
                     .bind(source_id)
                     .bind(task_id)
                     .execute(&mut *tx)
@@ -1851,51 +1852,31 @@ impl SpaceStore {
     }
 
     /// Insert-or-update a capture in `source_id`, reconciling collection
-    /// memberships, relations, media fields, and links, honoring the quiet
-    /// outbox rule. All statements commit or roll back as one transaction.
+    /// memberships, relations, media fields, and links. All statements
+    /// commit or roll back as one transaction.
     pub async fn save_capture(
         &self,
         source_id: &str,
         record: &CaptureRecord,
     ) -> Result<(), DbError> {
-        let sync_state = outbox_sync_state(source_id);
+        let sync_state = mutation_sync_state(source_id);
         self.mutate_capture_synced(
             source_id,
             &record.id,
             SyncedCaptureMutation::Save { record, sync_state },
         )
         .await?;
-        self.record_outbox(source_id, "capture-save", &format!("capture {}", record.id))
-            .await
+        Ok(())
     }
 
-    /// Delete a capture within `source_id`; queues an outbox entry only for
-    /// non-local sources. D8: local UUID-ID rows become tombstone stubs with
-    /// an `op = delete` event instead of hard deletion (sample-id rows keep
-    /// the historical hard-delete path).
+    /// Delete a capture within `source_id`. D8: local UUID-ID rows become
+    /// tombstone stubs with an `op = delete` event instead of hard deletion
+    /// (legacy non-UUID rows keep the historical hard-delete path).
     pub async fn delete_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
-            let tombstoned = self.tombstone_capture(source_id, capture_id).await?;
-            if tombstoned {
-                self.record_outbox(
-                    source_id,
-                    "capture-delete",
-                    &format!("capture {capture_id}"),
-                )
-                .await?;
-            }
-            return Ok(tombstoned);
+            return self.tombstone_capture(source_id, capture_id).await;
         }
-        let deleted = self.db.delete_capture(source_id, capture_id).await?;
-        if deleted {
-            self.record_outbox(
-                source_id,
-                "capture-delete",
-                &format!("capture {capture_id}"),
-            )
-            .await?;
-        }
-        Ok(deleted)
+        self.db.delete_capture(source_id, capture_id).await
     }
 
     /// D8 shared purge path: stamp a tombstone on the capture and on its
@@ -1916,25 +1897,15 @@ impl SpaceStore {
     pub async fn trash_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         let stamp = datetime::format_local_iso(datetime::now_local());
         if dual_sync_target(source_id, capture_id) {
-            let trashed = self
+            return self
                 .mutate_capture_synced(
                     source_id,
                     capture_id,
                     SyncedCaptureMutation::Trash { stamp: &stamp },
                 )
-                .await?;
-            if trashed {
-                self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
-                    .await?;
-            }
-            return Ok(trashed);
+                .await;
         }
-        let trashed = self.db.trash_capture(source_id, capture_id, &stamp).await?;
-        if trashed {
-            self.record_outbox(source_id, "capture-trash", &format!("capture {capture_id}"))
-                .await?;
-        }
-        Ok(trashed)
+        self.db.trash_capture(source_id, capture_id, &stamp).await
     }
 
     /// Take one trashed capture out of Trash, bringing it and its linked
@@ -1945,33 +1916,15 @@ impl SpaceStore {
         capture_id: &str,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
-            let restored = self
+            return self
                 .mutate_capture_synced(source_id, capture_id, SyncedCaptureMutation::Restore)
-                .await?;
-            if restored {
-                self.record_outbox(
-                    source_id,
-                    "capture-restore",
-                    &format!("capture {capture_id}"),
-                )
-                .await?;
-            }
-            return Ok(restored);
+                .await;
         }
-        let restored = self.db.restore_capture(source_id, capture_id).await?;
-        if restored {
-            self.record_outbox(
-                source_id,
-                "capture-restore",
-                &format!("capture {capture_id}"),
-            )
-            .await?;
-        }
-        Ok(restored)
+        self.db.restore_capture(source_id, capture_id).await
     }
 
     /// Permanently delete one capture (trashed or active): drops the
-    /// capture's on-disk WAV media file, then removes sample-id rows
+    /// capture's on-disk WAV media file, then removes legacy non-UUID rows
     /// outright while local UUID-ID rows become D8 tombstone stubs with an
     /// `op = delete` event (linked UUID-ID tasks tombstone with them).
     pub async fn permanently_delete_capture(
@@ -1987,14 +1940,11 @@ impl SpaceStore {
                 .permanently_delete_capture(source_id, capture_id)
                 .await?
         };
-        if deleted {
-            if let Some(record) = existing
-                && let Some(path) = record.audio_path.as_deref()
-            {
-                let _ = std::fs::remove_file(path);
-            }
-            self.record_outbox(source_id, "capture-purge", &format!("capture {capture_id}"))
-                .await?;
+        if deleted
+            && let Some(record) = existing
+            && let Some(path) = record.audio_path.as_deref()
+        {
+            let _ = std::fs::remove_file(path);
         }
         Ok(deleted)
     }
@@ -2051,28 +2001,17 @@ impl SpaceStore {
         body: &str,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
-            let updated = self
+            return self
                 .mutate_capture_synced(
                     source_id,
                     capture_id,
                     SyncedCaptureMutation::UpdateContent { title, body },
                 )
-                .await?;
-            if updated {
-                self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
-                    .await?;
-            }
-            return Ok(updated);
+                .await;
         }
-        let updated = self
-            .db
+        self.db
             .update_capture_content(source_id, capture_id, title, body)
-            .await?;
-        if updated {
-            self.record_outbox(source_id, "capture-edit", &format!("capture {capture_id}"))
-                .await?;
-        }
-        Ok(updated)
+            .await
     }
 
     /// D7 (ADR-0005): AI enrichment writes ONLY the AI-owned field group —
@@ -2216,9 +2155,9 @@ impl SpaceStore {
         Ok(true)
     }
 
-    /// Insert-or-update a task in `source_id`, honoring the quiet outbox rule.
+    /// Insert-or-update a task in `source_id`.
     pub async fn save_task(&self, source_id: &str, record: &TaskRecord) -> Result<(), DbError> {
-        let sync_state = outbox_sync_state(source_id);
+        let sync_state = mutation_sync_state(source_id);
         if dual_sync_target(source_id, &record.id) {
             self.mutate_task_synced(
                 source_id,
@@ -2226,9 +2165,7 @@ impl SpaceStore {
                 SyncedTaskMutation::Save { record, sync_state },
             )
             .await?;
-            return self
-                .record_outbox(source_id, "task-save", &format!("task {}", record.id))
-                .await;
+            return Ok(());
         }
         if self.db.get_task(source_id, &record.id).await?.is_some() {
             self.db
@@ -2256,8 +2193,7 @@ impl SpaceStore {
             .bind(&record.id)
             .execute(self.db.pool())
             .await?;
-        self.record_outbox(source_id, "task-save", &format!("task {}", record.id))
-            .await
+        Ok(())
     }
 
     /// Change only a task's status within `source_id`, honoring the rule.
@@ -2268,14 +2204,9 @@ impl SpaceStore {
         status: ServiceTaskStatus,
     ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, task_id) {
-            let updated = self
+            return self
                 .mutate_task_synced(source_id, task_id, SyncedTaskMutation::SetStatus { status })
-                .await?;
-            if updated {
-                self.record_outbox(source_id, "task-status", &format!("task {task_id}"))
-                    .await?;
-            }
-            return Ok(updated);
+                .await;
         }
         let updated = self
             .db
@@ -2283,46 +2214,33 @@ impl SpaceStore {
             .await?;
         if updated {
             sqlx::query(TASK_SYNC_STATE_SQL)
-                .bind(outbox_sync_state(source_id))
+                .bind(mutation_sync_state(source_id))
                 .bind(source_id)
                 .bind(task_id)
                 .execute(self.db.pool())
-                .await?;
-            self.record_outbox(source_id, "task-status", &format!("task {task_id}"))
                 .await?;
         }
         Ok(updated)
     }
 
-    /// Delete a task within `source_id`; queues an outbox entry only for
-    /// non-local sources (the quiet local-only rule). D8: local UUID-ID rows
-    /// tombstone with an `op = delete` event; sample ids hard-delete as
+    /// Delete a task within `source_id`. D8: local UUID-ID rows tombstone
+    /// with an `op = delete` event; legacy non-UUID rows hard-delete as
     /// before.
     pub async fn delete_task(&self, source_id: &str, task_id: &str) -> Result<bool, DbError> {
         if dual_sync_target(source_id, task_id) {
-            let deleted = self
+            return self
                 .mutate_task_synced(source_id, task_id, SyncedTaskMutation::Delete)
-                .await?;
-            if deleted {
-                self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
-                    .await?;
-            }
-            return Ok(deleted);
+                .await;
         }
-        let deleted = self.db.delete_task(source_id, task_id).await?;
-        if deleted {
-            self.record_outbox(source_id, "task-delete", &format!("task {task_id}"))
-                .await?;
-        }
-        Ok(deleted)
+        self.db.delete_task(source_id, task_id).await
     }
 
-    /// Insert-or-update a calendar event in `source_id`, honoring the
-    /// quiet outbox rule. Local UUID-ID rows dual-write a sealed
-    /// `space_event` upsert in the same transaction (ADR-0075 import-merge
-    /// rides this path so imported events enter the sync log too).
+    /// Insert-or-update a calendar event in `source_id`. Local UUID-ID
+    /// rows dual-write a sealed `space_event` upsert in the same
+    /// transaction (ADR-0075 import-merge rides this path so imported
+    /// events enter the sync log too).
     pub async fn save_event(&self, source_id: &str, record: &EventRecord) -> Result<(), DbError> {
-        let sync_state = outbox_sync_state(source_id);
+        let sync_state = mutation_sync_state(source_id);
         let dual = dual_sync_target(source_id, &record.id);
         let hlc_enc = if dual {
             self.tick_sync_hlc()
@@ -2394,14 +2312,12 @@ impl SpaceStore {
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
         }
         tx.commit().await?;
-        self.record_outbox(source_id, "event-save", &format!("event {}", record.id))
-            .await
+        Ok(())
     }
 
-    /// Delete an event within `source_id`; queues an outbox entry only for
-    /// non-local sources (the quiet local-only rule). D8: local UUID-ID rows
-    /// tombstone with an `op = delete` event; sample ids hard-delete as
-    /// before.
+    /// Delete an event within `source_id`. D8: local UUID-ID rows
+    /// tombstone with an `op = delete` event; legacy non-UUID rows
+    /// hard-delete as before.
     pub async fn delete_event(&self, source_id: &str, event_id: &str) -> Result<bool, DbError> {
         if dual_sync_target(source_id, event_id) {
             let row = self
@@ -2447,20 +2363,12 @@ impl SpaceStore {
                     .map_err(|err| DbError::from(sqlx::Error::Protocol(err.to_string())))?;
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
             tx.commit().await?;
-            self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
-                .await?;
             return Ok(true);
         }
-        let deleted = self.db.delete_event(source_id, event_id).await?;
-        if deleted {
-            self.record_outbox(source_id, "event-delete", &format!("event {event_id}"))
-                .await?;
-        }
-        Ok(deleted)
+        self.db.delete_event(source_id, event_id).await
     }
 
-    /// Delete a collection within `source_id` (memberships cascade); queues
-    /// an outbox entry only for non-local sources.
+    /// Delete a collection within `source_id` (memberships cascade).
     pub async fn delete_collection(
         &self,
         source_id: &str,
@@ -2510,35 +2418,19 @@ impl SpaceStore {
             let event = self.seal_collection_event(&payload)?;
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
             tx.commit().await?;
-            self.record_outbox(
-                source_id,
-                "collection-delete",
-                &format!("collection {collection_id}"),
-            )
-            .await?;
             return Ok(true);
         }
-        let deleted = self.db.delete_collection(source_id, collection_id).await?;
-        if deleted {
-            self.record_outbox(
-                source_id,
-                "collection-delete",
-                &format!("collection {collection_id}"),
-            )
-            .await?;
-        }
-        Ok(deleted)
+        self.db.delete_collection(source_id, collection_id).await
     }
 
-    /// Insert-or-update a collection in `source_id`, reconciling memberships,
-    /// honoring the quiet outbox rule. All statements commit or roll back as
-    /// one transaction.
+    /// Insert-or-update a collection in `source_id`, reconciling
+    /// memberships. All statements commit or roll back as one transaction.
     pub async fn save_collection(
         &self,
         source_id: &str,
         record: &CollectionRecord,
     ) -> Result<(), DbError> {
-        let sync_state = outbox_sync_state(source_id);
+        let sync_state = mutation_sync_state(source_id);
         let dual = dual_sync_target(source_id, &record.id);
         let hlc_enc = if dual {
             self.tick_sync_hlc()
@@ -2604,17 +2496,12 @@ impl SpaceStore {
             self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
         }
         tx.commit().await?;
-        self.record_outbox(
-            source_id,
-            "collection-save",
-            &format!("collection {}", record.id),
-        )
-        .await
+        Ok(())
     }
 
-    /// Add the membership when absent, remove it when present, honoring the
-    /// quiet outbox rule. The membership flip and the collection sync-state
-    /// update share one transaction. For local UUID captures/collections
+    /// Add the membership when absent, remove it when present. The
+    /// membership flip and the collection sync-state update share one
+    /// transaction. For local UUID captures/collections
     /// this dual-writes a sealed capture upsert carrying the post-toggle
     /// `collection_ids` (same USER-group edit mobile's
     /// `set_capture_collections` performs via `engine.save_capture`):
@@ -2626,20 +2513,12 @@ impl SpaceStore {
         collection_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
-        let changed = self
-            .mutate_capture_synced(
-                source_id,
-                capture_id,
-                SyncedCaptureMutation::ToggleMembership { collection_id },
-            )
-            .await?;
-        self.record_outbox(
+        self.mutate_capture_synced(
             source_id,
-            "collection-membership",
-            &format!("membership {capture_id} in {collection_id}"),
+            capture_id,
+            SyncedCaptureMutation::ToggleMembership { collection_id },
         )
-        .await?;
-        Ok(changed)
+        .await
     }
 
     /// Source-scoped BM25 FTS5 search over captures and tasks.
@@ -2875,45 +2754,15 @@ impl SpaceStore {
         self.db.set_setting(SETTING_WORKSPACE_SEEDED, "1").await
     }
 
-    /// Clear local rows and reseed the pristine synthetic samples (seed rows
-    /// and the seeded flag commit in one transaction).
-    pub async fn reset_sample_data(&self) -> Result<(), DbError> {
-        self.db.clear_source_data(LOCAL_SOURCE_ID).await?;
-        let mut tx = self.db.pool().begin().await?;
-        self.seed_rows_tx(&mut tx).await?;
-        self.db
-            .set_setting_tx(&mut tx, SETTING_WORKSPACE_SEEDED, "1")
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Export the current local workspace as a JSON snapshot.
     pub async fn snapshot(&self) -> Result<WorkspaceSnapshot, DbError> {
         Ok(WorkspaceSnapshot::new(self.load_workspace().await?))
-    }
-
-    /// Append an outbox entry only for non-local (MCP) sources; local
-    /// mutations stay quiet.
-    async fn record_outbox(
-        &self,
-        source_id: &str,
-        kind: &str,
-        summary: &str,
-    ) -> Result<(), DbError> {
-        if source_id == LOCAL_SOURCE_ID {
-            return Ok(());
-        }
-        self.db
-            .record_pending_change(source_id, kind, summary)
-            .await?;
-        Ok(())
     }
 }
 
 /// The sync state a mutation on `source_id` must carry: local writes stay
 /// quiet, every other source queues a push.
-fn outbox_sync_state(source_id: &str) -> &'static str {
+fn mutation_sync_state(source_id: &str) -> &'static str {
     if source_id == LOCAL_SOURCE_ID {
         SYNC_STATE_LOCAL_ONLY
     } else {
@@ -3236,14 +3085,6 @@ mod tests {
             .unwrap()
             .expect("saved");
         assert_eq!(stored.sync_state, SYNC_STATE_LOCAL_ONLY);
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
 
         store
             .set_task_status(LOCAL_SOURCE_ID, "task-1", ServiceTaskStatus::Completed)
@@ -3253,14 +3094,6 @@ mod tests {
             .delete_capture(LOCAL_SOURCE_ID, "cap-local-new")
             .await
             .unwrap();
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(
             store
                 .database()
@@ -3273,7 +3106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_mutation_marks_pending_push_and_queues_outbox() {
+    async fn mcp_mutation_marks_pending_push_without_sync_events() {
         let store = mem_store().await;
         let mcp = open_mcp_source(&store, "desk").await;
         store
@@ -3290,17 +3123,7 @@ mod tests {
             .unwrap()
             .expect("mcp capture saved");
         assert_eq!(stored.sync_state, SYNC_STATE_PENDING_PUSH);
-        let outbox = store.database().list_pending_changes(&mcp).await.unwrap();
-        assert_eq!(outbox.len(), 1);
-        assert_eq!(outbox[0].kind, "capture-save");
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 0);
         assert_eq!(
             store
                 .database()
@@ -3522,7 +3345,7 @@ mod tests {
             name: "Local pile".to_owned(),
             smart: false,
             rule: None,
-            capture_ids: vec!["cap-note-1".to_owned()],
+            capture_ids: vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()],
         };
         store
             .save_collection(LOCAL_SOURCE_ID, &fresh)
@@ -3552,7 +3375,7 @@ mod tests {
             title: "Local task".to_owned(),
             due_label: "tomorrow".to_owned(),
             status: ServiceTaskStatus::Upcoming,
-            capture_id: Some("cap-note-1".to_owned()),
+            capture_id: Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()),
             priority: None,
             updated_at: None,
             due_at: None,
@@ -3568,7 +3391,10 @@ mod tests {
             .find(|t| t.id == "task-local-new")
             .expect("task");
         assert_eq!(loaded.status, ServiceTaskStatus::Overdue);
-        assert_eq!(loaded.capture_id.as_deref(), Some("cap-note-1"));
+        assert_eq!(
+            loaded.capture_id.as_deref(),
+            Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        );
     }
 
     #[tokio::test]
@@ -3991,29 +3817,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_sample_data_restores_pristine_samples() {
-        let store = mem_store().await;
-        store
-            .delete_capture(LOCAL_SOURCE_ID, "cap-note-1")
-            .await
-            .unwrap();
-        store
-            .toggle_collection_membership(LOCAL_SOURCE_ID, "col-manual-1", "cap-web-1")
-            .await
-            .unwrap();
-        store.reset_sample_data().await.unwrap();
-        let data = store.load_workspace().await.unwrap();
-        assert_eq!(data.captures.len(), 28);
-        assert!(data.captures.iter().any(|c| c.id == "cap-note-1"));
-        let manual1 = data
-            .collections
-            .iter()
-            .find(|c| c.id == "col-manual-1")
-            .expect("col");
-        assert!(!manual1.capture_ids.contains(&"cap-web-1".to_owned()));
-    }
-
-    #[tokio::test]
     async fn save_capture_persists_created_at_and_refreshes_relative_label() {
         let store = mem_store().await;
         let now = datetime::now_local();
@@ -4133,7 +3936,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_task_is_quiet_locally_and_queues_mcp_outbox() {
+    async fn delete_task_deletes_locally_and_for_mcp_sources() {
         let store = mem_store().await;
         assert!(store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
         assert!(!store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
@@ -4145,14 +3948,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
 
         let mcp = open_mcp_source(&store, "desk").await;
         store
@@ -4163,27 +3958,26 @@ mod tests {
             .await
             .unwrap();
         assert!(store.delete_task(&mcp, "task-mcp-1").await.unwrap());
-        let outbox = store.database().list_pending_changes(&mcp).await.unwrap();
-        assert!(outbox.iter().any(|c| c.kind == "task-delete"));
         assert!(
             store
                 .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
+                .get_task(&mcp, "task-mcp-1")
                 .await
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn delete_collection_cascades_locally_and_queues_mcp_outbox() {
+    async fn delete_collection_cascades_locally_and_for_mcp_sources() {
         let store = mem_store().await;
         let fresh = CollectionRecord {
             id: "col-del".to_owned(),
             name: "To delete".to_owned(),
             smart: false,
             rule: None,
-            capture_ids: vec!["cap-note-1".to_owned()],
+            capture_ids: vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()],
         };
         store
             .save_collection(LOCAL_SOURCE_ID, &fresh)
@@ -4206,17 +4000,9 @@ mod tests {
         let note = data
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
-            .expect("cap-note-1");
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            .expect("0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         assert!(!note.collection_ids.contains(&"col-del".to_owned()));
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
 
         let mcp = open_mcp_source(&store, "desk").await;
         let remote = CollectionRecord {
@@ -4228,16 +4014,7 @@ mod tests {
         };
         store.save_collection(&mcp, &remote).await.unwrap();
         assert!(store.delete_collection(&mcp, "col-mcp-del").await.unwrap());
-        let outbox = store.database().list_pending_changes(&mcp).await.unwrap();
-        assert!(outbox.iter().any(|c| c.kind == "collection-delete"));
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -4342,14 +4119,6 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
-        );
-        assert!(
-            store
-                .database()
-                .list_pending_changes(&mcp)
-                .await
-                .unwrap()
-                .is_empty()
         );
         // …and the seeded local row is untouched.
         let local = store
@@ -4459,15 +4228,7 @@ mod tests {
                 .unwrap()
         );
         assert!(store.load_workspace().await.unwrap().events.is_empty());
-        // Local deletes stay quiet: no pending changes, no outbox entries.
-        assert!(
-            store
-                .database()
-                .list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -5077,7 +4838,7 @@ mod tests {
             ServiceTaskStatus::Upcoming,
             Some("2026-01-02T08:00:00".to_owned()),
         );
-        task.capture_id = Some("cap-note-1".to_owned()); // sample ref: travels as None
+        task.capture_id = Some("cap-shot-1".to_owned()); // sample ref: travels as None
         store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
 
         assert!(
@@ -5384,8 +5145,7 @@ mod tests {
             "sample-id mutations stay out of the sync log"
         );
 
-        // A UUID row on an MCP source must not touch the sync log either, and
-        // the MCP pending_changes machinery keeps working exactly as before.
+        // A UUID row on an MCP source must not touch the sync log either.
         let mcp = open_mcp_source(&store, "b1-profile").await;
         store
             .save_capture(
@@ -5403,14 +5163,6 @@ mod tests {
             0,
             "non-local sources never dual-write"
         );
-        let pending = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM pending_changes WHERE source_id = ?",
-        )
-        .bind(&mcp)
-        .fetch_one(store.database().pool())
-        .await
-        .unwrap();
-        assert_eq!(pending, 1, "MCP outbox entry still queued");
         let sync_state: String =
             sqlx::query_scalar("SELECT sync_state FROM captures WHERE source_id = ?")
                 .bind(&mcp)

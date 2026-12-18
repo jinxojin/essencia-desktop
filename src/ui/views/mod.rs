@@ -541,8 +541,8 @@ pub fn meta_row(mode: ThemeMode, left: &'static str, right: String) -> Row<'stat
     .align_y(Alignment::Center)
 }
 
-/// Pair row: primary title left, mono meta right (used by Search and the
-/// pending-changes log in Settings).
+/// Pair row: primary title left, mono meta right (used by Search and
+/// Settings metadata rows).
 pub fn meta_pair(mode: ThemeMode, left: String, right: String) -> Row<'static, AppMessage> {
     let tokens = tokens_for(mode);
     Row::with_children(vec![
@@ -1130,7 +1130,9 @@ mod tests {
             let mut state = boot_with_theme(mode);
             update(
                 &mut state,
-                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+                AppMessage::Capture(CaptureMessage::SelectCapture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             update(
                 &mut state,
@@ -1184,16 +1186,13 @@ mod tests {
     #[test]
     fn root_constructs_in_each_load_state() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        update(&mut state, AppMessage::SimulateLoading);
+        state.load_state = ViewLoadState::Loading;
         let _ = root(&state);
-        update(&mut state, AppMessage::SimulateEmpty);
+        state.load_state = ViewLoadState::Empty;
         let _ = root(&state);
-        update(
-            &mut state,
-            AppMessage::SimulateError("sample failure".to_owned()),
-        );
+        state.load_state = ViewLoadState::Error("sample failure".to_owned());
         let _ = root(&state);
-        update(&mut state, AppMessage::DismissError);
+        state.load_state = ViewLoadState::Ready;
         let _ = root(&state);
     }
 
@@ -1326,7 +1325,9 @@ mod tests {
             update(&mut state, AppMessage::ToggleSidebar); // Docked -> Hidden
             update(
                 &mut state,
-                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+                AppMessage::Capture(CaptureMessage::SelectCapture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             motion.sync_targets(&state);
             for _ in 0..4 {
@@ -1412,7 +1413,9 @@ mod tests {
             update(&mut state, AppMessage::ToggleSidebar);
             update(
                 &mut state,
-                AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+                AppMessage::Capture(CaptureMessage::SelectCapture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             motion.sync_targets(&state);
             motion.tick_dt(FRAME);
@@ -1427,7 +1430,10 @@ mod tests {
             );
             motion.sync_targets(&state);
             motion.tick_dt(FRAME);
-            assert_eq!(motion.visible_inspector_capture_id(), Some("cap-note-1"));
+            assert_eq!(
+                motion.visible_inspector_capture_id(),
+                Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            );
             let _ = root_with_motion(&state, &motion);
             for _ in 0..600 {
                 motion.tick_dt(FRAME);
@@ -1477,7 +1483,9 @@ mod tests {
             let state = boot_with_theme(mode);
             for expanded in [false, true] {
                 let capture_menu = crate::app::ContextMenuState {
-                    target: ContextMenuTarget::Capture("cap-note-1".to_owned()),
+                    target: ContextMenuTarget::Capture(
+                        "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                    ),
                     anchor: (180.0, 220.0),
                     share_expanded: expanded,
                 };
@@ -1503,7 +1511,9 @@ mod tests {
             // Plain shell with the menu open.
             update(
                 &mut state,
-                AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+                AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             assert!(state.context_menu.is_some(), "menu opens at cursor anchor");
             let _ = root_with_motion(&state, &motion);

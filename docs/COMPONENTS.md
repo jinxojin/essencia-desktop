@@ -321,8 +321,8 @@ width inside surface panels), so no single-row multi-column cramping:
   below the collection name instead of sharing one row.
 - The voice player is two rows: Play/Pause + `MM:SS / MM:SS` readout on
   Row 1, full-width seek slider on Row 2.
-- Footer states the persistence truth (`local SQLite · …`, pending count,
-  or `Connected to Essential Space MCP`) without echoing
+- Footer states the persistence truth (`local SQLite · …`, session-only
+  local space, or `Connected to Essential Space MCP`) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
   stay neutral icon buttons — never red.
 

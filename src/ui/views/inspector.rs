@@ -47,9 +47,8 @@ pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
 /// Honest footer copy — never echoes `sync_status.mode_label`, which lives
 /// only in the Sidebar brand header and Settings → Integrations
 /// (DESIGN_SYSTEM rule 8). A connected MCP reports its own connection
-/// truth; a store-backed local space persists immediately (so no pending
-/// counter); an in-memory local space shows the queued-change count or
-/// states that nothing is queued.
+/// truth; a store-backed local space persists immediately; an in-memory
+/// local space states that changes stay in this session.
 fn footer_note(state: &AppState) -> String {
     if state.sync_status.connected {
         return "Connected to Essential Space MCP".to_owned();
@@ -57,18 +56,7 @@ fn footer_note(state: &AppState) -> String {
     if state.store_backed {
         return "local SQLite · changes persist immediately".to_owned();
     }
-    if state.pending_changes.is_empty() {
-        return "local space · no pending changes".to_owned();
-    }
-    format!(
-        "local space · {} pending local change{}",
-        state.pending_changes.len(),
-        if state.pending_changes.len() == 1 {
-            ""
-        } else {
-            "s"
-        }
-    )
+    "local space · changes stay in this session".to_owned()
 }
 
 /// The inspector body for a selected capture. Settled-form delegation of
@@ -808,9 +796,8 @@ pub fn inspector_with_motion<'a>(
     .width(Length::Fill)
     .into();
 
-    // Quiet honesty footer: the SQLite workspace persists immediately, so a
-    // store-backed local space never shows a pending-changes counter, and no
-    // branch echoes the sync mode label (DESIGN_SYSTEM rule 8).
+    // Quiet honesty footer: never echoes the sync mode label
+    // (DESIGN_SYSTEM rule 8).
     let honesty = text(footer_note(state))
         .font(MONO_FONT)
         .size(typography::CAPTION)
@@ -854,7 +841,12 @@ mod tests {
     #[test]
     fn inspector_constructs_for_every_capture_kind_across_both_themes() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            for id in ["cap-note-1", "cap-voice-1", "cap-shot-1", "cap-web-1"] {
+            for id in [
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
+                "cap-voice-1",
+                "cap-shot-1",
+                "cap-web-1",
+            ] {
                 let state = with_selection(mode, id);
                 let capture = app::selected_capture(&state).unwrap();
                 let _element: Element<'_, AppMessage> = inspector(&state, capture);
@@ -897,15 +889,23 @@ mod tests {
     #[test]
     fn inspector_surfaces_processing_discarded_screen_transcript_and_local_memo() {
         // AI-processing badge + discarded-screen caption + local transcript.
-        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
-        if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+        let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        if let Some(capture) = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        {
             capture.ai_status = "processing".to_owned();
             capture.ai_discarded_image = true;
             capture.transcript = Some("  typed-once transcript line  ".to_owned());
         }
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let mut themed = with_selection(mode, "cap-note-1");
-            if let Some(capture) = themed.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+            let mut themed = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+            if let Some(capture) = themed
+                .captures
+                .iter_mut()
+                .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            {
                 capture.ai_status = "processing".to_owned();
                 capture.ai_discarded_image = true;
                 capture.transcript = Some("  typed-once transcript line  ".to_owned());
@@ -916,8 +916,12 @@ mod tests {
         assert!(state.captures.iter().any(|c| c.ai_discarded_image));
 
         // Whitespace-only transcripts stay hidden (no empty TRANSCRIPT panel).
-        let mut blank = with_selection(ThemeMode::Light, "cap-note-1");
-        if let Some(capture) = blank.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+        let mut blank = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        if let Some(capture) = blank
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        {
             capture.transcript = Some("   ".to_owned());
         }
         let capture = app::selected_capture(&blank).unwrap();
@@ -967,7 +971,8 @@ mod tests {
             let _: Element<'_, AppMessage> = inspector(&state, &capture);
 
             // A different capture's take loaded: this memo shows idle state.
-            state.audio_playback.capture_id = Some("cap-note-1".to_owned());
+            state.audio_playback.capture_id =
+                Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned());
             let _: Element<'_, AppMessage> = inspector(&state, &capture);
         }
     }
@@ -998,9 +1003,11 @@ mod tests {
 
     #[test]
     fn inspector_with_motion_constructs_while_check_spring_draws_in() {
-        let mut state = with_selection(ThemeMode::Light, "cap-note-1");
+        let mut state = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         let mut motion = MotionState::from_state(&state);
-        if let Some(task) = app::tasks_for_capture(&state, "cap-note-1").first() {
+        if let Some(task) =
+            app::tasks_for_capture(&state, "0192f1a2-3b4c-4d5e-8f90-1234567890ab").first()
+        {
             let task_id = task.id.clone();
             update(
                 &mut state,
@@ -1022,7 +1029,7 @@ mod tests {
     #[test]
     fn inspector_renders_smart_collections_read_only_and_quiet_store_footer() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let state = with_selection(mode, "cap-note-1");
+            let state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
             assert!(
                 state.collections.iter().any(|c| c.smart),
                 "sample workspace seeds a smart collection"
@@ -1031,8 +1038,8 @@ mod tests {
                 inspector(&state, app::selected_capture(&state).unwrap());
         }
 
-        // Store-backed local mode: SQLite footer cue, no pending-changes noise.
-        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        // Store-backed local mode: SQLite footer cue.
+        let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         state.store_backed = true;
         let note = footer_note(&state);
         assert!(note.contains("local SQLite"), "store footer: {note}");
@@ -1045,7 +1052,7 @@ mod tests {
 
         // Connected MCP: the footer states the connection truth without
         // echoing the sync mode label (rule 8); delete affordance hidden.
-        let mut connected = with_selection(ThemeMode::Dark, "cap-note-1");
+        let mut connected = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         connected.sync_status.connected = true;
         let connected_note = footer_note(&connected);
         assert_eq!(connected_note, "Connected to Essential Space MCP");
@@ -1056,17 +1063,12 @@ mod tests {
         let capture = app::selected_capture(&connected).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&connected, capture);
 
-        // In-memory local mode with a queued change keeps the honest counter.
-        let mut memory = with_selection(ThemeMode::Dark, "cap-voice-1");
-        assert!(footer_note(&memory).contains("no pending changes"));
-        if let Some(task) = app::tasks_for_capture(&memory, "cap-voice-1").first() {
-            let task_id = task.id.clone();
-            update(
-                &mut memory,
-                AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
-            );
-            assert!(footer_note(&memory).contains("pending local change"));
-        }
+        // In-memory local mode states that changes stay in this session.
+        let memory = with_selection(ThemeMode::Dark, "cap-voice-1");
+        assert_eq!(
+            footer_note(&memory),
+            "local space · changes stay in this session"
+        );
     }
 
     #[test]
@@ -1123,20 +1125,24 @@ mod tests {
     #[test]
     fn inspector_tag_chips_render_in_every_theme_and_search_by_tag() {
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
-            let mut state = with_selection(mode, "cap-note-1");
-            if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+            let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+            if let Some(capture) = state
+                .captures
+                .iter_mut()
+                .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            {
                 capture.tags = vec!["design".to_owned(), "meeting".to_owned()];
             }
             let capture = app::selected_capture(&state).unwrap();
             let _element: Element<'_, AppMessage> = inspector(&state, capture);
         }
         // Untagged captures render without a chip row rather than an empty panel.
-        let state = with_selection(ThemeMode::Light, "cap-note-1");
+        let state = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         let capture = app::selected_capture(&state).unwrap();
         assert!(capture.tags.is_empty(), "seeded captures start untagged");
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
         // The chip's click message opens Spotlight prefilled with the tag.
-        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         update(&mut state, AppMessage::SearchByTag("design".to_owned()));
         assert!(state.search_overlay.search_open);
         assert_eq!(state.search_overlay.search_query, "design");
@@ -1145,31 +1151,35 @@ mod tests {
     #[test]
     fn inspector_inline_edit_mode_constructs_saves_and_cancels() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let mut state = with_selection(mode, "cap-note-1");
+            let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
             update(
                 &mut state,
-                AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+                AppMessage::Capture(CaptureMessage::StartEditCapture(
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                )),
             );
             assert_eq!(
                 state.inline_edit.editing_capture_id.as_deref(),
-                Some("cap-note-1")
+                Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             );
             let capture = app::selected_capture(&state).unwrap();
             let _element: Element<'_, AppMessage> = inspector(&state, capture);
         }
 
         // Typing edits the drafts; Save applies them to the capture.
-        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         let original_title = state
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             .unwrap()
             .title
             .clone();
         update(
             &mut state,
-            AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+            AppMessage::Capture(CaptureMessage::StartEditCapture(
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            )),
         );
         update(
             &mut state,
@@ -1192,17 +1202,19 @@ mod tests {
         let saved = state
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             .unwrap();
         assert_eq!(saved.title, "Renamed Note");
         assert_eq!(saved.body, "edited body");
         let _element: Element<'_, AppMessage> = inspector(&state, saved);
 
         // Cancel discards the drafts and exits edit mode untouched.
-        let mut cancel = with_selection(ThemeMode::Dark, "cap-note-1");
+        let mut cancel = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         update(
             &mut cancel,
-            AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+            AppMessage::Capture(CaptureMessage::StartEditCapture(
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            )),
         );
         update(
             &mut cancel,
@@ -1216,7 +1228,7 @@ mod tests {
         let untouched = cancel
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             .unwrap();
         assert_eq!(untouched.title, original_title);
         let _element: Element<'_, AppMessage> = inspector(&cancel, untouched);
@@ -1225,20 +1237,32 @@ mod tests {
     #[test]
     fn inspector_move_to_trash_dispatches_trash_capture() {
         // The destructive row is the soft delete: Move to Trash -> TrashCapture.
-        let mut state = with_selection(ThemeMode::Dark, "cap-note-1");
+        let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         let capture = app::selected_capture(&state).unwrap();
         let _: Element<'_, AppMessage> = inspector(&state, capture);
         update(
             &mut state,
-            AppMessage::Capture(CaptureMessage::TrashCapture("cap-note-1".to_owned())),
+            AppMessage::Capture(CaptureMessage::TrashCapture(
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            )),
         );
-        assert!(state.captures.iter().all(|c| c.id != "cap-note-1"));
-        assert!(state.trashed_captures.iter().any(|c| c.id == "cap-note-1"));
+        assert!(
+            state
+                .captures
+                .iter()
+                .all(|c| c.id != "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        );
         assert!(
             state
                 .trashed_captures
                 .iter()
-                .find(|c| c.id == "cap-note-1")
+                .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        );
+        assert!(
+            state
+                .trashed_captures
+                .iter()
+                .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
                 .unwrap()
                 .deleted_at
                 .is_some(),

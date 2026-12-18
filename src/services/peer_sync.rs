@@ -9,10 +9,9 @@
 //! gated on the unpair-quorum rule (ADR-0005 §5: a lost or unpaired peer can
 //! never deadlock pruning).
 //!
-//! Like every Layer-5 consumer it shares the `SpaceStore`; it never touches
-//! the MCP `SyncAdapter` / `pending_changes` machinery — inbound applies
-//! write entity rows, stamps, cursors, and the event log only, and are quiet
-//! by design (no outbox fan-out for peer writes).
+//! Like every Layer-5 consumer it shares the `SpaceStore`; inbound applies
+//! write entity rows, stamps, cursors, and the event log only, and leave
+//! local rows in the quiet local-only state.
 
 use std::fmt;
 
@@ -408,10 +407,14 @@ impl PeerSyncService {
             .list_captures(LOCAL_SOURCE_ID)
             .await
             .map_err(db_err)?;
-        if captures
-            .iter()
-            .any(|capture| EntityId::parse(&capture.capture_id).is_ok())
-        {
+        let sample_ids: Vec<String> = crate::integrations::mock::sample_captures()
+            .into_iter()
+            .map(|capture| capture.id)
+            .collect();
+        if captures.iter().any(|capture| {
+            EntityId::parse(&capture.capture_id).is_ok()
+                && !sample_ids.contains(&capture.capture_id)
+        }) {
             return Ok(true);
         }
         Ok(self.sealed_event_count().await? > 0)
@@ -2172,30 +2175,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_apply_leaves_mcp_pending_changes_untouched() {
+    async fn inbound_apply_keeps_local_rows_quietly_local() {
         let vault = crate::services::core::crypto::VaultKey::generate();
         let (a, b) = pair_of(&vault).await;
         let capture_id = EntityId::new();
+        let capture_id_str = capture_id.as_str().to_owned();
         let seed = SyncEvent::capture_upsert(&vault, &sample_capture(&capture_id, "Title", "body"))
             .unwrap();
         a.service
             .apply_peer_batch(std::slice::from_ref(&seed))
             .await
             .unwrap();
-        let before: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pending_changes WHERE source_id = 'local'")
-                .fetch_one(b.store.database().pool())
-                .await
-                .unwrap();
         b.service.apply_peer_batch(&[seed]).await.unwrap();
-        let after: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pending_changes WHERE source_id = 'local'")
+        let sync_state: String =
+            sqlx::query_scalar("SELECT sync_state FROM captures WHERE capture_id = ?")
+                .bind(&capture_id_str)
                 .fetch_one(b.store.database().pool())
                 .await
                 .unwrap();
         assert_eq!(
-            before, after,
-            "peer applies never fan out into the MCP outbox"
+            sync_state,
+            crate::database::SYNC_STATE_LOCAL_ONLY,
+            "peer applies stay quiet locally"
         );
     }
 

@@ -636,8 +636,8 @@ mod tests {
         let note = files
             .iter()
             .map(|p| std::fs::read_to_string(p).expect("capture md"))
-            .find(|md| md.contains("id: \"cap-note-1\""))
-            .expect("cap-note-1 exported");
+            .find(|md| md.contains("id: \"0192f1a2-3b4c-4d5e-8f90-1234567890ab\""))
+            .expect("0192f1a2-3b4c-4d5e-8f90-1234567890ab exported");
         assert!(note.contains("---"));
         assert!(note.contains("## Tasks"));
 

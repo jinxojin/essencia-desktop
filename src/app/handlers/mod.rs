@@ -72,7 +72,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             debug!(tab = ?tab, "settings tab selected");
         }
         AppMessage::SearchQueryChanged(query) => {
-            // Non-mutating: typing a query never records a pending sync change.
+            // Non-mutating: typing a query never touches workspace data.
             debug!(query_len = query.chars().count(), "search query changed");
             apply_search_query(state, query, &mut effects);
         }
@@ -207,7 +207,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::SearchMoveSelection(delta) => {
             // Keyboard navigation is pure presentation state: it never
-            // records a pending sync change.
+            // mutates workspace data.
             if !state.search_overlay.search_open {
                 return effects;
             }
@@ -341,99 +341,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::CloseContextMenu => {
             state.context_menu = None;
         }
-        AppMessage::SimulateLoading => {
-            state.load_state = ViewLoadState::Loading;
-            debug!("view load state simulated: loading");
-        }
-        AppMessage::SimulateError(message) => {
-            state.load_state = ViewLoadState::Error(message);
-            debug!("view load state simulated: error");
-        }
-        AppMessage::SimulateEmpty => {
-            state.load_state = ViewLoadState::Empty;
-            debug!("view load state simulated: empty");
-        }
-        AppMessage::DismissError => {
-            state.load_state = ViewLoadState::Ready;
-            debug!("view error dismissed");
-        }
-        AppMessage::ResetMockData => {
-            let store_backed = state.store_backed;
-            state.service.reset();
-            state.captures = state
-                .service
-                .captures()
-                .into_iter()
-                .map(Capture::from)
-                .collect();
-            state.selected_capture = None;
-            state.tasks = state
-                .service
-                .tasks()
-                .into_iter()
-                .map(SpaceTask::from)
-                .collect();
-            state.events = state
-                .service
-                .events()
-                .into_iter()
-                .map(SpaceEvent::from)
-                .collect();
-            state.collections = state
-                .service
-                .collections()
-                .into_iter()
-                .map(Collection::from)
-                .collect();
-            state.clipboard_preview = if store_backed {
-                // The store reload triggered by StoreResetSampleData supplies
-                // the real clipboard state; never show the mock banner in
-                // store-backed mode.
-                None
-            } else {
-                Some(ClipboardPreview::from(state.service.clipboard_preview()))
-            };
-            state.clipboard_handled_text = None;
-            state.clipboard_probe_seq = 0;
-            state.quick_capture = QuickCaptureDraft::default();
-            state.quick_capture_field = QuickCaptureField::Title;
-            close_search(state);
-            state.library_filter = None;
-            state.quick_capture_open = false;
-            if !store_backed {
-                // Sample mode resets to pristine defaults. Store-backed mode
-                // only restores workspace rows: the user's persisted prefs
-                // (sidebar mode, motion, db location) survive the reset.
-                state.sidebar_mode = SidebarMode::Docked;
-                state.reduced_motion = false;
-                state.clipboard_suggest_enabled = true;
-                state.task_reminders_enabled = false;
-                state.task_reminders_fired.clear();
-                state.db_location = String::new();
-            }
-            state.selected_collection = None;
-            state.collection_draft = String::new();
-            state.sync_status = SyncStatus::from(state.service.sync_status());
-            state.pending_changes.clear();
-            state.load_state = ViewLoadState::Ready;
-            state.mcp_auth = McpAuthState::Disconnected;
-            state.mcp_callback_draft.clear();
-            state.mcp_error = None;
-            state.capture_details.clear();
-            state.search_overlay.search_seq = 0;
-            state.search_overlay.mcp_search_captures = None;
-            state.search_overlay.mcp_search_tasks = None;
-            state.persistence_error = None;
-            state.search_overlay.local_search_capture_ids = None;
-            state.search_overlay.local_search_task_ids = None;
-            state.trashed_captures.clear();
-            state.confirming_empty_trash = false;
-            cancel_inline_edit(state);
-            state.context_menu = None;
-            state.toast = None;
-            effects.push(AppEffect::StoreResetSampleData);
-            debug!("synthetic sample data reset");
-        }
         AppMessage::WorkspaceLoaded(result) => match result {
             Ok(data) => {
                 if state.sync_status.connected {
@@ -545,11 +452,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.selected_collection = None;
             state.search_overlay.local_search_capture_ids = None;
             state.search_overlay.local_search_task_ids = None;
-            record_change(
-                state,
-                "workspace-clear",
-                "Cleared the local workspace".to_owned(),
-            );
             effects.push(AppEffect::StoreClearWorkspace);
             debug!("local workspace cleared");
         }

@@ -4,9 +4,9 @@
 //! Essential Space mock flows work end-to-end.
 
 use essencia::app::{
-    self, AppMessage, AppState, CaptureKind, CaptureMessage, ThemeMode, ViewLoadState,
-    WorkspaceView, boot, boot_with_theme, captures_in_collection, library_filtered_captures,
-    open_task_count, search_captures, search_tasks, selected_capture, update,
+    self, AppMessage, CaptureKind, CaptureMessage, ThemeMode, WorkspaceView, boot,
+    captures_in_collection, library_filtered_captures, open_task_count, search_captures,
+    search_tasks, selected_capture, update,
 };
 use essencia::database::DatabaseConfig;
 use essencia::integrations::{IntegrationRegistry, sample_captures, sync_info};
@@ -438,21 +438,14 @@ fn space_service_delegates_sample_data_to_app_state() {
 }
 
 #[test]
-fn sync_adapter_boundary_is_pluggable_and_sequenced() {
-    let mut service = SpaceService::new();
-    let a = service.record_change("quick-capture", "Added sample note".to_owned());
-    let b = service.record_change("task-toggle", "Completed sample task".to_owned());
-    assert_eq!(a.seq, 1);
-    assert_eq!(b.seq, 2);
-    assert_eq!(service.pending_changes().len(), 2);
+fn sync_adapter_boundary_is_pluggable_and_honestly_offline() {
+    let service = SpaceService::new();
     assert!(!service.sync_status().connected);
+    assert_eq!(service.sync_status().mode_label, "LOCAL · MCP OFFLINE");
 
-    let mut adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter::default());
-    let record = adapter.record_change("search", "Query recorded".to_owned());
-    assert_eq!(record.seq, 1);
+    let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter);
     assert!(!adapter.status().connected);
-    adapter.reset();
-    assert!(adapter.pending_changes().is_empty());
+    assert_eq!(adapter.status().mode_label, "LOCAL · MCP OFFLINE");
 }
 
 #[test]
@@ -504,14 +497,14 @@ fn end_to_end_essential_space_flow() {
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: collection_id.clone(),
         }),
     );
     assert!(
         captures_in_collection(&state, &collection_id)
             .iter()
-            .any(|c| c.id == "cap-note-1")
+            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
     );
 
     // Search + inspector selection.
@@ -537,44 +530,9 @@ fn end_to_end_essential_space_flow() {
     );
     assert_eq!(state.captures.len(), 29);
 
-    // Every mutating action recorded a pending change; sync stays offline.
-    assert!(!state.pending_changes.is_empty());
+    // Sync stays honest and offline through every local mutation.
     assert!(!state.sync_status.connected);
     assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
-    assert_eq!(
-        state.pending_changes.len(),
-        state.service.pending_changes().len()
-    );
-
-    // Reset restores pristine sample data and empties the pending queue.
-    let pristine: AppState = boot();
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state.captures, pristine.captures);
-    assert_eq!(state.tasks, pristine.tasks);
-    assert_eq!(state.collections, pristine.collections);
-    assert!(state.pending_changes.is_empty());
-    assert_eq!(state.service, SpaceService::new());
-    assert_eq!(state, pristine);
-}
-
-#[test]
-fn view_load_state_simulations_round_trip() {
-    let mut state = boot_with_theme(ThemeMode::Dark);
-    update(&mut state, AppMessage::SimulateLoading);
-    assert_eq!(state.load_state, ViewLoadState::Loading);
-    update(
-        &mut state,
-        AppMessage::SimulateError("mock failure".to_owned()),
-    );
-    assert_eq!(
-        state.load_state,
-        ViewLoadState::Error("mock failure".to_owned())
-    );
-    update(&mut state, AppMessage::DismissError);
-    assert_eq!(state.load_state, ViewLoadState::Ready);
-    update(&mut state, AppMessage::SimulateEmpty);
-    assert_eq!(state.load_state, ViewLoadState::Empty);
-    assert_eq!(state.theme, ThemeMode::Dark);
 }
 
 #[test]
@@ -586,16 +544,12 @@ fn initial_status_is_honest_about_local_offline_space() {
 }
 
 #[test]
-fn search_typing_never_pollutes_pending_sync_mutations() {
+fn search_typing_stays_honestly_offline() {
     let mut state = boot();
     for query in ["voice", "sample", ""] {
         update(&mut state, AppMessage::SearchQueryChanged(query.to_owned()));
     }
-    assert!(state.pending_changes.is_empty());
-    assert_eq!(
-        state.pending_changes.len(),
-        state.service.pending_changes().len()
-    );
+    assert!(!state.sync_status.connected);
 }
 
 #[test]

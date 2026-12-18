@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn quick_capture_save_creates_note_and_records_change() {
+fn quick_capture_save_creates_note() {
     let mut state = boot();
     update(
         &mut state,
@@ -29,8 +29,6 @@ fn quick_capture_save_creates_note_and_records_change() {
         "capture must carry the real structured created_at stamp"
     );
     assert_eq!(state.quick_capture, QuickCaptureDraft::default());
-    assert_eq!(state.pending_changes.len(), 1);
-    assert_eq!(state.pending_changes[0].kind, "quick-capture");
 }
 
 #[test]
@@ -42,7 +40,6 @@ fn quick_capture_save_ignores_empty_draft() {
         AppMessage::Capture(CaptureMessage::QuickCaptureSave),
     );
     assert_eq!(state.captures.len(), before);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -50,7 +47,6 @@ fn copy_to_clipboard_is_inert_in_the_core_transition() {
     let mut state = boot();
     let fx = update_with_effects(&mut state, AppMessage::CopyToClipboard("boom".to_owned()));
     assert!(fx.is_empty());
-    assert!(state.pending_changes.is_empty());
     // The shell raises the "Copied" toast around the write; the pure
     // core transition itself never shows one.
     assert!(state.toast.is_none());
@@ -198,7 +194,9 @@ fn playback_auto_stops_on_capture_switch_close_and_delete() {
     // Switching to another capture stops the take.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::SelectCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     assert!(fx.contains(&AppEffect::Capture(CaptureEffect::MediaAudioStop)));
     assert!(!state.audio_playback.is_active());
@@ -207,11 +205,11 @@ fn playback_auto_stops_on_capture_switch_close_and_delete() {
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AudioTogglePlay {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             path: "/tmp/media/memo.wav".to_owned(),
         }),
     );
-    // cap-note-1 has no audio_path, but the loaded take still belongs to
+    // 0192f1a2-3b4c-4d5e-8f90-1234567890ab has no audio_path, but the loaded take still belongs to
     // note-1's selection; deselect must release it.
     let fx = update_with_effects(
         &mut state,
@@ -234,7 +232,9 @@ fn playback_auto_stops_on_capture_switch_close_and_delete() {
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Capture(CaptureMessage::DeleteCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::DeleteCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     assert!(!fx.contains(&AppEffect::Capture(CaptureEffect::MediaAudioStop)));
     assert!(state.audio_playback.is_active());
@@ -264,8 +264,6 @@ fn clipboard_capture_consumes_preview() {
         AppMessage::Capture(CaptureMessage::CaptureClipboard),
     );
     assert_eq!(state.captures.len(), 29);
-    assert_eq!(state.pending_changes.len(), 1);
-    assert_eq!(state.pending_changes[0].kind, "clipboard-capture");
 }
 
 #[test]
@@ -310,8 +308,6 @@ fn task_toggle_flips_completion_and_counts_open_tasks() {
     );
     assert_eq!(state.tasks[0].status, TaskStatus::Upcoming);
     assert_eq!(open_task_count(&state), 8);
-    assert_eq!(state.pending_changes.len(), 2);
-    assert_eq!(state.pending_changes[0].kind, "task-toggle");
 }
 
 #[test]
@@ -326,19 +322,19 @@ fn collection_create_and_membership_toggle_round_trip() {
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: created_id.clone(),
         }),
     );
     assert!(
         captures_in_collection(&state, &created_id)
             .iter()
-            .any(|c| c.id == "cap-note-1")
+            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
     );
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: created_id.clone(),
         }),
     );
@@ -346,17 +342,9 @@ fn collection_create_and_membership_toggle_round_trip() {
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: "no-such-collection".to_owned(),
         }),
-    );
-    assert_eq!(
-        state
-            .pending_changes
-            .iter()
-            .filter(|p| p.kind == "collection-membership")
-            .count(),
-        2
     );
 }
 
@@ -368,7 +356,6 @@ fn empty_collection_name_is_ignored() {
         AppMessage::Capture(CaptureMessage::CreateCollection("   ".to_owned())),
     );
     assert_eq!(state.collections.len(), 5);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -384,7 +371,6 @@ fn search_queries_match_captures_and_tasks() {
         AppMessage::SearchQueryChanged("screenshot".to_owned()),
     );
     assert_eq!(filtered_captures(&state).len(), 7);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -414,7 +400,6 @@ fn delete_capture_cleans_all_references() {
     }
     // Deleting `cap-shot-1` also removes its two linked tasks (`task-1`, `task-4`).
     assert_eq!(state.tasks.len(), 10);
-    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-delete");
 }
 
 #[test]
@@ -431,7 +416,10 @@ fn delete_unknown_capture_is_noop() {
 #[test]
 fn capture_related_and_task_queries_resolve() {
     let state = boot();
-    assert_eq!(related_captures(&state, "cap-note-1").len(), 2);
+    assert_eq!(
+        related_captures(&state, "0192f1a2-3b4c-4d5e-8f90-1234567890ab").len(),
+        2
+    );
     assert!(related_captures(&state, "nonexistent").is_empty());
     assert_eq!(tasks_for_capture(&state, "cap-shot-1").len(), 2);
     assert_eq!(captures_in_collection(&state, "col-manual-1").len(), 3);
@@ -452,14 +440,13 @@ fn library_source_counts_cover_all_kinds() {
 }
 
 #[test]
-fn search_typing_records_no_pending_changes() {
+fn search_typing_stays_honestly_offline() {
     let mut state = boot();
     update(
         &mut state,
         AppMessage::SearchQueryChanged("voice".to_owned()),
     );
     update(&mut state, AppMessage::SearchQueryChanged(String::new()));
-    assert!(state.pending_changes.is_empty());
     assert!(!state.sync_status.connected);
 }
 
@@ -506,7 +493,6 @@ fn quick_capture_drawer_toggles_without_mutating() {
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.quick_capture_open);
     assert!(!state.search_overlay.search_open);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -551,10 +537,13 @@ fn open_search_result_selects_capture_and_closes_search_overlay() {
     assert!(state.search_overlay.search_open);
     update(
         &mut state,
-        AppMessage::OpenSearchResult("cap-note-1".to_owned()),
+        AppMessage::OpenSearchResult("0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()),
     );
     assert!(!state.search_overlay.search_open);
-    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(
+        state.selected_capture.as_deref(),
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     assert_eq!(state.view, WorkspaceView::Library);
 }
 
@@ -567,7 +556,6 @@ fn clipboard_banner_can_be_dismissed_without_capturing() {
         AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
     );
     assert!(state.clipboard_preview.is_none());
-    assert!(state.pending_changes.is_empty());
     assert_eq!(state.captures.len(), 28);
 }
 
@@ -742,10 +730,6 @@ fn collection_draft_submit_creates_and_selects_with_fallback() {
         Some(created.id.as_str())
     );
     assert_eq!(state.collection_draft, "");
-    assert_eq!(
-        state.pending_changes.last().unwrap().kind,
-        "collection-create"
-    );
 
     update(
         &mut state,
@@ -797,7 +781,7 @@ fn search_selection_starts_at_zero_and_resets_on_refresh() {
     assert_eq!(state.search_overlay.search_selected_index, 1);
     update(&mut state, AppMessage::ToggleSearch);
     assert_eq!(state.search_overlay.search_selected_index, 0);
-    // CloseOverlay and ResetMockData reset the highlight too.
+    // CloseOverlay resets the highlight too.
     update(&mut state, AppMessage::ToggleSearch);
     update(
         &mut state,
@@ -812,9 +796,8 @@ fn search_selection_starts_at_zero_and_resets_on_refresh() {
         AppMessage::SearchQueryChanged("sample".to_owned()),
     );
     update(&mut state, AppMessage::SearchMoveSelection(3));
-    update(&mut state, AppMessage::ResetMockData);
+    update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.search_overlay.search_selected_index, 0);
-    assert_eq!(state, boot());
 }
 
 #[test]
@@ -828,7 +811,8 @@ fn search_close_paths_reset_query_selection_and_cached_hits() {
         AppMessage::SearchQueryChanged("sample".to_owned()),
     );
     update(&mut state, AppMessage::SearchMoveSelection(2));
-    state.search_overlay.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+    state.search_overlay.local_search_capture_ids =
+        Some(vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()]);
     state.search_overlay.local_search_task_ids = Some(vec!["task-1".to_owned()]);
     state.search_overlay.mcp_search_captures = Some(Vec::new());
     state.search_overlay.mcp_search_tasks = Some(Vec::new());
@@ -850,7 +834,8 @@ fn search_close_paths_reset_query_selection_and_cached_hits() {
         AppMessage::SearchQueryChanged("sample".to_owned()),
     );
     update(&mut state, AppMessage::SearchMoveSelection(1));
-    state.search_overlay.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
+    state.search_overlay.local_search_capture_ids =
+        Some(vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()]);
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.search_overlay.search_open);
     assert!(state.search_overlay.search_query.is_empty());
@@ -925,8 +910,7 @@ fn search_move_selection_clamps_at_top_and_bottom() {
         AppMessage::SearchMoveSelection(total as i32 + 2),
     );
     assert_eq!(state.search_overlay.search_selected_index, total - 1);
-    // Navigation never records a pending sync change.
-    assert!(state.pending_changes.is_empty());
+    // Navigation never mutates workspace data.
     assert!(!state.sync_status.connected);
 }
 
@@ -934,7 +918,7 @@ fn search_move_selection_clamps_at_top_and_bottom() {
 fn quick_capture_cycle_field_walks_fields_forward_and_back() {
     let mut state = boot();
     assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
-    // Closed modal: cycling is a no-op with zero recorded changes.
+    // Closed modal: cycling is a no-op.
     let before = state.clone();
     update(
         &mut state,
@@ -978,8 +962,7 @@ fn quick_capture_cycle_field_walks_fields_forward_and_back() {
         AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: true }),
     );
     assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
-    // Tab cycling never records a pending sync change.
-    assert!(state.pending_changes.is_empty());
+    // Tab cycling never mutates workspace data.
 }
 
 #[test]
@@ -1035,7 +1018,6 @@ fn quick_capture_field_syncs_with_text_changes_and_resets() {
     assert_eq!(state.quick_capture_field, QuickCaptureField::Due);
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
-    // ResetMockData resets to Title and the pristine sample state.
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
@@ -1045,9 +1027,6 @@ fn quick_capture_field_syncs_with_text_changes_and_resets() {
         AppMessage::Capture(CaptureMessage::QuickCaptureCycleField { reverse: false }),
     );
     assert_eq!(state.quick_capture_field, QuickCaptureField::Details);
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state.quick_capture_field, QuickCaptureField::Title);
-    assert_eq!(state, boot());
 }
 
 #[test]
@@ -1057,10 +1036,9 @@ fn search_move_selection_is_noop_outside_the_overlay() {
     update(&mut state, AppMessage::SearchMoveSelection(1));
     assert_eq!(state, before);
     update(&mut state, AppMessage::ToggleSearch);
-    // Open but empty query: still a no-op with zero recorded changes.
+    // Open but empty query: still a no-op.
     update(&mut state, AppMessage::SearchMoveSelection(1));
     assert_eq!(state.search_overlay.search_selected_index, 0);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1083,7 +1061,6 @@ fn search_activate_selected_opens_highlighted_capture() {
     assert_eq!(state.view, WorkspaceView::Library);
     assert_eq!(state.search_overlay.search_selected_index, 0);
     // Opening a search result is presentation-only: nothing queued to sync.
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1115,8 +1092,6 @@ fn search_activate_selected_toggles_highlighted_task() {
         .find(|t| t.id == wanted)
         .expect("highlighted task");
     assert_eq!(toggled.status, TaskStatus::Completed);
-    assert_eq!(state.pending_changes.len(), 1);
-    assert_eq!(state.pending_changes[0].kind, "task-toggle");
 }
 
 #[test]
@@ -1137,7 +1112,6 @@ fn search_activate_selected_is_noop_when_out_of_range_or_closed() {
     // repeatedly and checking the highlight stays valid.
     update(&mut state, AppMessage::SearchMoveSelection(total as i32));
     assert!(state.search_overlay.search_selected_index < total);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1160,7 +1134,6 @@ fn image_lightbox_open_and_close_are_presentation_only() {
     assert_eq!(lightbox.title, "Sample screenshot");
     assert_eq!(lightbox.caption.as_deref(), Some("Desk setup"));
     // Presentation-only: raising the viewer queues no sync change.
-    assert!(state.pending_changes.is_empty());
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::CloseImageLightbox),
@@ -1208,7 +1181,6 @@ fn close_overlay_closes_image_lightbox_before_every_other_tier() {
     // Fourth tier: the inspector is dismissed last.
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.selected_capture, None);
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1284,7 +1256,7 @@ fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
             seq: 1,
             query: "sample".to_owned(),
             result: Ok(Box::new(LocalSearchHits {
-                capture_ids: vec!["cap-note-1".to_owned()],
+                capture_ids: vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()],
                 task_ids: Vec::new(),
             })),
         },
@@ -1297,7 +1269,10 @@ fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
             seq: 2,
             query: "sampl".to_owned(),
             result: Ok(Box::new(LocalSearchHits {
-                capture_ids: vec!["cap-web-1".to_owned(), "cap-note-1".to_owned()],
+                capture_ids: vec![
+                    "cap-web-1".to_owned(),
+                    "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+                ],
                 task_ids: vec!["task-1".to_owned()],
             })),
         },
@@ -1306,7 +1281,10 @@ fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
         .iter()
         .map(|c| c.id.as_str())
         .collect();
-    assert_eq!(capture_ids, vec!["cap-web-1", "cap-note-1"]);
+    assert_eq!(
+        capture_ids,
+        vec!["cap-web-1", "0192f1a2-3b4c-4d5e-8f90-1234567890ab"]
+    );
     let task_ids: Vec<&str> = search_tasks(&state, "sampl")
         .iter()
         .map(|t| t.id.as_str())
@@ -1326,14 +1304,13 @@ fn fts_hits_reorder_results_and_stale_seq_replies_are_dropped() {
     );
     assert!(search_captures(&state, "sampl").is_empty());
     // Typing a fresh query drops the ordering back to the substring
-    // filter and records no pending sync change.
+    // filter and stays non-mutating.
     update(
         &mut state,
         AppMessage::SearchQueryChanged("sample".to_owned()),
     );
     assert!(state.search_overlay.local_search_capture_ids.is_none());
     assert!(!search_captures(&state, "sample").is_empty());
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1511,7 +1488,7 @@ fn smart_collections_refuse_manual_toggles_and_evaluate_rules_live() {
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: "col-smart-1".to_owned(),
         }),
     );
@@ -1715,12 +1692,6 @@ fn quick_capture_submit_creates_processing_capture_and_ai_effect() {
             AppEffect::Ai(AiEffect::AiProcessCapture { .. })
         ]
     ));
-    assert!(
-        state
-            .pending_changes
-            .iter()
-            .any(|c| c.kind == "quick-capture")
-    );
 }
 
 #[test]
@@ -1816,7 +1787,10 @@ fn failed_voice_stop_creates_no_capture() {
 fn smart_collections_match_tag_hash_and_voice_rules_case_insensitively() {
     let mut state = boot();
     for (id, tags) in [
-        ("cap-note-1", vec!["Design".to_owned()]),
+        (
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
+            vec!["Design".to_owned()],
+        ),
         ("cap-shot-1", vec!["meeting".to_owned()]),
     ] {
         if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
@@ -1853,9 +1827,9 @@ fn smart_collections_match_tag_hash_and_voice_rules_case_insensitively() {
             .map(|c| c.id.clone())
             .collect::<Vec<_>>()
     };
-    assert!(ids("col-design").contains(&"cap-note-1".to_owned()));
+    assert!(ids("col-design").contains(&"0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()));
     assert!(ids("col-meet").contains(&"cap-shot-1".to_owned()));
-    assert!(!ids("col-meet").contains(&"cap-note-1".to_owned()));
+    assert!(!ids("col-meet").contains(&"0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()));
     let voice = ids("col-voice");
     assert!(voice.contains(&"cap-voice-1".to_owned()));
     assert!(voice.contains(&"cap-audio-x".to_owned()));
@@ -1864,15 +1838,22 @@ fn smart_collections_match_tag_hash_and_voice_rules_case_insensitively() {
 #[test]
 fn search_captures_matches_tag_substrings_case_insensitively() {
     let mut state = boot();
-    if let Some(note) = state.captures.iter_mut().find(|c| c.id == "cap-note-1") {
+    if let Some(note) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
         note.tags = vec!["gyrate".to_owned()];
     }
     let hits = search_captures(&state, "GYRAT");
-    assert!(hits.iter().any(|c| c.id == "cap-note-1"));
+    assert!(
+        hits.iter()
+            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     assert!(
         !search_captures(&state, "gyratnope")
             .iter()
-            .any(|c| c.id == "cap-note-1")
+            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
     );
 }
 
@@ -1915,7 +1896,6 @@ fn trash_capture_hides_capture_and_linked_task_visibility() {
     assert_eq!(state.trashed_captures[0].id, "cap-shot-1");
     assert!(state.trashed_captures[0].deleted_at.is_some());
     assert!(state.selected_capture.is_none());
-    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-trash");
     // Linked tasks stay in state.tasks but are hidden until restore.
     assert_eq!(state.tasks.len(), 12);
     assert_eq!(visible_tasks(&state).len(), 10);
@@ -1977,10 +1957,6 @@ fn restore_capture_reveals_capture_and_linked_tasks_again() {
         AppMessage::Capture(CaptureMessage::RestoreCapture("nope".to_owned())),
     );
     assert!(fx.is_empty());
-    assert_eq!(
-        state.pending_changes.last().unwrap().kind,
-        "capture-restore"
-    );
 }
 
 #[test]
@@ -2015,7 +1991,6 @@ fn permanently_delete_capture_purges_trashed_capture_everywhere() {
         )),
     );
     assert!(fx.is_empty(), "unknown purge stays quiet");
-    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-purge");
 }
 
 #[test]
@@ -2060,7 +2035,6 @@ fn empty_trash_requires_confirmation() {
     assert!(fx.contains(&AppEffect::Capture(CaptureEffect::StoreEmptyTrash)));
     assert!(!state.confirming_empty_trash);
     assert!(state.trashed_captures.is_empty());
-    assert_eq!(state.pending_changes.last().unwrap().kind, "trash-empty");
 }
 
 #[test]
@@ -2069,19 +2043,24 @@ fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
     let original = state
         .captures
         .iter()
-        .find(|c| c.id == "cap-note-1")
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
         .unwrap()
         .title
         .clone();
     assert!(state.selected_capture.is_none());
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
-    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(
+        state.selected_capture.as_deref(),
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     assert_eq!(
         state.inline_edit.editing_capture_id.as_deref(),
-        Some("cap-note-1")
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
     );
     assert!(state.inline_edit.edit_title_draft == original);
     update(
@@ -2099,7 +2078,7 @@ fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
     // An empty title draft keeps the stored title.
     assert!(fx.contains(&AppEffect::Capture(
         CaptureEffect::StoreUpdateCaptureContent {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             title: String::new(),
             body: "Draft only".to_owned(),
         }
@@ -2107,7 +2086,7 @@ fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
     let capture = state
         .captures
         .iter()
-        .find(|c| c.id == "cap-note-1")
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
         .unwrap();
     assert_eq!(capture.title, original);
     assert_eq!(capture.body, "Draft only");
@@ -2119,7 +2098,9 @@ fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
 
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(
         &mut state,
@@ -2136,11 +2117,10 @@ fn inline_edit_lifecycle_updates_and_persists_title_and_body() {
     let capture = state
         .captures
         .iter()
-        .find(|c| c.id == "cap-note-1")
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
         .unwrap();
     assert_eq!(capture.title, "Renamed note");
     assert_eq!(capture.body, "Edited body");
-    assert_eq!(state.pending_changes.last().unwrap().kind, "capture-edit");
 }
 
 #[test]
@@ -2148,7 +2128,9 @@ fn cancel_capture_edit_discards_drafts_and_unknown_start_is_noop() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(
         &mut state,
@@ -2164,7 +2146,7 @@ fn cancel_capture_edit_discards_drafts_and_unknown_start_is_noop() {
         state
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             .unwrap()
             .title
             != "Never saved"
@@ -2189,7 +2171,9 @@ fn context_menu_lifecycle_anchors_at_cursor_and_toggles_share() {
     assert_eq!(state.cursor_position, (120.0, 80.0));
     update(
         &mut state,
-        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     let menu = state.context_menu.clone().expect("menu opened");
     assert_eq!(menu.anchor, (120.0, 80.0));
@@ -2238,12 +2222,14 @@ fn copy_capture_and_collection_as_close_the_menu_and_report_status() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::OpenContextMenu(ContextMenuTarget::Capture("cap-note-1".to_owned())),
+        AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             format: ShareFormat::Markdown,
         }),
     );

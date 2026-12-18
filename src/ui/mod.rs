@@ -2271,7 +2271,7 @@ mod tests {
         assert!(options.no_motion);
         assert!(options.boot().reduced_motion);
 
-        // Combines with every other flag and never records pending changes.
+        // Combines with every other flag and stays purely local.
         let combined = LaunchOptions::parse(args(&[
             "--dark",
             "--no-motion",
@@ -2285,7 +2285,6 @@ mod tests {
         assert_eq!(state.theme, ThemeMode::Dark);
         assert!(state.search_overlay.search_open);
         assert_eq!(state.search_overlay.search_query, "voice");
-        assert!(state.pending_changes.is_empty());
     }
 
     #[test]
@@ -3063,13 +3062,13 @@ mod tests {
         let capture = state
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
             .expect("seeded note");
         assert_eq!(
             share_clipboard_text(
                 &state,
                 &AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                    capture_id: "cap-note-1".to_owned(),
+                    capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
                     format: app::ShareFormat::Markdown,
                 }),
             ),
@@ -3143,14 +3142,16 @@ mod tests {
     fn copy_capture_as_dispatch_writes_clipboard_and_closes_the_menu() {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         shell.app.context_menu = Some(app::ContextMenuState {
-            target: app::ContextMenuTarget::Capture("cap-note-1".to_owned()),
+            target: app::ContextMenuTarget::Capture(
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            ),
             anchor: (10.0, 10.0),
             share_expanded: true,
         });
         let task = update_shell(
             &mut shell,
             UiMessage::App(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                capture_id: "cap-note-1".to_owned(),
+                capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
                 format: app::ShareFormat::Markdown,
             })),
         );

@@ -57,12 +57,12 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   `for_you.rs`, `library.rs`, `inspector.rs`, `collections.rs`, `settings.rs`,
   `modals.rs`, `media.rs`, `mod.rs`): fixed 260px sidebar with top geometric
   Search icon, 3 calm bordered nav items (`For you`, `Library`, `Collections`),
-  and a bottom utility footer (`Settings` + pending-change indicator),
+  and a bottom utility footer (`Settings` + local persistence indicator),
   `For you` overview, `Library` with `From clipboard` + clickable filter chips
   + 2-column masonry grid (two independent-height columns via the pure
   `masonry_columns` partition), 340px right Detail Inspector (uppercase Doto
   summary, tasks, links, related captures, collections, delete), `Collections`,
-  and `Settings` (appearance + MCP connection & pending change queue).
+  and `Settings` (appearance + MCP connection status).
 - [x] Centered modal overlays replace the old inline panels: playful centered
   Quick Capture dialog and dead-middle Spotlight Search (`modals.rs`) —
   Round 1: one unified widget tree with a stable input `Id` so focus, caret,
@@ -83,7 +83,7 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 ## Phase 5 — Persistence (SQLite + FTS5) — ✅ done (2026-12-07)
 - [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` + `iced/tokio` (`rust-version = 1.94`, ADR-0002).
 - [x] MCP-ready, source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 BM25 search (`src/database`), std platform data path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
-- [x] Opaque `StoreRuntime` & `AppEffect` persistence pipeline (`src/app/store_runtime.rs`, `src/app/mod.rs`), `--db <path>` / `--memory` CLI flags with session-only `--dark`/`--no-motion` overrides (`src/ui/mod.rs`), Settings DB location + Clear workspace + Reset sample data, and non-destructive persistence error banners.
+- [x] Opaque `StoreRuntime` & `AppEffect` persistence pipeline (`src/app/store_runtime.rs`, `src/app/mod.rs`), `--db <path>` / `--memory` CLI flags with session-only `--dark`/`--no-motion` overrides (`src/ui/mod.rs`), Settings DB location + Clear workspace, and non-destructive persistence error banners.
 
 ## Phase 6 — Essential Space MCP client & OAuth 2.1 — 🔄 in progress (client proven against server; upstream account gate active)
 - [x] Verified read-only MCP v1.0 discovery against `https://mcp.essential.com/mcp` (`docs/MCP_SPEC.md`, 13 tools, OAuth 2.1 PKCE + RFC 7591 at `https://mcp.nothing.tech`).

@@ -247,7 +247,7 @@ pub struct DbCapture {
 }
 
 // ---------------------------------------------------------------------------
-// Tasks / events / collections / pending changes
+// Tasks / events / collections
 // ---------------------------------------------------------------------------
 
 /// Fields for inserting a task.
@@ -452,19 +452,6 @@ pub struct DbCollection {
     pub raw_payload_json: Option<String>,
     /// Assigned capture identifiers.
     pub capture_ids: Vec<String>,
-}
-
-/// A queued mutation waiting for MCP sync (`pending_changes`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbPendingChange {
-    /// Monotonic sequence number.
-    pub seq: i64,
-    /// Queued-for workspace source.
-    pub source_id: String,
-    /// Change kind label, e.g. `"quick-capture"`.
-    pub kind: String,
-    /// Human-readable summary.
-    pub summary: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,71 +1964,6 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
-    // -- pending changes -----------------------------------------------------
-
-    /// Queue a mutation for MCP sync; returns its monotonic sequence number.
-    pub async fn record_pending_change(
-        &self,
-        source_id: &str,
-        kind: &str,
-        summary: &str,
-    ) -> Result<i64, DbError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO pending_changes (source_id, kind, summary) VALUES (?, ?, ?)")
-            .bind(source_id)
-            .bind(kind)
-            .bind(summary)
-            .execute(tx.as_mut())
-            .await?;
-        let seq = sqlx::query_scalar::<_, i64>("SELECT last_insert_rowid()")
-            .fetch_one(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(seq)
-    }
-
-    /// All queued changes for `source_id`, oldest first.
-    pub async fn list_pending_changes(
-        &self,
-        source_id: &str,
-    ) -> Result<Vec<DbPendingChange>, DbError> {
-        let rows = sqlx::query(
-            "SELECT seq, source_id, kind, summary FROM pending_changes \
-             WHERE source_id = ? ORDER BY seq",
-        )
-        .bind(source_id)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(DbPendingChange {
-                    seq: get_i64(row, "seq")?,
-                    source_id: get_str(row, "source_id")?,
-                    kind: get_str(row, "kind")?,
-                    summary: get_str(row, "summary")?,
-                })
-            })
-            .collect()
-    }
-
-    /// Drop one queued change by sequence number.
-    pub async fn delete_pending_change(&self, seq: i64) -> Result<bool, DbError> {
-        let result = sqlx::query("DELETE FROM pending_changes WHERE seq = ?")
-            .bind(seq)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Drop all queued changes for `source_id`; returns how many were removed.
-    pub async fn clear_pending_changes(&self, source_id: &str) -> Result<u64, DbError> {
-        let result = sqlx::query("DELETE FROM pending_changes WHERE source_id = ?")
-            .bind(source_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
     // -- settings ------------------------------------------------------------
 
     /// Insert or replace a setting (settings are global, not per-source).
@@ -2113,7 +2035,6 @@ impl Database {
             "DELETE FROM tasks WHERE source_id = ?",
             "DELETE FROM events WHERE source_id = ?",
             "DELETE FROM collections WHERE source_id = ?",
-            "DELETE FROM pending_changes WHERE source_id = ?",
         ] {
             sqlx::query(sql)
                 .bind(source_id)
@@ -3093,7 +3014,6 @@ mod tests {
             "events",
             "collections",
             "collection_captures",
-            "pending_changes",
             "settings",
             "captures_fts",
             "tasks_fts",
@@ -3713,7 +3633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_and_pending_changes_roundtrip_with_seq_ordering() {
+    async fn settings_roundtrip_upserts_and_deletes() {
         let db = mem_db().await;
         db.set_setting("theme", "dark").await.expect("set");
         db.set_setting("theme", "light").await.expect("upsert");
@@ -3728,41 +3648,6 @@ mod tests {
         );
         assert!(db.delete_setting("theme").await.expect("del"));
         assert!(!db.delete_setting("theme").await.expect("second del"));
-
-        db.upsert_workspace_source(&WorkspaceSource::for_mcp("p6", "MCP six"))
-            .await
-            .expect("mcp source");
-        let mcp = "mcp:p6";
-        let seq1 = db
-            .record_pending_change(LOCAL_SOURCE_ID, "quick-capture", "Added note")
-            .await
-            .expect("seq1");
-        let seq2 = db
-            .record_pending_change(mcp, "task-toggle", "Toggled")
-            .await
-            .expect("seq2");
-        assert!(seq2 > seq1, "seq is globally monotonic");
-        let local = db
-            .list_pending_changes(LOCAL_SOURCE_ID)
-            .await
-            .expect("pending");
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0].kind, "quick-capture");
-        assert_eq!(
-            db.list_pending_changes(mcp)
-                .await
-                .expect("pending mcp")
-                .len(),
-            1
-        );
-        assert!(db.delete_pending_change(seq1).await.expect("del pending"));
-        assert_eq!(db.clear_pending_changes(mcp).await.expect("clear"), 1);
-        assert!(
-            db.list_pending_changes(mcp)
-                .await
-                .expect("cleared")
-                .is_empty()
-        );
     }
 
     #[tokio::test]
@@ -3795,9 +3680,6 @@ mod tests {
         })
         .await
         .expect("col l");
-        db.record_pending_change(LOCAL_SOURCE_ID, "quick-capture", "Local change")
-            .await
-            .expect("pending l");
         db.set_setting("theme", "dark").await.expect("setting");
 
         db.clear_source_data(LOCAL_SOURCE_ID).await.expect("clear");
@@ -3819,12 +3701,6 @@ mod tests {
             db.list_collections(LOCAL_SOURCE_ID)
                 .await
                 .expect("col")
-                .is_empty()
-        );
-        assert!(
-            db.list_pending_changes(LOCAL_SOURCE_ID)
-                .await
-                .expect("p")
                 .is_empty()
         );
         assert!(

@@ -41,10 +41,10 @@ pub use domain::{
     LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState,
     McpSyncData, NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync,
     PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome,
-    PendingChange, PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab,
-    SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone,
-    TodoSuggestion, TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
+    StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone, TodoSuggestion,
+    TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
+    WorkspaceView,
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
@@ -279,13 +279,13 @@ pub enum CaptureMessage {
     ToggleQuickCapture,
     /// Cycle the focused Quick Capture input field (Tab forward, Shift+Tab
     /// reverse) while the modal is open: Title -> Details -> Due -> Title.
-    /// Presentation-only: never records a pending sync change.
+    /// Presentation-only: never mutates workspace data.
     QuickCaptureCycleField {
         /// Shift+Tab cycles backwards (Title -> Due -> Details -> Title).
         reverse: bool,
     },
     /// Open the centered dark-scrim image lightbox over the current view
-    /// (Slice 2B). Presentation-only: never records a pending sync change.
+    /// (Slice 2B). Presentation-only: never mutates workspace data.
     OpenImageLightbox {
         /// Image asset path (or embedded sample key) to view full-size.
         path: String,
@@ -714,7 +714,7 @@ pub enum AppMessage {
     /// Toggle one For You filter pill (mobile 2026-12-14 bucket style):
     /// selecting a bucket shows only that bucket's section, and re-tapping
     /// the selected pill clears back to the full partitioned home.
-    /// Presentation-only: never records a pending sync change.
+    /// Presentation-only: never mutates workspace data.
     ToggleForYouBucket(ForYouBucket),
     /// Open or close the centered Search command-palette dialog.
     ToggleSearch,
@@ -728,28 +728,28 @@ pub enum AppMessage {
     /// sixth.
     CloseOverlay,
     /// Collapse the sidebar from Docked (or Overlay) to Hidden.
-    /// Presentation-only: never records a pending sync change.
+    /// Presentation-only: never mutates workspace data.
     HideSidebar,
     /// Raise the sidebar as a floating overlay above the content.
-    /// Presentation-only: never records a pending sync change.
+    /// Presentation-only: never mutates workspace data.
     OpenSidebarOverlay,
     /// Pin the sidebar back to the Docked layout. Presentation-only:
-    /// never records a pending sync change.
+    /// never mutates workspace data.
     PinSidebar,
     /// Flip the sidebar Dock/Undock state (Ctrl+B): Docked -> Hidden
     /// (immediately undocks and slides away), Hidden or Overlay -> Docked
-    /// (re-docks). Presentation-only: never records a pending sync change.
+    /// (re-docks). Presentation-only: never mutates workspace data.
     ToggleSidebar,
     /// Flip the reduced-motion preference: when enabled, damped-spring
     /// animations collapse to instant 0ms snaps. Presentation-only:
-    /// never records a pending sync change.
+    /// never mutates workspace data.
     ToggleReducedMotion,
     /// Select a capture from the Search overlay and close the overlay.
     OpenSearchResult(String),
     /// Move the Search overlay highlight by `delta` rows across the combined
     /// captures-then-tasks result list, clamping at the first row (0) and the
     /// last row (total - 1) instead of wrapping around. No-op when Search is
-    /// closed or the query is empty; never records a pending sync change.
+    /// closed or the query is empty; never mutates workspace data.
     SearchMoveSelection(i32),
     /// Activate the highlighted Search overlay row: opens the highlighted
     /// capture (closing Search) or toggles the highlighted task's completion.
@@ -765,16 +765,6 @@ pub enum AppMessage {
     /// OS notification. `(task_id, due_at)` pairs already announced this
     /// session are never re-announced.
     TaskReminderTick,
-    /// Simulate the current view entering the loading state.
-    SimulateLoading,
-    /// Simulate the current view entering an error state.
-    SimulateError(String),
-    /// Simulate the current view entering the empty state.
-    SimulateEmpty,
-    /// Return from an error state back to ready.
-    DismissError,
-    /// Restore the pristine synthetic sample data.
-    ResetMockData,
     /// Full local SQLite workspace loaded by the [`StoreRuntime`] (Phase 5D).
     /// Never overwrites live connected MCP captures/tasks.
     WorkspaceLoaded(Result<Box<LocalWorkspaceData>, String>),
@@ -1232,8 +1222,6 @@ pub enum AppEffect {
     },
     /// Delete all local workspace rows (never re-seeding).
     StoreClearWorkspace,
-    /// Restore the pristine synthetic samples inside the store.
-    StoreResetSampleData,
     /// Reload the full local workspace and preferences from the store.
     StoreReloadWorkspace,
     /// Persist the opt-in task due reminders toggle.
@@ -1335,7 +1323,6 @@ impl AppEffect {
             | Self::StoreSaveReducedMotion { .. }
             | Self::StoreSaveTaskReminders { .. }
             | Self::StoreClearWorkspace
-            | Self::StoreResetSampleData
             | Self::StoreReloadWorkspace => true,
         }
     }
@@ -1638,10 +1625,8 @@ pub struct AppState {
     /// Honest MCP sync status (never claims a connection).
     pub sync_status: SyncStatus,
     /// Device-to-device peer-sync panel state (Phase B4a/D11) — fully
-    /// separate from MCP `sync_status` and `pending_changes`.
+    /// separate from MCP `sync_status`.
     pub peer_sync: PeerSyncState,
-    /// Locally recorded changes waiting to sync once MCP exists.
-    pub pending_changes: Vec<PendingChange>,
     /// Services facade producing sample data and the sync boundary.
     pub service: SpaceService,
     /// Live Essential Space MCP OAuth lifecycle state.
@@ -1658,7 +1643,7 @@ pub struct AppState {
     pub db_location: String,
     /// `true` once a real SQLite workspace has been loaded via
     /// [`AppMessage::WorkspaceLoaded`]: local mutations persist to the store
-    /// directly, so they must never queue phantom MCP pending changes.
+    /// directly.
     pub store_backed: bool,
     /// Grouped ManagedAiState state.
     pub managed_ai: ManagedAiState,
@@ -1810,7 +1795,6 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         collection_draft: String::new(),
         sync_status: SyncStatus::from(service.sync_status()),
         peer_sync: PeerSyncState::default(),
-        pending_changes: Vec::new(),
         service,
         mcp_auth: McpAuthState::Disconnected,
         mcp_callback_draft: String::new(),
@@ -1971,7 +1955,7 @@ fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
 /// Mint a fresh local entity identifier (ADR-0008 §5): UUIDv7, so ids minted
 /// across devices sort by creation time — the canonical id `essencia-core`
 /// uses for new entities (`ids::new_entity_id()`). Seeded sample/mock ids
-/// (`cap-note-1`, `task-1`, `evt-1`, …) are display fixtures and are never
+/// (`0192f1a2-3b4c-4d5e-8f90-1234567890ab`, `task-1`, `evt-1`, …) are display fixtures and are never
 /// re-minted; only newly created local entities get UUIDv7 ids.
 fn new_local_id() -> String {
     Uuid::now_v7().to_string()
@@ -2013,7 +1997,7 @@ fn open_quick_capture_media(state: &mut AppState) {
 }
 
 /// Create a new manual collection; returns its id (empty when the name is
-/// blank). Always records a pending change so the sync screen stays honest.
+/// blank).
 fn create_collection(state: &mut AppState, name: String) -> String {
     let name = name.trim().to_owned();
     if name.is_empty() {
@@ -2027,30 +2011,8 @@ fn create_collection(state: &mut AppState, name: String) -> String {
         rule: None,
         capture_ids: Vec::new(),
     });
-    record_change(
-        state,
-        "collection-create",
-        format!("Created collection {id}"),
-    );
     debug!("collection created");
     id
-}
-
-/// Record a local pending change through the service's sync boundary.
-fn record_change(state: &mut AppState, kind: &'static str, summary: String) {
-    if state.store_backed {
-        // SQLite is authoritative locally: mutations persist immediately and
-        // nothing is queued for an MCP sync, so no phantom pending change.
-        debug!("local store mutation persisted without queueing a sync change");
-        return;
-    }
-    let record = state.service.record_change(kind, summary);
-    state.pending_changes.push(PendingChange {
-        seq: record.seq,
-        kind: record.kind,
-        summary: record.summary,
-    });
-    state.sync_status = SyncStatus::from(state.service.sync_status());
 }
 
 /// Discard inline capture-edit mode and its drafts.

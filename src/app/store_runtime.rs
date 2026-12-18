@@ -661,18 +661,6 @@ impl StoreRuntime {
                     ))),
                 }
             }
-            AppEffect::StoreResetSampleData => {
-                match store
-                    .reset_sample_data()
-                    .await
-                    .map_err(|err| err.to_string())
-                {
-                    Ok(()) => Some(self.reload_unlocked().await),
-                    Err(err) => Some(AppMessage::PersistenceFailed(format!(
-                        "reset sample data failed: {err}"
-                    ))),
-                }
-            }
             AppEffect::StoreReloadWorkspace => Some(self.reload_message().await),
             AppEffect::Backup(BackupEffect::StoreExportBackup {
                 exports_root,
@@ -949,7 +937,11 @@ mod tests {
         assert_eq!(data.sidebar_mode, SidebarMode::Docked);
         assert!(!data.reduced_motion);
         assert!(data.clipboard_preview.is_none());
-        assert!(data.captures.iter().any(|c| c.id == "cap-note-1"));
+        assert!(
+            data.captures
+                .iter()
+                .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        );
     }
 
     #[tokio::test]
@@ -1344,7 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_workspace_then_reset_sample_data() {
+    async fn clear_workspace_empties_the_local_workspace() {
         let runtime = runtime();
         let data = loaded(
             runtime
@@ -1356,14 +1348,6 @@ mod tests {
         assert!(data.captures.is_empty());
         assert!(data.tasks.is_empty());
         assert!(data.collections.is_empty());
-        let data = loaded(
-            runtime
-                .execute(AppEffect::StoreResetSampleData)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(data.captures.len(), 28);
-        assert_eq!(data.tasks.len(), 12);
     }
 
     #[tokio::test]
@@ -1711,7 +1695,7 @@ mod tests {
             runtime
                 .clone()
                 .execute(AppEffect::Capture(CaptureEffect::StoreRestoreCapture {
-                    capture_id: "cap-note-1".to_owned(),
+                    capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
                 }))
                 .await,
             None,
@@ -2335,7 +2319,7 @@ mod tests {
                 .clone()
                 .execute(AppEffect::Capture(
                     CaptureEffect::StoreUpdateCaptureContent {
-                        capture_id: "cap-note-1".to_owned(),
+                        capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
                         title: "Edited inline".to_owned(),
                         body: "Edited body".to_owned(),
                     }
@@ -2348,8 +2332,8 @@ mod tests {
         let edited = data
             .captures
             .iter()
-            .find(|c| c.id == "cap-note-1")
-            .expect("cap-note-1");
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            .expect("0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         assert_eq!(edited.title, "Edited inline");
         assert_eq!(edited.body, "Edited body");
     }

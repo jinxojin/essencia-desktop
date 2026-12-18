@@ -46,7 +46,7 @@ All added crates (`sqlx`, `tokio`, `serde`, `serde_json`) are dual-licensed
 
 - Builds require Rust `1.94+`.
 - `migrations/0001_initial.sql` is embedded at compile time via `sqlx::migrate!`.
-- Local-only mode stays quiet (`sync_state = 'local_only'`; `pending_changes`
-  queues mutations only for configured MCP sources).
+- Local-only mode stays quiet (`sync_state = 'local_only'`; mutations on
+  configured MCP sources are marked `sync_state = 'pending_push'`).
 - FTS5 tables (`captures_fts`, `tasks_fts`) are kept synchronized by SQLite
   triggers and always filtered by active `source_id`.

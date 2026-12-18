@@ -403,7 +403,7 @@ pub struct RecordedVoiceClip {
 
 /// Opened image lightbox modal (Slice 2B): the centered dark-scrim viewer
 /// raised when a Detail Inspector screenshot preview is clicked.
-/// Presentation-only — never a pending sync change.
+/// Presentation-only — never mutates workspace data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageLightboxState {
     /// Image asset path (or embedded sample key) being viewed full-size.
@@ -1098,7 +1098,7 @@ pub struct PendingPairRequest {
 }
 
 /// Pure Layer-1 peer-sync state (Settings -> Peer Sync). Deliberately
-/// separate from [`SyncStatus`] (Essential MCP) and `pending_changes`:
+/// separate from [`SyncStatus`] (Essential MCP):
 /// neither ever drives this panel, and this panel never claims an MCP
 /// connection. `Debug` redacts the pairing code and paste draft, both of
 /// which can carry vault material.
@@ -1636,17 +1636,6 @@ pub enum McpAuthState {
         granted_scopes: Vec<String>,
         health_note: Option<String>,
     },
-}
-
-/// A local change recorded by the app, waiting to sync once MCP exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingChange {
-    /// Monotonic sequence number.
-    pub seq: u32,
-    /// Change kind label such as `"quick-capture"`.
-    pub kind: &'static str,
-    /// Human-readable summary.
-    pub summary: String,
 }
 
 /// Load state of the currently selected view.
@@ -2216,7 +2205,7 @@ mod tests {
     fn capture_record_converts_preserving_fields() {
         let record = SpaceService::new().captures().remove(0);
         let capture = Capture::from(record);
-        assert_eq!(capture.id, "cap-note-1");
+        assert_eq!(capture.id, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
         assert_eq!(capture.kind, CaptureKind::Note);
         assert_eq!(capture.kind.label(), "note");
         assert!(capture.collection_ids.contains(&"col-manual-1".to_owned()));

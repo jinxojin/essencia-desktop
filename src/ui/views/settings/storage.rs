@@ -4,7 +4,7 @@
 //! and one subject per `surface_panel` card — while preserving every
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace reset, Peer Sync
+//! SQLite storage with backup/export/import and workspace clear, Peer Sync
 //! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
@@ -30,8 +30,7 @@ use super::{busy_line, card_description, card_title};
 /// Settings → Storage tab, mirroring Mobile's `SettingsStoragePage.kt` card
 /// rhythm: a "On this device" card (database location + persistence error),
 /// a "Backup" card (export/import with the media switch), and the Desktop-only
-/// "Workspace" card (reset/clear). Every control keeps its exact app-core
-/// message.
+/// "Workspace" card (clear). Every control keeps its exact app-core message.
 pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
@@ -218,42 +217,26 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     )
     .width(Length::Fill);
 
-    // Card 3 — Workspace (Desktop-only): the reset/clear pair.
+    // Card 3 — Workspace (Desktop-only): clear the local workspace.
     let workspace_card = surface_panel(
         mode,
         column![
             card_title(mode, "Workspace"),
             card_description(
                 mode,
-                "Reset restores the pristine local sample space; Clear empties local captures, tasks, and collections.",
+                "Clear empties local captures, tasks, and collections.",
             ),
             divider_subtle(mode),
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    "Reset sample data",
-                    if state.sync_status.connected {
-                        None
-                    } else {
-                        Some(AppMessage::ResetMockData)
-                    },
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Destructive,
-                    "Clear workspace",
-                    if state.sync_status.connected {
-                        None
-                    } else {
-                        Some(AppMessage::ClearWorkspace)
-                    },
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM),
+            action_button(
+                mode,
+                ButtonVariant::Destructive,
+                "Clear workspace",
+                if state.sync_status.connected {
+                    None
+                } else {
+                    Some(AppMessage::ClearWorkspace)
+                },
+            ),
         ]
         .spacing(spacing::SM),
     )
@@ -303,10 +286,6 @@ mod tests {
         assert!(state.tasks.is_empty());
         assert!(state.collections.is_empty());
         assert!(state.selected_capture.is_none());
-        let _ = settings(&state);
-        // Reset restores the sample space afterwards.
-        update(&mut state, AppMessage::ResetMockData);
-        assert!(!state.captures.is_empty());
         let _ = settings(&state);
     }
 

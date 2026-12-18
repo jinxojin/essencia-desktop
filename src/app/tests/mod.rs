@@ -32,7 +32,6 @@ fn boot_seeds_synthetic_space_data() {
     assert_eq!(state.events.len(), 6);
     assert_eq!(state.collections.len(), 5);
     assert!(state.clipboard_preview.is_some());
-    assert!(state.pending_changes.is_empty());
     assert!(!state.sync_status.connected);
     assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
 }
@@ -285,60 +284,7 @@ fn todays_schedule_for_state_uses_the_live_local_clock() {
 }
 
 #[test]
-fn load_state_simulations_transition_correctly() {
-    let mut state = boot();
-    update(&mut state, AppMessage::SimulateLoading);
-    assert_eq!(state.load_state, ViewLoadState::Loading);
-    update(&mut state, AppMessage::SimulateError("boom".to_owned()));
-    assert_eq!(state.load_state, ViewLoadState::Error("boom".to_owned()));
-    update(&mut state, AppMessage::DismissError);
-    assert_eq!(state.load_state, ViewLoadState::Ready);
-    update(&mut state, AppMessage::SimulateEmpty);
-    assert_eq!(state.load_state, ViewLoadState::Empty);
-}
-
-#[test]
-fn reset_mock_data_restores_pristine_state() {
-    let mut state = boot();
-    let pristine = boot();
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::QuickCaptureTitleChanged("x".to_owned())),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::QuickCaptureSave),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::CaptureClipboard),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::ToggleTaskComplete("task-2".to_owned())),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::CreateCollection("Temp".to_owned())),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::DeleteCapture("cap-note-2".to_owned())),
-    );
-    update(&mut state, AppMessage::SimulateError("bad".to_owned()));
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state.captures, pristine.captures);
-    assert_eq!(state.tasks, pristine.tasks);
-    assert_eq!(state.events, pristine.events);
-    assert_eq!(state.collections, pristine.collections);
-    assert_eq!(state.clipboard_preview, pristine.clipboard_preview);
-    assert!(state.pending_changes.is_empty());
-    assert_eq!(state.load_state, ViewLoadState::Ready);
-    assert!(!state.sync_status.connected);
-}
-
-#[test]
-fn pending_changes_stay_honestly_offline() {
+fn local_mutations_stay_honestly_offline() {
     let mut state = boot();
     update(
         &mut state,
@@ -352,10 +298,8 @@ fn pending_changes_stay_honestly_offline() {
         &mut state,
         AppMessage::Capture(CaptureMessage::QuickCaptureSave),
     );
-    assert_eq!(state.pending_changes.len(), 1);
     assert!(!state.sync_status.connected);
     assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
-    assert!(state.pending_changes[0].seq > 0);
 }
 
 fn reminder_task(id: &str, due_at: Option<&str>, status: TaskStatus) -> SpaceTask {
@@ -595,40 +539,13 @@ fn workspace_loaded_hydrates_task_reminders_toggle() {
 }
 
 #[test]
-fn reset_clears_new_ui_state_fields() {
-    let mut state = boot();
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::SelectLibraryFilter(Some(CaptureKind::Web))),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::CollectionDraftChanged(
-            "Sample pile".to_owned(),
-        )),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::SubmitCollectionDraft),
-    );
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state, boot());
-}
-
-#[test]
 fn close_overlay_dismisses_modal_first_then_inspector() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::SelectCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(
         &mut state,
@@ -644,13 +561,15 @@ fn close_overlay_dismisses_modal_first_then_inspector() {
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.quick_capture_open);
     assert!(!state.search_overlay.search_open);
-    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(
+        state.selected_capture.as_deref(),
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     assert_eq!(state.search_overlay.search_selected_index, 0);
     // Tier 2: no modal open, so CloseOverlay dismisses the inspector.
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.selected_capture, None);
-    // Neither Esc tier records a pending sync change.
-    assert!(state.pending_changes.is_empty());
+    // Neither Esc tier mutates workspace data.
     assert!(!state.sync_status.connected);
 }
 
@@ -659,7 +578,9 @@ fn close_overlay_esc_chain_prefers_modal_then_sidebar_overlay_then_inspector() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::SelectCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(&mut state, AppMessage::OpenSidebarOverlay);
     update(&mut state, AppMessage::ToggleSearch);
@@ -671,16 +592,21 @@ fn close_overlay_esc_chain_prefers_modal_then_sidebar_overlay_then_inspector() {
     update(&mut state, AppMessage::CloseOverlay);
     assert!(!state.search_overlay.search_open);
     assert_eq!(state.sidebar_mode, SidebarMode::Overlay);
-    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(
+        state.selected_capture.as_deref(),
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     // Tier 2: the overlay sidebar collapses before the inspector.
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
-    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-1"));
+    assert_eq!(
+        state.selected_capture.as_deref(),
+        Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
     // Tier 3: with no modal and no overlay sidebar, the inspector goes.
     update(&mut state, AppMessage::CloseOverlay);
     assert_eq!(state.selected_capture, None);
-    // No Esc tier records a pending sync change.
-    assert!(state.pending_changes.is_empty());
+    // No Esc tier mutates workspace data.
 }
 
 fn capture(id: &str, title: &str) -> Capture {
@@ -866,7 +792,7 @@ fn local_mutations_emit_store_effects() {
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-            capture_id: "cap-note-1".to_owned(),
+            capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
             collection_id: col_id.clone(),
         }),
     );
@@ -874,7 +800,7 @@ fn local_mutations_emit_store_effects() {
         fx,
         vec![AppEffect::Capture(
             CaptureEffect::StoreToggleCollectionMembership {
-                capture_id: "cap-note-1".to_owned(),
+                capture_id: "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
                 collection_id: col_id
             }
         )]
@@ -890,9 +816,6 @@ fn local_mutations_emit_store_effects() {
             capture_id: quick_id
         })]
     );
-
-    let fx = update_with_effects(&mut state, AppMessage::ResetMockData);
-    assert_eq!(fx, vec![AppEffect::StoreResetSampleData]);
 }
 
 #[test]
@@ -905,10 +828,6 @@ fn clear_workspace_clears_local_lists_and_refuses_when_connected() {
     assert!(state.events.is_empty());
     assert!(state.collections.is_empty());
     assert!(state.selected_capture.is_none());
-    assert_eq!(
-        state.pending_changes.last().unwrap().kind,
-        "workspace-clear"
-    );
     // Connected refusal: no destructive effect, honest banner instead.
     state.sync_status.connected = true;
     let fx = update_with_effects(&mut state, AppMessage::ClearWorkspace);
@@ -939,16 +858,6 @@ fn effect_routing_helpers_split_mcp_and_store_families() {
 }
 
 #[test]
-fn reset_still_restores_pristine_state_with_new_persistence_fields() {
-    let mut state = boot();
-    let _ = update_with_effects(&mut state, AppMessage::PersistenceFailed("boom".to_owned()));
-    state.search_overlay.local_search_capture_ids = Some(vec!["cap-note-1".to_owned()]);
-    state.db_location = "in-memory".to_owned();
-    update(&mut state, AppMessage::ResetMockData);
-    assert_eq!(state, boot());
-}
-
-#[test]
 fn store_mode_is_quiet_honest_and_task_delete_wired() {
     let mut state = boot();
     let _ = update_with_effects(
@@ -967,7 +876,7 @@ fn store_mode_is_quiet_honest_and_task_delete_wired() {
             .source_label,
         "Clipboard · disk"
     );
-    // Local mutations persist directly: zero phantom pending changes.
+    // Local mutations persist directly.
     update(
         &mut state,
         AppMessage::Capture(CaptureMessage::QuickCaptureBodyChanged(
@@ -993,10 +902,6 @@ fn store_mode_is_quiet_honest_and_task_delete_wired() {
         })]
     );
     assert!(!state.tasks.iter().any(|t| t.id == "task-db-1"));
-    assert!(
-        state.pending_changes.is_empty(),
-        "store mode must stay quiet"
-    );
 }
 
 #[test]
@@ -1029,25 +934,6 @@ fn persistence_failure_reloads_and_keeps_banner_until_dismissed() {
     assert_eq!(state.persistence_error.as_deref(), Some("write failed"));
     update(&mut state, AppMessage::DismissPersistenceError);
     assert!(state.persistence_error.is_none());
-}
-
-#[test]
-fn reset_in_store_mode_preserves_persisted_prefs_and_drops_ghost_clipboard() {
-    let mut state = boot();
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
-    );
-    assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
-    assert!(state.reduced_motion);
-    assert_eq!(state.db_location, "in-memory");
-    let fx = update_with_effects(&mut state, AppMessage::ResetMockData);
-    assert_eq!(fx, vec![AppEffect::StoreResetSampleData]);
-    assert_eq!(state.sidebar_mode, SidebarMode::Hidden);
-    assert!(state.reduced_motion);
-    assert_eq!(state.db_location, "in-memory");
-    assert!(state.clipboard_preview.is_none());
-    assert_eq!(state.theme, ThemeMode::Dark);
 }
 
 #[test]
@@ -1121,7 +1007,9 @@ fn close_overlay_precedence_menu_then_lightbox_then_edit_then_modal() {
     let mut state = boot();
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::SelectCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     // The Quick Capture modal auto-collapses an Overlay sidebar when it
     // opens, so raise the sidebar overlay only after the modal is open.
@@ -1132,7 +1020,9 @@ fn close_overlay_precedence_menu_then_lightbox_then_edit_then_modal() {
     update(&mut state, AppMessage::OpenSidebarOverlay);
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::StartEditCapture("cap-note-1".to_owned())),
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
     );
     update(
         &mut state,

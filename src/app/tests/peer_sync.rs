@@ -212,7 +212,6 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     assert_eq!(state.sync_status, mcp_before);
     assert!(state.mcp_error.is_none());
-    assert!(state.pending_changes.is_empty());
 
     // Info load populates the panel; status is peer-only copy.
     update(
@@ -301,7 +300,6 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert!(state.peer_sync.paste_draft.is_empty());
     assert_eq!(state.peer_sync.paired_devices.len(), 1);
     assert_eq!(state.sync_status, mcp_before);
-    assert!(state.pending_changes.is_empty());
 
     // Unpair round-trip removes the device and refreshes.
     let fx = update_with_effects(
@@ -578,7 +576,6 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     assert_eq!(last.blobs_received, 1);
     assert!(last.summary.contains("Synced with 1 peer(s)"));
     assert_eq!(state.sync_status, mcp_before);
-    assert!(state.pending_changes.is_empty());
 
     // Failure lands only in the peer channel.
     update(
@@ -665,7 +662,6 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
         2
     );
     assert_eq!(state.sync_status, mcp_before);
-    assert!(state.pending_changes.is_empty());
 
     // Vault adoption feedback surfaces on the peer channel only.
     let summary = PairedDeviceSummary {
@@ -1006,7 +1002,6 @@ fn peer_sync_pair_request_banner_transitions() {
     assert!(state.peer_sync.pending_pair_request.is_none());
 
     assert_eq!(state.sync_status, mcp_before, "MCP status untouched");
-    assert!(state.pending_changes.is_empty());
 }
 
 #[test]
@@ -1067,7 +1062,6 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     assert!(state.peer_sync.status.contains("Allowed incoming UDP"));
     assert_eq!(state.peer_sync.error, None);
     assert_eq!(state.sync_status, mcp_before);
-    assert!(state.pending_changes.is_empty());
 
     // Copy fallback: marks copied + feedback (the shell writes the
     // clipboard); an empty preview is an honest peer error.
@@ -1405,14 +1399,8 @@ fn mcp_disconnect_resets_only_mcp_state_and_never_sample_data() {
         &mut state,
         AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),
     );
-    assert!(
-        !fx.iter()
-            .any(|e| matches!(e, AppEffect::StoreResetSampleData)),
-        "disconnect must never wipe persisted workspace rows via sample reset"
-    );
     assert_eq!(fx, vec![AppEffect::StoreReloadWorkspace]);
     assert!(!state.sync_status.connected);
-    assert!(state.pending_changes.is_empty());
     assert_eq!(state.status, INITIAL_STATUS);
     // The store reload reply then restores honest local hydration.
 }

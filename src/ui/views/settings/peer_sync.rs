@@ -786,6 +786,5 @@ mod tests {
         // Peer-sync load state never bleeds into MCP status.
         assert!(!state.sync_status.connected);
         assert!(state.mcp_error.is_none());
-        assert!(state.pending_changes.is_empty());
     }
 }

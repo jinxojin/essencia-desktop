@@ -74,7 +74,6 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
                 // endpoints, so a sync REPLACES captures/tasks but never
                 // clears local events and collections — they survive a sync.
                 state.clipboard_preview = None;
-                state.pending_changes.clear();
                 state.capture_details.clear();
                 state.mcp_callback_draft.clear();
                 state.mcp_error = if data.warnings.is_empty() {
@@ -147,9 +146,8 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
         McpMessage::McpDisconnected(result) => {
             let err_note = result.err();
             // Honest return to local mode: reset only MCP-owned state and
-            // never the workspace rows. Sample-data reset is NOT emitted —
-            // persisted user rows survive a disconnect — and the store
-            // reload makes SQLite authoritative again.
+            // never the workspace rows — persisted user rows survive a
+            // disconnect and the store reload makes SQLite authoritative again.
             state.mcp_auth = McpAuthState::Disconnected;
 
             state.mcp_callback_draft.clear();
@@ -157,8 +155,6 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
             state.search_overlay.search_seq = 0;
             state.search_overlay.mcp_search_captures = None;
             state.search_overlay.mcp_search_tasks = None;
-            state.service.reset_sync();
-            state.pending_changes.clear();
             state.sync_status = SyncStatus::from(state.service.sync_status());
             state.status = INITIAL_STATUS.to_owned();
             state.mcp_error = err_note;

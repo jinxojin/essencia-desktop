@@ -36,7 +36,7 @@ platform (cross-cutting, imported by services only)
      devices, listener/sync flags, vault conflict, `SyncPrefs` mirrors, LAN
      firewall probe) and `ToastState` (one slot, `ToastTone`, id-gated
      expiry). Both are plain data: `Debug` redacts pairing codes and paste
-     drafts, and no MCP/`pending_changes` field drives either.
+     drafts, and no MCP/sync-field drives either.
 2. **`src/ui` — Iced shell (Layer 2).** `iced` + `app` only. Theme tokens
    mirror `design/TOKENS.toml`. **Never imports `database` or
    `integrations`** — UI != DB/MCP is the core boundary rule. Additions:

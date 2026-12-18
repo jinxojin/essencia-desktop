@@ -187,7 +187,7 @@ byte-compatible.
   toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,
   paste-to-pair, vault conflict, Sync now, LAN listener, media sync,
   firewall helper, paired devices), **Integrations** (optional MCP; honest
-  `LOCAL · MCP OFFLINE` status, pending local change queue), and **About**
+  `LOCAL · MCP OFFLINE` status), and **About**
   (app version, shared `CORE_VERSION`, and local-first statement). All
   failures render copyable error banners.
 - **Global toast** — one floating toast above every tab, modal, and

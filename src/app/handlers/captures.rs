@@ -19,7 +19,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
         CaptureMessage::QuickCaptureCycleField { reverse } => {
             // Tab focus cycling inside the Quick Capture modal is pure
-            // presentation state: it never records a pending sync change.
+            // presentation state: it never mutates workspace data.
             if !state.quick_capture_open {
                 return effects;
             }
@@ -153,7 +153,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            record_change(state, "quick-capture", format!("Saved quick capture {id}"));
             debug!("quick capture saved");
         }
         CaptureMessage::CaptureClipboard => {
@@ -192,11 +191,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                 capture: Box::new(capture),
             }));
-            record_change(
-                state,
-                "clipboard-capture",
-                format!("Captured clipboard to {id}"),
-            );
             debug!("clipboard captured");
         }
         CaptureMessage::SelectCapture(id) => {
@@ -265,7 +259,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 }
                 return effects;
             }
-            let mut toggled_title: Option<String> = None;
             let mut toggled_status: Option<TaskStatus> = None;
             if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
                 task.status = match task.status {
@@ -280,7 +273,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     }
                     _ => TaskStatus::Completed,
                 };
-                toggled_title = Some(task.title.clone());
                 toggled_status = Some(task.status);
             }
             if let Some(status) = toggled_status {
@@ -288,9 +280,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     task_id: id,
                     status,
                 }));
-            }
-            if let Some(title) = toggled_title {
-                record_change(state, "task-toggle", format!("Toggled task {title}"));
                 debug!("task completion toggled");
             }
         }
@@ -335,11 +324,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                         capture.collection_ids.push(collection_id.clone());
                     }
                 }
-                record_change(
-                    state,
-                    "collection-membership",
-                    format!("Toggled {capture_id} in {collection_id}"),
-                );
                 debug!("collection membership toggled");
                 effects.push(AppEffect::Capture(
                     CaptureEffect::StoreToggleCollectionMembership {
@@ -466,7 +450,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
             }
-            record_change(state, "capture-delete", format!("Deleted capture {id}"));
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
                 capture_id: id,
             }));
@@ -503,11 +486,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             // intact so a restore re-presents them; linked tasks stay in
             // state.tasks but are hidden via [`task_hidden_by_trash`] until
             // the store reload (and restore) rewrite the active lists.
-            record_change(
-                state,
-                "capture-trash",
-                format!("Moved capture {id} to Trash"),
-            );
             effects.push(AppEffect::Capture(CaptureEffect::StoreTrashCapture {
                 capture_id: id,
             }));
@@ -527,7 +505,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.confirming_empty_trash = false;
             }
             close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
-            record_change(state, "capture-restore", format!("Restored capture {id}"));
             effects.push(AppEffect::Capture(CaptureEffect::StoreRestoreCapture {
                 capture_id: id,
             }));
@@ -568,7 +545,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.confirming_empty_trash = false;
             }
             close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
-            record_change(state, "capture-purge", format!("Purged capture {id}"));
             effects.push(AppEffect::Capture(
                 CaptureEffect::StorePermanentlyDeleteCapture { capture_id: id },
             ));
@@ -589,7 +565,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.trashed_captures.clear();
             cancel_inline_edit(state);
             state.context_menu = None;
-            record_change(state, "trash-empty", "Emptied the Trash".to_owned());
             effects.push(AppEffect::Capture(CaptureEffect::StoreEmptyTrash));
             debug!("trash emptied");
         }
@@ -661,7 +636,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 false
             };
             if edited {
-                record_change(state, "capture-edit", format!("Edited capture {id}"));
                 effects.push(AppEffect::Capture(
                     CaptureEffect::StoreUpdateCaptureContent {
                         capture_id: id,
@@ -732,7 +706,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 return effects;
             }
             state.tasks.retain(|t| t.id != id);
-            record_change(state, "task-delete", format!("Deleted task {id}"));
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteTask {
                 task_id: id,
             }));
@@ -750,7 +723,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 return effects;
             }
             state.events.retain(|e| e.id != id);
-            record_change(state, "event-delete", format!("Deleted event {id}"));
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteEvent {
                 event_id: id,
             }));
@@ -772,11 +744,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if state.selected_collection.as_deref() == Some(id.as_str()) {
                 state.selected_collection = None;
             }
-            record_change(
-                state,
-                "collection-delete",
-                format!("Deleted collection {id}"),
-            );
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCollection {
                 collection_id: id,
             }));
@@ -952,7 +919,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            record_change(state, "voice-capture", format!("Saved voice capture {id}"));
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: note,
@@ -1082,11 +1048,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            record_change(
-                state,
-                "quick-capture",
-                format!("Submitted quick capture {id}"),
-            );
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: note,

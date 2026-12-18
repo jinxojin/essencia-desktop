@@ -158,7 +158,7 @@ fn link(url_path: &str, title: &str) -> MockExtractedLink {
 /// sample images; two web captures embed a sample preview image as well.
 pub fn sample_captures() -> Vec<MockCapture> {
     let ids: Vec<String> = [
-        "cap-note-1",
+        "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
         "cap-voice-1",
         "cap-shot-1",
         "cap-web-1",
@@ -752,7 +752,11 @@ pub fn sample_collections() -> Vec<MockCollection> {
             name: "Sample reading pile".to_owned(),
             kind: "manual",
             rule: None,
-            capture_ids: owned(&["cap-note-1", "cap-shot-1", "cap-note-2"]),
+            capture_ids: owned(&[
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
+                "cap-shot-1",
+                "cap-note-2",
+            ]),
         },
         MockCollection {
             id: "col-manual-2".to_owned(),
@@ -870,7 +874,7 @@ mod tests {
         let captures = sample_captures();
         let ids: Vec<&str> = captures.iter().map(|c| c.id.as_str()).collect();
         for id in [
-            "cap-note-1",
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
             "cap-voice-1",
             "cap-shot-1",
             "cap-web-1",

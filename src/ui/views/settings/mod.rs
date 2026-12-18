@@ -196,19 +196,19 @@ pub fn settings_with_motion<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ThemeMode, boot_with_theme, update};
+    use crate::app::{ThemeMode, ViewLoadState, boot_with_theme, update};
 
     #[test]
     fn settings_constructs_in_every_load_state() {
         let mut state = boot_with_theme(ThemeMode::Dark);
         let _ = settings(&state);
-        update(&mut state, AppMessage::SimulateLoading);
+        state.load_state = ViewLoadState::Loading;
         let _ = settings(&state);
-        update(&mut state, AppMessage::SimulateError("preview".to_owned()));
+        state.load_state = ViewLoadState::Error("preview".to_owned());
         let _ = settings(&state);
-        update(&mut state, AppMessage::SimulateEmpty);
+        state.load_state = ViewLoadState::Empty;
         let _ = settings(&state);
-        update(&mut state, AppMessage::DismissError);
+        state.load_state = ViewLoadState::Ready;
         let _ = settings(&state);
     }
 

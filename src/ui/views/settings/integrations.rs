@@ -294,54 +294,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
     let connection_card =
         surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
 
-    // Second card (Disconnected only): the pending-changes log, split out of
-    // the connection card so the Mobile rhythm keeps one subject per card.
-    let mut cards: Vec<Element<'a, AppMessage>> = vec![connection_card.into()];
-    if matches!(state.mcp_auth, McpAuthState::Disconnected) {
-        let mut pending_body: Vec<Element<'a, AppMessage>> = vec![
-            Row::with_children(vec![
-                card_title(mode, "Pending local changes"),
-                text(state.pending_changes.len().to_string())
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_secondary))
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .into(),
-        ];
-        if state.pending_changes.is_empty() {
-            pending_body.push(
-                text("No local changes recorded yet.")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        } else {
-            pending_body.push(divider_subtle(mode).into());
-            pending_body.extend(state.pending_changes.iter().map(|change| {
-                meta_pair(
-                    mode,
-                    format!("#{} · {}", change.seq, change.kind),
-                    change.summary.clone(),
-                )
-                .into()
-            }));
-        }
-        cards.push(
-            surface_panel(
-                mode,
-                Column::with_children(pending_body).spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-
-    Column::with_children(cards).spacing(spacing::MD).into()
+    connection_card.into()
 }
 
 #[cfg(test)]
@@ -350,7 +303,7 @@ mod tests {
     use crate::app::{CaptureMessage, ThemeMode, boot_with_theme, update};
     use crate::ui::views::settings::settings;
     #[test]
-    fn settings_mcp_section_constructs_with_and_without_pending_changes() {
+    fn settings_mcp_section_constructs_across_local_mutations() {
         let mut state = boot_with_theme(ThemeMode::Light);
         let _ = settings(&state);
         let task_id = state.tasks[0].id.clone();
@@ -362,8 +315,6 @@ mod tests {
             &mut state,
             AppMessage::Capture(CaptureMessage::CaptureClipboard),
         );
-        let _ = settings(&state);
-        update(&mut state, AppMessage::ResetMockData);
         let _ = settings(&state);
     }
 

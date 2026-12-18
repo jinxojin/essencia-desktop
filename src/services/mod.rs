@@ -325,36 +325,16 @@ impl WorkspaceCapabilities {
     }
 }
 
-/// A single change recorded locally, waiting to sync once MCP exists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingChangeRecord {
-    /// Monotonic sequence number within the adapter.
-    pub seq: u32,
-    /// Change kind label such as `"quick-capture"`.
-    pub kind: &'static str,
-    /// Human-readable summary.
-    pub summary: String,
-}
-
 /// Pluggable sync boundary: a future Essential Space MCP server adapter
 /// implements this trait; [`OfflineMcpAdapter`] is the honest offline stub.
 pub trait SyncAdapter {
     /// Current honest connection status.
     fn status(&self) -> SyncInfo;
-    /// Locally recorded changes waiting to sync.
-    fn pending_changes(&self) -> Vec<PendingChangeRecord>;
-    /// Record a local change (never claims a remote write).
-    fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord;
-    /// Drop all pending changes and restore pristine status.
-    fn reset(&mut self);
 }
 
 /// The honest offline adapter: never connected, changes stay local only.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OfflineMcpAdapter {
-    next_seq: u32,
-    changes: Vec<PendingChangeRecord>,
-}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OfflineMcpAdapter;
 
 impl SyncAdapter for OfflineMcpAdapter {
     fn status(&self) -> SyncInfo {
@@ -365,31 +345,11 @@ impl SyncAdapter for OfflineMcpAdapter {
             capabilities: WorkspaceCapabilities::offline_local(),
         }
     }
-
-    fn pending_changes(&self) -> Vec<PendingChangeRecord> {
-        self.changes.clone()
-    }
-
-    fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord {
-        self.next_seq += 1;
-        let record = PendingChangeRecord {
-            seq: self.next_seq,
-            kind,
-            summary,
-        };
-        self.changes.push(record.clone());
-        record
-    }
-
-    fn reset(&mut self) {
-        self.next_seq = 0;
-        self.changes.clear();
-    }
 }
 
 /// Essential Space facade: seeds synthetic captures, events, tasks,
 /// collections, and the clipboard preview from the honest mock layer, and
-/// routes every sync interaction through the [`SyncAdapter`] boundary.
+/// exposes the sync status through the [`SyncAdapter`] boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceService {
     adapter: OfflineMcpAdapter,
@@ -404,7 +364,7 @@ impl SpaceService {
     /// A fresh facade seeded from the honest mock sample data.
     pub fn new() -> Self {
         Self {
-            adapter: OfflineMcpAdapter::default(),
+            adapter: OfflineMcpAdapter,
             captures: mock::sample_captures()
                 .into_iter()
                 .map(Self::to_capture_record)
@@ -467,26 +427,6 @@ impl SpaceService {
     /// Honest sync status from the adapter.
     pub fn sync_status(&self) -> SyncInfo {
         self.adapter.status()
-    }
-
-    /// Locally recorded changes waiting to sync.
-    pub fn pending_changes(&self) -> Vec<PendingChangeRecord> {
-        self.adapter.pending_changes()
-    }
-
-    /// Record a local change through the adapter boundary.
-    pub fn record_change(&mut self, kind: &'static str, summary: String) -> PendingChangeRecord {
-        self.adapter.record_change(kind, summary)
-    }
-
-    /// Drop locally recorded changes (data itself re-reads from the mock).
-    pub fn reset_sync(&mut self) {
-        self.adapter.reset();
-    }
-
-    /// Restore the pristine mock sample data and empty the pending queue.
-    pub fn reset(&mut self) {
-        *self = Self::new();
     }
 
     fn to_capture_record(capture: mock::MockCapture) -> CaptureRecord {
@@ -587,41 +527,11 @@ mod tests {
         assert!(status.note.contains("MCP"));
         assert!(status.capabilities.local_full);
         assert!(!status.capabilities.read_only);
-        assert!(service.pending_changes().is_empty());
-    }
-
-    #[test]
-    fn adapter_records_sequenced_local_changes() {
-        let mut service = SpaceService::new();
-        let a = service.record_change("quick-capture", "Added sample note".to_owned());
-        let b = service.record_change("task-toggle", "Completed sample task".to_owned());
-        assert_eq!(a.seq, 1);
-        assert_eq!(b.seq, 2);
-        assert_eq!(service.pending_changes().len(), 2);
-        assert!(!service.sync_status().connected);
-    }
-
-    #[test]
-    fn adapter_reset_empties_pending_queue() {
-        let mut service = SpaceService::new();
-        service.record_change("search", "Search query recorded".to_owned());
-        service.reset_sync();
-        assert!(service.pending_changes().is_empty());
-    }
-
-    #[test]
-    fn full_reset_restores_pristine_facade() {
-        let mut service = SpaceService::new();
-        let pristine = SpaceService::new();
-        service.record_change("collection-create", "Made a collection".to_owned());
-        service.reset();
-        assert_eq!(service, pristine);
-        assert!(service.pending_changes().is_empty());
     }
 
     #[test]
     fn sync_adapter_trait_is_object_safe_and_pluggable() {
-        let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter::default());
+        let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter);
         assert!(!adapter.status().connected);
     }
 
