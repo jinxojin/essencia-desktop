@@ -9,18 +9,20 @@ License: GPL-3.0-or-later (see `LICENSE`).
 
 ## Status
 
-Milestones A–C plus the peer-sync phases are implemented and verified
-(`cargo test`: **878 passed, 0 failed** — 854 unit, 21 boundary, 3
-sync-vector). The result is a local-first Rust + Iced 0.14 workspace — SQLite
-+ FTS5 persistence with
-strict 5-layer boundaries (`docs/ARCHITECTURE.md`), Essential Key quick
-capture (screen + voice + clipboard), a **managed local AI runtime** with
-hardware probing and Prompt v5 extraction, a **Global Essential Key** trigger
-CLI over a single-instance Unix socket, tags + smart collections +
-auto-related captures, Today's Schedule, **Backup export with an
-import-merge path**, and opt-in device-to-device **Peer Sync** with Essencia
-Mobile (QR/`ESSA2:` pairing, sealed batches, BLAKE3 media blobs). Nothing
-Essential Space MCP v1.0 is supported but strictly optional.
+Milestones A–C plus the peer-sync phases and Wave 1–3 refactors are implemented
+and verified (`cargo test`: **1,024 passed, 0 failed** — 966 unit, 19 boundary,
+9 headless `desktop_smoke`, 27 `platform_compat`, 3 sync-vector, plus 1 opt-in
+live Quality 4B text+vision test). The result is a local-first Rust + Iced 0.14
+workspace — blank fresh SQLite + FTS5 persistence with strict 5-layer boundaries
+(`docs/ARCHITECTURE.md`), inline confirmations on destructive actions, Essential
+Key quick capture (screen + voice + clipboard), a **managed local AI runtime**
+with hardware probing and **Prompt v8c** extraction (two-stage vision-to-text
+gate + opt-in `--reasoning auto`), a **Global Essential Key** trigger CLI over a
+single-instance Unix socket, tags + smart collections + auto-related captures,
+For You buckets + Today's Schedule, **Backup export with an import-merge path**,
+and opt-in device-to-device **Peer Sync** with Essencia Mobile (QR/`ESSA2:`
+pairing, sealed batches, BLAKE3 media blobs). Nothing Essential Space MCP v1.0
+is supported but strictly optional.
 
 ## Requirements
 
@@ -66,19 +68,24 @@ Super+E { spawn "essencia" "--trigger" "capture"; }
 `Settings → Local AI` probes RAM and live free VRAM, recommends a preset,
 and installs everything with one `Download` click:
 
-- **Lite** — Qwen 3.5 0.8B **Q6_K** + Whisper base (~904 MB, runs on 4 GB
-  machines; the bench-adopted quant shared with mobile, ADR-0098)
-- **Balanced** — Gemma 4 E2B Q4 + vision + Whisper large-v3-turbo (~4.1 GB)
-- **Quality** — Gemma 4 E2B Q8 + vision + Whisper turbo Q8 (~5.5 GB, 8 GB+ VRAM)
+- **Lite** — Qwen 3.5 0.8B **Q6_K** + vision + Whisper base Q5_1 (~904 MB, runs
+  on 4 GB machines; shared with mobile)
+- **Standard** — Qwen 3.5 2B **Q4_K_M** + vision + Whisper small Q5_1
+  (shared with mobile)
+- **Quality** — Qwen 3.5 4B **Q4_K_M** + vision + Whisper large-v3-turbo Q8_0
+  (~4.25 GB, 8 GB+ VRAM)
 - **Custom** — bring your own model files or URLs (custom `.gguf` files get a
   `TEXT`/`VISION`/`UNKNOWN` header probe; optional external engines via
   `External` mode)
 
-The capture prompt is **Prompt v5** (mobile ADR-0098, rules only) with a
-deterministic `strip_narrator_prefix` pass over titles/summaries/task titles.
-Engines run locally on `127.0.0.1` (ports 18080/18178), auto-unload after
-120 s idle, and failures surface as copyable stderr banners. See
-`docs/decisions/0006-managed-local-ai-ipc-tags-and-backup.md`.
+The capture prompt is **Prompt v8c** (anti-bleed rules + two-stage
+vision-to-text gate) with a deterministic post-processing hygiene pass. Managed
+`llama-server` runs with `--reasoning off` by default and switches to
+`--reasoning auto --reasoning-effort low --reasoning-budget 192` when the
+opt-in Reasoning toggle is enabled (so the Stage 1 vision gate stays
+non-thinking). Engines run locally on `127.0.0.1` (ports 18080/18178),
+auto-unload after 120 s idle, and failures surface as copyable stderr banners.
+See `docs/decisions/0006-managed-local-ai-ipc-tags-and-backup.md`.
 
 ## Peer Sync (opt-in, device-to-device)
 
@@ -122,7 +129,8 @@ All five gates must pass with zero warnings:
 cargo fmt --check
 cargo check
 AWS_LC_SYS_USE_SYSTEM=0 cargo clippy --all-targets --all-features -- -D warnings
-AWS_LC_SYS_USE_SYSTEM=0 cargo test        # includes tests/boundaries.rs (21 checks)
+AWS_LC_SYS_USE_SYSTEM=0 cargo test        # includes boundaries + desktop_smoke
+AWS_LC_SYS_USE_SYSTEM=0 cargo test --test desktop_smoke smoke_live_quality_4b_end_to_end -- --ignored --nocapture
 AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 ```
 
@@ -137,9 +145,10 @@ architecture guardrails, and the PR verification checklist live in
 
 ## Layout
 
-- `src/app` — pure application core (state, messages, transitions, IPC triggers, peer-sync + toast state)
-- `src/ui` — Iced 0.14 shell (theme, components, views, drill-down Settings, floating toast)
-- `src/services` — business logic (store, MCP, media, AI supervisor, backup export/import, peer sync, BLAKE3 blobs)
+- `src/app` — pure application core (state, messages, transitions, IPC triggers, `store_runtime` + `lan_listener`, peer-sync + toast state)
+- `src/ui` — Iced 0.14 shell (theme, components, views, split `views/settings/*` tabs, floating toast)
+- `src/services` — business logic (store, MCP, media, split `ai_supervisor/*`, backup export/import, peer sync, BLAKE3 blobs)
+- `tests/` — `boundaries.rs`, `desktop_smoke.rs` (headless E2E + opt-in live 4B test), `platform_compat.rs`, `sync_vectors.rs`
 - `src/database` — SQLite + FTS5 persistence (embedded migrations)
 - `src/integrations` — MCP / local-AI catalog / downloader / keyring / iroh transport / LAN firewall
 - `src/platform` — OS/window-system boundary (screenshot, audio, clipboard, hardware probe, IPC socket)
