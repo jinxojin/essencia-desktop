@@ -21,6 +21,15 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     state.peer_sync.pairing_code = info.pairing_code;
                     state.peer_sync.pairing_code_copied = false;
                     state.peer_sync.paired_devices = info.paired_devices;
+                    if let Some(armed) = state.peer_sync.pending_unpair_device_id.as_deref()
+                        && !state
+                            .peer_sync
+                            .paired_devices
+                            .iter()
+                            .any(|device| device.device_id == armed)
+                    {
+                        state.peer_sync.pending_unpair_device_id = None;
+                    }
                     state.peer_sync.sealed_event_count = info.sealed_event_count;
                     state.peer_sync.node_id = info.node_id;
                     state.peer_sync.pairing_qr_svg = info.pairing_qr_svg;
@@ -255,11 +264,26 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             if state.peer_sync.unpairing_device_id.is_some() {
                 return effects;
             }
+            state.peer_sync.pending_unpair_device_id = Some(device_id);
+            state.peer_sync.error = None;
+            debug!("peer-sync unpair confirmation requested");
+        }
+        PeerSyncMessage::PeerSyncUnpairConfirmed(device_id) => {
+            if state.peer_sync.pending_unpair_device_id.as_deref() != Some(device_id.as_str()) {
+                return effects;
+            }
+            state.peer_sync.pending_unpair_device_id = None;
+            if state.peer_sync.unpairing_device_id.is_some() {
+                return effects;
+            }
             state.peer_sync.unpairing_device_id = Some(device_id.clone());
             state.peer_sync.error = None;
             effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreUnpairDevice {
                 device_id,
             }));
+        }
+        PeerSyncMessage::PeerSyncUnpairCancelled => {
+            state.peer_sync.pending_unpair_device_id = None;
         }
         PeerSyncMessage::PeerSyncUnpairFinished(result) => match result {
             Ok(device_id) => {
@@ -267,6 +291,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     .peer_sync
                     .paired_devices
                     .retain(|d| d.device_id != device_id);
+                state.peer_sync.pending_unpair_device_id = None;
                 state.peer_sync.unpairing_device_id = None;
                 state.peer_sync.error = None;
                 state.peer_sync.status = domain::peer_sync_status_line(
@@ -278,6 +303,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             }
             Err(err) => {
                 state.peer_sync.unpairing_device_id = None;
+                state.peer_sync.pending_unpair_device_id = None;
                 state.peer_sync.error = Some(err);
             }
         },

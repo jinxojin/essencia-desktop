@@ -17,7 +17,9 @@ use crate::app::{AppMessage, AppState, BackupMessage};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced, toggle_switch,
 };
-use crate::ui::components::feedback::{compact_copy_button, copyable_error_banner};
+use crate::ui::components::feedback::{
+    compact_copy_button, confirmation_banner, copyable_error_banner,
+};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
@@ -217,16 +219,27 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     )
     .width(Length::Fill);
 
-    // Card 3 — Workspace (Desktop-only): clear the local workspace.
-    let workspace_card = surface_panel(
-        mode,
-        column![
-            card_title(mode, "Workspace"),
-            card_description(
-                mode,
-                "Clear empties local captures, tasks, and collections.",
-            ),
-            divider_subtle(mode),
+    // Card 3 — Workspace (Desktop-only): clear the local workspace behind an
+    // inline two-step confirmation (never a modal).
+    let mut workspace_body: Vec<Element<'a, AppMessage>> = vec![
+        card_title(mode, "Workspace"),
+        card_description(
+            mode,
+            "Clear empties local captures, tasks, and collections.",
+        ),
+        divider_subtle(mode).into(),
+    ];
+    if state.confirming_clear_workspace {
+        workspace_body.push(confirmation_banner(
+            mode,
+            "Clear the local workspace?",
+            "This permanently deletes every local capture, task, event, and collection on this device. It cannot be undone.",
+            "Clear workspace",
+            AppMessage::ConfirmClearWorkspace,
+            AppMessage::CancelClearWorkspace,
+        ));
+    } else {
+        workspace_body.push(
             action_button(
                 mode,
                 ButtonVariant::Destructive,
@@ -234,11 +247,15 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
                 if state.sync_status.connected {
                     None
                 } else {
-                    Some(AppMessage::ClearWorkspace)
+                    Some(AppMessage::RequestClearWorkspace)
                 },
-            ),
-        ]
-        .spacing(spacing::SM),
+            )
+            .into(),
+        );
+    }
+    let workspace_card = surface_panel(
+        mode,
+        Column::with_children(workspace_body).spacing(spacing::SM),
     )
     .width(Length::Fill);
 
@@ -278,10 +295,21 @@ mod tests {
     }
 
     #[test]
-    fn settings_clear_workspace_action_empties_the_local_space() {
+    fn settings_clear_workspace_requires_confirmation_and_cancel_is_inert() {
         let mut state = boot_with_theme(ThemeMode::Light);
         assert!(!state.captures.is_empty());
-        update(&mut state, AppMessage::ClearWorkspace);
+        update(&mut state, AppMessage::RequestClearWorkspace);
+        assert!(state.confirming_clear_workspace);
+        let _ = settings(&state);
+        update(&mut state, AppMessage::CancelClearWorkspace);
+        assert!(!state.confirming_clear_workspace);
+        assert!(!state.captures.is_empty());
+        assert!(!state.tasks.is_empty());
+        assert!(!state.collections.is_empty());
+
+        update(&mut state, AppMessage::RequestClearWorkspace);
+        update(&mut state, AppMessage::ConfirmClearWorkspace);
+        assert!(!state.confirming_clear_workspace);
         assert!(state.captures.is_empty());
         assert!(state.tasks.is_empty());
         assert!(state.collections.is_empty());

@@ -18,7 +18,7 @@ use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced, toggle_switch,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, compact_copy_button, copyable_error_banner,
+    ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
 };
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -551,30 +551,53 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                 );
             }
             let unpairing = peer.unpairing_device_id.as_deref() == Some(device.device_id.as_str());
-            paired_body.push(
-                Row::with_children(vec![
+            let confirming =
+                peer.pending_unpair_device_id.as_deref() == Some(device.device_id.as_str());
+            if confirming {
+                paired_body.push(
                     Column::with_children(detail)
                         .spacing(spacing::XS)
                         .width(Length::Fill)
                         .into(),
-                    action_button(
-                        mode,
-                        ButtonVariant::Destructive,
-                        if unpairing { "Unpairing…" } else { "Unpair" },
-                        if unpairing {
-                            None
-                        } else {
-                            Some(AppMessage::PeerSync(
-                                PeerSyncMessage::PeerSyncUnpairRequested(device.device_id.clone()),
-                            ))
-                        },
-                    )
+                );
+                paired_body.push(confirmation_banner(
+                    mode,
+                    format!("Unpair {}?", device.label),
+                    "This removes the device from your paired list and stops future syncs with it. Local data on this device stays.",
+                    "Unpair",
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairConfirmed(
+                        device.device_id.clone(),
+                    )),
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairCancelled),
+                ));
+            } else {
+                paired_body.push(
+                    Row::with_children(vec![
+                        Column::with_children(detail)
+                            .spacing(spacing::XS)
+                            .width(Length::Fill)
+                            .into(),
+                        action_button(
+                            mode,
+                            ButtonVariant::Destructive,
+                            if unpairing { "Unpairing…" } else { "Unpair" },
+                            if unpairing {
+                                None
+                            } else {
+                                Some(AppMessage::PeerSync(
+                                    PeerSyncMessage::PeerSyncUnpairRequested(
+                                        device.device_id.clone(),
+                                    ),
+                                ))
+                            },
+                        )
+                        .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::MD)
                     .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::MD)
-                .into(),
-            );
+                );
+            }
         }
     }
     paired_body.push(divider_subtle(mode).into());
@@ -754,6 +777,10 @@ mod tests {
             state.peer_sync.loading = true;
             state.peer_sync.unpairing_device_id = Some("b1b2b3b4b5b6b7b8".to_owned());
             let _ = settings(&state);
+            state.peer_sync.unpairing_device_id = None;
+            state.peer_sync.pending_unpair_device_id = Some("b1b2b3b4b5b6b7b8".to_owned());
+            let _ = settings(&state);
+            state.peer_sync.pending_unpair_device_id = None;
             update(
                 &mut state,
                 AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),

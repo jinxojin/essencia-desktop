@@ -471,6 +471,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.audio_playback.clear();
                 effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
             }
+            if state.confirming_permanent_delete_id.as_deref() == Some(id.as_str()) {
+                state.confirming_permanent_delete_id = None;
+            }
             state.captures.retain(|c| c.id != id);
             let trashed = Capture {
                 deleted_at: Some(format_local_iso(now_local())),
@@ -495,6 +498,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             let Some(pos) = state.trashed_captures.iter().position(|c| c.id == id) else {
                 return effects;
             };
+            if state.confirming_permanent_delete_id.as_deref() == Some(id.as_str()) {
+                state.confirming_permanent_delete_id = None;
+            }
             let trashed = state.trashed_captures.remove(pos);
             let restored = Capture {
                 deleted_at: None,
@@ -510,7 +516,28 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }));
             debug!("capture restored from trash");
         }
-        CaptureMessage::PermanentlyDeleteCapture(id) => {
+        CaptureMessage::RequestPermanentlyDeleteCapture(id) => {
+            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
+                state.confirming_permanent_delete_id = None;
+                state.mcp_error = Some(
+                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
+                );
+                return effects;
+            }
+            let known = state.captures.iter().any(|c| c.id == id)
+                || state.trashed_captures.iter().any(|c| c.id == id);
+            if !known {
+                state.confirming_permanent_delete_id = None;
+                return effects;
+            }
+            state.confirming_permanent_delete_id = Some(id);
+            debug!("permanent-delete confirmation requested");
+        }
+        CaptureMessage::ConfirmPermanentlyDeleteCapture(id) => {
+            if state.confirming_permanent_delete_id.as_deref() != Some(id.as_str()) {
+                return effects;
+            }
+            state.confirming_permanent_delete_id = None;
             if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
                 state.mcp_error = Some(
                     "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
@@ -550,6 +577,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             ));
             debug!("capture permanently deleted");
         }
+        CaptureMessage::CancelPermanentlyDeleteCapture => {
+            state.confirming_permanent_delete_id = None;
+        }
         CaptureMessage::RequestEmptyTrash => {
             if state.trashed_captures.is_empty() {
                 return effects;
@@ -562,6 +592,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 return effects;
             }
             state.confirming_empty_trash = false;
+            state.confirming_permanent_delete_id = None;
             state.trashed_captures.clear();
             cancel_inline_edit(state);
             state.context_menu = None;

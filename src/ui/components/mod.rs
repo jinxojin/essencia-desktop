@@ -29,9 +29,9 @@ pub use controls::{
     sidebar_panel_icon, toggle_appearance, toggle_switch,
 };
 pub use feedback::{
-    AI_DOT_SIZE, METRIC_SIZE, SegmentState, ai_processing_badge, empty_state, error_banner,
-    error_banner_style, inline_status_badge, loading_state, metric_display, segment_color,
-    segment_states, segmented_bar, status_indicator,
+    AI_DOT_SIZE, METRIC_SIZE, SegmentState, ai_processing_badge, confirmation_banner, empty_state,
+    error_banner, error_banner_style, inline_status_badge, loading_state, metric_display,
+    segment_color, segment_states, segmented_bar, status_indicator,
 };
 pub use state::{ComponentState, state_badge};
 pub use surfaces::{

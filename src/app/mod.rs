@@ -228,9 +228,15 @@ pub enum CaptureMessage {
     /// Take a trashed capture out of Trash, making it and its linked tasks
     /// visible again (ignored when unknown).
     RestoreCapture(String),
-    /// Permanently delete a capture right now — trashed or active — removing
-    /// its linked tasks, memberships, and media file (ignored when unknown).
-    PermanentlyDeleteCapture(String),
+    /// Request the inline confirmation before permanently deleting a capture.
+    /// No-op when unknown or deletion is refused under Essential MCP.
+    RequestPermanentlyDeleteCapture(String),
+    /// Confirm the inline permanent-delete confirmation for this capture:
+    /// remove it from active/trashed lists, linked tasks, memberships, and
+    /// media file (ignored unless that capture is armed).
+    ConfirmPermanentlyDeleteCapture(String),
+    /// Dismiss the inline permanent-delete confirmation without deleting.
+    CancelPermanentlyDeleteCapture,
     /// Raise the "Empty Trash?" confirmation dialog. No-op when Trash is
     /// already empty.
     RequestEmptyTrash,
@@ -402,8 +408,12 @@ pub enum AiMessage {
     AiDownloadPresetRequested(ModelPreset),
     /// Cancel the in-flight preset download.
     AiCancelDownloadRequested,
-    /// Delete every installed file of a curated preset.
+    /// Request the inline confirmation to delete an installed curated preset.
     AiDeletePresetRequested(ModelPreset),
+    /// Confirm deletion of the armed curated preset package.
+    AiDeletePresetConfirmed(ModelPreset),
+    /// Dismiss the pending curated-preset delete confirmation.
+    AiDeletePresetCancelled,
     /// A managed preset operation (download / delete / start) completed.
     AiDownloadCompleted(Result<(), String>),
     /// Launch managed engines now (on-demand start).
@@ -500,8 +510,12 @@ pub enum PeerSyncMessage {
     /// The pending pair request for this device expired unanswered
     /// (60s transport timeout): clears the banner if it still matches.
     PeerSyncPairRequestCleared(String),
-    /// Unpair the device with this id.
+    /// Request the inline confirmation to unpair the device with this id.
     PeerSyncUnpairRequested(String),
+    /// Confirm unpairing the armed device.
+    PeerSyncUnpairConfirmed(String),
+    /// Dismiss the pending unpair confirmation without unpairing.
+    PeerSyncUnpairCancelled,
     /// Unpair reply: `Ok(device_id)` or the failure reason.
     PeerSyncUnpairFinished(Result<String, String>),
     /// Dismiss the peer-sync error banner.
@@ -561,8 +575,13 @@ pub enum McpMessage {
     McpCheckHealth,
     /// Result of `essential_health`.
     McpHealthResult(Result<String, String>),
-    /// Revoke OAuth tokens, clear OS keyring, and return to local mode.
-    McpDisconnect,
+    /// Request the inline confirmation to disconnect Essential MCP.
+    McpDisconnectRequested,
+    /// Confirm disconnecting: revoke OAuth tokens, clear OS keyring, and
+    /// return to local mode.
+    McpDisconnectConfirmed,
+    /// Dismiss the pending MCP disconnect confirmation.
+    McpDisconnectCancelled,
     /// Result of disconnect + keyring clear.
     McpDisconnected(Result<(), String>),
     /// Lazy-loaded detail for a recording summary or full note.
@@ -782,8 +801,12 @@ pub enum AppMessage {
     PersistenceFailed(String),
     /// Dismiss the local persistence error banner.
     DismissPersistenceError,
-    /// Delete every local workspace row (store rows plus in-memory lists).
-    ClearWorkspace,
+    /// Request the inline confirmation to delete every local workspace row.
+    RequestClearWorkspace,
+    /// Confirm clearing the armed local workspace.
+    ConfirmClearWorkspace,
+    /// Dismiss the pending clear-workspace confirmation without deleting.
+    CancelClearWorkspace,
     /// Copy the given text to the system clipboard. Inert in this pure core
     /// transition — the UI shell executes it via `iced::clipboard::write`
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
@@ -1523,6 +1546,8 @@ pub struct ManagedAiState {
     /// Probed kind of the Custom vision-projector `.gguf`, same lifecycle
     /// as [`AppState::custom_llm_gguf_kind`].
     pub custom_mmproj_gguf_kind: Option<GgufKindData>,
+    /// Curated preset armed for deletion via the inline confirmation banner.
+    pub pending_delete_preset: Option<ModelPreset>,
 }
 
 /// Search overlay query, selection, and result state.
@@ -1661,6 +1686,13 @@ pub struct AppState {
     pub trashed_captures: Vec<Capture>,
     /// `true` while the "Empty Trash?" confirmation dialog is raised.
     pub confirming_empty_trash: bool,
+    /// Capture id armed for the inline permanent-delete confirmation.
+    pub confirming_permanent_delete_id: Option<String>,
+    /// `true` while the inline "Clear workspace?" confirmation is raised.
+    pub confirming_clear_workspace: bool,
+    /// `true` while the inline "Disconnect Essential MCP?" confirmation is
+    /// raised.
+    pub confirming_mcp_disconnect: bool,
     /// Grouped InlineEditState state.
     pub inline_edit: InlineEditState,
     /// Open right-click context menu on a capture or collection, if any.
@@ -1810,6 +1842,9 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         image_lightbox: None,
         trashed_captures: Vec::new(),
         confirming_empty_trash: false,
+        confirming_permanent_delete_id: None,
+        confirming_clear_workspace: false,
+        confirming_mcp_disconnect: false,
         inline_edit: InlineEditState::default(),
         context_menu: None,
         cursor_position: (0.0, 0.0),

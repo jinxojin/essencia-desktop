@@ -301,10 +301,44 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert_eq!(state.peer_sync.paired_devices.len(), 1);
     assert_eq!(state.sync_status, mcp_before);
 
-    // Unpair round-trip removes the device and refreshes.
+    // Unpair is two-step: request arms, cancel clears with no effect, and
+    // confirm removes the device and refreshes.
     let fx = update_with_effects(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairRequested(
+            "b1b2b3b4b5b6b7b8".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "unpair request only arms confirmation");
+    assert_eq!(
+        state.peer_sync.pending_unpair_device_id.as_deref(),
+        Some("b1b2b3b4b5b6b7b8")
+    );
+    assert_eq!(state.peer_sync.unpairing_device_id, None);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairCancelled),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(state.peer_sync.pending_unpair_device_id, None);
+    assert_eq!(state.peer_sync.paired_devices.len(), 1);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairConfirmed(
+            "b1b2b3b4b5b6b7b8".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "confirm without request is inert");
+    assert_eq!(state.peer_sync.paired_devices.len(), 1);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairRequested(
+            "b1b2b3b4b5b6b7b8".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncUnpairConfirmed(
             "b1b2b3b4b5b6b7b8".to_owned(),
         )),
     );
@@ -314,6 +348,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
             device_id: "b1b2b3b4b5b6b7b8".to_owned()
         })]
     );
+    assert_eq!(state.peer_sync.pending_unpair_device_id, None);
     assert_eq!(
         state.peer_sync.unpairing_device_id.as_deref(),
         Some("b1b2b3b4b5b6b7b8")
@@ -1238,9 +1273,38 @@ fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
     assert_eq!(state.captures.len(), 1);
     assert!(state.mcp_error.is_some());
 
-    // Disconnecting restores local mode cleanly.
-    let disc_fx = update_with_effects(&mut state, AppMessage::Mcp(McpMessage::McpDisconnect));
+    // Disconnecting is two-step: request arms, cancel clears with no effect,
+    // and confirm restores local mode cleanly.
+    let disc_fx = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnectRequested),
+    );
+    assert!(
+        disc_fx.is_empty(),
+        "disconnect request only arms confirmation"
+    );
+    assert!(state.confirming_mcp_disconnect);
+    let disc_fx = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnectCancelled),
+    );
+    assert!(disc_fx.is_empty());
+    assert!(!state.confirming_mcp_disconnect);
+    let disc_fx = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnectConfirmed),
+    );
+    assert!(disc_fx.is_empty(), "confirm without request is inert");
+    update(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnectRequested),
+    );
+    let disc_fx = update_with_effects(
+        &mut state,
+        AppMessage::Mcp(McpMessage::McpDisconnectConfirmed),
+    );
     assert_eq!(disc_fx, vec![AppEffect::Mcp(McpEffect::McpDisconnect)]);
+    assert!(!state.confirming_mcp_disconnect);
     let _ = update_with_effects(
         &mut state,
         AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),

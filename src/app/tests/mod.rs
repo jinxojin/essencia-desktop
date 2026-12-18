@@ -819,10 +819,25 @@ fn local_mutations_emit_store_effects() {
 }
 
 #[test]
-fn clear_workspace_clears_local_lists_and_refuses_when_connected() {
+fn clear_workspace_requires_confirmation_and_refuses_when_connected() {
     let mut state = boot();
-    let fx = update_with_effects(&mut state, AppMessage::ClearWorkspace);
+    let fx = update_with_effects(&mut state, AppMessage::RequestClearWorkspace);
+    assert!(fx.is_empty(), "request only arms confirmation");
+    assert!(state.confirming_clear_workspace);
+    let fx = update_with_effects(&mut state, AppMessage::CancelClearWorkspace);
+    assert!(fx.is_empty());
+    assert!(!state.confirming_clear_workspace);
+    assert!(!state.captures.is_empty());
+
+    let fx = update_with_effects(&mut state, AppMessage::ConfirmClearWorkspace);
+    assert!(fx.is_empty(), "confirm without request is inert");
+    assert!(!state.captures.is_empty());
+
+    let fx = update_with_effects(&mut state, AppMessage::RequestClearWorkspace);
+    assert!(fx.is_empty());
+    let fx = update_with_effects(&mut state, AppMessage::ConfirmClearWorkspace);
     assert_eq!(fx, vec![AppEffect::StoreClearWorkspace]);
+    assert!(!state.confirming_clear_workspace);
     assert!(state.captures.is_empty());
     assert!(state.tasks.is_empty());
     assert!(state.events.is_empty());
@@ -830,8 +845,9 @@ fn clear_workspace_clears_local_lists_and_refuses_when_connected() {
     assert!(state.selected_capture.is_none());
     // Connected refusal: no destructive effect, honest banner instead.
     state.sync_status.connected = true;
-    let fx = update_with_effects(&mut state, AppMessage::ClearWorkspace);
+    let fx = update_with_effects(&mut state, AppMessage::RequestClearWorkspace);
     assert!(fx.is_empty());
+    assert!(!state.confirming_clear_workspace);
     assert!(state.mcp_error.is_some());
 }
 

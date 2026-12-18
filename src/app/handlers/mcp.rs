@@ -8,6 +8,7 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
         McpMessage::McpConnectBrowser => {
             state.mcp_auth = McpAuthState::StartingOAuth;
             state.mcp_error = None;
+            state.confirming_mcp_disconnect = false;
             state.mcp_callback_draft.clear();
             effects.push(AppEffect::Mcp(McpEffect::McpStartOAuth {
                 open_browser: true,
@@ -16,6 +17,7 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
         McpMessage::McpConnectManual => {
             state.mcp_auth = McpAuthState::StartingOAuth;
             state.mcp_error = None;
+            state.confirming_mcp_disconnect = false;
             state.mcp_callback_draft.clear();
             effects.push(AppEffect::Mcp(McpEffect::McpStartOAuth {
                 open_browser: false,
@@ -35,6 +37,7 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
         }
         McpMessage::McpOAuthFailed(err) => {
             state.mcp_auth = McpAuthState::Disconnected;
+            state.confirming_mcp_disconnect = false;
             state.mcp_error = Some(err);
         }
         McpMessage::McpCallbackDraftChanged(draft) => {
@@ -54,6 +57,7 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
         }
         McpMessage::McpCancelAuth => {
             state.mcp_auth = McpAuthState::Disconnected;
+            state.confirming_mcp_disconnect = false;
             state.mcp_callback_draft.clear();
             state.mcp_error = None;
             effects.push(AppEffect::Mcp(McpEffect::McpCancelOAuth));
@@ -108,6 +112,7 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
             Err(err) => {
                 if !state.sync_status.connected {
                     state.mcp_auth = McpAuthState::Disconnected;
+                    state.confirming_mcp_disconnect = false;
                 } else if let McpAuthState::Syncing = state.mcp_auth {
                     state.mcp_auth = McpAuthState::Connected {
                         server_label: "Essential 1.0".to_owned(),
@@ -139,11 +144,25 @@ pub(super) fn update(state: &mut AppState, message: McpMessage) -> Vec<AppEffect
                 state.mcp_error = Some(err);
             }
         },
-        McpMessage::McpDisconnect => {
+        McpMessage::McpDisconnectRequested => {
             state.mcp_error = None;
+            state.confirming_mcp_disconnect = true;
+            debug!("MCP disconnect confirmation requested");
+        }
+        McpMessage::McpDisconnectConfirmed => {
+            if !state.confirming_mcp_disconnect {
+                return effects;
+            }
+            state.confirming_mcp_disconnect = false;
+            state.mcp_error = None;
+            debug!("MCP disconnect confirmed");
             effects.push(AppEffect::Mcp(McpEffect::McpDisconnect));
         }
+        McpMessage::McpDisconnectCancelled => {
+            state.confirming_mcp_disconnect = false;
+        }
         McpMessage::McpDisconnected(result) => {
+            state.confirming_mcp_disconnect = false;
             let err_note = result.err();
             // Honest return to local mode: reset only MCP-owned state and
             // never the workspace rows — persisted user rows survive a

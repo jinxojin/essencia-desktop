@@ -17,7 +17,9 @@ use crate::app::{AppMessage, AppState, McpAuthState, McpMessage};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, labeled_input_advanced,
 };
-use crate::ui::components::feedback::{ai_processing_badge, copyable_error_banner};
+use crate::ui::components::feedback::{
+    ai_processing_badge, confirmation_banner, copyable_error_banner,
+};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
@@ -260,34 +262,49 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
                 );
             }
             body.push(divider_subtle(mode).into());
-            body.push(
-                Row::with_children(vec![
-                    action_button(
-                        mode,
-                        ButtonVariant::Primary,
-                        "Sync now",
-                        Some(AppMessage::Mcp(McpMessage::McpSyncRequested)),
-                    )
-                    .into(),
-                    action_button(
-                        mode,
-                        ButtonVariant::Secondary,
-                        "Check health",
-                        Some(AppMessage::Mcp(McpMessage::McpCheckHealth)),
-                    )
-                    .into(),
+            let mut actions = vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Primary,
+                    "Sync now",
+                    Some(AppMessage::Mcp(McpMessage::McpSyncRequested)),
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Check health",
+                    Some(AppMessage::Mcp(McpMessage::McpCheckHealth)),
+                )
+                .into(),
+            ];
+            if !state.confirming_mcp_disconnect {
+                actions.push(
                     action_button(
                         mode,
                         ButtonVariant::Destructive,
                         "Disconnect",
-                        Some(AppMessage::Mcp(McpMessage::McpDisconnect)),
+                        Some(AppMessage::Mcp(McpMessage::McpDisconnectRequested)),
                     )
                     .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .into(),
+                );
+            }
+            body.push(
+                Row::with_children(actions)
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM)
+                    .into(),
             );
+            if state.confirming_mcp_disconnect {
+                body.push(confirmation_banner(
+                    mode,
+                    "Disconnect Essential MCP?",
+                    "This revokes the saved OAuth tokens, clears them from the OS keyring, and returns Essencia to local mode. Captures and tasks already saved locally stay on this device.",
+                    "Disconnect",
+                    AppMessage::Mcp(McpMessage::McpDisconnectConfirmed),
+                    AppMessage::Mcp(McpMessage::McpDisconnectCancelled),
+                ));
+            }
         }
     }
 
@@ -341,6 +358,14 @@ mod tests {
                 state.mcp_auth = auth;
                 let _ = settings(&state);
             }
+            state.mcp_auth = McpAuthState::Connected {
+                server_label: "Essential 1.0".to_owned(),
+                granted_scopes: Vec::new(),
+                health_note: None,
+            };
+            state.confirming_mcp_disconnect = true;
+            let _ = settings(&state);
+            state.confirming_mcp_disconnect = false;
         }
     }
 }

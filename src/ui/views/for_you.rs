@@ -539,7 +539,8 @@ mod tests {
         assert!(snapshot.overdue.is_empty());
         let _element: Element<'static, AppMessage> = for_you(&state);
 
-        update(&mut state, AppMessage::ClearWorkspace);
+        update(&mut state, AppMessage::RequestClearWorkspace);
+        update(&mut state, AppMessage::ConfirmClearWorkspace);
         let empty = for_you_snapshot(&state);
         assert!(empty.pending.is_empty());
         assert!(empty.overdue.is_empty());
@@ -756,7 +757,8 @@ mod tests {
     fn for_you_renders_calm_empty_states_after_workspace_clear() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut state = boot_with_theme(mode);
-            update(&mut state, AppMessage::ClearWorkspace);
+            update(&mut state, AppMessage::RequestClearWorkspace);
+            update(&mut state, AppMessage::ConfirmClearWorkspace);
             assert!(state.events.is_empty() && state.tasks.is_empty() && state.captures.is_empty());
             let _element: Element<'static, AppMessage> = for_you(&state);
             for bucket in ForYouBucket::PILLS {

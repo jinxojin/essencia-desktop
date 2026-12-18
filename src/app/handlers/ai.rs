@@ -153,10 +153,25 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
         }
         AiMessage::AiDeletePresetRequested(preset) => {
             state.managed_ai.ai_managed_error = None;
+            state.managed_ai.pending_delete_preset = Some(preset);
+            debug!(
+                preset = preset.id(),
+                "managed preset delete confirmation requested"
+            );
+        }
+        AiMessage::AiDeletePresetConfirmed(preset) => {
+            if state.managed_ai.pending_delete_preset != Some(preset) {
+                return effects;
+            }
+            state.managed_ai.pending_delete_preset = None;
+            state.managed_ai.ai_managed_error = None;
             state.managed_ai.ai_download_active =
                 Some((format!("Deleting {}", preset.label()), 1.0));
-            debug!(preset = preset.id(), "managed preset delete requested");
+            debug!(preset = preset.id(), "managed preset delete confirmed");
             effects.push(AppEffect::Ai(AiEffect::AiDeletePreset { preset }));
+        }
+        AiMessage::AiDeletePresetCancelled => {
+            state.managed_ai.pending_delete_preset = None;
         }
         AiMessage::AiDownloadCompleted(result) => {
             state.managed_ai.ai_download_active = None;

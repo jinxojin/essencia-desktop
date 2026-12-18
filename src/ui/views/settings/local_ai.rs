@@ -22,7 +22,7 @@ use crate::ui::components::controls::{
     labeled_input_advanced, toggle_switch,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, compact_copy_button, copyable_error_banner,
+    ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
 };
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -647,14 +647,17 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         .color(parse_hex(tokens.text_secondary))
                         .into(),
                 );
+                let confirming_delete =
+                    state.managed_ai.pending_delete_preset == Some(*preset);
                 if *preset != ModelPreset::Custom
+                    && !confirming_delete
                     && let Some(action) =
                         preset_action(mode, *preset, summary, llama_bin_found, whisper_bin_found)
                 {
                     children.push(action);
                 }
 
-                column![
+                let mut pack = column![
                     Row::with_children(children)
                         .align_y(Alignment::Center)
                         .spacing(spacing::SM)
@@ -665,8 +668,18 @@ fn model_packs_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         .color(parse_hex(tokens.text_muted))
                         .width(Length::Fill),
                 ]
-                .spacing(spacing::XS)
-                .into()
+                .spacing(spacing::XS);
+                if confirming_delete {
+                    pack = pack.push(confirmation_banner(
+                        mode,
+                        format!("Delete {} package?", preset.label()),
+                        "This permanently removes the downloaded model and engine files for this pack from this device. You can download it again later.",
+                        "Delete package",
+                        AppMessage::Ai(AiMessage::AiDeletePresetConfirmed(*preset)),
+                        AppMessage::Ai(AiMessage::AiDeletePresetCancelled),
+                    ));
+                }
+                pack.into()
             })
             .collect::<Vec<Element<'a, AppMessage>>>(),
     )
@@ -1300,6 +1313,28 @@ mod tests {
                 AppMessage::Ai(AiMessage::AiDownloadPresetRequested(ModelPreset::Balanced)),
             );
             assert!(state.managed_ai.ai_download_active.is_some());
+            let _ = settings(&state);
+
+            // A ready pack with delete armed renders the inline confirmation
+            // banner instead of the Delete button.
+            let mut ready = managed_snapshot_fixture();
+            ready.whisper_bin_found = true;
+            state.managed_ai.managed_ai_status =
+                Some(crate::app::ManagedAiStatusData { snapshot: ready });
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::AiDeletePresetRequested(ModelPreset::Lite)),
+            );
+            assert_eq!(
+                state.managed_ai.pending_delete_preset,
+                Some(ModelPreset::Lite)
+            );
+            let _ = settings(&state);
+            update(
+                &mut state,
+                AppMessage::Ai(AiMessage::AiDeletePresetCancelled),
+            );
+            assert_eq!(state.managed_ai.pending_delete_preset, None);
             let _ = settings(&state);
         }
     }

@@ -1966,9 +1966,42 @@ fn permanently_delete_capture_purges_trashed_capture_everywhere() {
         &mut state,
         AppMessage::Capture(CaptureMessage::TrashCapture("cap-shot-1".to_owned())),
     );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::RequestPermanentlyDeleteCapture(
+            "cap-shot-1".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "request only arms confirmation");
+    assert_eq!(
+        state.confirming_permanent_delete_id.as_deref(),
+        Some("cap-shot-1")
+    );
+    assert_eq!(state.trashed_captures.len(), 1);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CancelPermanentlyDeleteCapture),
+    );
+    assert!(fx.is_empty());
+    assert!(state.confirming_permanent_delete_id.is_none());
+    assert_eq!(state.trashed_captures.len(), 1);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ConfirmPermanentlyDeleteCapture(
+            "cap-shot-1".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "confirm without request is inert");
+    assert_eq!(state.trashed_captures.len(), 1);
     update(
         &mut state,
-        AppMessage::Capture(CaptureMessage::PermanentlyDeleteCapture(
+        AppMessage::Capture(CaptureMessage::RequestPermanentlyDeleteCapture(
+            "cap-shot-1".to_owned(),
+        )),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ConfirmPermanentlyDeleteCapture(
             "cap-shot-1".to_owned(),
         )),
     );
@@ -1986,11 +2019,12 @@ fn permanently_delete_capture_purges_trashed_capture_everywhere() {
     );
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Capture(CaptureMessage::PermanentlyDeleteCapture(
+        AppMessage::Capture(CaptureMessage::RequestPermanentlyDeleteCapture(
             "cap-shot-1".to_owned(),
         )),
     );
     assert!(fx.is_empty(), "unknown purge stays quiet");
+    assert!(state.confirming_permanent_delete_id.is_none());
 }
 
 #[test]

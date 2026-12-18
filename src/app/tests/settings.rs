@@ -120,6 +120,40 @@ fn opening_search_or_quick_capture_auto_hides_a_peeking_overlay() {
 }
 
 #[test]
+fn switching_settings_tabs_or_views_clears_pending_confirmations() {
+    let mut state = boot();
+    let arm_all = |state: &mut AppState| {
+        state.confirming_empty_trash = true;
+        state.confirming_permanent_delete_id = Some("cap-shot-1".to_owned());
+        state.confirming_clear_workspace = true;
+        state.confirming_mcp_disconnect = true;
+        state.peer_sync.pending_unpair_device_id = Some("peer-1".to_owned());
+        state.peer_sync.vault_erase_armed = true;
+        state.managed_ai.pending_delete_preset = Some(crate::services::ModelPreset::Lite);
+    };
+    let assert_all_cleared = |state: &AppState| {
+        assert!(!state.confirming_empty_trash);
+        assert!(state.confirming_permanent_delete_id.is_none());
+        assert!(!state.confirming_clear_workspace);
+        assert!(!state.confirming_mcp_disconnect);
+        assert!(state.peer_sync.pending_unpair_device_id.is_none());
+        assert!(!state.peer_sync.vault_erase_armed);
+        assert!(state.managed_ai.pending_delete_preset.is_none());
+    };
+
+    arm_all(&mut state);
+    update(
+        &mut state,
+        AppMessage::SelectSettingsTab(Some(SettingsTab::Storage)),
+    );
+    assert_all_cleared(&state);
+
+    arm_all(&mut state);
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::Library));
+    assert_all_cleared(&state);
+}
+
+#[test]
 fn sidebar_explicit_transitions_and_reduced_motion_round_trip() {
     let mut state = boot();
     update(&mut state, AppMessage::OpenSidebarOverlay);

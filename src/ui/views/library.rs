@@ -232,7 +232,8 @@ mod tests {
         cap.body = "Grocery run tonight".to_owned();
         assert_eq!(capture_preview(&cap), None);
         // Empty workspace renders without panicking in both modes.
-        update(&mut state, AppMessage::ClearWorkspace);
+        update(&mut state, AppMessage::RequestClearWorkspace);
+        update(&mut state, AppMessage::ConfirmClearWorkspace);
         let _empty: Element<'static, AppMessage> = library(&state);
     }
 }

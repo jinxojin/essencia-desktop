@@ -257,7 +257,8 @@ mod tests {
     fn collections_renders_calm_empty_state_after_workspace_clear() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut state = boot_with_theme(mode);
-            update(&mut state, AppMessage::ClearWorkspace);
+            update(&mut state, AppMessage::RequestClearWorkspace);
+            update(&mut state, AppMessage::ConfirmClearWorkspace);
             assert!(state.collections.is_empty());
             let _element: Element<'_, AppMessage> = collections(&state);
         }

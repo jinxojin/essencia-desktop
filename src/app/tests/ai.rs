@@ -846,10 +846,44 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
             crate::services::ModelPreset::Lite,
         )),
     );
+    assert!(fx.is_empty(), "delete request only arms confirmation");
+    assert_eq!(
+        state.managed_ai.pending_delete_preset,
+        Some(crate::services::ModelPreset::Lite)
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDeletePresetCancelled),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(state.managed_ai.pending_delete_preset, None);
+    assert_eq!(state.managed_ai.ai_download_active, None);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDeletePresetConfirmed(
+            crate::services::ModelPreset::Lite,
+        )),
+    );
+    assert!(fx.is_empty(), "confirm without request is inert");
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDeletePresetRequested(
+            crate::services::ModelPreset::Lite,
+        )),
+    );
+    assert!(fx.is_empty());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiDeletePresetConfirmed(
+            crate::services::ModelPreset::Lite,
+        )),
+    );
     assert!(matches!(
         fx.as_slice(),
         [AppEffect::Ai(AiEffect::AiDeletePreset { .. })]
     ));
+    assert_eq!(state.managed_ai.pending_delete_preset, None);
     assert_eq!(
         state
             .managed_ai

@@ -21,7 +21,7 @@ use crate::app::{
     trash_days_remaining,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button};
-use crate::ui::components::feedback::empty_state;
+use crate::ui::components::feedback::{confirmation_banner, empty_state};
 use crate::ui::components::surfaces::{divider_subtle, list_row_button, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
@@ -89,10 +89,12 @@ fn empty_trash_control(state: &AppState) -> Element<'static, AppMessage> {
 /// list-row chrome, with trailing Restore / Delete permanently actions, and a
 /// right-press hotspot matching the capture cards (Edit stays inert for
 /// trashed captures in the menu — StartEdit only resolves active captures).
+/// A permanent delete raises the shared inline confirmation banner first.
 fn trash_row(
     mode: ThemeMode,
     capture: &Capture,
     days_label: String,
+    confirming_delete: bool,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     let row = list_row_button(
@@ -119,6 +121,26 @@ fn trash_row(
         .spacing(spacing::MD),
         None,
     );
+    if confirming_delete {
+        let confirmation = confirmation_banner(
+            mode,
+            "Delete this capture permanently?",
+            "This permanently removes the capture, its linked tasks, collection memberships, and media file. It cannot be undone.",
+            "Delete permanently",
+            AppMessage::Capture(CaptureMessage::ConfirmPermanentlyDeleteCapture(
+                capture.id.clone(),
+            )),
+            AppMessage::Capture(CaptureMessage::CancelPermanentlyDeleteCapture),
+        );
+        return column![
+            mouse_area(row).on_right_press(AppMessage::OpenContextMenu(
+                ContextMenuTarget::Capture(capture.id.clone(),)
+            )),
+            confirmation,
+        ]
+        .spacing(spacing::XS)
+        .into();
+    }
     let actions = owned_row(vec![
         row,
         action_button(
@@ -135,7 +157,7 @@ fn trash_row(
             ButtonVariant::Ghost,
             "Delete permanently",
             Some(AppMessage::Capture(
-                CaptureMessage::PermanentlyDeleteCapture(capture.id.clone()),
+                CaptureMessage::RequestPermanentlyDeleteCapture(capture.id.clone()),
             )),
         )
         .into(),
@@ -185,6 +207,7 @@ pub fn trash(state: &AppState) -> Element<'_, AppMessage> {
                 mode,
                 capture,
                 days_remaining_label(capture.deleted_at.as_deref(), now),
+                state.confirming_permanent_delete_id.as_deref() == Some(capture.id.as_str()),
             );
             let row = if index > 0 {
                 column![divider_subtle(mode), row]
@@ -301,6 +324,46 @@ mod tests {
             state.trashed_captures.is_empty(),
             "confirm purges everything"
         );
+        let _: Element<'_, AppMessage> = trash(&state);
+    }
+
+    #[test]
+    fn permanent_delete_requires_confirmation_and_cancel_is_inert() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        let id = state.captures[0].id.clone();
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id.clone())),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::RequestPermanentlyDeleteCapture(id.clone())),
+        );
+        assert_eq!(
+            state.confirming_permanent_delete_id.as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(state.trashed_captures.len(), 1);
+        let _: Element<'_, AppMessage> = trash(&state);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::CancelPermanentlyDeleteCapture),
+        );
+        assert!(state.confirming_permanent_delete_id.is_none());
+        assert_eq!(state.trashed_captures.len(), 1);
+        let _: Element<'_, AppMessage> = trash(&state);
+
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::RequestPermanentlyDeleteCapture(id.clone())),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ConfirmPermanentlyDeleteCapture(id.clone())),
+        );
+        assert!(state.confirming_permanent_delete_id.is_none());
+        assert!(state.trashed_captures.is_empty());
+        assert!(state.captures.iter().all(|capture| capture.id != id));
         let _: Element<'_, AppMessage> = trash(&state);
     }
 

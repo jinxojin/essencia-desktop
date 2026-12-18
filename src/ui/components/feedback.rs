@@ -7,14 +7,18 @@
 
 use crate::app::ThemeMode;
 use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::{ai_badge_style, ai_dot_style, no_shadow, segment_cell_style};
+use crate::ui::theme::styles::{
+    ai_badge_style, ai_dot_style, confirmation_banner_style, no_shadow, segment_cell_style,
+};
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
 use iced::widget::{Space, button, column, container, row, text};
-use iced::{Background, Border, Color, Element, Length, Pixels, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Pixels, Theme};
 
-use super::controls::ButtonVariant;
+use super::controls::{ButtonVariant, action_button};
 use super::state::{ComponentState, state_badge};
+
+use std::borrow::Cow;
 
 /// One segment of a [`segmented_bar`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +276,54 @@ pub fn copyable_error_banner<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Shared inline two-step confirmation banner: warning title and copy above a
+/// Ghost Cancel plus Destructive confirm pair, on a token-derived error-hairline
+/// raised panel. No modal, no inline styles — callers own the Request/Confirm/
+/// Cancel messages and AppState confirmation flag.
+pub fn confirmation_banner<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    title: impl Into<Cow<'a, str>>,
+    body: impl Into<Cow<'a, str>>,
+    confirm_label: impl Into<Cow<'a, str>>,
+    on_confirm: Message,
+    on_cancel: Message,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let title = title.into();
+    let body = body.into();
+    let actions = row![
+        action_button(mode, ButtonVariant::Ghost, "Cancel", Some(on_cancel)),
+        action_button(
+            mode,
+            ButtonVariant::Destructive,
+            confirm_label,
+            Some(on_confirm),
+        ),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    container(
+        column![
+            text(title)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+            text(body)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+            actions,
+        ]
+        .spacing(spacing::SM),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SMD, spacing::MD])
+    .style(confirmation_banner_style(mode))
+    .into()
+}
+
 /// Indicator-dot footprint inside [`ai_processing_badge`].
 pub const AI_DOT_SIZE: f32 = 6.0;
 
@@ -399,6 +451,30 @@ mod tests {
             let _metric: Element<'static, AppMessage> =
                 metric_display(mode, "1,024", Some("TASKS"));
             let _bare: Element<'static, AppMessage> = metric_display(mode, "42", None);
+        }
+    }
+
+    #[test]
+    fn confirmation_banner_is_token_derived_and_constructs_in_all_modes() {
+        for mode in MODES {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+            let style = confirmation_banner_style(mode)(&theme);
+            assert_eq!(
+                style.background,
+                Some(Background::Color(parse_hex(tokens.surface_raised)))
+            );
+            assert_eq!(style.border.color, parse_hex(tokens.error));
+            assert_eq!(style.border.radius, radius::MEDIUM.into());
+            assert_eq!(style.text_color, Some(parse_hex(tokens.text_primary)));
+            let _banner: Element<'static, AppMessage> = confirmation_banner(
+                mode,
+                "Clear the local workspace?",
+                "This cannot be undone.",
+                "Clear workspace",
+                AppMessage::ConfirmClearWorkspace,
+                AppMessage::CancelClearWorkspace,
+            );
         }
     }
 

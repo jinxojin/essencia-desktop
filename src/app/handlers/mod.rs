@@ -9,6 +9,18 @@ mod hotkeys;
 mod mcp;
 mod peer_sync;
 
+/// Drop every pending inline destructive confirmation when the user leaves
+/// the current view or settings tab, so no stale confirm survives navigation.
+fn clear_pending_confirmations(state: &mut AppState) {
+    state.confirming_empty_trash = false;
+    state.confirming_permanent_delete_id = None;
+    state.confirming_clear_workspace = false;
+    state.confirming_mcp_disconnect = false;
+    state.peer_sync.pending_unpair_device_id = None;
+    state.peer_sync.vault_erase_armed = false;
+    state.managed_ai.pending_delete_preset = None;
+}
+
 /// Pure state transition returning any async [`AppEffect`]s to execute in
 /// the shell. Domain payloads are delegated to their focused handler modules.
 pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<AppEffect> {
@@ -45,6 +57,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::SelectNav(view) => {
             state.view = view;
+            clear_pending_confirmations(state);
             if view == WorkspaceView::Settings {
                 state.settings_tab = None;
             }
@@ -52,6 +65,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::SelectSettingsTab(tab) => {
             state.settings_tab = tab;
+            clear_pending_confirmations(state);
             if tab == Some(SettingsTab::LocalAi) && state.managed_ai.managed_ai_status.is_none() {
                 effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
                     config: Box::new(state.managed_ai.config.clone()),
@@ -384,6 +398,15 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 if state.trashed_captures.is_empty() {
                     state.confirming_empty_trash = false;
                 }
+                if let Some(armed) = state.confirming_permanent_delete_id.clone()
+                    && !state
+                        .captures
+                        .iter()
+                        .chain(state.trashed_captures.iter())
+                        .any(|capture| capture.id == armed)
+                {
+                    state.confirming_permanent_delete_id = None;
+                }
                 if let Some(editing) = state.inline_edit.editing_capture_id.clone()
                     && !state.captures.iter().any(|c| c.id == editing)
                 {
@@ -437,7 +460,22 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::DismissPersistenceError => {
             state.persistence_error = None;
         }
-        AppMessage::ClearWorkspace => {
+        AppMessage::RequestClearWorkspace => {
+            if state.sync_status.connected {
+                state.confirming_clear_workspace = false;
+                state.mcp_error = Some(
+                    "Cannot clear the local workspace while Essential MCP is connected.".to_owned(),
+                );
+                return effects;
+            }
+            state.confirming_clear_workspace = true;
+            debug!("clear-workspace confirmation requested");
+        }
+        AppMessage::ConfirmClearWorkspace => {
+            if !state.confirming_clear_workspace {
+                return effects;
+            }
+            state.confirming_clear_workspace = false;
             if state.sync_status.connected {
                 state.mcp_error = Some(
                     "Cannot clear the local workspace while Essential MCP is connected.".to_owned(),
@@ -450,10 +488,14 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.collections.clear();
             state.selected_capture = None;
             state.selected_collection = None;
+            state.confirming_permanent_delete_id = None;
             state.search_overlay.local_search_capture_ids = None;
             state.search_overlay.local_search_task_ids = None;
             effects.push(AppEffect::StoreClearWorkspace);
             debug!("local workspace cleared");
+        }
+        AppMessage::CancelClearWorkspace => {
+            state.confirming_clear_workspace = false;
         }
         AppMessage::CopyToClipboard(_) => {}
         AppMessage::DismissToast => {

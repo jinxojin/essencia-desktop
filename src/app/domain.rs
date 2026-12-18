@@ -1126,6 +1126,8 @@ pub struct PeerSyncState {
     pub pairing_in_progress: bool,
     /// Device id whose unpair request is in flight, if any.
     pub unpairing_device_id: Option<String>,
+    /// Device id armed for the inline unpair confirmation, if any.
+    pub pending_unpair_device_id: Option<String>,
     /// Honest peer-sync status line (never mentions MCP state).
     pub status: String,
     /// Recoverable peer-sync error banner, if any.
@@ -1189,6 +1191,7 @@ impl Default for PeerSyncState {
             paste_draft: String::new(),
             pairing_in_progress: false,
             unpairing_device_id: None,
+            pending_unpair_device_id: None,
             status: "Peer sync not loaded yet".to_owned(),
             error: None,
             node_id: None,
@@ -1228,6 +1231,7 @@ impl std::fmt::Debug for PeerSyncState {
             .field("paste_draft", &"[redacted]")
             .field("pairing_in_progress", &self.pairing_in_progress)
             .field("unpairing_device_id", &self.unpairing_device_id)
+            .field("pending_unpair_device_id", &self.pending_unpair_device_id)
             .field("status", &self.status)
             .field("error", &self.error)
             .field("node_id", &self.node_id)

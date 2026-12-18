@@ -114,6 +114,23 @@ pub fn surface_raised_panel(
     }
 }
 
+/// Inline confirmation banner: raised surface with an `error` hairline and
+/// `medium` radius — the red signal paired with a Destructive confirm.
+pub fn confirmation_banner_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(parse_hex(tokens.surface_raised)),
+            parse_hex(tokens.error),
+            1.0,
+            radius::MEDIUM,
+        )
+    }
+}
+
 /// Primary button: monochrome inversion — fill `text_primary`, label
 /// `background`, `text_primary` hairline. Never red: `accent` is a signal
 /// color only (docs/COMPONENTS.md). Hover fades to 0.8; disabled renders at
