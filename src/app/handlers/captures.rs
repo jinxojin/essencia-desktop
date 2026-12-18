@@ -1043,12 +1043,19 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     QUICK_CAPTURE_TITLE.to_owned()
                 }
             } else {
-                title
+                title.clone()
             };
             let summary = if note.is_empty() {
                 final_title.clone()
             } else {
                 note.chars().take(60).collect()
+            };
+            let ai_text = if note.is_empty() {
+                title.clone()
+            } else if title.is_empty() {
+                note.clone()
+            } else {
+                format!("{title}\n{note}")
             };
             let capture = Capture {
                 id: id.clone(),
@@ -1081,7 +1088,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.selected_capture = Some(id.clone());
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
-                text: note,
+                text: ai_text,
                 image_path: attached,
                 audio_path: None,
                 config: Box::new(state.managed_ai.ai_config.clone()),
@@ -1091,4 +1098,25 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
     }
     effects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_capture_submit_passes_title_only_to_ai() {
+        let mut state = crate::app::boot();
+        state.quick_capture_open = true;
+        state.quick_capture.title = "Call dentist tomorrow".to_owned();
+        state.quick_capture.body.clear();
+
+        let effects = update(&mut state, CaptureMessage::QuickCaptureSubmit);
+
+        let text = effects.iter().find_map(|effect| match effect {
+            AppEffect::Ai(AiEffect::AiProcessCapture { text, .. }) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(text, Some("Call dentist tomorrow"));
+    }
 }
