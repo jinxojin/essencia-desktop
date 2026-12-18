@@ -61,15 +61,39 @@ pub(crate) fn token_border(color_hex: &'static str, width: f32, radius_px: f32) 
     }
 }
 
+/// Flat container style: optional text color and background fill, an explicit
+/// border color/width/radius, zero shadow, and no snap.
+fn flat_container(
+    text_color: Option<Color>,
+    background: Option<Color>,
+    border_color: Color,
+    border_width: f32,
+    border_radius: f32,
+) -> container::Style {
+    container::Style {
+        text_color,
+        background: background.map(Background::Color),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: border_radius.into(),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
 /// Base panel: `surface` background, subtle hairline, `medium` radius.
 pub fn surface_panel(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    move |_| container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(parse_hex(tokens.surface))),
-        border: token_border(tokens.divider_subtle, 1.0, radius::MEDIUM),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(parse_hex(tokens.surface)),
+            parse_hex(tokens.divider_subtle),
+            1.0,
+            radius::MEDIUM,
+        )
     }
 }
 
@@ -79,12 +103,14 @@ pub fn surface_raised_panel(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    move |_| container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(parse_hex(tokens.surface_raised))),
-        border: token_border(tokens.divider_strong, 1.0, radius::MEDIUM),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(parse_hex(tokens.surface_raised)),
+            parse_hex(tokens.divider_strong),
+            1.0,
+            radius::MEDIUM,
+        )
     }
 }
 
@@ -254,14 +280,14 @@ pub fn execute_button(
 /// radius `PILL`, zero shadow.
 pub fn ai_badge_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    move |_| container::Style {
-        text_color: Some(parse_hex(tokens.essential_yellow_text)),
-        background: Some(Background::Color(parse_hex(
-            tokens.essential_yellow_surface,
-        ))),
-        border: token_border(tokens.essential_yellow_text, 1.0, radius::PILL),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.essential_yellow_text)),
+            Some(parse_hex(tokens.essential_yellow_surface)),
+            parse_hex(tokens.essential_yellow_text),
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
@@ -271,17 +297,7 @@ pub fn ai_badge_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + 
 pub fn ai_dot_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let dot = parse_hex(tokens.essential_yellow);
-    move |_| container::Style {
-        text_color: Some(dot),
-        background: Some(Background::Color(dot)),
-        border: Border {
-            color: dot,
-            width: 0.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(dot), Some(dot), dot, 0.0, radius::PILL)
 }
 
 /// The component lifecycle badge pill (`components::state::state_badge`):
@@ -292,16 +308,14 @@ pub fn state_badge_style(
     foreground: Color,
     background: Color,
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
-    move |_| container::Style {
-        text_color: Some(foreground),
-        background: Some(Background::Color(background)),
-        border: Border {
-            color: background,
-            width: 1.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(foreground),
+            Some(background),
+            background,
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
@@ -313,12 +327,14 @@ pub fn download_progress_track_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    move |_| container::Style {
-        text_color: None,
-        background: Some(Background::Color(parse_hex(tokens.surface_raised))),
-        border: token_border(tokens.divider_subtle, 1.0, radius::PILL),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            None,
+            Some(parse_hex(tokens.surface_raised)),
+            parse_hex(tokens.divider_subtle),
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
@@ -329,17 +345,7 @@ pub fn download_progress_fill_style(
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let fill = parse_hex(tokens.essential_yellow);
-    move |_| container::Style {
-        text_color: Some(fill),
-        background: Some(Background::Color(fill)),
-        border: Border {
-            color: fill,
-            width: 0.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(fill), Some(fill), fill, 0.0, radius::PILL)
 }
 
 /// Inline voice memo scrub bar (Detail Inspector): the passed rail rides in
@@ -379,29 +385,21 @@ pub fn audio_seek_style(
 /// Chip / pill: `surface_raised` fill, subtle hairline, full-round radius.
 pub fn chip_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    move |_| container::Style {
-        text_color: Some(parse_hex(tokens.text_secondary)),
-        background: Some(Background::Color(parse_hex(tokens.surface_raised))),
-        border: token_border(tokens.divider_subtle, 1.0, radius::PILL),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_secondary)),
+            Some(parse_hex(tokens.surface_raised)),
+            parse_hex(tokens.divider_subtle),
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
 /// Segmented-meter cell: flat `color` fill, flush same-color border at zero
 /// width, `none` radius, no shadow. Used by the feedback `segmented_bar`.
 pub fn segment_cell_style(color: Color) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
-    move |_| container::Style {
-        text_color: None,
-        background: Some(Background::Color(color)),
-        border: Border {
-            color,
-            width: 0.0,
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(None, Some(color), color, 0.0, radius::NONE)
 }
 
 /// Selected chip: monochrome inversion — `text_primary` fill, `background`
@@ -411,12 +409,14 @@ pub fn selected_chip_style(
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let ink = parse_hex(tokens.text_primary);
-    move |_| container::Style {
-        text_color: Some(parse_hex(tokens.background)),
-        background: Some(Background::Color(ink)),
-        border: token_border(tokens.text_primary, 1.0, radius::PILL),
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.background)),
+            Some(ink),
+            parse_hex(tokens.text_primary),
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
@@ -486,17 +486,7 @@ pub fn shell_panel_style(
         parse_hex(tokens.text_primary),
         parse_hex(tokens.divider_subtle),
     );
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: divider,
-            width: 0.0,
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(bg), divider, 0.0, radius::NONE)
 }
 
 /// The modal dialog card itself (not the backdrop): `surface` on light,
@@ -511,16 +501,14 @@ pub fn modal_card_style(
         tokens.surface_raised
     });
     let border = parse_hex(tokens.text_muted);
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(card_bg)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius::MEDIUM.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(card_bg),
+            border,
+            1.0,
+            radius::MEDIUM,
+        )
     }
 }
 
@@ -536,16 +524,14 @@ pub fn modal_scrim_style(
     } else {
         with_alpha(parse_hex(tokens.background), 0.72)
     };
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(scrim)),
-        border: Border {
-            color: parse_hex(tokens.divider_subtle),
-            width: 0.0,
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(scrim),
+            parse_hex(tokens.divider_subtle),
+            0.0,
+            radius::NONE,
+        )
     }
 }
 
@@ -557,16 +543,14 @@ pub fn media_frame_style(
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let (bg, border) = (parse_hex(tokens.surface), parse_hex(tokens.divider_strong));
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius::MEDIUM.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(bg),
+            border,
+            1.0,
+            radius::MEDIUM,
+        )
     }
 }
 
@@ -657,17 +641,7 @@ pub fn keycap_style(
         parse_hex(tokens.divider_strong),
         parse_hex(tokens.text_muted),
     );
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::SMALL)
 }
 
 /// The borderless Spotlight text input inside modal headers: fully
@@ -811,16 +785,14 @@ pub fn checkbox_box_style(
     let tokens = tokens_for(mode);
     let border = parse_hex(tokens.text_muted);
     let fill = parse_hex(tokens.surface_raised);
-    move |_| iced::widget::container::Style {
-        text_color: Some(border),
-        background: checked.then_some(Background::Color(fill)),
-        border: Border {
-            color: border,
-            width: 1.5,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(border),
+            checked.then_some(fill),
+            border,
+            1.5,
+            radius::SMALL,
+        )
     }
 }
 
@@ -831,17 +803,7 @@ pub fn checkbox_inner_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let ink = parse_hex(tokens_for(mode).text_muted);
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(ink)),
-        border: Border {
-            color: ink,
-            width: 0.0,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(ink), ink, 0.0, radius::SMALL)
 }
 
 /// Clamp spring progress into `[0.0, 1.0]` for alpha/opacity derivations, so
@@ -890,16 +852,14 @@ pub fn modal_scrim_alpha_style(
         (parse_hex(tokens.background), 0.72)
     };
     let alpha = base_alpha * progress_clamped(progress);
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(with_alpha(base, alpha))),
-        border: Border {
-            color: parse_hex(tokens.divider_subtle),
-            width: 0.0,
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(with_alpha(base, alpha)),
+            parse_hex(tokens.divider_subtle),
+            0.0,
+            radius::NONE,
+        )
     }
 }
 
@@ -916,17 +876,7 @@ pub fn overlay_drawer_style(
         parse_hex(tokens.divider_strong),
         parse_hex(tokens.text_primary),
     );
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius::MEDIUM.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::MEDIUM)
 }
 
 /// The outer frame of the geometric sidebar-panel icon: a transparent
@@ -935,17 +885,7 @@ pub fn overlay_drawer_style(
 pub fn sidebar_icon_frame_style(
     ink: Color,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: None,
-        border: Border {
-            color: ink,
-            width: 1.5,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), None, ink, 1.5, radius::SMALL)
 }
 
 /// The filled left column of the geometric sidebar-panel icon: a solid ink
@@ -953,17 +893,7 @@ pub fn sidebar_icon_frame_style(
 pub fn sidebar_icon_bar_style(
     ink: Color,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(ink)),
-        border: Border {
-            color: ink,
-            width: 0.0,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(ink), ink, 0.0, radius::SMALL)
 }
 
 /// Crisp rectangular frame of the Dock/Undock icon: a 1px ink outline with
@@ -971,17 +901,7 @@ pub fn sidebar_icon_bar_style(
 pub fn dock_icon_frame_style(
     ink: Color,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: None,
-        border: Border {
-            color: ink,
-            width: 1.0,
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), None, ink, 1.0, radius::NONE)
 }
 
 /// The left pane of the Dock/Undock icon (radius `NONE`, no shadow):
@@ -991,16 +911,14 @@ pub fn dock_icon_pane_style(
     ink: Color,
     filled: bool,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: filled.then_some(Background::Color(ink)),
-        border: Border {
-            color: ink,
-            width: if filled { 0.0 } else { 1.0 },
-            radius: radius::NONE.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(ink),
+            filled.then_some(ink),
+            ink,
+            if filled { 0.0 } else { 1.0 },
+            radius::NONE,
+        )
     }
 }
 
@@ -1017,16 +935,14 @@ pub fn checkbox_box_animated_style(
     let p = progress_clamped(progress);
     let border = parse_hex(tokens.text_muted);
     let fill = with_alpha(parse_hex(tokens.surface_raised), p);
-    move |_| iced::widget::container::Style {
-        text_color: Some(border),
-        background: (p > 0.0).then_some(Background::Color(fill)),
-        border: Border {
-            color: border,
-            width: 1.5,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(border),
+            (p > 0.0).then_some(fill),
+            border,
+            1.5,
+            radius::SMALL,
+        )
     }
 }
 
@@ -1041,17 +957,7 @@ pub fn checkbox_inner_animated_style(
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let ink = parse_hex(tokens_for(mode).text_muted);
     let fill = with_alpha(ink, progress_clamped(progress));
-    move |_| iced::widget::container::Style {
-        text_color: Some(ink),
-        background: Some(Background::Color(fill)),
-        border: Border {
-            color: ink,
-            width: 0.0,
-            radius: radius::SMALL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
-    }
+    move |_| flat_container(Some(ink), Some(fill), ink, 0.0, radius::SMALL)
 }
 
 /// The pill track of the spring-animated monochrome toggle: color and border
@@ -1070,16 +976,14 @@ pub fn animated_toggle_track_style(
     let on_fill = parse_hex(tokens.text_primary);
     let fill = mix_colors(off_fill, on_fill, p);
     let border = mix_colors(parse_hex(tokens.divider_strong), on_fill, p);
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(fill)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(fill),
+            border,
+            1.0,
+            radius::PILL,
+        )
     }
 }
 
@@ -1096,16 +1000,14 @@ pub fn animated_toggle_knob_style(
     let off_knob = parse_hex(tokens.text_primary);
     let on_knob = parse_hex(tokens.background);
     let fill = mix_colors(off_knob, on_knob, p);
-    move |_| iced::widget::container::Style {
-        text_color: Some(parse_hex(tokens.text_primary)),
-        background: Some(Background::Color(fill)),
-        border: Border {
-            color: fill,
-            width: 0.0,
-            radius: radius::PILL.into(),
-        },
-        shadow: no_shadow(),
-        snap: false,
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(fill),
+            fill,
+            0.0,
+            radius::PILL,
+        )
     }
 }
 
