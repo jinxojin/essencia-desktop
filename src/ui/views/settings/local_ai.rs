@@ -984,7 +984,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         container(labeled_input_advanced(
             mode,
             "LLM MODEL",
-            "gemma-4-e2b",
+            "qwen3.5-2b",
             &config.llm_model,
             |value| {
                 AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
@@ -1024,7 +1024,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         container(labeled_input_advanced(
             mode,
             "WHISPER MODEL",
-            "whisper-large-v3-turbo",
+            "whisper-small",
             &config.whisper_model,
             |value| {
                 AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {

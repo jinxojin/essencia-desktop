@@ -147,9 +147,9 @@ mod tests {
     fn config_defaults_match_adr_0005() {
         let config = AiConfig::default();
         assert_eq!(config.llm_base_url, "http://127.0.0.1:18080/v1");
-        assert_eq!(config.llm_model, "gemma-4-e2b");
+        assert_eq!(config.llm_model, "qwen3.5-2b");
         assert_eq!(config.whisper_base_url, "http://127.0.0.1:18178/v1");
-        assert_eq!(config.whisper_model, "whisper-large-v3-turbo");
+        assert_eq!(config.whisper_model, "whisper-small");
         assert_eq!(config.whisper_cli_path, None);
     }
 
@@ -158,7 +158,7 @@ mod tests {
         let partial = serde_json::from_str::<AiConfig>(r#"{"llm_model": "local-test"}"#)
             .expect("partial config fills defaults");
         assert_eq!(partial.llm_model, "local-test");
-        assert_eq!(partial.whisper_model, "whisper-large-v3-turbo");
+        assert_eq!(partial.whisper_model, "whisper-small");
         let json = serde_json::to_string(&partial).expect("serialize");
         assert_eq!(
             serde_json::from_str::<AiConfig>(&json).expect("round trip"),
