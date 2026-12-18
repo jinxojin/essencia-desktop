@@ -52,6 +52,10 @@ otherwise record it as unknown and stop.
     the exact follow-up in `../essencia-mobile/docs/DESIGN_SYNC.md` and
     `TASKS.md` before closing the task. Never let shared contracts drift
     silently.
+12. **Release tags carry a changelog.** Always create release tags as annotated
+    tags (`git tag -a vX.Y.Z`) whose message contains a concise structured
+    changelog since the previous release tag (Features, Fixes, Refactors,
+    CI/Docs) rather than a bare one-line release summary.
 
 ## 5-layer dependency graph (one direction only)
 
