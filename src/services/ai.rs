@@ -129,41 +129,17 @@ const DATE_TIME_TAG_WORDS: &[&str] = &[
 /// Generic/process tag words that are not topical.
 const GENERIC_TAG_WORDS: &[&str] = &[
     "app",
-    "apps",
     "essencia",
     "screenshot",
     "screenshots",
-    "screen",
     "note",
     "notes",
     "text",
+    "time",
+    "extraction",
     "capture",
-    "quick-capture",
-    "voice",
-    "audio",
-    "image",
-    "images",
-    "photo",
-    "photos",
-    "task",
-    "tasks",
-    "todo",
-    "todos",
-    "reminder",
-    "reminders",
-    "general",
-    "misc",
-    "miscellaneous",
-    "other",
-    "uncategorized",
-    "tag",
-    "tags",
+    "captures",
     "content",
-    "information",
-    "info",
-    "none",
-    "null",
-    "untitled",
 ];
 
 /// Bare single-word generic action verbs a small model sometimes emits as
@@ -728,14 +704,7 @@ fn is_time_or_date_tag(tag: &str) -> bool {
 }
 
 fn is_filtered_tag(tag: &str) -> bool {
-    if GENERIC_TAG_WORDS.contains(&tag) {
-        return true;
-    }
-    if is_time_or_date_tag(tag) {
-        return true;
-    }
-    tag.split('-')
-        .any(|part| DATE_TIME_TAG_WORDS.contains(&part))
+    GENERIC_TAG_WORDS.contains(&tag) || is_time_or_date_tag(tag)
 }
 
 fn normalize_tag(raw: &str) -> Option<String> {
@@ -937,15 +906,17 @@ fn fallback_output(
     let due = find_due_phrase(utterance, now);
     // Voice-only capture with no transcript: the fallback has nothing to
     // extract, so label it honestly rather than "Quick capture".
-    let title =
-        if input.audio_path.is_some() && transcript.is_none() && input.text.trim().is_empty() {
-            VOICE_NO_SPEECH_LABEL.to_owned()
-        } else {
-            match due {
-                Some((_, cut)) => title_from_words(utterance, cut),
-                None => fallback_title(utterance),
-            }
-        };
+    let title = if input.audio_path.is_some()
+        && transcript.as_deref().is_none_or(is_bracket_only_non_speech)
+        && input.text.trim().is_empty()
+    {
+        VOICE_NO_SPEECH_LABEL.to_owned()
+    } else {
+        match due {
+            Some((_, cut)) => title_from_words(utterance, cut),
+            None => fallback_title(utterance),
+        }
+    };
     let extracted_tasks = due
         .map(|(due_at, _)| {
             let due_stamp = format_local_iso(due_at);
@@ -1035,7 +1006,7 @@ pub fn tasks_from_candidates(
                 }
                 None => Some(ExtractedTaskSpec {
                     title: title.to_owned(),
-                    due_label: NO_DUE_LABEL.to_owned(),
+                    due_label: hint,
                     due_at: None,
                     status: ServiceTaskStatus::Upcoming,
                 }),
@@ -1104,8 +1075,12 @@ async fn from_extraction(
     // A voice capture with no transcript and no typed text has nothing the
     // model could honestly summarize: label it plainly instead of letting a
     // screenshot description masquerade as its content (its audio stays).
-    let voice_no_speech =
-        input.audio_path.is_some() && transcript.is_none() && input.text.trim().is_empty();
+    let useful_image = input.image_path.is_some() && extraction.keep_image;
+    let voice_no_speech = input.audio_path.is_some()
+        && input.text.trim().is_empty()
+        && transcript.as_deref().is_none_or(is_bracket_only_non_speech)
+        && !useful_image
+        && extraction.title.trim() != NO_SPEECH_TITLE;
     let (title, summary) = if voice_no_speech {
         (
             VOICE_NO_SPEECH_LABEL.to_owned(),
@@ -1124,14 +1099,21 @@ async fn from_extraction(
         };
         (title, summary)
     };
-    let mut extracted_tasks = tasks_from_candidates(&extraction.extracted_tasks, now);
-    for task in &mut extracted_tasks {
-        task.title = strip_narrator_prefix(&task.title);
-        task.title = enrich_verb_only_task_title(&task.title, &title, utterance);
-    }
-    // A small model splits a shopping/packing list into one task per item;
-    // group them back into one combined task before the output leaves here.
-    let extracted_tasks = collapse_repeated_list_tasks(&extracted_tasks);
+    let (tags, extracted_tasks) = if voice_no_speech {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut extracted_tasks = tasks_from_candidates(&extraction.extracted_tasks, now);
+        for task in &mut extracted_tasks {
+            task.title = strip_narrator_prefix(&task.title);
+            task.title = enrich_verb_only_task_title(&task.title, &title, utterance);
+        }
+        // A small model splits a shopping/packing list into one task per item;
+        // group them back into one combined task before the output leaves here.
+        (
+            normalize_capture_tags(&extraction.tags),
+            collapse_repeated_list_tasks(&extracted_tasks),
+        )
+    };
     CapturePipelineOutput {
         capture_id: input.capture_id.clone(),
         title,
@@ -1141,7 +1123,7 @@ async fn from_extraction(
         image_asset,
         ai_status: AI_STATUS_COMPLETED.to_owned(),
         ai_discarded_image: discarded,
-        tags: normalize_capture_tags(&extraction.tags),
+        tags,
         extracted_tasks,
     }
 }
@@ -1526,6 +1508,18 @@ mod tests {
             ..CapturePipelineInput::default()
         };
         let output = fallback_output(&input, "", None, fixed_now());
+        assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
+        assert_eq!(output.summary, VOICE_NO_SPEECH_LABEL);
+    }
+
+    #[test]
+    fn bracket_only_fallback_transcript_is_treated_as_no_speech() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-voice-music-fb".to_owned(),
+            audio_path: Some("/recordings/memo.wav".to_owned()),
+            ..CapturePipelineInput::default()
+        };
+        let output = fallback_output(&input, "[Music]", Some("[Music]".to_owned()), fixed_now());
         assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
         assert_eq!(output.summary, VOICE_NO_SPEECH_LABEL);
     }
@@ -1939,7 +1933,99 @@ mod tests {
                 fixed_now(),
             );
             assert_eq!(tasks.len(), 1, "{raw}");
+            if parse_due_input(raw, fixed_now()).is_none() {
+                assert_eq!(tasks[0].due_label, raw, "{raw}");
+                assert_eq!(tasks[0].due_at, None, "{raw}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn voice_with_music_transcript_and_no_image_clears_tags_and_tasks() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-voice-music".to_owned(),
+            text: String::new(),
+            image_path: None,
+            audio_path: Some("/tmp/voice.wav".to_owned()),
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Screen description".to_owned(),
+            summary: "Screenshot summary.".to_owned(),
+            tags: vec!["day-trip".to_owned(), "night-shift".to_owned()],
+            extracted_tasks: vec![ExtractedTaskCandidate {
+                title: "Book the venue".to_owned(),
+                due_text: None,
+            }],
+        };
+        let out = from_extraction(
+            &input,
+            extraction,
+            Some("[Music]".to_owned()),
+            "[Music]",
+            fixed_now(),
+        )
+        .await;
+        assert_eq!(out.title, VOICE_NO_SPEECH_LABEL);
+        assert_eq!(out.summary, VOICE_NO_SPEECH_LABEL);
+        assert!(out.tags.is_empty());
+        assert!(out.extracted_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn voice_with_music_transcript_and_useful_image_preserves_extraction() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-voice-img".to_owned(),
+            text: String::new(),
+            image_path: Some("/tmp/useful-shot.png".to_owned()),
+            audio_path: Some("/tmp/voice.wav".to_owned()),
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Screen description".to_owned(),
+            summary: "Screenshot summary.".to_owned(),
+            tags: vec!["day-trip".to_owned(), "night-shift".to_owned()],
+            extracted_tasks: vec![ExtractedTaskCandidate {
+                title: "Book the venue".to_owned(),
+                due_text: None,
+            }],
+        };
+        let out = from_extraction(
+            &input,
+            extraction,
+            Some("[Music]".to_owned()),
+            "[Music]",
+            fixed_now(),
+        )
+        .await;
+        assert_eq!(out.title, "Screen description");
+        assert_eq!(out.summary, "Screenshot summary.");
+        assert_eq!(out.tags, vec!["day-trip", "night-shift"]);
+        assert_eq!(out.extracted_tasks.len(), 1);
+        assert_eq!(out.extracted_tasks[0].title, "Book the venue");
+        assert_eq!(out.image_asset.as_deref(), Some("/tmp/useful-shot.png"));
+    }
+
+    #[test]
+    fn compound_hyphenated_and_topical_tags_are_preserved() {
+        let raw: Vec<String> = [
+            "day-trip",
+            "night-shift",
+            "task",
+            "reminder",
+            "today",
+            "app",
+            "extraction",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            normalize_capture_tags(&raw),
+            vec!["day-trip", "night-shift", "task", "reminder"]
+        );
     }
 
     #[test]

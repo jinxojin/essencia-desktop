@@ -23,31 +23,31 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Prompt v8b — exact desktop↔mobile parity text (text-only Stage 2 pass).
+/// Prompt v8c — exact desktop↔mobile parity text (text-only Stage 2 pass).
 pub const SYSTEM_PROMPT: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
 
 RULES:
 - Language: Write all fields in the SAME language as the input. Never translate.
 - Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
-- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions. Keep questions as questions ending with "?" without answering them.
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them.
 - Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
 - Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
 - Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
-- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
+- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, spoken plan ("I need to...", "we should..."), or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
   - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
   - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
-  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), vague ideas ("someday"), or factual questions.
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), abstract ideas with no concrete action ("someday"), or factual questions.
   - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
 
 EXAMPLES:
-Input: pick up tape, nails, and glue, then emial Sam about the draft thursday 10:00
-Output: {"title":"Pick up tape, nails, and glue","summary":"Pick up tape, nails, and glue, then email Sam about the draft on Thursday at 10:00.","tags":["hardware","draft"],"extracted_tasks":[{"title":"Pick up tape, nails, and glue"},{"title":"Email Sam about the draft","due_text":"Thursday 10:00"}]}
+Input: buy tape, nails, and glue, then emial Sam friday 10:00
+Output: {"title":"Buy tape, nails, and glue","summary":"Buy tape, nails, and glue, then email Sam on Friday at 10:00.","tags":["hardware","email"],"extracted_tasks":[{"title":"Buy tape, nails, and glue"},{"title":"Email Sam","due_text":"Friday 10:00"}]}
 
 Input: what hours is the library open, ref code ab91-4402
 Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
 
-Input: From: Maya — confirming our workshop Monday 15:00 in Hall C, please bring the laptop
-Output: {"title":"Attend workshop and bring laptop","summary":"Maya confirmed the workshop on Monday at 15:00 in Hall C; bring the laptop.","tags":["workshop","schedule"],"extracted_tasks":[{"title":"Attend workshop and bring laptop","due_text":"Monday 15:00"}]}
+Input: From: Maya — confirming review Monday 15:00 in Hall C, bring laptop
+Output: {"title":"Attend review and bring laptop","summary":"Maya confirmed the review on Monday at 15:00 in Hall C; bring the laptop.","tags":["review","schedule"],"extracted_tasks":[{"title":"Attend review and bring laptop","due_text":"Monday 15:00"}]}
 
 Input: rappelle-moi d'envoyer le contrat mardi à 10h
 Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h.","tags":["contrat","travail"],"extracted_tasks":[{"title":"Envoyer le contrat","due_text":"mardi à 10h"}]}"#;
@@ -436,7 +436,18 @@ pub async fn extract_capture(
     };
 
     if let Some(data_url) = image_data_url {
-        if let Some(gate) = request_vision_gate(&client, &url, config, &data_url).await? {
+        let gate = match request_vision_gate(&client, &url, config, &data_url).await {
+            Ok(gate) => gate,
+            Err(AiError::Parse(err)) => {
+                tracing::warn!(
+                    %err,
+                    "vision gate returned malformed JSON; degrading to Stage 2 without gate"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(gate) = gate {
             let decision = apply_vision_gate(user_text, &gate);
             if let Some(extraction) = image_only_discarded_extraction(&gate, &decision, user_text) {
                 return Ok(extraction);
@@ -447,13 +458,18 @@ pub async fn extract_capture(
             extraction.discard_reason = decision.discard_reason;
             return Ok(extraction);
         }
-        let mut extraction = request_extraction(&client, &url, config, user_text).await?;
-        lock_text_only_extraction(&mut extraction);
-        return Ok(extraction);
     }
 
     let mut extraction = request_extraction(&client, &url, config, user_text).await?;
-    lock_text_only_extraction(&mut extraction);
+    // When an image was attached but Stage 1 could not inspect it (e.g.
+    // text-only custom GGUF without --mmproj or unreadable file), keep the
+    // screenshot instead of deleting uninspected user data.
+    if image_path.is_some() {
+        extraction.keep_image = true;
+        extraction.discard_reason = None;
+    } else {
+        lock_text_only_extraction(&mut extraction);
+    }
     Ok(extraction)
 }
 
@@ -610,25 +626,25 @@ mod tests {
 RULES:
 - Language: Write all fields in the SAME language as the input. Never translate.
 - Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
-- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions. Keep questions as questions ending with "?" without answering them.
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them.
 - Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
 - Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
 - Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
-- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
+- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, spoken plan ("I need to...", "we should..."), or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
   - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
   - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
-  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), vague ideas ("someday"), or factual questions.
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), abstract ideas with no concrete action ("someday"), or factual questions.
   - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
 
 EXAMPLES:
-Input: pick up tape, nails, and glue, then emial Sam about the draft thursday 10:00
-Output: {"title":"Pick up tape, nails, and glue","summary":"Pick up tape, nails, and glue, then email Sam about the draft on Thursday at 10:00.","tags":["hardware","draft"],"extracted_tasks":[{"title":"Pick up tape, nails, and glue"},{"title":"Email Sam about the draft","due_text":"Thursday 10:00"}]}
+Input: buy tape, nails, and glue, then emial Sam friday 10:00
+Output: {"title":"Buy tape, nails, and glue","summary":"Buy tape, nails, and glue, then email Sam on Friday at 10:00.","tags":["hardware","email"],"extracted_tasks":[{"title":"Buy tape, nails, and glue"},{"title":"Email Sam","due_text":"Friday 10:00"}]}
 
 Input: what hours is the library open, ref code ab91-4402
 Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
 
-Input: From: Maya — confirming our workshop Monday 15:00 in Hall C, please bring the laptop
-Output: {"title":"Attend workshop and bring laptop","summary":"Maya confirmed the workshop on Monday at 15:00 in Hall C; bring the laptop.","tags":["workshop","schedule"],"extracted_tasks":[{"title":"Attend workshop and bring laptop","due_text":"Monday 15:00"}]}
+Input: From: Maya — confirming review Monday 15:00 in Hall C, bring laptop
+Output: {"title":"Attend review and bring laptop","summary":"Maya confirmed the review on Monday at 15:00 in Hall C; bring the laptop.","tags":["review","schedule"],"extracted_tasks":[{"title":"Attend review and bring laptop","due_text":"Monday 15:00"}]}
 
 Input: rappelle-moi d'envoyer le contrat mardi à 10h
 Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h.","tags":["contrat","travail"],"extracted_tasks":[{"title":"Envoyer le contrat","due_text":"mardi à 10h"}]}"#;
@@ -1049,6 +1065,188 @@ RULES:
         assert_eq!(extraction.summary, "A phone lock screen showing the time.");
         assert!(extraction.tags.is_empty());
         assert!(extraction.extracted_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn degraded_stage1_preserves_attached_image() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        let text_json = r#"{"title":"Note with screenshot","summary":"Keep the attached screenshot.","tags":["note"],"extracted_tasks":[]}"#;
+        let ok_body = serde_json::json!({
+            "choices": [{ "message": { "content": text_json } }]
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0_u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let response = if req.contains("\"image_url\"") {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage1-reject-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let extraction = extract_capture(&config, "note with screenshot", Some(&image_path))
+            .await
+            .expect("degraded Stage 1 still falls back to text extraction");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert!(extraction.keep_image);
+        assert_eq!(extraction.discard_reason, None);
+    }
+
+    #[tokio::test]
+    async fn stage1_parse_error_degrades_to_stage2_and_preserves_image() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        let text_json = r#"{"title":"Stage 2 title","summary":"Stage 2 summary.","tags":["note"],"extracted_tasks":[]}"#;
+        let ok_body = serde_json::json!({
+            "choices": [{ "message": { "content": text_json } }]
+        })
+        .to_string();
+        let malformed_body = "{not valid json";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let index = server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if index == 0 && req.contains("\"image_url\"") {
+                    malformed_body.to_owned()
+                } else {
+                    ok_body.clone()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage1-parse-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let extraction = extract_capture(&config, "typed note", Some(&image_path))
+            .await
+            .expect("malformed Stage 1 JSON degrades to Stage 2");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(extraction.title, "Stage 2 title");
+        assert_eq!(extraction.summary, "Stage 2 summary.");
+        assert!(extraction.keep_image);
+        assert_eq!(extraction.discard_reason, None);
+    }
+
+    #[tokio::test]
+    async fn stage1_non_parse_error_propagates() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let response =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage1-error-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let err = extract_capture(&config, "typed note", Some(&image_path))
+            .await
+            .expect_err("non-parse Stage 1 failure must propagate");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert!(matches!(err, AiError::Unavailable(_)));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]
