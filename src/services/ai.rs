@@ -11,9 +11,8 @@
 
 use std::path::Path;
 
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
-use crate::database::queries::normalize_tags;
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
@@ -33,6 +32,139 @@ const NO_DUE_LABEL: &str = "No due date";
 pub const VOICE_NO_SPEECH_LABEL: &str = "Voice memo (no speech detected)";
 /// Longest natural due phrase, in words (`"next friday 9 am"`).
 const MAX_DUE_WORDS: usize = 4;
+
+/// Title/summary returned by the pre-LLM bracket-only non-speech gate.
+const NO_SPEECH_TITLE: &str = "No speech detected";
+const NO_SPEECH_SUMMARY: &str = "No speech was detected in the audio.";
+/// Maximum number of topical tags kept from model output.
+const MAX_CAPTURE_AI_TAGS: usize = 4;
+
+/// Filler due hints the model sometimes emits even when no real date/time is
+/// stated; deterministic post-processing drops these to `None`.
+const INVALID_DUE_TEXTS: &[&str] = &[
+    "now",
+    "right now",
+    "right away",
+    "immediately",
+    "later",
+    "someday",
+    "soon",
+    "asap",
+    "as soon as possible",
+    "eventually",
+    "whenever",
+    "none",
+    "null",
+    "n/a",
+    "unspecified",
+];
+
+/// Date/weekday/clock words that must never survive as topical tags.
+const DATE_TIME_TAG_WORDS: &[&str] = &[
+    "today",
+    "tomorrow",
+    "yesterday",
+    "tonight",
+    "morning",
+    "afternoon",
+    "evening",
+    "night",
+    "noon",
+    "midnight",
+    "week",
+    "weekday",
+    "weekend",
+    "daily",
+    "weekly",
+    "monthly",
+    "yearly",
+    "date",
+    "day",
+    "time",
+    "hour",
+    "minute",
+    "clock",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "tues",
+    "wed",
+    "thu",
+    "thur",
+    "fri",
+    "sat",
+    "sun",
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+];
+
+/// Generic/process tag words that are not topical.
+const GENERIC_TAG_WORDS: &[&str] = &[
+    "app",
+    "apps",
+    "essencia",
+    "screenshot",
+    "screenshots",
+    "screen",
+    "note",
+    "notes",
+    "text",
+    "capture",
+    "quick-capture",
+    "voice",
+    "audio",
+    "image",
+    "images",
+    "photo",
+    "photos",
+    "task",
+    "tasks",
+    "todo",
+    "todos",
+    "reminder",
+    "reminders",
+    "general",
+    "misc",
+    "miscellaneous",
+    "other",
+    "uncategorized",
+    "tag",
+    "tags",
+    "content",
+    "information",
+    "info",
+    "none",
+    "null",
+    "untitled",
+];
 
 /// Bare single-word generic action verbs a small model sometimes emits as
 /// whole task titles ("attend", "call", ...). Titles matching one of these
@@ -289,6 +421,365 @@ fn capitalize_first(word: &str) -> String {
     }
 }
 
+/// `true` when the text contains only bracketed non-speech markers
+/// (`[Music]`, `[BLANK_AUDIO]`, `[silence]`, `[music playing]`, ...) and
+/// whitespace. Codes and words outside brackets are normal text, never
+/// non-speech.
+pub fn is_bracket_only_non_speech(text: &str) -> bool {
+    let mut rest = String::new();
+    let mut saw_bracket = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            saw_bracket = true;
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == ']' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            rest.push(c);
+        }
+    }
+    saw_bracket && rest.chars().all(char::is_whitespace)
+}
+
+/// Deterministic extraction returned by the pre-LLM non-speech gate.
+pub fn non_speech_extraction() -> LlmExtraction {
+    LlmExtraction {
+        keep_image: false,
+        discard_reason: None,
+        title: NO_SPEECH_TITLE.to_owned(),
+        summary: NO_SPEECH_SUMMARY.to_owned(),
+        tags: Vec::new(),
+        extracted_tasks: Vec::new(),
+    }
+}
+
+/// Pre-LLM short-circuit: bracket-only non-speech text with no attached image
+/// skips the model entirely and returns the honest no-speech extraction.
+pub fn pre_llm_non_speech_extraction(text: &str, has_image: bool) -> Option<LlmExtraction> {
+    (!has_image && is_bracket_only_non_speech(text)).then(non_speech_extraction)
+}
+
+/// Deterministic post-processing: ensure a summary ends with sentence
+/// punctuation, appending a period when it does not.
+pub fn ensure_trailing_period(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with(['.', '!', '?', '…']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
+/// Deterministic post-processing for model due hints: drop filler/invalid
+/// values and clearly invalid dates/clock tokens to `None`, while keeping
+/// valid parsed hints and unresolved-but-plausible natural phrases (e.g.
+/// `"after work"`, `"this week"`), matching Mobile `pipeline.rs`.
+pub fn sanitize_due_text(due_text: Option<&str>, now: NaiveDateTime) -> Option<String> {
+    let trimmed = due_text?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let key = lower
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | '!' | '?'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if INVALID_DUE_TEXTS.contains(&key.as_str()) {
+        return None;
+    }
+    if parse_due_input(trimmed, now).is_some() {
+        return Some(trimmed.to_owned());
+    }
+    if is_invalid_date_text(trimmed, now) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn month_number(token: &str) -> Option<u32> {
+    match token {
+        "january" | "jan" => Some(1),
+        "february" | "feb" => Some(2),
+        "march" | "mar" => Some(3),
+        "april" | "apr" => Some(4),
+        "may" => Some(5),
+        "june" | "jun" => Some(6),
+        "july" | "jul" => Some(7),
+        "august" | "aug" => Some(8),
+        "september" | "sep" | "sept" => Some(9),
+        "october" | "oct" => Some(10),
+        "november" | "nov" => Some(11),
+        "december" | "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn looks_like_clock_token(token: &str) -> bool {
+    let cleaned = token.trim_matches(|c: char| matches!(c, '.' | ',' | ';'));
+    cleaned.chars().any(|c| c.is_ascii_digit())
+        && (cleaned.contains(':')
+            || cleaned.ends_with("am")
+            || cleaned.ends_with("pm")
+            || cleaned.ends_with("a.m.")
+            || cleaned.ends_with("p.m."))
+}
+
+fn is_valid_clock_token(raw: &str) -> bool {
+    let token = raw
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';'))
+        .to_lowercase();
+    if token.is_empty() {
+        return false;
+    }
+    if NaiveTime::parse_from_str(&token, "%H:%M:%S").is_ok()
+        || NaiveTime::parse_from_str(&token, "%H:%M").is_ok()
+    {
+        return true;
+    }
+    let normalized = token.replace("a.m.", "am").replace("p.m.", "pm");
+    let (digits, pm) = if let Some(rest) = normalized.strip_suffix("pm") {
+        (rest, true)
+    } else if let Some(rest) = normalized.strip_suffix("am") {
+        (rest, false)
+    } else {
+        return false;
+    };
+    let digits = digits.trim();
+    let (hour, minute) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok(), m.parse::<u32>().ok()),
+        None => (digits.parse::<u32>().ok(), Some(0)),
+    };
+    let (Some(hour), Some(minute)) = (hour, minute) else {
+        return false;
+    };
+    if minute > 59 {
+        return false;
+    }
+    let hour_24h = pm && (13..=23).contains(&hour);
+    (1..=12).contains(&hour) || hour_24h
+}
+
+fn is_valid_numeric_date_token(token: &str, now: NaiveDateTime) -> bool {
+    let (date_part, time_part) = match token.split_once('t') {
+        Some((date, time)) => (date, Some(time)),
+        None => (token, None),
+    };
+    if let Some(time) = time_part
+        && !is_valid_clock_token(time)
+    {
+        return false;
+    }
+    if date_part.contains('/') {
+        let parts: Vec<&str> = date_part.split('/').filter(|p| !p.is_empty()).collect();
+        return match parts.as_slice() {
+            [y, m, d] if y.len() == 4 => {
+                let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i32>(), m.parse::<u32>(), d.parse::<u32>())
+                else {
+                    return false;
+                };
+                NaiveDate::from_ymd_opt(y, m, d).is_some()
+            }
+            [a, b, c] => {
+                let (Some(a), Some(b), Some(c)) = (
+                    a.parse::<u32>().ok(),
+                    b.parse::<u32>().ok(),
+                    c.parse::<u32>().ok(),
+                ) else {
+                    return false;
+                };
+                NaiveDate::from_ymd_opt(c as i32, a, b).is_some()
+                    || NaiveDate::from_ymd_opt(c as i32, b, a).is_some()
+            }
+            [a, b] => {
+                let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                    return false;
+                };
+                let year = now.year();
+                NaiveDate::from_ymd_opt(year, a, b).is_some()
+                    || NaiveDate::from_ymd_opt(year, b, a).is_some()
+            }
+            _ => false,
+        };
+    }
+    let parts: Vec<&str> = date_part.split('-').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [y, m, d] if y.len() == 4 => y
+            .parse::<i32>()
+            .ok()
+            .zip(m.parse::<u32>().ok())
+            .zip(d.parse::<u32>().ok())
+            .and_then(|((y, m), d)| NaiveDate::from_ymd_opt(y, m, d))
+            .is_some(),
+        [a, b] => {
+            let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                return false;
+            };
+            let year = now.year();
+            NaiveDate::from_ymd_opt(year, a, b).is_some()
+                || NaiveDate::from_ymd_opt(year, b, a).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_invalid_date_text(raw: &str, now: NaiveDateTime) -> bool {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\''))
+                .to_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+
+    let mut month: Option<u32> = None;
+    let mut day_numbers: Vec<u32> = Vec::new();
+    for token in &tokens {
+        if looks_like_clock_token(token) {
+            if !is_valid_clock_token(token) {
+                return true;
+            }
+            continue;
+        }
+        if (token.contains('-') || token.contains('/'))
+            && token.chars().any(|c| c.is_ascii_digit())
+            && token
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.' | 't' | ':'))
+        {
+            if !is_valid_numeric_date_token(token, now) {
+                return true;
+            }
+            continue;
+        }
+        let alphabetic: String = token.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+        if month.is_none()
+            && let Some(number) = month_number(&alphabetic)
+        {
+            month = Some(number);
+            continue;
+        }
+        let core = token.trim_matches(|c: char| !c.is_ascii_digit());
+        if !core.is_empty()
+            && core.chars().all(|c| c.is_ascii_digit())
+            && let Ok(number) = core.parse::<u32>()
+        {
+            day_numbers.push(number);
+        }
+    }
+
+    if let Some(month) = month {
+        let year = day_numbers
+            .iter()
+            .copied()
+            .find(|&number| number >= 1000)
+            .unwrap_or(now.year() as u32);
+        let day = day_numbers
+            .iter()
+            .copied()
+            .find(|&number| number <= 31)
+            .or_else(|| day_numbers.iter().copied().find(|&number| number < 1000));
+        if let Some(day) = day
+            && NaiveDate::from_ymd_opt(year as i32, month, day).is_none()
+        {
+            return true;
+        }
+        if day_numbers
+            .iter()
+            .any(|&number| number < 1000 && number != day.unwrap_or(number) && number > 31)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_time_or_date_tag(tag: &str) -> bool {
+    if DATE_TIME_TAG_WORDS.contains(&tag) {
+        return true;
+    }
+    if !tag.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // Bare numbers and clock/date-like tokens such as 14:30, 5pm,
+    // 2026-12-18, 12/25.
+    if tag
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ':' | '-' | '/' | '.' | 'a' | 'm' | 'p'))
+    {
+        return true;
+    }
+    tag.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|part| !part.is_empty())
+        .any(|part| month_number(part).is_some() || DATE_TIME_TAG_WORDS.contains(&part))
+}
+
+fn is_filtered_tag(tag: &str) -> bool {
+    if GENERIC_TAG_WORDS.contains(&tag) {
+        return true;
+    }
+    if is_time_or_date_tag(tag) {
+        return true;
+    }
+    tag.split('-')
+        .any(|part| DATE_TIME_TAG_WORDS.contains(&part))
+}
+
+fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_lowercase().replace('_', " ");
+    let joined = lowered.split_whitespace().collect::<Vec<_>>().join("-");
+    let label = joined
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if label.is_empty() || is_filtered_tag(&label) {
+        None
+    } else {
+        Some(label)
+    }
+}
+
+/// Deterministic post-processing for model tags: lowercase, hyphenate
+/// multiword topics, drop time/date/generic words, dedupe, and cap at 4.
+pub fn normalize_capture_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let Some(label) = normalize_tag(raw) else {
+            continue;
+        };
+        if out.iter().any(|existing| existing == &label) {
+            continue;
+        }
+        if out.len() >= MAX_CAPTURE_AI_TAGS {
+            break;
+        }
+        out.push(label);
+    }
+    out
+}
+
 /// One capture ready for AI processing, produced by the capture hotkeys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapturePipelineInput {
@@ -335,7 +826,7 @@ pub struct CapturePipelineOutput {
     pub ai_status: String,
     /// `true` when the pipeline deleted an irrelevant screenshot.
     pub ai_discarded_image: bool,
-    /// Normalized topical tags (lowercased, deduplicated, capped at 12).
+    /// Normalized topical tags (lowercased, filtered, deduplicated, capped at 4).
     pub tags: Vec<String>,
     /// Structured task candidates with resolved due dates.
     pub extracted_tasks: Vec<ExtractedTaskSpec>,
@@ -372,7 +863,11 @@ impl CaptureProcessor for LocalAiProcessor {
         };
         let utterance = utterance_text(&input.text, transcript.as_deref());
         let image = input.image_path.as_deref().map(Path::new);
-        match llm::extract_capture(&self.config, &utterance, image).await {
+        let extraction_result = match pre_llm_non_speech_extraction(&utterance, image.is_some()) {
+            Some(extraction) => Ok(extraction),
+            None => llm::extract_capture(&self.config, &utterance, image).await,
+        };
+        match extraction_result {
             Ok(extraction) => {
                 from_extraction(&input, extraction, transcript, &utterance, now).await
             }
@@ -516,12 +1011,7 @@ pub fn tasks_from_candidates(
             if title.is_empty() {
                 return None;
             }
-            let hint = candidate
-                .due_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty());
-            let Some(hint) = hint else {
+            let Some(hint) = sanitize_due_text(candidate.due_text.as_deref(), now) else {
                 return Some(ExtractedTaskSpec {
                     title: title.to_owned(),
                     due_label: NO_DUE_LABEL.to_owned(),
@@ -529,7 +1019,7 @@ pub fn tasks_from_candidates(
                     status: ServiceTaskStatus::Upcoming,
                 });
             };
-            match parse_due_input(hint, now) {
+            match parse_due_input(&hint, now) {
                 Some(due) => {
                     let due_at = format_local_iso(due);
                     Some(ExtractedTaskSpec {
@@ -545,7 +1035,7 @@ pub fn tasks_from_candidates(
                 }
                 None => Some(ExtractedTaskSpec {
                     title: title.to_owned(),
-                    due_label: hint.to_owned(),
+                    due_label: NO_DUE_LABEL.to_owned(),
                     due_at: None,
                     status: ServiceTaskStatus::Upcoming,
                 }),
@@ -606,14 +1096,9 @@ async fn from_extraction(
     utterance: &str,
     now: NaiveDateTime,
 ) -> CapturePipelineOutput {
-    // An intentional screenshot-only capture (no typed text and no voice
-    // transcript) must never discard its own screenshot even if a small VLM
-    // over-triggers `keep_image: false`.
-    let keep_image = if utterance.trim().is_empty() {
-        true
-    } else {
-        extraction.keep_image
-    };
+    // The two-stage Rust gate has already resolved the image decision
+    // (Stage 1 `useful_content` + Rust lock for text-only); respect it here.
+    let keep_image = extraction.keep_image;
     let (image_asset, discarded) =
         discard_unneeded_image(input.image_path.as_deref(), keep_image).await;
     // A voice capture with no transcript and no typed text has nothing the
@@ -635,7 +1120,7 @@ async fn from_extraction(
         let summary = if extraction.summary.trim().is_empty() {
             title.clone()
         } else {
-            strip_narrator_prefix(extraction.summary.trim())
+            ensure_trailing_period(&strip_narrator_prefix(extraction.summary.trim()))
         };
         (title, summary)
     };
@@ -656,7 +1141,7 @@ async fn from_extraction(
         image_asset,
         ai_status: AI_STATUS_COMPLETED.to_owned(),
         ai_discarded_image: discarded,
-        tags: normalize_tags(&extraction.tags),
+        tags: normalize_capture_tags(&extraction.tags),
         extracted_tasks,
     }
 }
@@ -1309,5 +1794,243 @@ mod tests {
             "the itemized list stays in the summary"
         );
         assert!(output.body.contains("milk, eggs, bread, coffee"));
+    }
+
+    #[test]
+    fn pre_llm_non_speech_gate_matches_acceptance_cases() {
+        for text in [
+            "[Music]",
+            "[BLANK_AUDIO]",
+            "[silence]",
+            "[music playing]",
+            "  [Music] \n\t[silence]  ",
+        ] {
+            assert!(is_bracket_only_non_speech(text), "{text}");
+            let extraction = pre_llm_non_speech_extraction(text, false)
+                .expect("bracket-only text without image short-circuits");
+            assert_eq!(extraction.title, "No speech detected");
+            assert_eq!(extraction.summary, "No speech was detected in the audio.");
+            assert!(extraction.tags.is_empty());
+            assert!(extraction.extracted_tasks.is_empty());
+            assert!(!extraction.keep_image);
+            assert_eq!(extraction.discard_reason, None);
+            assert!(
+                pre_llm_non_speech_extraction(text, true).is_none(),
+                "an attached image still runs the vision pipeline"
+            );
+        }
+        for text in [
+            "e6d4-0638",
+            "[Music] call mom",
+            "[music playing] call mom",
+            "call mom",
+            "",
+        ] {
+            assert!(!is_bracket_only_non_speech(text), "{text}");
+            assert!(
+                pre_llm_non_speech_extraction(text, false).is_none(),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bracket_only_text_short_circuits_before_llm_call() {
+        let processor = LocalAiProcessor {
+            config: AiConfig {
+                llm_base_url: "http://127.0.0.1:1/v1".to_owned(),
+                ..AiConfig::default()
+            },
+        };
+        let input = CapturePipelineInput {
+            capture_id: "cap-music".to_owned(),
+            text: "[Music]".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let output = processor.process(input).await;
+        assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+        assert_eq!(output.title, "No speech detected");
+        assert_eq!(output.summary, "No speech was detected in the audio.");
+        assert!(output.tags.is_empty());
+        assert!(output.extracted_tasks.is_empty());
+        assert_eq!(output.image_asset, None);
+        assert!(!output.ai_discarded_image);
+    }
+
+    #[test]
+    fn deterministic_trailing_period_is_added_when_missing() {
+        assert_eq!(ensure_trailing_period("Buy milk"), "Buy milk.");
+        assert_eq!(ensure_trailing_period("Buy milk."), "Buy milk.");
+        assert_eq!(ensure_trailing_period("What time?"), "What time?");
+        assert_eq!(ensure_trailing_period("Wow!"), "Wow!");
+        assert_eq!(ensure_trailing_period("  "), "");
+    }
+
+    #[test]
+    fn invalid_filler_and_invalid_due_dates_drop_to_no_due() {
+        for raw in [
+            "now",
+            "immediately",
+            "later",
+            "someday",
+            "soon",
+            "asap",
+            "RIGHT NOW",
+            "none",
+            "None",
+            "null",
+            "N/A",
+            "unspecified",
+            "2026-02-30",
+            "2026-13-45",
+            "Feb 30",
+            "tomorrow 25:00",
+        ] {
+            assert_eq!(
+                sanitize_due_text(Some(raw), fixed_now()),
+                None,
+                "filler/invalid due_text must drop: {raw}"
+            );
+            let candidates = vec![ExtractedTaskCandidate {
+                title: "Call the plumber".to_owned(),
+                due_text: Some(raw.to_owned()),
+            }];
+            let tasks = tasks_from_candidates(&candidates, fixed_now());
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].due_at, None, "{raw}");
+            assert_eq!(tasks[0].due_label, NO_DUE_LABEL, "{raw}");
+        }
+        assert_eq!(
+            sanitize_due_text(Some("tomorrow 14:00"), fixed_now()).as_deref(),
+            Some("tomorrow 14:00")
+        );
+        let valid = tasks_from_candidates(
+            &[ExtractedTaskCandidate {
+                title: "Call the plumber".to_owned(),
+                due_text: Some("tomorrow 14:00".to_owned()),
+            }],
+            fixed_now(),
+        );
+        assert_eq!(valid[0].due_at.as_deref(), Some("2026-12-08T14:00:00"));
+    }
+
+    #[test]
+    fn plausible_natural_due_phrases_are_preserved() {
+        for raw in [
+            "after work",
+            "this week",
+            "every day at 8am and 8pm",
+            "mañana a las 9",
+            "Dec 20 at 5pm",
+            "next friday morning",
+            "tomorrow 7:30 AM",
+            "tomorrow 9 p.m.",
+        ] {
+            assert_eq!(
+                sanitize_due_text(Some(raw), fixed_now()).as_deref(),
+                Some(raw),
+                "plausible natural due phrase must be preserved: {raw}"
+            );
+            let tasks = tasks_from_candidates(
+                &[ExtractedTaskCandidate {
+                    title: "Call the plumber".to_owned(),
+                    due_text: Some(raw.to_owned()),
+                }],
+                fixed_now(),
+            );
+            assert_eq!(tasks.len(), 1, "{raw}");
+        }
+    }
+
+    #[test]
+    fn alphanumeric_topical_tags_survive_while_numbers_and_times_drop() {
+        let raw: Vec<String> = [
+            "q3",
+            "4b",
+            "e6d4",
+            "123",
+            "14:00",
+            "5pm",
+            "2026-12-18",
+            "12/25",
+            "Monday",
+            "today",
+            "app",
+            "q3",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(normalize_capture_tags(&raw), vec!["q3", "4b", "e6d4"]);
+    }
+
+    #[test]
+    fn tags_normalize_filter_dedupe_and_cap_at_four() {
+        let raw: Vec<String> = [
+            "#Design",
+            " STUDIO ",
+            "design",
+            "today",
+            "Monday",
+            "14:00",
+            "2026-12-07",
+            "app",
+            "essencia",
+            "screenshot",
+            "note",
+            "text",
+            "time",
+            "Work",
+            "Home",
+            "Friends",
+            "Extra",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            normalize_capture_tags(&raw),
+            vec!["design", "studio", "work", "home"]
+        );
+        let multiword = vec![
+            "Plant Care".to_owned(),
+            "plant care".to_owned(),
+            "#PLANT-CARE".to_owned(),
+        ];
+        assert_eq!(normalize_capture_tags(&multiword), vec!["plant-care"]);
+    }
+
+    #[tokio::test]
+    async fn extraction_post_processing_adds_period_and_filters_tags() {
+        let input = CapturePipelineInput {
+            capture_id: "cap-post".to_owned(),
+            text: "buy coffee tomorrow".to_owned(),
+            ..CapturePipelineInput::default()
+        };
+        let extraction = LlmExtraction {
+            keep_image: true,
+            discard_reason: None,
+            title: "Buy coffee".to_owned(),
+            summary: "Buy coffee tomorrow".to_owned(),
+            tags: vec![
+                "today".to_owned(),
+                "Coffee".to_owned(),
+                "Shopping".to_owned(),
+                "Errands".to_owned(),
+                "Home".to_owned(),
+                "Extra".to_owned(),
+            ],
+            extracted_tasks: vec![ExtractedTaskCandidate {
+                title: "Buy coffee".to_owned(),
+                due_text: Some("later".to_owned()),
+            }],
+        };
+        let output =
+            from_extraction(&input, extraction, None, input.text.as_str(), fixed_now()).await;
+        assert_eq!(output.summary, "Buy coffee tomorrow.");
+        assert_eq!(output.tags, vec!["coffee", "shopping", "errands", "home"]);
+        assert_eq!(output.extracted_tasks.len(), 1);
+        assert_eq!(output.extracted_tasks[0].due_at, None);
+        assert_eq!(output.extracted_tasks[0].due_label, NO_DUE_LABEL);
     }
 }

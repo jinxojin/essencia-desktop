@@ -326,7 +326,7 @@ fn runtime_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 /// Whether the advanced card's own controls differ from their defaults — the
 /// desktop mirror of Mobile's `Customised` badge
 /// (`SettingsLocalAiPage.kt`). Its scope is exactly what the card holds: an
-/// explicit engine binary override, Reasoning turned off on a pack that
+/// explicit engine binary override, Reasoning opted in on a pack that
 /// supports it, or edited external endpoints.
 fn engine_config_is_customised(state: &AppState) -> bool {
     let managed = &state.managed_ai.config;
@@ -336,7 +336,7 @@ fn engine_config_is_customised(state: &AppState) -> bool {
     if managed.mode == AiRuntimeMode::External {
         return state.managed_ai.ai_config != AiConfigData::default();
     }
-    reasoning_is_editable(managed.preset) && !managed.reasoning
+    reasoning_is_editable(managed.preset) && managed.reasoning
 }
 
 /// Card 2 of the Local AI tab: the collapsed-by-default "Engine
@@ -415,15 +415,15 @@ fn engine_configuration_card<'a>(state: &'a AppState) -> Element<'a, AppMessage>
 const LITE_REASONING_READOUT: &str = "Off — disabled for the Lite (0.8B) pack.";
 
 /// Whether the Reasoning control is live: Standard, Quality, and Custom all
-/// support low-effort reasoning (default ON on desktop); Lite forces it off,
-/// so its line is read-only rather than merely unchecked.
+/// support low-effort reasoning (opt-in, default OFF on desktop); Lite forces
+/// it off, so its line is read-only rather than merely unchecked.
 fn reasoning_is_editable(preset: ModelPreset) -> bool {
     preset != ModelPreset::Lite
 }
 
 /// Advanced controls revealed inside the Engine configuration card:
-/// Reasoning (default ON for Standard/Quality/Custom, read-only "Off —
-/// disabled for the Lite (0.8B) pack." for Lite), the engine
+/// Reasoning (default OFF for Standard/Quality/Custom, opt-in; read-only
+/// "Off — disabled for the Lite (0.8B) pack." for Lite), the engine
 /// Start/Stop/Test controls, and the optional explicit engine binary
 /// overrides. The managed error banner stays in the always-visible packs
 /// card so a failure is never hidden behind a collapsed card.
@@ -457,7 +457,7 @@ fn managed_engine_body<'a>(state: &'a AppState) -> Vec<Element<'a, AppMessage>> 
             .into(),
         );
         body.push(
-            text("Low-effort thinking before JSON output. On by default on desktop.")
+            text("Low-effort thinking before JSON output. Off by default on desktop.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -1436,11 +1436,11 @@ mod tests {
     #[test]
     fn engine_configuration_badge_reports_customised_only_for_off_default_tuning() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        // Managed defaults (Reasoning ON, no binary overrides) read "Advanced".
+        // Managed defaults (Reasoning OFF, no binary overrides) read "Advanced".
         assert!(!engine_config_is_customised(&state));
 
-        // Reasoning off on a pack that supports it is a deliberate change.
-        state.managed_ai.config.reasoning = false;
+        // Reasoning on a pack that supports it is a deliberate opt-in change.
+        state.managed_ai.config.reasoning = true;
         assert!(engine_config_is_customised(&state));
 
         // Lite always runs Reasoning off: that is its fixed behaviour, not a
@@ -1449,7 +1449,7 @@ mod tests {
         assert!(!engine_config_is_customised(&state));
 
         state.managed_ai.config.preset = ModelPreset::Quality;
-        state.managed_ai.config.reasoning = true;
+        state.managed_ai.config.reasoning = false;
         assert!(!engine_config_is_customised(&state));
 
         // An explicit engine binary override is customised in either mode.
@@ -1487,7 +1487,7 @@ mod tests {
         }
 
         // Both branches render in every theme: Standard shows the live toggle
-        // (default ON), Lite shows the read-only line.
+        // (default OFF), Lite shows the read-only line.
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let mut state = boot_with_theme(mode);
             state.settings_tab = Some(SettingsTab::LocalAi);
@@ -1497,8 +1497,11 @@ mod tests {
             );
 
             state.managed_ai.config.preset = ModelPreset::Balanced;
-            state.managed_ai.config.reasoning = true;
-            assert!(!engine_config_is_customised(&state), "Standard defaults ON");
+            state.managed_ai.config.reasoning = false;
+            assert!(
+                !engine_config_is_customised(&state),
+                "Standard defaults OFF"
+            );
             let _ = settings(&state);
 
             state.managed_ai.config.preset = ModelPreset::Lite;

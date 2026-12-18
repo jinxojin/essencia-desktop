@@ -496,7 +496,7 @@ pub struct ManagedAiConfigData {
     pub compute_target: ComputeTarget,
     /// Keep engines warm after use instead of auto-unloading them.
     pub keep_warm: bool,
-    /// Enable low-effort reasoning for non-Lite presets (default `true`).
+    /// Enable low-effort reasoning for non-Lite presets (default `false`).
     pub reasoning: bool,
     /// Explicit `llama-server` path overriding discovery.
     pub custom_llama_bin: Option<String>,

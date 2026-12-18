@@ -159,8 +159,8 @@ pub struct ManagedAiConfig {
     /// Keep engines warm after use instead of auto-unloading them.
     pub keep_warm: bool,
     /// Enable low-effort reasoning (`--reasoning on --reasoning-effort low
-    /// --reasoning-budget 192`) for non-Lite presets. Default `true` on
-    /// desktop; always forced `false` for `ModelPreset::Lite`.
+    /// --reasoning-budget 192`) for non-Lite presets. Default `false` on
+    /// desktop (opt-in); always forced `false` for `ModelPreset::Lite`.
     pub reasoning: bool,
     /// Explicit `llama-server` path overriding discovery.
     pub custom_llama_bin: Option<String>,
@@ -186,7 +186,7 @@ impl Default for ManagedAiConfig {
             preset: ModelPreset::Balanced,
             compute_target: ComputeTarget::Auto,
             keep_warm: false,
-            reasoning: true,
+            reasoning: false,
             custom_llama_bin: None,
             custom_whisper_bin: None,
             custom_llm_model: None,
@@ -1856,6 +1856,10 @@ mod tests {
         assert_eq!(cfg.preset, ModelPreset::Balanced);
         assert_eq!(cfg.compute_target, ComputeTarget::Auto);
         assert!(!cfg.keep_warm);
+        assert!(
+            !cfg.reasoning,
+            "reasoning is opt-in (default off) on desktop"
+        );
         assert_eq!(cfg.custom_llama_bin, None);
         assert_eq!(cfg.custom_whisper_bin, None);
     }

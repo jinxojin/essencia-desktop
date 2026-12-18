@@ -1,9 +1,12 @@
-//! Layer 4 — Gemma 4 E2B multimodal extraction client.
+//! Layer 4 — local extraction client (Prompt v8b + 2-stage vision gate).
 //!
-//! OpenAI-compatible `POST /chat/completions` with an inline base64
-//! `image_url` content part (MIME type sniffed from magic bytes), a strict
-//! JSON-only system prompt, and the irrelevant-screen `keep_image` gate from
-//! ADR-0005. JSON parsing is a pure function ([`parse_llm_json`]) so it stays
+//! OpenAI-compatible `POST /chat/completions` against the local
+//! `llama-server` endpoint. Captures with an attached readable image run a
+//! Stage 1 vision gate (thinking off + strict JSON schema) whose result is
+//! resolved by a deterministic Rust gate, then a Stage 2 text-only Prompt
+//! v8b extraction pass. Text-only captures skip Stage 1 and lock
+//! `keep_image = false` / `discard_reason = None` in Rust. JSON parsing is
+//! pure ([`parse_llm_json`], [`parse_vision_json`]) so it stays
 //! unit-testable without a running model. No UI, application, service, or
 //! persistence imports.
 
@@ -15,25 +18,143 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::integrations::ai::{AiConfig, AiError, LlmExtraction};
 
-/// Wall-clock budget for a multimodal extraction request.
+/// Wall-clock budget for a single model request.
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// System prompt (Prompt v7b — 2026-12-16, desktop↔mobile parity):
-/// surgical bench-driven upgrade on Prompt v6:
-/// 1. Moves abstract language preservation ("never translate") and verbatim
-///    codes/IDs/numbers/addresses/URLs into the top WRITING STYLE block.
-/// 2. Front-loads the symmetrical IMAGE GATE (keep_image: true for useful
-///    attached images; false when no image or lockscreen/homescreen/unrelated).
-/// 3. Explicitly restricts `due_text` to real dates/days/clock times (blocking
-///    "later", "immediately", "someday", passwords, item lists).
-/// 4. Contrasts pure reference info against personal to-dos without global
-///    task suppression.
-///
-/// 38-case strict bench (seed 42): Lite 0.8B Q6_K OFF 21→25/38 (+4),
-/// Standard 2B Q4_K_M OFF 21→23/38 (+2), Standard 2B Q4_K_M low/192 25→27/38 (+2).
-const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Essencia, running as a local model (Qwen 3.5). Respond with ONLY one JSON object — never prose, never markdown fences, never backticks. The object must contain exactly these keys: \"keep_image\" (boolean), \"discard_reason\" (string or null), \"title\" (string), \"summary\" (string), \"tags\" (array of short strings), and \"extracted_tasks\" (array of objects with \"title\" and optional \"due_text\"). WRITING STYLE for title, summary, and tags: write only about the content of the note or image. Match the language of the note (never translate to another language) and preserve exact codes, IDs, numbers, addresses, and URLs verbatim in \"summary\". NEVER refer to \"the user\" or \"User\", and never mention screenshots, extraction, keeping or discarding images, or whether a task was extracted — never narrate the process, only the content. Write summaries as plain imperatives or first-person statements in the user's own voice; never start a title or summary with \"User \" or \"The user \". Title: a short phrase in sentence case (capitalize only the first word and proper nouns), at most about 8 words, with no ending period; never begin with \"Screenshot of\". Summary: one complete sentence (two at most) ending with a period, written as a plain note stating the content, request, or facts; it must add information beyond the title, must not copy the user's words verbatim (except itemized lists and verbatim codes/URLs), and must not simply repeat the title with a period added. For voice notes, clean spoken disfluencies, filler words, and false starts into clean written sentences, and fix obvious grammar slips from transcription. Tags: 2 to 4 short lowercase topic words (hyphenate multiword topics, e.g. \"plant-care\"); never use time or date words (today, tomorrow, weekday names, clock times) and never generic or process words (app, essencia, screenshot, note, text, time). IMAGE GATE: whenever an image is attached and shows useful content (a list, receipt, event, card, document, or screen relevant to the note), set \"keep_image\": true and \"discard_reason\": null. Only set \"keep_image\": false (with a short \"discard_reason\") when no image is attached, or when the attached image is any lockscreen (even with clock, date, or weather), homescreen, the Essencia window itself, or an app unrelated to the user's note. When the user's text is empty or only whitespace, this is an intentional image-only capture: describe the gist of the screenshot and any salient text in the style above — name the main subject, do not inventory every icon, clock, or widget — into \"title\" and \"summary\", and only add tasks if the image explicitly lists a to-do. CRITICAL: whenever \"keep_image\" is false, completely ignore the screenshot — write \"title\", \"summary\", and \"tags\" ONLY about the user's note, never about the Essencia window or desktop. If the note consists solely of bracketed non-speech markers like \"[Music]\" or \"[silence]\" (square brackets and no other text), set \"title\": \"No speech detected\", \"summary\": \"No speech was detected in the audio.\", \"tags\": [], and \"extracted_tasks\": []. A note containing any other words, codes, or identifiers is a normal note: process its content, never as no-speech. Fix obvious spelling typos from the user's note in \"title\", \"summary\", and \"extracted_tasks\" (e.g. \"attent\" -> \"attend\"). Never invent actions, people, or times that are not stated in the note or image; if a word is unclear, keep it as written rather than guessing a different action (for example, do not turn a reminder into a phone call). Extract concrete to-dos into \"extracted_tasks\" preserving the exact day and time stated (never change \"today\" to \"tomorrow\"). \"due_text\" is ONLY for a real date, day, or clock time (never words like \"later\", \"immediately\", \"someday\", passwords, or item lists); if no day or time is stated, omit \"due_text\". A reminder, request, or errand in the note MUST also appear as an entry in \"extracted_tasks\" with its stated due time — never leave a concrete to-do only in the title and summary. Pure reference info (a Wi-Fi password, factual question, or stored code with no personal action) is not a to-do. Every \"extracted_tasks\" title must be a concrete verb + object phrase naming the real to-do, derived from the user's note (e.g. \"Attend annual meeting\", \"Call the plumber\") — NEVER a bare one-word verb like \"attend\" or \"call\" on its own; the capture \"title\" must likewise never be a single bare verb. MULTI-ITEM LISTS: whenever the user's note lists several items for one errand (a shopping list, a packing list, a checklist, a list of errands), emit exactly ONE entry in \"extracted_tasks\" that combines the items into a single task with the same leading verb and every item named (e.g. \"Get milk, eggs, bread, coffee\") — never one task per item — and keep the full itemized list with every item named in \"summary\". Follow this style: concrete sentence-case title, complete-sentence summary, topical tags only.";
+/// Prompt v8b — exact desktop↔mobile parity text (text-only Stage 2 pass).
+pub const SYSTEM_PROMPT: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
+
+RULES:
+- Language: Write all fields in the SAME language as the input. Never translate.
+- Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions. Keep questions as questions ending with "?" without answering them.
+- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
+- Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
+- Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
+- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
+  - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
+  - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), vague ideas ("someday"), or factual questions.
+  - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
+
+EXAMPLES:
+Input: pick up tape, nails, and glue, then emial Sam about the draft thursday 10:00
+Output: {"title":"Pick up tape, nails, and glue","summary":"Pick up tape, nails, and glue, then email Sam about the draft on Thursday at 10:00.","tags":["hardware","draft"],"extracted_tasks":[{"title":"Pick up tape, nails, and glue"},{"title":"Email Sam about the draft","due_text":"Thursday 10:00"}]}
+
+Input: what hours is the library open, ref code ab91-4402
+Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
+
+Input: From: Maya — confirming our workshop Monday 15:00 in Hall C, please bring the laptop
+Output: {"title":"Attend workshop and bring laptop","summary":"Maya confirmed the workshop on Monday at 15:00 in Hall C; bring the laptop.","tags":["workshop","schedule"],"extracted_tasks":[{"title":"Attend workshop and bring laptop","due_text":"Monday 15:00"}]}
+
+Input: rappelle-moi d'envoyer le contrat mardi à 10h
+Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h.","tags":["contrat","travail"],"extracted_tasks":[{"title":"Envoyer le contrat","due_text":"mardi à 10h"}]}"#;
+
+/// Stage 1 vision gate prompt — exact desktop↔mobile parity text. Runs with
+/// thinking off and the strict `vision_gate` JSON schema.
+pub const VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "ocr_text", "scene".
+
+RULES:
+- "screen_type" must be one of: "lockscreen", "homescreen", "essencia_ui", "useful_content".
+  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
+  - "homescreen": app launcher grid, empty desktop, or wallpaper.
+  - "essencia_ui": the Essencia app window itself.
+  - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
+- "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
+- "ocr_text": transcribe all salient visible text verbatim (including every item in a list, dates, times, names, and codes). Empty string if none.
+- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of"."#;
+
+/// Strict JSON schema for the Stage 2 text extraction reply.
+fn capture_extraction_response_format() -> serde_json::Value {
+    serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "capture_extraction",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 4
+                    },
+                    "extracted_tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "due_text": { "type": ["string", "null"] }
+                            },
+                            "required": ["title"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["title", "summary", "tags", "extracted_tasks"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// Strict JSON schema for the Stage 1 vision gate reply.
+fn vision_gate_response_format() -> serde_json::Value {
+    serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "vision_gate",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "screen_type": {
+                        "type": "string",
+                        "enum": ["lockscreen", "homescreen", "essencia_ui", "useful_content"]
+                    },
+                    "discard_reason": { "type": ["string", "null"] },
+                    "ocr_text": { "type": "string" },
+                    "scene": { "type": "string" }
+                },
+                "required": ["screen_type", "discard_reason", "ocr_text", "scene"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// Parsed Stage 1 vision gate reply.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct VisionGateResult {
+    /// One of `lockscreen`, `homescreen`, `essencia_ui`, `useful_content`.
+    #[serde(default)]
+    pub screen_type: String,
+    /// Short discard reason when the screen is not useful content.
+    #[serde(default)]
+    pub discard_reason: Option<String>,
+    /// Salient visible text transcribed verbatim.
+    #[serde(default)]
+    pub ocr_text: String,
+    /// One short plain sentence describing the main subject.
+    #[serde(default)]
+    pub scene: String,
+}
+
+/// Deterministic Rust gate output feeding the Stage 2 text pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateDecision {
+    /// `true` only for `useful_content`.
+    pub keep_image: bool,
+    /// Reason recorded when the image is discarded.
+    pub discard_reason: Option<String>,
+    /// Combined text handed to the Stage 2 Prompt v8b text pass.
+    pub stage2_text: String,
+}
 
 /// Build the `chat/completions` payload. `extended` adds the Qwen 3.5
 /// hardening fields — `chat_template_kwargs.enable_thinking` (with
@@ -42,15 +163,17 @@ const SYSTEM_PROMPT: &str = "You are the local capture assistant inside Essencia
 /// then retries with the plain payload.
 fn chat_payload(
     model: &str,
+    system_prompt: &str,
     user_content: serde_json::Value,
     extended: bool,
     enable_thinking: bool,
+    response_format: &serde_json::Value,
 ) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "model": model,
         "temperature": 0.1,
         "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_content },
         ],
     });
@@ -59,69 +182,34 @@ fn chat_payload(
         if enable_thinking {
             payload["reasoning_effort"] = serde_json::json!("low");
         }
-        payload["response_format"] = serde_json::json!({ "type": "json_object" });
+        payload["response_format"] = response_format.clone();
     }
     payload
 }
 
-/// Run the Gemma 4 E2B vision+text extraction over the user's utterance
-/// and optional screenshot. Returns the structured [`LlmExtraction`],
-/// including the `keep_image` relevance gate.
-pub async fn extract_capture(
+/// Run Stage 2 Prompt v8b text extraction. Sends only text content (never an
+/// image), with the strict `capture_extraction` schema in the extended
+/// attempt and a plain retry for older llama.cpp builds.
+async fn request_extraction(
+    client: &reqwest::Client,
+    url: &str,
     config: &AiConfig,
-    user_text: &str,
-    image_path: Option<&Path>,
+    text: &str,
 ) -> Result<LlmExtraction, AiError> {
-    let text_part = serde_json::json!({ "type": "text", "text": user_text });
-    let mut user_content = Vec::new();
-    let mut had_image = false;
-    if let Some(path) = image_path
-        && let Ok(bytes) = tokio::fs::read(path).await
-    {
-        let mime = sniff_image_mime(&bytes);
-        let data_url = format!("data:{mime};base64,{}", BASE64.encode(bytes));
-        user_content.push(serde_json::json!({
-            "type": "image_url",
-            "image_url": { "url": data_url },
-        }));
-        had_image = true;
-    }
-    user_content.push(text_part.clone());
-
-    let url = format!(
-        "{}/chat/completions",
-        config.llm_base_url.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(EXTRACT_TIMEOUT)
-        .build()
-        .map_err(AiError::Http)?;
-
-    // Degraded-retry ladder (Milestone C5): extended payload (thinking off +
-    // json_object) -> plain payload -> text-only plain payload. Engines
-    // without a loaded vision projector and older llama.cpp builds that
-    // reject the extra fields answer with HTTP 400/500, which is the only
-    // status worth retrying; anything else fails immediately.
-    let text_only_content = vec![serde_json::json!({ "type": "text", "text": user_text })];
-    let mut attempts: Vec<(bool, bool)> = vec![(true, had_image), (false, had_image)];
-    if had_image {
-        attempts.push((false, false));
-    }
+    let content = serde_json::json!([{ "type": "text", "text": text }]);
+    let response_format = capture_extraction_response_format();
     let mut last_status: Option<reqwest::StatusCode> = None;
-    for (extended, with_image) in attempts {
-        let content = if with_image {
-            user_content.clone()
-        } else {
-            text_only_content.clone()
-        };
+    for extended in [true, false] {
         let payload = chat_payload(
             &config.llm_model,
-            serde_json::Value::Array(content),
+            SYSTEM_PROMPT,
+            content.clone(),
             extended,
             config.enable_thinking,
+            &response_format,
         );
         let response = client
-            .post(&url)
+            .post(url)
             .json(&payload)
             .send()
             .await
@@ -144,6 +232,229 @@ pub async fn extract_capture(
             .map(|status| status.to_string())
             .unwrap_or_default()
     )))
+}
+
+/// User content sent with the Stage 1 vision gate image: the inline
+/// `image_url` plus an explicit text instruction, matching Mobile.
+fn vision_gate_user_content(image_data_url: &str) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "type": "image_url",
+            "image_url": { "url": image_data_url },
+        },
+        {
+            "type": "text",
+            "text": "Inspect the image.",
+        },
+    ])
+}
+
+/// Run Stage 1 vision gate over the inline image. Thinking is always OFF
+/// here regardless of the user's Stage 2 reasoning setting. Returns
+/// `Ok(None)` when both the extended and plain vision payloads are rejected
+/// with a retriable status (the caller then degrades to text-only Stage 2).
+async fn request_vision_gate(
+    client: &reqwest::Client,
+    url: &str,
+    config: &AiConfig,
+    image_data_url: &str,
+) -> Result<Option<VisionGateResult>, AiError> {
+    let content = vision_gate_user_content(image_data_url);
+    let response_format = vision_gate_response_format();
+    for extended in [true, false] {
+        let payload = chat_payload(
+            &config.llm_model,
+            VISION_GATE_PROMPT,
+            content.clone(),
+            extended,
+            false,
+            &response_format,
+        );
+        let response = client
+            .post(url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(AiError::Http)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = response.text().await.map_err(AiError::Http)?;
+            return parse_vision_completion_body(&body).map(Some);
+        }
+        if !retriable_rejection(status.as_u16()) {
+            return Err(AiError::Unavailable(format!(
+                "LLM endpoint {url} returned HTTP {status}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Deterministic Rust gate between Stage 1 vision classification and the
+/// Stage 2 text pass. Pure and unit-tested.
+pub fn apply_vision_gate(user_text: &str, gate: &VisionGateResult) -> GateDecision {
+    let screen_type = gate.screen_type.trim().to_ascii_lowercase();
+    let useful = screen_type == "useful_content";
+    let user = user_text.trim();
+    let ocr = gate.ocr_text.trim();
+    let scene = gate.scene.trim();
+    let stage2_text = if useful {
+        if user.is_empty() {
+            combine_scene_ocr(scene, ocr)
+        } else {
+            combine_user_ocr_scene(user, ocr, scene)
+        }
+    } else if user.is_empty() {
+        combine_scene_ocr(scene, ocr)
+    } else {
+        user.to_owned()
+    };
+    let discard_reason = if useful {
+        None
+    } else {
+        gate.discard_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Some(default_discard_reason(&screen_type).to_owned()))
+    };
+    GateDecision {
+        keep_image: useful,
+        discard_reason,
+        stage2_text,
+    }
+}
+
+/// Deterministic summary punctuation: keep `!`/`?`/ellipsis, otherwise
+/// append a trailing period.
+fn ensure_trailing_period(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with(['.', '!', '?', '…']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
+/// Short-circuit for an image-only capture whose Stage 1 gate discarded the
+/// screen: there is no typed note to extract and no useful image content, so
+/// Stage 2 is skipped entirely and the deterministic discard extraction is
+/// returned directly. Returns `None` when Stage 2 should still run.
+fn image_only_discarded_extraction(
+    gate: &VisionGateResult,
+    decision: &GateDecision,
+    user_text: &str,
+) -> Option<LlmExtraction> {
+    if decision.keep_image || !user_text.trim().is_empty() {
+        return None;
+    }
+    let reason = decision
+        .discard_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Discarded screenshot".to_owned());
+    Some(LlmExtraction {
+        keep_image: false,
+        discard_reason: Some(reason.clone()),
+        title: reason,
+        summary: ensure_trailing_period(&gate.scene),
+        tags: Vec::new(),
+        extracted_tasks: Vec::new(),
+    })
+}
+
+fn combine_scene_ocr(scene: &str, ocr: &str) -> String {
+    match (scene.is_empty(), ocr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => scene.to_owned(),
+        (true, false) => ocr.to_owned(),
+        (false, false) => format!("{scene}\n{ocr}"),
+    }
+}
+
+fn combine_user_ocr_scene(user: &str, ocr: &str, scene: &str) -> String {
+    let mut sections = vec![user.to_owned()];
+    if !ocr.is_empty() {
+        sections.push(format!("Image text: {ocr}"));
+    }
+    if !scene.is_empty() {
+        sections.push(format!("Image scene: {scene}"));
+    }
+    sections.join("\n")
+}
+
+fn default_discard_reason(screen_type: &str) -> &'static str {
+    match screen_type {
+        "lockscreen" => "Phone lockscreen",
+        "homescreen" => "Phone homescreen",
+        "essencia_ui" => "Essencia app window",
+        _ => "Unrelated screen",
+    }
+}
+
+/// Text-only captures carry no image gate from the model: lock the gate off
+/// with no discard reason in Rust.
+pub fn lock_text_only_extraction(extraction: &mut LlmExtraction) {
+    extraction.keep_image = false;
+    extraction.discard_reason = None;
+}
+
+/// Run the 2-stage extraction flow: Stage 1 vision gate -> deterministic
+/// Rust gate -> Stage 2 Prompt v8b text pass. Text-only captures (or an
+/// unreadable image) skip Stage 1 and lock `keep_image = false` /
+/// `discard_reason = None` in Rust. Image-only captures whose screen was
+/// discarded skip Stage 2 via [`image_only_discarded_extraction`].
+pub async fn extract_capture(
+    config: &AiConfig,
+    user_text: &str,
+    image_path: Option<&Path>,
+) -> Result<LlmExtraction, AiError> {
+    let url = format!(
+        "{}/chat/completions",
+        config.llm_base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(EXTRACT_TIMEOUT)
+        .build()
+        .map_err(AiError::Http)?;
+
+    let image_data_url = match image_path {
+        Some(path) => match tokio::fs::read(path).await {
+            Ok(bytes) => {
+                let mime = sniff_image_mime(&bytes);
+                Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+
+    if let Some(data_url) = image_data_url {
+        if let Some(gate) = request_vision_gate(&client, &url, config, &data_url).await? {
+            let decision = apply_vision_gate(user_text, &gate);
+            if let Some(extraction) = image_only_discarded_extraction(&gate, &decision, user_text) {
+                return Ok(extraction);
+            }
+            let mut extraction =
+                request_extraction(&client, &url, config, &decision.stage2_text).await?;
+            extraction.keep_image = decision.keep_image;
+            extraction.discard_reason = decision.discard_reason;
+            return Ok(extraction);
+        }
+        let mut extraction = request_extraction(&client, &url, config, user_text).await?;
+        lock_text_only_extraction(&mut extraction);
+        return Ok(extraction);
+    }
+
+    let mut extraction = request_extraction(&client, &url, config, user_text).await?;
+    lock_text_only_extraction(&mut extraction);
+    Ok(extraction)
 }
 
 /// `true` when a failed `chat/completions` request is worth a degraded
@@ -175,20 +486,33 @@ pub fn should_retry_text_only(status_code: u16, had_image: bool) -> bool {
     had_image && (status_code == 400 || status_code == 500)
 }
 
-/// Read the assistant message out of a `chat/completions` JSON body and
-/// parse it into an [`LlmExtraction`].
-fn parse_completion_body(body: &str) -> Result<LlmExtraction, AiError> {
+/// Read the assistant message content out of a `chat/completions` body.
+fn completion_content(body: &str) -> Result<String, AiError> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| AiError::Parse(format!("chat/completions response is not JSON: {err}")))?;
-    let raw = value
+    value
         .get("choices")
         .and_then(serde_json::Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("message"))
         .and_then(|message| message.get("content"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| AiError::Parse("no assistant message content in response".to_owned()))?;
-    parse_llm_json(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| AiError::Parse("no assistant message content in response".to_owned()))
+}
+
+/// Read the assistant message out of a `chat/completions` JSON body and
+/// parse it into an [`LlmExtraction`].
+fn parse_completion_body(body: &str) -> Result<LlmExtraction, AiError> {
+    let raw = completion_content(body)?;
+    parse_llm_json(&raw)
+}
+
+/// Read the assistant message out of a `chat/completions` JSON body and
+/// parse it into a [`VisionGateResult`].
+fn parse_vision_completion_body(body: &str) -> Result<VisionGateResult, AiError> {
+    let raw = completion_content(body)?;
+    parse_vision_json(&raw)
 }
 
 /// Parse the model's reply into an [`LlmExtraction`]: strips a stray
@@ -200,6 +524,14 @@ pub fn parse_llm_json(raw: &str) -> Result<LlmExtraction, AiError> {
         .ok_or_else(|| AiError::Parse("no JSON object found in the model output".to_owned()))?;
     serde_json::from_str::<LlmExtraction>(candidate)
         .map_err(|err| AiError::Parse(format!("model JSON did not match the schema: {err}")))
+}
+
+/// Parse the Stage 1 vision gate reply with the same defensive cleanup.
+pub fn parse_vision_json(raw: &str) -> Result<VisionGateResult, AiError> {
+    let candidate = extract_json_object(raw)
+        .ok_or_else(|| AiError::Parse("no JSON object found in the model output".to_owned()))?;
+    serde_json::from_str::<VisionGateResult>(candidate)
+        .map_err(|err| AiError::Parse(format!("vision JSON did not match the schema: {err}")))
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -263,19 +595,131 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        SYSTEM_PROMPT, chat_payload, parse_llm_json, retriable_rejection, should_retry_text_only,
-        sniff_image_mime,
+        GateDecision, SYSTEM_PROMPT, VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate,
+        capture_extraction_response_format, chat_payload, extract_capture,
+        image_only_discarded_extraction, lock_text_only_extraction, parse_llm_json,
+        parse_vision_json, retriable_rejection, should_retry_text_only, sniff_image_mime,
+        vision_gate_response_format, vision_gate_user_content,
     };
-    use crate::integrations::ai::AiError;
+    use crate::integrations::ai::{AiError, LlmExtraction};
 
-    const SAMPLE: &str = r#"{"keep_image": true, "discard_reason": null, "title": "Wireframe review", "summary": "Notes on the desk blueprint.", "tags": ["design", "studio"], "extracted_tasks": [{"title": "Email the studio", "due_text": "tomorrow 14:00"}]}"#;
+    const SAMPLE: &str = r#"{"title":"Wireframe review","summary":"Notes on the desk blueprint.","tags":["design","studio"],"extracted_tasks":[{"title":"Email the studio","due_text":"tomorrow 14:00"}]}"#;
+
+    const EXPECTED_PROMPT_V8: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
+
+RULES:
+- Language: Write all fields in the SAME language as the input. Never translate.
+- Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions. Keep questions as questions ending with "?" without answering them.
+- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
+- Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
+- Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
+- Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
+  - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
+  - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), vague ideas ("someday"), or factual questions.
+  - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
+
+EXAMPLES:
+Input: pick up tape, nails, and glue, then emial Sam about the draft thursday 10:00
+Output: {"title":"Pick up tape, nails, and glue","summary":"Pick up tape, nails, and glue, then email Sam about the draft on Thursday at 10:00.","tags":["hardware","draft"],"extracted_tasks":[{"title":"Pick up tape, nails, and glue"},{"title":"Email Sam about the draft","due_text":"Thursday 10:00"}]}
+
+Input: what hours is the library open, ref code ab91-4402
+Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
+
+Input: From: Maya — confirming our workshop Monday 15:00 in Hall C, please bring the laptop
+Output: {"title":"Attend workshop and bring laptop","summary":"Maya confirmed the workshop on Monday at 15:00 in Hall C; bring the laptop.","tags":["workshop","schedule"],"extracted_tasks":[{"title":"Attend workshop and bring laptop","due_text":"Monday 15:00"}]}
+
+Input: rappelle-moi d'envoyer le contrat mardi à 10h
+Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h.","tags":["contrat","travail"],"extracted_tasks":[{"title":"Envoyer le contrat","due_text":"mardi à 10h"}]}"#;
+
+    const EXPECTED_VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "ocr_text", "scene".
+
+RULES:
+- "screen_type" must be one of: "lockscreen", "homescreen", "essencia_ui", "useful_content".
+  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
+  - "homescreen": app launcher grid, empty desktop, or wallpaper.
+  - "essencia_ui": the Essencia app window itself.
+  - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
+- "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
+- "ocr_text": transcribe all salient visible text verbatim (including every item in a list, dates, times, names, and codes). Empty string if none.
+- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of"."#;
+
+    const VISION_SAMPLE: &str = r#"{"screen_type":"useful_content","discard_reason":null,"ocr_text":"Buy milk\nEggs\nBread","scene":"A handwritten shopping list on a kitchen table."}"#;
+
+    #[test]
+    fn prompt_v8_matches_exact_mobile_text() {
+        assert_eq!(SYSTEM_PROMPT, EXPECTED_PROMPT_V8);
+    }
+
+    #[test]
+    fn prompt_v8_has_no_framing_image_gate_or_music_prose() {
+        for absent in [
+            "You are",
+            "User ",
+            "IMAGE GATE",
+            "[Music]",
+            "keep_image",
+            "discard_reason",
+            "Qwen 3.5",
+            "Screenshot of",
+        ] {
+            assert!(
+                !SYSTEM_PROMPT.contains(absent),
+                "prompt v8 must not contain: {absent}"
+            );
+        }
+        for present in [
+            "Language: Write all fields in the SAME language as the input. Never translate.",
+            "Never write in third person",
+            "Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in \"summary\".",
+            "including misspelled leading verbs",
+            "Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period).",
+            "For actions or reminders, start with the action verb.",
+            "Summary: 1-2 complete sentences ending with punctuation",
+            "Tags: 2-4 lowercase topical words (hyphenate multiword topics).",
+            "Extract EVERY concrete personal action",
+            "\"due_text\": include ONLY an explicit date, day, or clock time",
+            "pure reference info",
+            "EXAMPLES:",
+        ] {
+            let present_lower = present.to_lowercase();
+            assert!(
+                SYSTEM_PROMPT.to_lowercase().contains(&present_lower),
+                "prompt v8 missing: {present}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_gate_prompt_matches_exact_mobile_text() {
+        assert_eq!(VISION_GATE_PROMPT, EXPECTED_VISION_GATE_PROMPT);
+    }
+
+    #[test]
+    fn vision_gate_prompt_names_all_screen_types_and_rules() {
+        for needle in [
+            "\"screen_type\" must be one of: \"lockscreen\", \"homescreen\", \"essencia_ui\", \"useful_content\".",
+            "phone/watch lock screen",
+            "app launcher grid, empty desktop, or wallpaper",
+            "the Essencia app window itself",
+            "receipt, event card, checklist, note, document, sign, photo, or app screen",
+            "\"discard_reason\": null if \"screen_type\" is \"useful_content\"",
+            "\"ocr_text\": transcribe all salient visible text verbatim",
+            "Never start with \"Screenshot of\".",
+        ] {
+            assert!(
+                VISION_GATE_PROMPT.contains(needle),
+                "vision prompt missing: {needle}"
+            );
+        }
+    }
 
     #[test]
     fn plain_json_object_parses() {
         let extraction = parse_llm_json(SAMPLE).expect("plain JSON object");
-        assert!(extraction.keep_image);
-        assert!(extraction.discard_reason.is_none());
         assert_eq!(extraction.title, "Wireframe review");
+        assert_eq!(extraction.summary, "Notes on the desk blueprint.");
         assert_eq!(extraction.tags, vec!["design", "studio"]);
         assert_eq!(extraction.extracted_tasks.len(), 1);
         assert_eq!(
@@ -314,25 +758,10 @@ mod tests {
         let err = parse_llm_json("I can't help with that request.")
             .expect_err("prose without braces must fail");
         assert!(matches!(err, AiError::Parse(_)));
-    }
 
-    #[test]
-    fn system_prompt_names_every_schema_key_and_the_gate() {
-        for key in [
-            "keep_image",
-            "discard_reason",
-            "title",
-            "summary",
-            "tags",
-            "extracted_tasks",
-        ] {
-            assert!(SYSTEM_PROMPT.contains(key), "prompt missing key {key}");
-        }
-        assert!(SYSTEM_PROMPT.contains("lockscreen"));
-        assert!(SYSTEM_PROMPT.contains("homescreen"));
-        assert!(SYSTEM_PROMPT.contains("unrelated"));
-        assert!(SYSTEM_PROMPT.contains("Essencia window itself"));
-        assert!(SYSTEM_PROMPT.contains("whenever an image is attached and shows useful content"));
+        let vision_err = parse_vision_json("I can't help with that request.")
+            .expect_err("prose without braces must fail for vision too");
+        assert!(matches!(vision_err, AiError::Parse(_)));
     }
 
     #[test]
@@ -354,112 +783,371 @@ mod tests {
     }
 
     #[test]
-    fn extended_payload_carries_thinking_flag_and_json_mode() {
+    fn vision_json_parses_with_defensive_cleanup() {
+        let gate = parse_vision_json(VISION_SAMPLE).expect("plain vision JSON");
+        assert_eq!(gate.screen_type, "useful_content");
+        assert_eq!(gate.discard_reason, None);
+        assert_eq!(gate.ocr_text, "Buy milk\nEggs\nBread");
+        assert_eq!(
+            gate.scene,
+            "A handwritten shopping list on a kitchen table."
+        );
+
+        let wrapped = format!("<think>classify</think>\n```json\n{VISION_SAMPLE}\n```");
+        assert_eq!(
+            parse_vision_json(&wrapped)
+                .expect("think + fence vision")
+                .screen_type,
+            "useful_content"
+        );
+    }
+
+    #[test]
+    fn extended_payload_carries_thinking_flag_and_capture_json_schema() {
         let content = serde_json::json!([{ "type": "text", "text": "note" }]);
-        let extended_off = chat_payload("test-model", content.clone(), true, false);
+        let response_format = capture_extraction_response_format();
+        assert_eq!(response_format["type"], "json_schema");
+        assert_eq!(response_format["json_schema"]["name"], "capture_extraction");
+        assert_eq!(response_format["json_schema"]["strict"], true);
+        assert_eq!(
+            response_format["json_schema"]["schema"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            response_format["json_schema"]["schema"]["properties"]["extracted_tasks"]["items"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            response_format["json_schema"]["schema"]["properties"]["tags"]["maxItems"],
+            4
+        );
+        assert_eq!(
+            response_format["json_schema"]["schema"]["properties"]["extracted_tasks"]["items"]["properties"]
+                ["due_text"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        for key in ["title", "summary", "tags", "extracted_tasks"] {
+            assert!(
+                response_format["json_schema"]["schema"]["required"]
+                    .as_array()
+                    .is_some_and(|required| required.iter().any(|value| value == key)),
+                "capture schema missing required key {key}"
+            );
+        }
+
+        let extended_off = chat_payload(
+            "test-model",
+            SYSTEM_PROMPT,
+            content.clone(),
+            true,
+            false,
+            &response_format,
+        );
         assert_eq!(extended_off["model"], "test-model");
+        assert_eq!(extended_off["messages"][0]["content"], SYSTEM_PROMPT);
         assert_eq!(
             extended_off["chat_template_kwargs"]["enable_thinking"],
             false
         );
         assert!(extended_off.get("reasoning_effort").is_none());
-        assert_eq!(extended_off["response_format"]["type"], "json_object");
+        assert_eq!(extended_off["response_format"]["type"], "json_schema");
+        assert_eq!(
+            extended_off["response_format"]["json_schema"]["name"],
+            "capture_extraction"
+        );
+        assert!(
+            !serde_json::to_string(&extended_off)
+                .expect("serialize payload")
+                .contains("json_object")
+        );
 
-        let extended_on = chat_payload("test-model", content.clone(), true, true);
+        let extended_on = chat_payload(
+            "test-model",
+            SYSTEM_PROMPT,
+            content.clone(),
+            true,
+            true,
+            &response_format,
+        );
         assert_eq!(extended_on["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(extended_on["reasoning_effort"], "low");
-        assert_eq!(extended_on["response_format"]["type"], "json_object");
+        assert_eq!(extended_on["response_format"]["type"], "json_schema");
 
-        let plain = chat_payload("test-model", content, false, true);
+        let plain = chat_payload(
+            "test-model",
+            SYSTEM_PROMPT,
+            content,
+            false,
+            true,
+            &response_format,
+        );
         assert!(plain.get("chat_template_kwargs").is_none());
         assert!(plain.get("reasoning_effort").is_none());
         assert!(plain.get("response_format").is_none());
     }
 
     #[test]
-    fn prompt_fixes_typos_and_describes_image_only_captures() {
-        assert!(SYSTEM_PROMPT.contains("spelling typos"));
-        assert!(SYSTEM_PROMPT.contains("image-only capture"));
-        assert!(SYSTEM_PROMPT.contains("empty or only whitespace"));
-        assert!(SYSTEM_PROMPT.contains("Qwen 3.5"));
+    fn vision_gate_schema_is_strict_and_uses_thinking_off_payload() {
+        let response_format = vision_gate_response_format();
+        assert_eq!(response_format["type"], "json_schema");
+        assert_eq!(response_format["json_schema"]["name"], "vision_gate");
+        assert_eq!(response_format["json_schema"]["strict"], true);
+        assert_eq!(
+            response_format["json_schema"]["schema"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            response_format["json_schema"]["schema"]["properties"]["screen_type"]["enum"],
+            serde_json::json!(["lockscreen", "homescreen", "essencia_ui", "useful_content"])
+        );
+
+        let content = vision_gate_user_content("data:image/png;base64,AA==");
+        assert_eq!(
+            content,
+            serde_json::json!([
+                {
+                    "type": "image_url",
+                    "image_url": { "url": "data:image/png;base64,AA==" }
+                },
+                { "type": "text", "text": "Inspect the image." }
+            ])
+        );
+        let payload = chat_payload(
+            "test-model",
+            VISION_GATE_PROMPT,
+            content,
+            true,
+            false,
+            &response_format,
+        );
+        assert_eq!(payload["messages"][0]["content"], VISION_GATE_PROMPT);
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(payload.get("reasoning_effort").is_none());
+        assert_eq!(payload["response_format"]["type"], "json_schema");
+        assert_eq!(
+            payload["response_format"]["json_schema"]["name"],
+            "vision_gate"
+        );
     }
 
     #[test]
-    fn prompt_requires_concrete_verb_plus_object_task_titles() {
-        assert!(SYSTEM_PROMPT.contains("verb + object"));
-        assert!(SYSTEM_PROMPT.contains("Attend annual meeting"));
-        assert!(SYSTEM_PROMPT.contains("Call the plumber"));
-        assert!(SYSTEM_PROMPT.contains("NEVER a bare one-word verb"));
-        assert!(SYSTEM_PROMPT.contains("\"attend\" or \"call\""));
+    fn discarded_image_only_capture_short_circuits_with_deterministic_fields() {
+        let gate = VisionGateResult {
+            screen_type: "lockscreen".to_owned(),
+            discard_reason: Some("Phone lock screen with clock".to_owned()),
+            ocr_text: "10:42".to_owned(),
+            scene: "A phone lock screen showing the time".to_owned(),
+        };
+        let decision = apply_vision_gate("   ", &gate);
+        let extraction = image_only_discarded_extraction(&gate, &decision, "   ")
+            .expect("discarded image-only capture must skip Stage 2");
+        assert!(!extraction.keep_image);
+        assert_eq!(
+            extraction.discard_reason.as_deref(),
+            Some("Phone lock screen with clock")
+        );
+        assert_eq!(extraction.title, "Phone lock screen with clock");
+        assert_eq!(extraction.summary, "A phone lock screen showing the time.");
+        assert!(extraction.tags.is_empty());
+        assert!(extraction.extracted_tasks.is_empty());
+
+        // A typed note or a useful screen still goes through Stage 2.
+        assert!(image_only_discarded_extraction(&gate, &decision, "call mom").is_none());
+        let useful = VisionGateResult {
+            screen_type: "useful_content".to_owned(),
+            discard_reason: None,
+            ocr_text: "Tent".to_owned(),
+            scene: "A packing checklist.".to_owned(),
+        };
+        let useful_decision = apply_vision_gate("   ", &useful);
+        assert!(image_only_discarded_extraction(&useful, &useful_decision, "   ").is_none());
+
+        // Missing discard reason falls back to the generic discard title.
+        let no_reason = GateDecision {
+            keep_image: false,
+            discard_reason: None,
+            stage2_text: String::new(),
+        };
+        let fallback = image_only_discarded_extraction(&gate, &no_reason, "")
+            .expect("missing reason still short-circuits");
+        assert_eq!(fallback.title, "Discarded screenshot");
+        assert_eq!(
+            fallback.discard_reason.as_deref(),
+            Some("Discarded screenshot")
+        );
+    }
+
+    #[tokio::test]
+    async fn discarded_image_only_capture_makes_no_stage2_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        let gate_json = r#"{"screen_type":"lockscreen","discard_reason":"Phone lockscreen","ocr_text":"12:30","scene":"A phone lock screen showing the time"}"#;
+        let response_body = serde_json::json!({
+            "choices": [{
+                "message": { "content": gate_json }
+            }]
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut drain = [0_u8; 4096];
+                let _ = socket.read(&mut drain).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage2-skip-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let extraction = extract_capture(&config, "   ", Some(&image_path))
+            .await
+            .expect("discarded image-only extraction");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "Stage 1 only: Stage 2 must not be requested"
+        );
+        assert!(!extraction.keep_image);
+        assert_eq!(
+            extraction.discard_reason.as_deref(),
+            Some("Phone lockscreen")
+        );
+        assert_eq!(extraction.title, "Phone lockscreen");
+        assert_eq!(extraction.summary, "A phone lock screen showing the time.");
+        assert!(extraction.tags.is_empty());
+        assert!(extraction.extracted_tasks.is_empty());
     }
 
     #[test]
-    fn prompt_v5_carries_the_writing_style_and_positive_voice_rules() {
-        // ADR-0098 Prompt v5 (mobile bench-proven): writing-style block,
-        // abstract positive-voice rule, bracket-only non-speech rule,
-        // must-extract-reminders rule, and anti-invention clause — all
-        // rules-only, with Desktop's model-name clause preserved.
-        for needle in [
-            "Qwen 3.5",
-            "WRITING STYLE",
-            "NEVER refer to \"the user\"",
-            "never narrate the process",
-            "plain imperatives or first-person statements",
-            "never start a title or summary with \"User \"",
-            "sentence case",
-            "never begin with \"Screenshot of\"",
-            "do not inventory every icon",
-            "No speech detected",
-            "hyphenate multiword topics",
-            "must not simply repeat the title",
-            "solely of bracketed non-speech markers",
-            "never leave a concrete to-do only in the title and summary",
-            "do not turn a reminder into a phone call",
-            "never use time or date words",
-        ] {
-            assert!(SYSTEM_PROMPT.contains(needle), "prompt missing: {needle}");
+    fn vision_gate_keeps_useful_content_and_combines_texts() {
+        let gate = VisionGateResult {
+            screen_type: "useful_content".to_owned(),
+            discard_reason: Some("ignored".to_owned()),
+            ocr_text: "Milk\nEggs".to_owned(),
+            scene: "A shopping list on a table.".to_owned(),
+        };
+        let decision: GateDecision = apply_vision_gate("buy groceries tomorrow", &gate);
+        assert!(decision.keep_image);
+        assert_eq!(decision.discard_reason, None);
+        assert!(decision.stage2_text.contains("buy groceries tomorrow"));
+        assert!(decision.stage2_text.contains("Milk\nEggs"));
+        assert!(decision.stage2_text.contains("A shopping list on a table."));
+    }
+
+    #[test]
+    fn vision_gate_passes_scene_and_ocr_for_image_only_capture() {
+        let gate = VisionGateResult {
+            screen_type: "useful_content".to_owned(),
+            discard_reason: None,
+            ocr_text: "Event: Friday 19:00".to_owned(),
+            scene: "A concert ticket on a desk.".to_owned(),
+        };
+        let decision = apply_vision_gate("   ", &gate);
+        assert!(decision.keep_image);
+        assert_eq!(decision.discard_reason, None);
+        assert!(decision.stage2_text.contains("A concert ticket on a desk."));
+        assert!(decision.stage2_text.contains("Event: Friday 19:00"));
+    }
+
+    #[test]
+    fn vision_gate_discards_non_useful_screens_and_ignores_image_text_with_note() {
+        for screen_type in ["lockscreen", "homescreen", "essencia_ui"] {
+            let gate = VisionGateResult {
+                screen_type: screen_type.to_owned(),
+                discard_reason: None,
+                ocr_text: "SHOULD NOT LEAK".to_owned(),
+                scene: "A phone lock screen.".to_owned(),
+            };
+            let decision = apply_vision_gate("call mom friday", &gate);
+            assert!(!decision.keep_image);
+            assert_eq!(
+                decision.discard_reason.as_deref(),
+                Some(match screen_type {
+                    "lockscreen" => "Phone lockscreen",
+                    "homescreen" => "Phone homescreen",
+                    _ => "Essencia app window",
+                })
+            );
+            assert_eq!(decision.stage2_text, "call mom friday");
         }
     }
 
     #[test]
-    fn prompt_v5_has_no_worked_examples() {
-        // v4/v5 (ADR-0098): worked examples hijack high-fidelity quants
-        // (verbatim entity/task regurgitation on the bench).
-        assert!(!SYSTEM_PROMPT.contains("EXAMPLE of correct output"));
-        assert!(!SYSTEM_PROMPT.contains("EXAMPLE for the note"));
+    fn vision_gate_preserves_stage1_discard_reason_and_image_only_scene() {
+        let gate = VisionGateResult {
+            screen_type: "lockscreen".to_owned(),
+            discard_reason: Some("Phone lock screen with clock".to_owned()),
+            ocr_text: "10:42".to_owned(),
+            scene: "A phone lock screen showing the time.".to_owned(),
+        };
+        let decision = apply_vision_gate("", &gate);
+        assert!(!decision.keep_image);
+        assert_eq!(
+            decision.discard_reason.as_deref(),
+            Some("Phone lock screen with clock")
+        );
+        assert!(
+            decision
+                .stage2_text
+                .contains("A phone lock screen showing the time.")
+        );
+        assert!(decision.stage2_text.contains("10:42"));
     }
 
     #[test]
-    fn prompt_v7b_avoids_leaking_examples_and_tightens_image_and_due_gates() {
-        // Prompt v7b (2026-12-16): no concrete clock times or named languages
-        // that hijack outputs, symmetrical IMAGE GATE, strict date-only due_text,
-        // and pure reference info contrast.
-        assert!(!SYSTEM_PROMPT.contains("14:35"));
-        assert!(!SYSTEM_PROMPT.contains("07:00"));
-        assert!(!SYSTEM_PROMPT.contains("Spanish"));
-        assert!(SYSTEM_PROMPT.contains("if no day or time is stated, omit \"due_text\""));
-        assert!(
-            SYSTEM_PROMPT
-                .contains("preserve exact codes, IDs, numbers, addresses, and URLs verbatim")
-        );
-        assert!(
-            SYSTEM_PROMPT
-                .contains("Match the language of the note (never translate to another language)")
-        );
-        assert!(SYSTEM_PROMPT.contains("IMAGE GATE:"));
-        assert!(SYSTEM_PROMPT.contains("Pure reference info"));
+    fn vision_gate_rejects_unknown_screen_type() {
+        let gate = VisionGateResult {
+            screen_type: "something_else".to_owned(),
+            discard_reason: None,
+            ocr_text: String::new(),
+            scene: String::new(),
+        };
+        let decision = apply_vision_gate("note", &gate);
+        assert!(!decision.keep_image);
+        assert_eq!(decision.discard_reason.as_deref(), Some("Unrelated screen"));
     }
 
     #[test]
-    fn prompt_groups_multi_item_lists_into_one_combined_task() {
-        assert!(SYSTEM_PROMPT.contains("MULTI-ITEM LISTS"));
-        assert!(SYSTEM_PROMPT.contains("shopping list"));
-        assert!(SYSTEM_PROMPT.contains("packing list"));
-        assert!(SYSTEM_PROMPT.contains("checklist"));
-        assert!(SYSTEM_PROMPT.contains("ONE entry in "));
-        assert!(SYSTEM_PROMPT.contains("never one task per item"));
-        assert!(SYSTEM_PROMPT.contains("Get milk, eggs, bread, coffee"));
-        assert!(SYSTEM_PROMPT.contains("full itemized list"));
+    fn text_only_extraction_locks_image_gate_off() {
+        let mut extraction: LlmExtraction = parse_llm_json(SAMPLE).expect("sample");
+        extraction.keep_image = true;
+        extraction.discard_reason = Some("stale".to_owned());
+        lock_text_only_extraction(&mut extraction);
+        assert!(!extraction.keep_image);
+        assert_eq!(extraction.discard_reason, None);
     }
 
     #[test]

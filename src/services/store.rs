@@ -1,11 +1,9 @@
 //! Layer 5 — async persistence facade for the Essential Space workspace.
 //!
 //! [`SpaceStore`] wraps [`crate::database::Database`] and bridges the
-//! service-level record types to source-scoped SQLite queries. Opening a
-//! store seeds the synthetic workspace from [`crate::integrations::mock`]
-//! exactly once on brand-new databases (2-pass: captures first, relations
-//! second so `foreign_keys = ON` is never violated), guarded by the
-//! `workspace_seeded` setting.
+//! service-level record types to source-scoped SQLite queries. A brand-new
+//! database opens completely empty, matching mobile first-run behavior;
+//! test-only seeding lives in [`SpaceStore::ensure_seeded`].
 //!
 //! Source-scoped sync-state rule lives here: mutations on
 //! [`LOCAL_SOURCE_ID`] keep rows at `sync_state = 'local_only'` while local
@@ -29,12 +27,15 @@ use crate::database::queries::{
 };
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
+#[cfg(test)]
 use crate::integrations::mock;
 use crate::integrations::peer_sync::{
     MemorySyncSecretStore, OsSyncKeyringStore, PeerSyncError, SyncIdentity, SyncSecretStore,
 };
 use crate::platform::default_db_path;
 
+#[cfg(test)]
+use super::SpaceService;
 use super::ai::AiConfig;
 use super::ai_supervisor::ManagedAiConfig;
 use super::blobs::{BlobStore, is_blob_hash};
@@ -50,7 +51,7 @@ use super::core::{
 use super::datetime;
 use super::{
     CaptureRecord, ClipboardRecord, CollectionRecord, EventRecord, ExtractedLinkRecord,
-    ServiceCaptureKind, ServiceTaskStatus, SpaceService, TaskRecord,
+    ServiceCaptureKind, ServiceTaskStatus, TaskRecord,
 };
 
 /// How many days a trashed capture survives before the auto-purge removes
@@ -98,7 +99,7 @@ pub const SETTING_AI_PRESET: &str = "ai_preset";
 pub const SETTING_AI_COMPUTE_TARGET: &str = "ai_compute_target";
 /// Settings key for the keep-engines-warm flag (`"1"` / `"0"`).
 pub const SETTING_AI_KEEP_WARM: &str = "ai_keep_warm";
-/// Settings key for the low-effort reasoning flag (`"1"` / `"0"`, default `"1"`).
+/// Settings key for the low-effort reasoning flag (`"1"` / `"0"`, default `"0"`).
 pub const SETTING_AI_REASONING: &str = "ai_reasoning";
 /// Settings key for the optional custom `llama-server` path (empty = unset).
 pub const SETTING_AI_LLAMA_BIN: &str = "ai_llama_bin";
@@ -271,7 +272,7 @@ pub struct WorkspacePreferences {
     pub ai_compute_target: String,
     /// Keep managed engines warm after use instead of auto-unloading (`1`).
     pub ai_keep_warm: bool,
-    /// Enable low-effort reasoning for non-Lite managed presets (default `true`).
+    /// Enable low-effort reasoning for non-Lite managed presets (default `false`).
     pub ai_reasoning: bool,
     /// Optional custom `llama-server` path (empty row = unset).
     pub ai_llama_bin: Option<String>,
@@ -564,7 +565,6 @@ impl SpaceStore {
             blobs,
             secrets,
         };
-        store.ensure_seeded().await?;
         let last = store
             .db
             .get_vault_meta(META_LAST_HLC)
@@ -1633,10 +1633,10 @@ impl SpaceStore {
         Ok(true)
     }
 
-    /// Seed the synthetic workspace once; never again once the
-    /// `workspace_seeded` setting is `"1"`. Seed rows and the seeded flag
-    /// commit in ONE SQLite transaction: a crash mid-seed rolls everything
-    /// back, so a future boot can never observe partial seed rows.
+    /// Test-only fixture seeding: populate the synthetic sample workspace
+    /// once; never again once the `workspace_seeded` setting is `"1"`. Seed
+    /// rows and the seeded flag commit in ONE SQLite transaction.
+    #[cfg(test)]
     pub async fn ensure_seeded(&self) -> Result<(), DbError> {
         if self
             .db
@@ -1656,10 +1656,11 @@ impl SpaceStore {
         Ok(())
     }
 
-    /// 2-pass seeding: capture rows first (no relations), then relations and
-    /// collection memberships once every referenced row exists — safe under
-    /// `foreign_keys = ON`. Runs inside the caller's transaction so the seed
-    /// is atomic end to end.
+    /// 2-pass test fixture seeding: capture rows first (no relations), then
+    /// relations and collection memberships once every referenced row exists
+    /// — safe under `foreign_keys = ON`. Runs inside the caller's transaction
+    /// so the seed is atomic end to end.
+    #[cfg(test)]
     async fn seed_rows_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
@@ -2716,7 +2717,7 @@ impl SpaceStore {
                 .map(str::to_owned)
                 .unwrap_or(defaults.ai_compute_target),
             ai_keep_warm: value(SETTING_AI_KEEP_WARM) == Some("1"),
-            ai_reasoning: value(SETTING_AI_REASONING) != Some("0"),
+            ai_reasoning: value(SETTING_AI_REASONING) == Some("1"),
             ai_llama_bin: value(SETTING_AI_LLAMA_BIN)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
@@ -2770,36 +2771,45 @@ fn mutation_sync_state(source_id: &str) -> &'static str {
     }
 }
 
+const KIND_NOTE: &str = "note";
+const KIND_VOICE: &str = "voice";
+const KIND_SCREENSHOT: &str = "screenshot";
+const KIND_WEB: &str = "web";
+
+const TASK_STATUS_UPCOMING: &str = "upcoming";
+const TASK_STATUS_OVERDUE: &str = "overdue";
+const TASK_STATUS_COMPLETED: &str = "completed";
+
 fn kind_label(kind: ServiceCaptureKind) -> &'static str {
     match kind {
-        ServiceCaptureKind::Note => mock::KIND_NOTE,
-        ServiceCaptureKind::Voice => mock::KIND_VOICE,
-        ServiceCaptureKind::Screenshot => mock::KIND_SCREENSHOT,
-        ServiceCaptureKind::Web => mock::KIND_WEB,
+        ServiceCaptureKind::Note => KIND_NOTE,
+        ServiceCaptureKind::Voice => KIND_VOICE,
+        ServiceCaptureKind::Screenshot => KIND_SCREENSHOT,
+        ServiceCaptureKind::Web => KIND_WEB,
     }
 }
 
 fn capture_kind_from_label(label: &str) -> ServiceCaptureKind {
     match label {
-        mock::KIND_NOTE => ServiceCaptureKind::Note,
-        mock::KIND_VOICE => ServiceCaptureKind::Voice,
-        mock::KIND_SCREENSHOT => ServiceCaptureKind::Screenshot,
+        KIND_NOTE => ServiceCaptureKind::Note,
+        KIND_VOICE => ServiceCaptureKind::Voice,
+        KIND_SCREENSHOT => ServiceCaptureKind::Screenshot,
         _ => ServiceCaptureKind::Web,
     }
 }
 
 fn task_status_label(status: ServiceTaskStatus) -> &'static str {
     match status {
-        ServiceTaskStatus::Upcoming => mock::TASK_STATUS_UPCOMING,
-        ServiceTaskStatus::Overdue => mock::TASK_STATUS_OVERDUE,
-        ServiceTaskStatus::Completed => mock::TASK_STATUS_COMPLETED,
+        ServiceTaskStatus::Upcoming => TASK_STATUS_UPCOMING,
+        ServiceTaskStatus::Overdue => TASK_STATUS_OVERDUE,
+        ServiceTaskStatus::Completed => TASK_STATUS_COMPLETED,
     }
 }
 
 fn task_status_from_label(label: &str) -> ServiceTaskStatus {
     match label {
-        mock::TASK_STATUS_UPCOMING => ServiceTaskStatus::Upcoming,
-        mock::TASK_STATUS_OVERDUE => ServiceTaskStatus::Overdue,
+        TASK_STATUS_UPCOMING => ServiceTaskStatus::Upcoming,
+        TASK_STATUS_OVERDUE => ServiceTaskStatus::Overdue,
         _ => ServiceTaskStatus::Completed,
     }
 }
@@ -2916,6 +2926,12 @@ mod tests {
         SpaceStore::open(StoreOpenMode::InMemory).await.unwrap()
     }
 
+    async fn seeded_mem_store() -> SpaceStore {
+        let store = mem_store().await;
+        store.ensure_seeded().await.unwrap();
+        store
+    }
+
     async fn open_mcp_source(store: &SpaceStore, profile: &str) -> String {
         let source = WorkspaceSource::for_mcp(profile, "Sample MCP source");
         let id = source.source_id.clone();
@@ -2970,8 +2986,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_in_memory_seeds_full_sample_workspace() {
+    async fn open_in_memory_starts_empty() {
         let store = mem_store().await;
+        let data = store.load_workspace().await.unwrap();
+        assert_eq!(data.captures.len(), 0);
+        assert_eq!(data.tasks.len(), 0);
+        assert_eq!(data.events.len(), 0);
+        assert_eq!(data.collections.len(), 0);
+        assert_eq!(store.database().count_sync_events().await.unwrap(), 0);
+        assert_eq!(data.preferences, WorkspacePreferences::default());
+        assert!(data.clipboard.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_seed_populates_sample_workspace() {
+        let store = seeded_mem_store().await;
         let data = store.load_workspace().await.unwrap();
         assert_eq!(data.captures.len(), 28);
         assert!(data.events.is_empty(), "demo events are no longer seeded");
@@ -3009,7 +3038,7 @@ mod tests {
 
     #[tokio::test]
     async fn seeded_relations_and_tasks_survive_load() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let pristine = SpaceService::new();
         let data = store.load_workspace().await.unwrap();
         for expected in pristine.captures() {
@@ -3048,6 +3077,7 @@ mod tests {
         let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
             .await
             .unwrap();
+        store.ensure_seeded().await.unwrap();
         assert_eq!(store.load_workspace().await.unwrap().captures.len(), 28);
         store.clear_workspace().await.unwrap();
         assert!(store.load_workspace().await.unwrap().captures.is_empty());
@@ -3066,7 +3096,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_mutation_is_quiet_and_local_only() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         store
             .save_capture(
                 LOCAL_SOURCE_ID,
@@ -3107,7 +3137,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_mutation_marks_pending_push_without_sync_events() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let mcp = open_mcp_source(&store, "desk").await;
         store
             .save_capture(
@@ -3137,7 +3167,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_is_source_scoped() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let mcp = open_mcp_source(&store, "desk").await;
         store
             .save_capture(
@@ -3162,7 +3192,7 @@ mod tests {
 
     #[tokio::test]
     async fn membership_toggle_round_trips() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let added = store
             .toggle_collection_membership(LOCAL_SOURCE_ID, "col-manual-1", "cap-web-1")
             .await
@@ -3339,7 +3369,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_collection_and_task_update_paths() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let fresh = CollectionRecord {
             id: "col-local-new".to_owned(),
             name: "Local pile".to_owned(),
@@ -3403,6 +3433,7 @@ mod tests {
         let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
             .await
             .unwrap();
+        store.ensure_seeded().await.unwrap();
         store.save_theme("dark").await.unwrap();
         store.save_sidebar_mode(SIDEBAR_MODE_OVERLAY).await.unwrap();
         store.save_reduced_motion(true).await.unwrap();
@@ -3538,7 +3569,7 @@ mod tests {
         assert_eq!(fresh.ai_preset, "balanced");
         assert_eq!(fresh.ai_compute_target, "auto");
         assert!(!fresh.ai_keep_warm);
-        assert!(fresh.ai_reasoning);
+        assert!(!fresh.ai_reasoning);
         assert_eq!(fresh.ai_llama_bin, None);
         assert_eq!(fresh.ai_whisper_bin, None);
         assert_eq!(fresh.ai_custom_llm_model, None);
@@ -3937,7 +3968,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_task_deletes_locally_and_for_mcp_sources() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         assert!(store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
         assert!(!store.delete_task(LOCAL_SOURCE_ID, "task-1").await.unwrap());
         assert!(
@@ -3971,7 +4002,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_collection_cascades_locally_and_for_mcp_sources() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let fresh = CollectionRecord {
             id: "col-del".to_owned(),
             name: "To delete".to_owned(),
@@ -4019,7 +4050,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_update_persists_media_links_and_prunes_relations() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let before = store
             .load_workspace()
             .await
@@ -4090,7 +4121,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_capture_rolls_back_atomically_when_insert_fails() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let before = store
             .load_workspace()
             .await
@@ -4132,7 +4163,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_tags_persist_normalized_and_replace_on_update() {
-        let store = mem_store().await;
+        let store = seeded_mem_store().await;
         let base = store
             .load_workspace()
             .await
@@ -4831,6 +4862,7 @@ mod tests {
     #[tokio::test]
     async fn task_save_status_change_and_collection_round_trip() {
         let store = dual_store().await;
+        store.ensure_seeded().await.unwrap();
         let task_uuid = EntityId::new();
         let mut task = sample_task(
             task_uuid.as_str(),
