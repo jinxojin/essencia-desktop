@@ -38,6 +38,8 @@ const NO_SPEECH_TITLE: &str = "No speech detected";
 const NO_SPEECH_SUMMARY: &str = "No speech was detected in the audio.";
 /// Maximum number of topical tags kept from model output.
 const MAX_CAPTURE_AI_TAGS: usize = 4;
+/// Whisper `initial_prompt` seed clamp, in characters (word-boundary safe).
+const WHISPER_OCR_HINT_MAX_CHARS: usize = 170;
 
 /// Filler due hints the model sometimes emits even when no real date/time is
 /// stated; deterministic post-processing drops these to `None`.
@@ -824,17 +826,40 @@ pub struct LocalAiProcessor {
 impl CaptureProcessor for LocalAiProcessor {
     async fn process(&self, input: CapturePipelineInput) -> CapturePipelineOutput {
         let now = now_local();
+        let image = input.image_path.as_deref().map(Path::new);
+        let had_image = image.is_some();
+        // Vision-first: the Stage 1 gate runs ahead of Whisper whenever an
+        // image is attached, so its OCR text can seed the ASR pass. Hard
+        // gate failures degrade the extraction to the deterministic
+        // fallback, exactly like the legacy single-call path.
+        let gate = match llm::vision_gate(&self.config, image).await {
+            Ok(gate) => gate,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "ai: Stage 1 vision gate failed — falling back to the deterministic capture output"
+                );
+                None
+            }
+        };
+        let ocr_seed = gate.as_ref().and_then(useful_content_ocr_seed);
         let transcript = match input.audio_path.as_deref() {
-            Some(path) => whisper::transcribe_wav(&self.config, Path::new(path))
-                .await
-                .ok(),
+            Some(path) => {
+                whisper::transcribe_wav(&self.config, Path::new(path), ocr_seed.as_deref())
+                    .await
+                    .ok()
+            }
             None => None,
         };
         let utterance = utterance_text(&input.text, transcript.as_deref());
-        let image = input.image_path.as_deref().map(Path::new);
-        let extraction_result = match pre_llm_non_speech_extraction(&utterance, image.is_some()) {
+        let stage2_utterance = sanitize_stage2_utterance(&input.text, &utterance, had_image);
+        // The pre-LLM non-speech gate only fires for captures without an
+        // attached image; images get the full vision-gated path.
+        let extraction_result = match pre_llm_non_speech_extraction(&stage2_utterance, had_image) {
             Some(extraction) => Ok(extraction),
-            None => llm::extract_capture(&self.config, &utterance, image).await,
+            None => {
+                llm::stage2_extraction(&self.config, &stage2_utterance, image, gate.as_ref()).await
+            }
         };
         match extraction_result {
             Ok(extraction) => {
@@ -849,6 +874,58 @@ impl CaptureProcessor for LocalAiProcessor {
             }
         }
     }
+}
+
+/// OCR text of a `useful_content` Stage 1 gate, cleaned into a Whisper
+/// `initial_prompt` seed ([`whisper_ocr_hint`]); `None` for every other
+/// screen class (`None` for lockscreen/homescreen).
+fn useful_content_ocr_seed(gate: &llm::VisionGateResult) -> Option<String> {
+    (gate
+        .screen_type
+        .trim()
+        .eq_ignore_ascii_case("useful_content"))
+    .then(|| whisper_ocr_hint(&gate.ocr_text))?
+}
+
+/// Clean Stage 1 OCR text into a Whisper `initial_prompt` seed: collapse
+/// whitespace/newlines, deduplicate repeated lines and tokens, and clamp at
+/// a word boundary to [`WHISPER_OCR_HINT_MAX_CHARS`]. `None` when nothing
+/// meaningful remains, so empty OCR never seeds the ASR pass.
+fn whisper_ocr_hint(ocr_text: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in ocr_text.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        if !lines.contains(&collapsed) {
+            lines.push(collapsed);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut seen_tokens: Vec<&str> = Vec::new();
+    let mut kept_words: Vec<&str> = Vec::new();
+    let mut used_chars = 0usize;
+    'lines: for line in &lines {
+        let mut separator = if kept_words.is_empty() { 0 } else { 1 };
+        for word in line.split_whitespace() {
+            if seen_tokens.contains(&word) {
+                continue;
+            }
+            let overflow = used_chars + separator + word.chars().count();
+            if overflow > WHISPER_OCR_HINT_MAX_CHARS {
+                break 'lines;
+            }
+            used_chars = overflow;
+            separator = 1;
+            seen_tokens.push(word);
+            kept_words.push(word);
+        }
+    }
+    let hint = kept_words.join(" ");
+    (!hint.is_empty()).then_some(hint)
 }
 
 /// Documented extension point for the Nothing Essential Space MCP upload
@@ -1142,6 +1219,19 @@ fn utterance_text(text: &str, transcript: Option<&str>) -> String {
         .to_owned()
 }
 
+/// VoiceImage sanitization for the Stage 2 utterance: with an attached image
+/// and no typed note, a bracket-only non-speech utterance (`[BLANK_AUDIO]`,
+/// `[Music]`, ...) is not speech — hand Stage 2 `""` so only the image context
+/// drives extraction (and a discarded screen short-circuits cleanly). The raw
+/// transcript on the output is never touched.
+fn sanitize_stage2_utterance(typed_text: &str, utterance: &str, had_image: bool) -> String {
+    if had_image && typed_text.trim().is_empty() && is_bracket_only_non_speech(utterance) {
+        String::new()
+    } else {
+        utterance.to_owned()
+    }
+}
+
 /// Stored capture body: the typed note with the transcript appended when
 /// both exist.
 fn compose_body(text: &str, transcript: Option<&str>) -> String {
@@ -1238,6 +1328,7 @@ pub async fn check_ai_health(config: &AiConfig) -> AiHealthStatus {
 mod tests {
     use super::*;
     use chrono::{NaiveDate, NaiveTime};
+    use std::sync::{Arc, Mutex};
 
     fn fixed_now() -> NaiveDateTime {
         // Monday, 2026-12-07, 11:00:00 local (same fixture clock as datetime.rs).
@@ -2118,5 +2209,534 @@ mod tests {
         assert_eq!(output.extracted_tasks.len(), 1);
         assert_eq!(output.extracted_tasks[0].due_at, None);
         assert_eq!(output.extracted_tasks[0].due_label, NO_DUE_LABEL);
+    }
+
+    #[test]
+    fn whisper_ocr_hint_cleans_dedupes_and_clamps_on_word_boundaries() {
+        assert_eq!(whisper_ocr_hint(""), None);
+        assert_eq!(
+            whisper_ocr_hint("   \n\t "),
+            None,
+            "blank OCR never seeds ASR"
+        );
+
+        assert_eq!(
+            whisper_ocr_hint("Buy milk\n\n Eggs\nbread  "),
+            Some("Buy milk Eggs bread".to_owned()),
+            "newlines collapse to single spaces"
+        );
+        assert_eq!(
+            whisper_ocr_hint("Buy milk\nBuy milk\nEggs"),
+            Some("Buy milk Eggs".to_owned()),
+            "repeated lines and tokens are deduplicated"
+        );
+
+        let words: Vec<String> = (0..40).map(|i| format!("token{i:02}")).collect();
+        let long_text = words.join(" ");
+        let hint = whisper_ocr_hint(&long_text).expect("long OCR clamps to a hint");
+        assert!(hint.chars().count() <= WHISPER_OCR_HINT_MAX_CHARS);
+        assert!(
+            hint.ends_with("token20"),
+            "clamped on a word boundary: {hint}"
+        );
+        assert!(
+            !hint.contains("token21"),
+            "words past the clamp are dropped"
+        );
+
+        // A single oversized word cannot fit the clamp: nothing remains, so
+        // no hint (strict word-boundary clamp, never a truncated token).
+        let huge = "x".repeat(WHISPER_OCR_HINT_MAX_CHARS + 50);
+        assert_eq!(whisper_ocr_hint(&huge), None);
+    }
+
+    fn whisper_speech_wav() -> Vec<u8> {
+        let samples: Vec<i16> = (0..1600)
+            .map(|i| if i % 2 == 0 { 8192 } else { -8192 })
+            .collect();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((36 + samples.len() * 2) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&32000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&((samples.len() * 2) as u32).to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Spawn a mock HTTP endpoint on a thread: each request body goes
+    /// through `on_request`, whose returned string is the JSON response.
+    fn spawn_mock_endpoint(on_request: Arc<dyn Fn(String) -> String + Send + Sync>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
+        let addr = listener.local_addr().expect("mock addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                let mut expected: Option<usize> = None;
+                loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if expected.is_none()
+                        && let Some(headers_end) =
+                            buf.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                        let body_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected = Some(headers_end + 4 + body_len);
+                    }
+                    if expected.is_some_and(|total| buf.len() >= total) {
+                        break;
+                    }
+                }
+                let body = on_request(String::from_utf8_lossy(&buf).to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn chat_body(content: &str) -> String {
+        serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string()
+    }
+
+    fn write_capture_media(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir();
+        let image = dir.join(format!("essencia-vision-{tag}-{}.png", std::process::id()));
+        let audio = dir.join(format!("essencia-vision-{tag}-{}.wav", std::process::id()));
+        std::fs::write(&image, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .expect("png fixture");
+        std::fs::write(&audio, whisper_speech_wav()).expect("wav fixture");
+        (image, audio)
+    }
+
+    #[tokio::test]
+    async fn multimodal_useful_content_runs_vision_gate_first_and_seeds_whisper() {
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompts: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let gate_handler = {
+            let events = Arc::clone(&events);
+            move |_request: String| {
+                events
+                    .lock()
+                    .expect("events")
+                    .push("vision-gate".to_owned());
+                chat_body(
+                    &serde_json::json!({
+                        "screen_type": "useful_content",
+                        "discard_reason": null,
+                        "ocr_text": "Buy milk eggs bread",
+                        "scene": "A handwritten list."
+                    })
+                    .to_string(),
+                )
+            }
+        };
+        let stage2_handler = {
+            let events = Arc::clone(&events);
+            move |_request: String| {
+                events.lock().expect("events").push("stage2".to_owned());
+                chat_body(
+                    &serde_json::json!({
+                        "title": "Buy milk eggs bread",
+                        "summary": "Buy milk, eggs, and bread.",
+                        "tags": ["shopping"],
+                        "extracted_tasks": []
+                    })
+                    .to_string(),
+                )
+            }
+        };
+        let llm_url = spawn_mock_endpoint(Arc::new(move |request: String| {
+            if request.contains("\"image_url\"") {
+                gate_handler(request)
+            } else {
+                stage2_handler(request)
+            }
+        }));
+        let whisper_url = spawn_mock_endpoint(Arc::new({
+            let events = Arc::clone(&events);
+            let prompts = Arc::clone(&prompts);
+            move |request: String| {
+                events.lock().expect("events").push("whisper".to_owned());
+                prompts
+                    .lock()
+                    .expect("prompts")
+                    .push(request.contains("name=\"prompt\""));
+                serde_json::json!({ "text": "and eggs tomorrow" }).to_string()
+            }
+        }));
+
+        let (image, audio) = write_capture_media("seeded");
+        let processor = LocalAiProcessor {
+            config: AiConfig {
+                llm_base_url: format!("{llm_url}/v1"),
+                whisper_base_url: format!("{whisper_url}/v1"),
+                ..AiConfig::default()
+            },
+        };
+        let output = processor
+            .process(CapturePipelineInput {
+                capture_id: "cap-seeded".to_owned(),
+                text: "Buy milk".to_owned(),
+                image_path: Some(image.to_str().expect("utf-8").to_owned()),
+                audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            })
+            .await;
+        let _ = std::fs::remove_file(&image);
+        let _ = std::fs::remove_file(&audio);
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["vision-gate", "whisper", "stage2"],
+            "Stage 1 runs ahead of Whisper, Whisper ahead of Stage 2"
+        );
+        assert_eq!(
+            *prompts.lock().expect("prompts"),
+            [true],
+            "OCR text seeds Whisper"
+        );
+        assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+        assert_eq!(
+            output.transcript.as_deref(),
+            Some("and eggs tomorrow"),
+            "seeded Whisper transcript flows through the pipeline"
+        );
+        assert!(
+            output.image_asset.is_some(),
+            "useful_content keeps the image"
+        );
+    }
+
+    #[tokio::test]
+    async fn multimodal_lockscreen_stays_unseeded_and_user_intent_wins() {
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompts: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let stage2_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let llm_url = spawn_mock_endpoint(Arc::new({
+            let events = Arc::clone(&events);
+            let stage2_requests = Arc::clone(&stage2_requests);
+            move |request: String| {
+                if request.contains("\"image_url\"") {
+                    events
+                        .lock()
+                        .expect("events")
+                        .push("vision-gate".to_owned());
+                    chat_body(
+                        &serde_json::json!({
+                            "screen_type": "lockscreen",
+                            "discard_reason": "Phone lockscreen",
+                            "ocr_text": "12:30",
+                            "scene": "A phone lock screen showing the time"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    events.lock().expect("events").push("stage2".to_owned());
+                    stage2_requests
+                        .lock()
+                        .expect("stage2")
+                        .push(request.clone());
+                    chat_body(
+                        &serde_json::json!({
+                            "title": "Save this screen",
+                            "summary": "The user asked to save the screen.",
+                            "tags": ["screen"],
+                            "extracted_tasks": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+        }));
+        let whisper_url = spawn_mock_endpoint(Arc::new({
+            let events = Arc::clone(&events);
+            let prompts = Arc::clone(&prompts);
+            move |_request: String| {
+                events.lock().expect("events").push("whisper".to_owned());
+                prompts.lock().expect("prompts").push(false);
+                serde_json::json!({ "text": "save this screen please" }).to_string()
+            }
+        }));
+
+        let (image, audio) = write_capture_media("lockscreen");
+        let processor = LocalAiProcessor {
+            config: AiConfig {
+                llm_base_url: format!("{llm_url}/v1"),
+                whisper_base_url: format!("{whisper_url}/v1"),
+                ..AiConfig::default()
+            },
+        };
+        let output = processor
+            .process(CapturePipelineInput {
+                capture_id: "cap-lockscreen".to_owned(),
+                text: "save this screen".to_owned(),
+                image_path: Some(image.to_str().expect("utf-8").to_owned()),
+                audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            })
+            .await;
+        let _ = std::fs::remove_file(&image);
+        let _ = std::fs::remove_file(&audio);
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["vision-gate", "whisper", "stage2"]
+        );
+        assert_eq!(
+            *prompts.lock().expect("prompts"),
+            [false],
+            "discard-class screens never seed Whisper"
+        );
+        assert_eq!(
+            output.transcript.as_deref(),
+            Some("save this screen please")
+        );
+        assert!(
+            output.image_asset.is_some(),
+            "user intent overrides the lockscreen discard"
+        );
+        let stage2 = stage2_requests.lock().expect("stage2").join("\n");
+        assert!(
+            stage2.contains("save this screen"),
+            "utterance reaches Stage 2"
+        );
+        assert!(
+            stage2.contains("Image text: 12:30"),
+            "override folds the OCR into Stage 2: {stage2}"
+        );
+    }
+
+    /// VoiceImage sanitization: a bracket-only non-speech utterance with an
+    /// attached image and no typed note becomes `""` for Stage 2; typed notes,
+    /// real utterances, and image-less captures pass through untouched.
+    #[test]
+    fn sanitize_stage2_utterance_drops_blank_audio_markers_for_image_captures() {
+        assert_eq!(
+            sanitize_stage2_utterance("", "[BLANK_AUDIO]", true),
+            "",
+            "blank-audio marker is sanitized away for image captures"
+        );
+        assert_eq!(
+            sanitize_stage2_utterance("  ", "[Music] [BLANK_AUDIO]", true),
+            "",
+            "stacked markers sanitize too"
+        );
+        assert_eq!(
+            sanitize_stage2_utterance("", "[BLANK_AUDIO]", false),
+            "[BLANK_AUDIO]",
+            "image-less captures keep the pre-LLM gate path"
+        );
+        assert_eq!(
+            sanitize_stage2_utterance("save this", "[BLANK_AUDIO]", true),
+            "[BLANK_AUDIO]",
+            "a typed note is never sanitized away"
+        );
+        assert_eq!(
+            sanitize_stage2_utterance("", "buy milk", true),
+            "buy milk",
+            "real utterances pass through"
+        );
+    }
+
+    /// Whisper blank-audio marker with an attached image: Stage 2 must see a
+    /// clean image-only context — never the blank-audio marker.
+    #[tokio::test]
+    async fn blank_audio_with_kept_useful_image_sends_clean_image_only_stage2_context() {
+        let stage2_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let llm_url = spawn_mock_endpoint(Arc::new({
+            let stage2_requests = Arc::clone(&stage2_requests);
+            move |request: String| {
+                if request.contains("\"image_url\"") {
+                    chat_body(
+                        &serde_json::json!({
+                            "screen_type": "useful_content",
+                            "discard_reason": null,
+                            "scene": "A packing checklist.",
+                            "ocr_text": "Tent\nStove"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    stage2_requests
+                        .lock()
+                        .expect("stage2")
+                        .push(request.clone());
+                    chat_body(
+                        &serde_json::json!({
+                            "title": "Packing checklist",
+                            "summary": "Tent and stove are on the packing list.",
+                            "tags": ["packing"],
+                            "extracted_tasks": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+        }));
+        let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+            serde_json::json!({ "text": "[BLANK_AUDIO]" }).to_string()
+        }));
+
+        let (image, audio) = write_capture_media("blank-kept");
+        let processor = LocalAiProcessor {
+            config: AiConfig {
+                llm_base_url: format!("{llm_url}/v1"),
+                whisper_base_url: format!("{whisper_url}/v1"),
+                ..AiConfig::default()
+            },
+        };
+        let output = processor
+            .process(CapturePipelineInput {
+                capture_id: "cap-blank-kept".to_owned(),
+                text: String::new(),
+                image_path: Some(image.to_str().expect("utf-8").to_owned()),
+                audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            })
+            .await;
+        let _ = std::fs::remove_file(&image);
+        let _ = std::fs::remove_file(&audio);
+
+        let stage2 = stage2_requests.lock().expect("stage2").join("\n");
+        assert_eq!(
+            stage2_requests.lock().expect("stage2").len(),
+            1,
+            "kept useful_content still runs exactly one Stage 2 call"
+        );
+        assert!(
+            !stage2.contains("[BLANK_AUDIO]"),
+            "sanitized Stage 2 context must not contain the blank-audio marker: {stage2}"
+        );
+        assert!(
+            stage2.contains("Tent\nStove") || stage2.contains("Tent\\nStove"),
+            "OCR context reaches Stage 2: {stage2}"
+        );
+        assert!(
+            stage2.contains("A packing checklist."),
+            "scene context reaches Stage 2: {stage2}"
+        );
+        assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+        assert!(
+            output.image_asset.is_some(),
+            "useful_content keeps the image"
+        );
+        assert_eq!(
+            output.transcript.as_deref(),
+            None,
+            "blank audio normalizes to no transcript, never fabricated speech"
+        );
+    }
+
+    /// Whisper blank-audio marker over a discarded lockscreen: the empty
+    /// effective utterance short-circuits Stage 2 with the deterministic
+    /// discard extraction — no extra LLM call.
+    #[tokio::test]
+    async fn blank_audio_with_discarded_lockscreen_short_circuits_stage2() {
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let llm_url = spawn_mock_endpoint(Arc::new({
+            let events = Arc::clone(&events);
+            move |request: String| {
+                if request.contains("\"image_url\"") {
+                    events
+                        .lock()
+                        .expect("events")
+                        .push("vision-gate".to_owned());
+                    chat_body(
+                        &serde_json::json!({
+                            "screen_type": "lockscreen",
+                            "discard_reason": "Phone lockscreen",
+                            "scene": "A phone lock screen showing the time",
+                            "ocr_text": "12:30"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    events.lock().expect("events").push("stage2".to_owned());
+                    chat_body(
+                        &serde_json::json!({
+                            "title": "Should not happen",
+                            "summary": "Stage 2 must not run.",
+                            "tags": [],
+                            "extracted_tasks": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+        }));
+        let whisper_url = spawn_mock_endpoint(Arc::new({
+            let events = Arc::clone(&events);
+            move |_request: String| {
+                events.lock().expect("events").push("whisper".to_owned());
+                serde_json::json!({ "text": "[BLANK_AUDIO]" }).to_string()
+            }
+        }));
+
+        let (image, audio) = write_capture_media("blank-discarded");
+        let processor = LocalAiProcessor {
+            config: AiConfig {
+                llm_base_url: format!("{llm_url}/v1"),
+                whisper_base_url: format!("{whisper_url}/v1"),
+                ..AiConfig::default()
+            },
+        };
+        let output = processor
+            .process(CapturePipelineInput {
+                capture_id: "cap-blank-discarded".to_owned(),
+                text: String::new(),
+                image_path: Some(image.to_str().expect("utf-8").to_owned()),
+                audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            })
+            .await;
+        let _ = std::fs::remove_file(&image);
+        let _ = std::fs::remove_file(&audio);
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["vision-gate", "whisper"],
+            "discarded lockscreen with blank audio must skip Stage 2 entirely"
+        );
+        assert!(
+            output.image_asset.is_none(),
+            "lockscreen image is discarded"
+        );
+        assert!(output.ai_discarded_image);
+        assert_eq!(
+            output.transcript.as_deref(),
+            None,
+            "blank audio normalizes to no transcript, never fabricated speech"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Layer 4 — local extraction client (Prompt v8b + 2-stage vision gate).
+//! Layer 4 — local extraction client (Prompt v9 + 2-stage vision gate).
 //!
 //! OpenAI-compatible `POST /chat/completions` against the local
 //! `llama-server` endpoint. Captures with an attached readable image run a
@@ -23,20 +23,22 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Prompt v8c — exact desktop↔mobile parity text (text-only Stage 2 pass).
+/// Prompt v9 — exact desktop↔mobile parity text (text-only Stage 2 pass).
 pub const SYSTEM_PROMPT: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
 
 RULES:
 - Language: Write all fields in the SAME language as the input. Never translate.
 - Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
-- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them.
-- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
-- Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them. When "Image text:" is present, use its exact spelling for names, titles, and codes over phonetic ASR typos.
+- When "Image text:" or "Image scene:" is present alongside a brief remark, extract the concrete subject, names, and key facts from the image into title, summary, and tags instead of only repeating the spoken remark. If the spoken note is clearly unrelated to "Image text:"/"Image scene:", focus title, summary, tags, and tasks on the spoken note.
+- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb. When the spoken note is a generic capture pointer ("save this", "keep this", "check this out"), title the note from the concrete subject in "Image text:" / "Image scene:".
+- Summary: 1-2 concise complete sentences ending with punctuation. Condense long "Image text:" or articles into 1-2 brief sentences (never paste multi-sentence OCR verbatim, never echo "Image text:" or "Image scene:" labels, and never write subjectless fragments), while keeping exact short lists, booking/confirmation/reference codes, times, and URLs.
 - Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
 - Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, spoken plan ("I need to...", "we should..."), or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
   - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
   - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
-  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), abstract ideas with no concrete action ("someday"), or factual questions.
+  - Treat capture-intent phrases ("save this", "keep this", "check this out") as instructions to store the note—never create a task from them, and never create booking tasks from already-confirmed receipts or tickets.
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), news, articles, social posts, web pages, announcements, product/model listings, abstract ideas with no concrete action ("someday"), or factual questions. Never turn article statements, headlines, or page items into tasks.
   - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
 
 EXAMPLES:
@@ -46,6 +48,10 @@ Output: {"title":"Buy tape, nails, and glue","summary":"Buy tape, nails, and glu
 Input: what hours is the library open, ref code ab91-4402
 Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
 
+Input: Save this release
+Image text: Kestrel 2.0 launched today with a faster incremental compiler. It cuts full rebuilds by 40% and runs offline on laptops. The CLI package is available under MIT license.
+Output: {"title":"Kestrel 2.0 release","summary":"Kestrel 2.0 launched with a faster incremental compiler that cuts full rebuilds by 40%, runs offline, and uses an MIT license.","tags":["kestrel","release","compiler"],"extracted_tasks":[]}
+
 Input: From: Maya — confirming review Monday 15:00 in Hall C, bring laptop
 Output: {"title":"Attend review and bring laptop","summary":"Maya confirmed the review on Monday at 15:00 in Hall C; bring the laptop.","tags":["review","schedule"],"extracted_tasks":[{"title":"Attend review and bring laptop","due_text":"Monday 15:00"}]}
 
@@ -54,17 +60,17 @@ Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h
 
 /// Stage 1 vision gate prompt — exact desktop↔mobile parity text. Runs with
 /// thinking off and the strict `vision_gate` JSON schema.
-pub const VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "ocr_text", "scene".
+pub const VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "scene", "ocr_text".
 
 RULES:
-- "screen_type" must be one of: "lockscreen", "homescreen", "essencia_ui", "useful_content".
+- "screen_type" must be one of: "lockscreen", "homescreen", "useful_content".
   - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
   - "homescreen": app launcher grid, empty desktop, or wallpaper.
-  - "essencia_ui": the Essencia app window itself.
   - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
 - "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
-- "ocr_text": transcribe all salient visible text verbatim (including every item in a list, dates, times, names, and codes). Empty string if none.
-- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of"."#;
+- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of".
+- "ocr_text": capture key visible text (headings, names, checklist items, codes, URLs, main points) rather than transcribing every comment or footer line verbatim. Prioritize the main headline and body text over navbars, sidebars, and related links. Skip UI buttons, menus, upvote counts, sort/filter controls, and status bars. Empty string if none.
+- When in doubt, choose "useful_content". Only discard unambiguous lock screens or blank home screens."#;
 
 /// Strict JSON schema for the Stage 2 text extraction reply.
 fn capture_extraction_response_format() -> serde_json::Value {
@@ -115,13 +121,13 @@ fn vision_gate_response_format() -> serde_json::Value {
                 "properties": {
                     "screen_type": {
                         "type": "string",
-                        "enum": ["lockscreen", "homescreen", "essencia_ui", "useful_content"]
+                        "enum": ["lockscreen", "homescreen", "useful_content"]
                     },
                     "discard_reason": { "type": ["string", "null"] },
-                    "ocr_text": { "type": "string" },
-                    "scene": { "type": "string" }
+                    "scene": { "type": "string" },
+                    "ocr_text": { "type": "string" }
                 },
-                "required": ["screen_type", "discard_reason", "ocr_text", "scene"],
+                "required": ["screen_type", "discard_reason", "scene", "ocr_text"],
                 "additionalProperties": false
             }
         }
@@ -131,7 +137,7 @@ fn vision_gate_response_format() -> serde_json::Value {
 /// Parsed Stage 1 vision gate reply.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct VisionGateResult {
-    /// One of `lockscreen`, `homescreen`, `essencia_ui`, `useful_content`.
+    /// One of `lockscreen`, `homescreen`, `useful_content`.
     #[serde(default)]
     pub screen_type: String,
     /// Short discard reason when the screen is not useful content.
@@ -148,11 +154,12 @@ pub struct VisionGateResult {
 /// Deterministic Rust gate output feeding the Stage 2 text pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateDecision {
-    /// `true` only for `useful_content`.
+    /// `true` for `useful_content`, or when the user's text overrides a
+    /// Stage 1 discard class via [`user_references_visual`].
     pub keep_image: bool,
     /// Reason recorded when the image is discarded.
     pub discard_reason: Option<String>,
-    /// Combined text handed to the Stage 2 Prompt v8b text pass.
+    /// Combined text handed to the Stage 2 Prompt v9 text pass.
     pub stage2_text: String,
 }
 
@@ -187,7 +194,7 @@ fn chat_payload(
     payload
 }
 
-/// Run Stage 2 Prompt v8b text extraction. Sends only text content (never an
+/// Run Stage 2 Prompt v9 text extraction. Sends only text content (never an
 /// image), with the strict `capture_extraction` schema in the extended
 /// attempt and a plain retry for older llama.cpp builds.
 async fn request_extraction(
@@ -291,14 +298,19 @@ async fn request_vision_gate(
 }
 
 /// Deterministic Rust gate between Stage 1 vision classification and the
-/// Stage 2 text pass. Pure and unit-tested.
+/// Stage 2 text pass. Pure and unit-tested. Explicit user intent overrides a
+/// Stage 1 discard class: a note that names visual content ("save this",
+/// "look at this screen") keeps the image and folds Stage 1 scene/OCR into
+/// Stage 2 (mobile parity).
 pub fn apply_vision_gate(user_text: &str, gate: &VisionGateResult) -> GateDecision {
     let screen_type = gate.screen_type.trim().to_ascii_lowercase();
     let useful = screen_type == "useful_content";
+    let overridden = !useful && user_references_visual(user_text);
+    let keep = useful || overridden;
     let user = user_text.trim();
     let ocr = gate.ocr_text.trim();
     let scene = gate.scene.trim();
-    let stage2_text = if useful {
+    let stage2_text = if keep {
         if user.is_empty() {
             combine_scene_ocr(scene, ocr)
         } else {
@@ -309,7 +321,7 @@ pub fn apply_vision_gate(user_text: &str, gate: &VisionGateResult) -> GateDecisi
     } else {
         user.to_owned()
     };
-    let discard_reason = if useful {
+    let discard_reason = if keep {
         None
     } else {
         gate.discard_reason
@@ -320,10 +332,67 @@ pub fn apply_vision_gate(user_text: &str, gate: &VisionGateResult) -> GateDecisi
             .or_else(|| Some(default_discard_reason(&screen_type).to_owned()))
     };
     GateDecision {
-        keep_image: useful,
+        keep_image: keep,
         discard_reason,
         stage2_text,
     }
+}
+
+/// True when the user's text explicitly references visual/screen content.
+/// Case-insensitive whole-word/phrase matching over a fixed term list
+/// (no substring hits inside larger words, e.g. "screensaver" does not
+/// match "screen"). Deterministic; no model involved.
+pub fn user_references_visual(text: &str) -> bool {
+    const VISUAL_TERMS: &[&str] = &[
+        "screenshot",
+        "screen",
+        "widget",
+        "widgets",
+        "photo",
+        "image",
+        "picture",
+        "wallpaper",
+        "homescreen",
+        "home screen",
+        "lockscreen",
+        "lock screen",
+        "layout",
+        "theme",
+        "icon",
+        "icons",
+        "look at",
+        "save this",
+        "this list",
+        "this page",
+        "this screen",
+    ];
+    let haystack = text.to_ascii_lowercase();
+    VISUAL_TERMS
+        .iter()
+        .any(|term| contains_whole_phrase(&haystack, term))
+}
+
+/// Whole-word/phrase occurrence check: the characters immediately around
+/// the match must not be alphanumeric (pure, unit-tested).
+fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(phrase) {
+        let from = start + offset;
+        let to = from + phrase.len();
+        let before_is_word = haystack[..from]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric());
+        let after_is_word = haystack[to..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric());
+        if !before_is_word && !after_is_word {
+            return true;
+        }
+        start = from + 1;
+    }
+    false
 }
 
 /// Deterministic summary punctuation: keep `!`/`?`/ellipsis, otherwise
@@ -393,7 +462,6 @@ fn default_discard_reason(screen_type: &str) -> &'static str {
     match screen_type {
         "lockscreen" => "Phone lockscreen",
         "homescreen" => "Phone homescreen",
-        "essencia_ui" => "Essencia app window",
         _ => "Unrelated screen",
     }
 }
@@ -406,7 +474,7 @@ pub fn lock_text_only_extraction(extraction: &mut LlmExtraction) {
 }
 
 /// Run the 2-stage extraction flow: Stage 1 vision gate -> deterministic
-/// Rust gate -> Stage 2 Prompt v8b text pass. Text-only captures (or an
+/// Rust gate -> Stage 2 Prompt v9 text pass. Text-only captures (or an
 /// unreadable image) skip Stage 1 and lock `keep_image = false` /
 /// `discard_reason = None` in Rust. Image-only captures whose screen was
 /// discarded skip Stage 2 via [`image_only_discarded_extraction`].
@@ -414,6 +482,76 @@ pub async fn extract_capture(
     config: &AiConfig,
     user_text: &str,
     image_path: Option<&Path>,
+) -> Result<LlmExtraction, AiError> {
+    let gate = vision_gate(config, image_path).await?;
+    stage2_extraction(config, user_text, image_path, gate.as_ref()).await
+}
+
+/// Stage 1: inspect the attached screenshot with the vision gate. `Ok(None)`
+/// when no image is attached, the file is unreadable, or the endpoint
+/// rejects the vision payload on every retry (the caller then degrades to
+/// the text-only Stage 2 pass); hard transport/HTTP errors propagate.
+pub async fn vision_gate(
+    config: &AiConfig,
+    image_path: Option<&Path>,
+) -> Result<Option<VisionGateResult>, AiError> {
+    let Some(path) = image_path else {
+        return Ok(None);
+    };
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let mime = sniff_image_mime(&bytes);
+    let data_url = format!("data:{mime};base64,{}", BASE64.encode(bytes));
+    let url = format!(
+        "{}/chat/completions",
+        config.llm_base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(EXTRACT_TIMEOUT)
+        .build()
+        .map_err(AiError::Http)?;
+    match request_vision_gate(&client, &url, config, &data_url).await {
+        Ok(gate) => Ok(gate),
+        Err(AiError::Parse(err)) => {
+            tracing::warn!(
+                %err,
+                "vision gate returned malformed JSON; degrading to Stage 2 without gate"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Deterministic fallback for an image-only capture with no usable Stage 2
+/// text (failed/empty Stage 1 gate, or nothing typed): keep the screenshot,
+/// skip Stage 2 entirely, and return a stable "Screenshot captured" note
+/// (mobile parity).
+fn screenshot_captured_extraction() -> LlmExtraction {
+    LlmExtraction {
+        keep_image: true,
+        discard_reason: None,
+        title: "Screenshot captured".to_owned(),
+        summary: "Screenshot captured.".to_owned(),
+        tags: Vec::new(),
+        extracted_tasks: Vec::new(),
+    }
+}
+
+/// Apply the deterministic Rust gate (with the explicit user-intent
+/// override) and run the Stage 2 Prompt v9 text pass over
+/// [`GateDecision::stage2_text`]. With `gate = None` (text-only capture or
+/// degraded/unreadable image) the pass runs on `user_text` and locks
+/// `keep_image` per the attached-image rule. An image-only capture whose
+/// Stage 2 text would be empty never reaches the model — it returns the
+/// deterministic [`screenshot_captured_extraction`] fallback instead.
+pub async fn stage2_extraction(
+    config: &AiConfig,
+    user_text: &str,
+    image_path: Option<&Path>,
+    gate: Option<&VisionGateResult>,
 ) -> Result<LlmExtraction, AiError> {
     let url = format!(
         "{}/chat/completions",
@@ -424,42 +562,24 @@ pub async fn extract_capture(
         .build()
         .map_err(AiError::Http)?;
 
-    let image_data_url = match image_path {
-        Some(path) => match tokio::fs::read(path).await {
-            Ok(bytes) => {
-                let mime = sniff_image_mime(&bytes);
-                Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
-            }
-            Err(_) => None,
-        },
-        None => None,
-    };
-
-    if let Some(data_url) = image_data_url {
-        let gate = match request_vision_gate(&client, &url, config, &data_url).await {
-            Ok(gate) => gate,
-            Err(AiError::Parse(err)) => {
-                tracing::warn!(
-                    %err,
-                    "vision gate returned malformed JSON; degrading to Stage 2 without gate"
-                );
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(gate) = gate {
-            let decision = apply_vision_gate(user_text, &gate);
-            if let Some(extraction) = image_only_discarded_extraction(&gate, &decision, user_text) {
-                return Ok(extraction);
-            }
-            let mut extraction =
-                request_extraction(&client, &url, config, &decision.stage2_text).await?;
-            extraction.keep_image = decision.keep_image;
-            extraction.discard_reason = decision.discard_reason;
+    if let Some(gate) = gate {
+        let decision = apply_vision_gate(user_text, gate);
+        if let Some(extraction) = image_only_discarded_extraction(gate, &decision, user_text) {
             return Ok(extraction);
         }
+        if image_path.is_some() && decision.stage2_text.trim().is_empty() {
+            return Ok(screenshot_captured_extraction());
+        }
+        let mut extraction =
+            request_extraction(&client, &url, config, &decision.stage2_text).await?;
+        extraction.keep_image = decision.keep_image;
+        extraction.discard_reason = decision.discard_reason;
+        return Ok(extraction);
     }
 
+    if image_path.is_some() && user_text.trim().is_empty() {
+        return Ok(screenshot_captured_extraction());
+    }
     let mut extraction = request_extraction(&client, &url, config, user_text).await?;
     // When an image was attached but Stage 1 could not inspect it (e.g.
     // text-only custom GGUF without --mmproj or unreadable file), keep the
@@ -538,16 +658,164 @@ fn parse_vision_completion_body(body: &str) -> Result<VisionGateResult, AiError>
 pub fn parse_llm_json(raw: &str) -> Result<LlmExtraction, AiError> {
     let candidate = extract_json_object(raw)
         .ok_or_else(|| AiError::Parse("no JSON object found in the model output".to_owned()))?;
-    serde_json::from_str::<LlmExtraction>(candidate)
-        .map_err(|err| AiError::Parse(format!("model JSON did not match the schema: {err}")))
+    let mut extraction: LlmExtraction = serde_json::from_str(candidate)
+        .map_err(|err| AiError::Parse(format!("model JSON did not match the schema: {err}")))?;
+    extraction.summary = strip_image_context_labels(&extraction.summary);
+    Ok(extraction)
+}
+
+/// Remove accidental `"Image text:"` / `"Image scene:"` label leaks from a
+/// model summary: the model sometimes echoes the Stage 2 context headers
+/// verbatim instead of condensing them. Allocation-free `&str` prefix scan
+/// (labels matched ASCII-case-insensitively, advanced by `label.len()`; other
+/// characters copied one `char` at a time and advanced by `ch.len_utf8()`, so
+/// multi-byte UTF-8 like 'İ' never panics), then collapse whitespace runs
+/// and trim the ends.
+fn strip_image_context_labels(summary: &str) -> String {
+    const LABELS: [&str; 2] = ["image text:", "image scene:"];
+    let mut out = String::with_capacity(summary.len());
+    let mut rest = summary;
+    while !rest.is_empty() {
+        if let Some(label) = LABELS.iter().find(|label| {
+            rest.get(..label.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+        }) {
+            rest = rest[label.len()..].trim_start();
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    // Collapse whitespace runs left where labels (and their spaces) were
+    // removed, and trim the ends.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut in_space = false;
+    for c in out.chars() {
+        if c.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        in_space = false;
+        collapsed.push(c);
+    }
+    collapsed.trim().to_owned()
 }
 
 /// Parse the Stage 1 vision gate reply with the same defensive cleanup.
+/// A `screen_type` outside the three exact gate values is a parse error so the
+/// caller's fail-open degrade fires instead of silently mapping a variant
+/// label ("widget", "screenshot", ...) to a discard decision (mobile parity).
 pub fn parse_vision_json(raw: &str) -> Result<VisionGateResult, AiError> {
+    match parse_vision_json_strict(raw) {
+        Ok(gate) => Ok(gate),
+        // Dense-OCR salvage: a reply truncated mid-`ocr_text` still carries a
+        // cleanly parsed `screen_type` — recover it instead of degrading the
+        // whole capture to text-only Stage 2.
+        Err(strict_err) => salvage_vision_json(raw).ok_or(strict_err),
+    }
+}
+
+/// Strict Stage 1 vision gate parse: defensive cleanup, schema deserialize,
+/// and the exact three-value `screen_type` check.
+fn parse_vision_json_strict(raw: &str) -> Result<VisionGateResult, AiError> {
     let candidate = extract_json_object(raw)
         .ok_or_else(|| AiError::Parse("no JSON object found in the model output".to_owned()))?;
-    serde_json::from_str::<VisionGateResult>(candidate)
-        .map_err(|err| AiError::Parse(format!("vision JSON did not match the schema: {err}")))
+    let gate: VisionGateResult = serde_json::from_str(candidate)
+        .map_err(|err| AiError::Parse(format!("vision JSON did not match the schema: {err}")))?;
+    if !is_valid_screen_type(&gate.screen_type) {
+        return Err(AiError::Parse(format!(
+            "vision gate screen_type {:?} is not one of the three gate values",
+            gate.screen_type
+        )));
+    }
+    Ok(gate)
+}
+
+/// Salvage a truncated Stage 1 vision gate reply: scan only the leading
+/// `"screen_type"`, `"discard_reason"`, and `"scene"` string fields (all
+/// ordered before `"ocr_text"` in the gate schema) plus a partial
+/// `"ocr_text"` prefix, so a reply cut off mid-OCR still yields a usable
+/// gate. Returns `None` when `"screen_type"` is missing or is not one of the
+/// three exact gate values — the strict parse error then stands.
+fn salvage_vision_json(raw: &str) -> Option<VisionGateResult> {
+    let text = strip_think_block(raw.trim()).unwrap_or(raw.trim());
+    let text = strip_markdown_fence(text).unwrap_or(text);
+    let screen_type = scan_json_string_field(text, "screen_type")?;
+    if !is_valid_screen_type(&screen_type) {
+        return None;
+    }
+    let discard_reason =
+        scan_json_string_field(text, "discard_reason").filter(|reason| !reason.trim().is_empty());
+    let scene = scan_json_string_field(text, "scene").unwrap_or_default();
+    let ocr_text = scan_json_string_field(text, "ocr_text").unwrap_or_default();
+    Some(VisionGateResult {
+        screen_type,
+        discard_reason,
+        scene,
+        ocr_text,
+    })
+}
+
+/// Scan a truncated JSON body for the value of `key`: `"key": "..."` when the
+/// string closes, or the open prefix when the reply was cut off mid-value.
+/// Returns `None` when the key is absent, its value is JSON `null`, or the
+/// key is not a string at all.
+fn scan_json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_at = text.find(&needle)? + needle.len();
+    let mut cursor = key_at;
+    let mut opened = false;
+    while cursor < text.len() {
+        let ch = text[cursor..].chars().next()?;
+        cursor += ch.len_utf8();
+        match ch {
+            ':' | ' ' | '\n' | '\t' | '\r' => {}
+            '"' => {
+                opened = true;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !opened {
+        return None;
+    }
+    let mut value = String::new();
+    let mut escaped = false;
+    while cursor < text.len() {
+        let ch = text[cursor..].chars().next()?;
+        cursor += ch.len_utf8();
+        if escaped {
+            value.push(match ch {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            });
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(value);
+        } else {
+            value.push(ch);
+        }
+    }
+    // Truncated mid-value: keep the partial text collected so far.
+    Some(value)
+}
+
+/// `true` when the raw Stage 1 label is one of the three exact gate values
+/// (trimmed and case-folded; anything else is a parse error upstream).
+fn is_valid_screen_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "lockscreen" | "homescreen" | "useful_content"
+    )
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -615,7 +883,8 @@ mod tests {
         capture_extraction_response_format, chat_payload, extract_capture,
         image_only_discarded_extraction, lock_text_only_extraction, parse_llm_json,
         parse_vision_json, retriable_rejection, should_retry_text_only, sniff_image_mime,
-        vision_gate_response_format, vision_gate_user_content,
+        strip_image_context_labels, user_references_visual, vision_gate_response_format,
+        vision_gate_user_content,
     };
     use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -626,14 +895,16 @@ mod tests {
 RULES:
 - Language: Write all fields in the SAME language as the input. Never translate.
 - Voice: Write directly as a short personal note or imperative. Never write in third person, never add assistant framing ("Here is..."), and never mention extraction or notes.
-- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them.
-- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb.
-- Summary: 1-2 complete sentences ending with punctuation, containing all important details (full lists, codes, times, and URLs).
+- Accuracy: Keep key nouns, codes, IDs, numbers, addresses, and URLs verbatim in "summary". Fix obvious spelling/ASR typos (including misspelled leading verbs) and drop spoken filler words ("um", "uh"). Never invent facts, times, or actions, and NEVER copy words, names, or times from the EXAMPLES into your output. Keep questions as questions ending with "?" without answering them. When "Image text:" is present, use its exact spelling for names, titles, and codes over phonetic ASR typos.
+- When "Image text:" or "Image scene:" is present alongside a brief remark, extract the concrete subject, names, and key facts from the image into title, summary, and tags instead of only repeating the spoken remark. If the spoken note is clearly unrelated to "Image text:"/"Image scene:", focus title, summary, tags, and tasks on the spoken note.
+- Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period). For actions or reminders, start with the action verb. When the spoken note is a generic capture pointer ("save this", "keep this", "check this out"), title the note from the concrete subject in "Image text:" / "Image scene:".
+- Summary: 1-2 concise complete sentences ending with punctuation. Condense long "Image text:" or articles into 1-2 brief sentences (never paste multi-sentence OCR verbatim, never echo "Image text:" or "Image scene:" labels, and never write subjectless fragments), while keeping exact short lists, booking/confirmation/reference codes, times, and URLs.
 - Tags: 2-4 lowercase topical words (hyphenate multiword topics). No dates, weekdays, clock times, or generic words.
 - Tasks: Extract EVERY concrete personal action, imperative, reminder, scheduled meeting/appointment, spoken plan ("I need to...", "we should..."), or request (including from emails/messages) into "extracted_tasks" as a verb + object phrase, even if undated or already stated in "title"/"summary".
   - Emit separate entries for distinct actions (e.g. an errand followed by a call or email).
   - For ONE multi-item list (shopping/packing list), combine ALL named items into ONE task naming each item (never replace items with a category word like "groceries" or "supplies").
-  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), abstract ideas with no concrete action ("someday"), or factual questions.
+  - Treat capture-intent phrases ("save this", "keep this", "check this out") as instructions to store the note—never create a task from them, and never create booking tasks from already-confirmed receipts or tickets.
+  - Leave "extracted_tasks": [] ONLY for pure reference info (passwords, standalone codes, URLs with no action), news, articles, social posts, web pages, announcements, product/model listings, abstract ideas with no concrete action ("someday"), or factual questions. Never turn article statements, headlines, or page items into tasks.
   - "due_text": include ONLY an explicit date, day, or clock time stated in the input (keep exact day/time); omit if none is stated.
 
 EXAMPLES:
@@ -643,23 +914,27 @@ Output: {"title":"Buy tape, nails, and glue","summary":"Buy tape, nails, and glu
 Input: what hours is the library open, ref code ab91-4402
 Output: {"title":"Library hours and ref code","summary":"What hours is the library open? Ref code is ab91-4402.","tags":["library","reference"],"extracted_tasks":[]}
 
+Input: Save this release
+Image text: Kestrel 2.0 launched today with a faster incremental compiler. It cuts full rebuilds by 40% and runs offline on laptops. The CLI package is available under MIT license.
+Output: {"title":"Kestrel 2.0 release","summary":"Kestrel 2.0 launched with a faster incremental compiler that cuts full rebuilds by 40%, runs offline, and uses an MIT license.","tags":["kestrel","release","compiler"],"extracted_tasks":[]}
+
 Input: From: Maya — confirming review Monday 15:00 in Hall C, bring laptop
 Output: {"title":"Attend review and bring laptop","summary":"Maya confirmed the review on Monday at 15:00 in Hall C; bring the laptop.","tags":["review","schedule"],"extracted_tasks":[{"title":"Attend review and bring laptop","due_text":"Monday 15:00"}]}
 
 Input: rappelle-moi d'envoyer le contrat mardi à 10h
 Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h.","tags":["contrat","travail"],"extracted_tasks":[{"title":"Envoyer le contrat","due_text":"mardi à 10h"}]}"#;
 
-    const EXPECTED_VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "ocr_text", "scene".
+    const EXPECTED_VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JSON object with keys: "screen_type", "discard_reason", "scene", "ocr_text".
 
 RULES:
-- "screen_type" must be one of: "lockscreen", "homescreen", "essencia_ui", "useful_content".
+- "screen_type" must be one of: "lockscreen", "homescreen", "useful_content".
   - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
   - "homescreen": app launcher grid, empty desktop, or wallpaper.
-  - "essencia_ui": the Essencia app window itself.
   - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
 - "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
-- "ocr_text": transcribe all salient visible text verbatim (including every item in a list, dates, times, names, and codes). Empty string if none.
-- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of"."#;
+- "scene": one short plain sentence describing the main subject. Never start with "Screenshot of".
+- "ocr_text": capture key visible text (headings, names, checklist items, codes, URLs, main points) rather than transcribing every comment or footer line verbatim. Prioritize the main headline and body text over navbars, sidebars, and related links. Skip UI buttons, menus, upvote counts, sort/filter controls, and status bars. Empty string if none.
+- When in doubt, choose "useful_content". Only discard unambiguous lock screens or blank home screens."#;
 
     const VISION_SAMPLE: &str = r#"{"screen_type":"useful_content","discard_reason":null,"ocr_text":"Buy milk\nEggs\nBread","scene":"A handwritten shopping list on a kitchen table."}"#;
 
@@ -692,11 +967,22 @@ RULES:
             "including misspelled leading verbs",
             "Title: Short sentence-case phrase (2-6 words, no dates/times, no ending period).",
             "For actions or reminders, start with the action verb.",
-            "Summary: 1-2 complete sentences ending with punctuation",
+            "Summary: 1-2 concise complete sentences ending with punctuation",
+            "Condense long \"Image text:\" or articles into 1-2 brief sentences",
             "Tags: 2-4 lowercase topical words (hyphenate multiword topics).",
             "Extract EVERY concrete personal action",
+            "When \"Image text:\" or \"Image scene:\" is present alongside a brief remark",
+            "If the spoken note is clearly unrelated to \"Image text:\"/\"Image scene:\", focus title, summary, tags, and tasks on the spoken note.",
+            "When the spoken note is a generic capture pointer (\"save this\", \"keep this\", \"check this out\"), title the note from the concrete subject in \"Image text:\" / \"Image scene:\".",
+            "Treat capture-intent phrases (\"save this\", \"keep this\", \"check this out\") as instructions to store the note",
+            "never create booking tasks from already-confirmed receipts or tickets.",
+            "while keeping exact short lists, booking/confirmation/reference codes, times, and URLs.",
             "\"due_text\": include ONLY an explicit date, day, or clock time",
             "pure reference info",
+            "news, articles, social posts, web pages, announcements, product/model listings",
+            "Never turn article statements, headlines, or page items into tasks.",
+            "Input: Save this release",
+            "{\"title\":\"Kestrel 2.0 release\",\"summary\":\"Kestrel 2.0 launched with a faster incremental compiler that cuts full rebuilds by 40%, runs offline, and uses an MIT license.\",\"tags\":[\"kestrel\",\"release\",\"compiler\"],\"extracted_tasks\":[]}",
             "EXAMPLES:",
         ] {
             let present_lower = present.to_lowercase();
@@ -715,13 +1001,14 @@ RULES:
     #[test]
     fn vision_gate_prompt_names_all_screen_types_and_rules() {
         for needle in [
-            "\"screen_type\" must be one of: \"lockscreen\", \"homescreen\", \"essencia_ui\", \"useful_content\".",
+            "\"screen_type\" must be one of: \"lockscreen\", \"homescreen\", \"useful_content\".",
             "phone/watch lock screen",
             "app launcher grid, empty desktop, or wallpaper",
-            "the Essencia app window itself",
             "receipt, event card, checklist, note, document, sign, photo, or app screen",
             "\"discard_reason\": null if \"screen_type\" is \"useful_content\"",
-            "\"ocr_text\": transcribe all salient visible text verbatim",
+            "capture key visible text (headings, names, checklist items, codes, URLs, main points)",
+            "Prioritize the main headline and body text over navbars, sidebars, and related links.",
+            "Skip UI buttons, menus, upvote counts, sort/filter controls, and status bars.",
             "Never start with \"Screenshot of\".",
         ] {
             assert!(
@@ -729,6 +1016,10 @@ RULES:
                 "vision prompt missing: {needle}"
             );
         }
+        assert!(
+            !VISION_GATE_PROMPT.contains("essencia_ui"),
+            "the 3-class gate must not mention essencia_ui"
+        );
     }
 
     #[test]
@@ -741,6 +1032,48 @@ RULES:
         assert_eq!(
             extraction.extracted_tasks[0].due_text.as_deref(),
             Some("tomorrow 14:00")
+        );
+    }
+
+    #[test]
+    fn summary_strips_leading_and_inline_image_context_labels() {
+        // Leading "Image text:" leak: label + its space disappear, text stays.
+        let leading = r#"{"title":"Kestrel 2.0 release","summary":"Image text: Kestrel 2.0 launched with a faster compiler.","tags":["kestrel"],"extracted_tasks":[]}"#;
+        let extraction = parse_llm_json(leading).expect("leading label leak parses");
+        assert_eq!(
+            extraction.summary,
+            "Kestrel 2.0 launched with a faster compiler."
+        );
+
+        // Inline leaks: both labels vanish without disturbing surrounding text.
+        let inline = r#"{"title":"Widget note","summary":"Keep the Image scene: homescreen widget Image text: 12:30 layout.","tags":["widget"],"extracted_tasks":[]}"#;
+        let extraction = parse_llm_json(inline).expect("inline label leaks parse");
+        assert_eq!(
+            extraction.summary,
+            "Keep the homescreen widget 12:30 layout."
+        );
+
+        // Case-insensitive label matching.
+        assert_eq!(
+            strip_image_context_labels("image text: buy milk image scene: kitchen table"),
+            "buy milk kitchen table"
+        );
+
+        // Non-ASCII characters whose lowercase expands in UTF-8 bytes
+        // (e.g. 'İ' -> 3 bytes) must never panic or corrupt offsets.
+        assert_eq!(
+            strip_image_context_labels("İstanbul trip. Image text: Flight 42."),
+            "İstanbul trip. Flight 42."
+        );
+        assert_eq!(
+            strip_image_context_labels("İstanbul Image text: Kestrel 2.0."),
+            "İstanbul Kestrel 2.0."
+        );
+
+        // Normal text passes through untouched.
+        assert_eq!(
+            strip_image_context_labels("Buy tape and nails, then email Sam."),
+            "Buy tape and nails, then email Sam."
         );
     }
 
@@ -914,7 +1247,11 @@ RULES:
         );
         assert_eq!(
             response_format["json_schema"]["schema"]["properties"]["screen_type"]["enum"],
-            serde_json::json!(["lockscreen", "homescreen", "essencia_ui", "useful_content"])
+            serde_json::json!(["lockscreen", "homescreen", "useful_content"])
+        );
+        assert_eq!(
+            response_format["json_schema"]["schema"]["required"],
+            serde_json::json!(["screen_type", "discard_reason", "scene", "ocr_text"])
         );
 
         let content = vision_gate_user_content("data:image/png;base64,AA==");
@@ -1198,6 +1535,158 @@ RULES:
     }
 
     #[tokio::test]
+    async fn empty_image_only_capture_skips_stage2_after_failed_gate() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        // Every Stage 1 vision attempt is rejected (HTTP 400), so the gate
+        // degrades to `None` and the image-only capture must short-circuit
+        // Stage 2 with the deterministic "Screenshot captured" fallback.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let response = if req.contains("\"image_url\"") {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    // Stage 2 must never be reached: fail loudly if it is.
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage2-empty-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let extraction = extract_capture(&config, "   ", Some(&image_path))
+            .await
+            .expect("empty image-only capture returns the deterministic fallback");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "only the two failed Stage 1 vision attempts may reach the server"
+        );
+        assert!(extraction.keep_image);
+        assert_eq!(extraction.discard_reason, None);
+        assert_eq!(extraction.title, "Screenshot captured");
+        assert_eq!(extraction.summary, "Screenshot captured.");
+        assert!(extraction.tags.is_empty());
+        assert!(extraction.extracted_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_gate_stage2_text_skips_request_for_image_only_capture() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::integrations::ai::AiConfig;
+
+        // A successful Stage 1 gate with an empty scene/OCR yields empty
+        // `stage2_text` for an image-only capture: Stage 2 must be skipped.
+        let gate_json =
+            r#"{"screen_type":"useful_content","discard_reason":null,"scene":"","ocr_text":""}"#;
+        let response_body = serde_json::json!({
+            "choices": [{
+                "message": { "content": gate_json }
+            }]
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let response = if req.contains("\"image_url\"") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    )
+                } else {
+                    // Stage 2 must never be reached: fail loudly if it is.
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let image_path = std::env::temp_dir().join(format!(
+            "oe-llm-stage2-emptygate-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .expect("write temp image");
+        let config = AiConfig {
+            llm_base_url: format!("http://{addr}/v1"),
+            ..AiConfig::default()
+        };
+        let extraction = extract_capture(&config, "", Some(&image_path))
+            .await
+            .expect("empty gate text returns the deterministic fallback");
+        let _ = std::fs::remove_file(&image_path);
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "only the Stage 1 vision call may reach the server"
+        );
+        assert!(extraction.keep_image);
+        assert_eq!(extraction.discard_reason, None);
+        assert_eq!(extraction.title, "Screenshot captured");
+        assert_eq!(extraction.summary, "Screenshot captured.");
+        assert!(extraction.tags.is_empty());
+        assert!(extraction.extracted_tasks.is_empty());
+    }
+
+    #[tokio::test]
     async fn stage1_non_parse_error_propagates() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1282,7 +1771,10 @@ RULES:
 
     #[test]
     fn vision_gate_discards_non_useful_screens_and_ignores_image_text_with_note() {
-        for screen_type in ["lockscreen", "homescreen", "essencia_ui"] {
+        for (screen_type, reason) in [
+            ("lockscreen", "Phone lockscreen"),
+            ("homescreen", "Phone homescreen"),
+        ] {
             let gate = VisionGateResult {
                 screen_type: screen_type.to_owned(),
                 discard_reason: None,
@@ -1291,14 +1783,7 @@ RULES:
             };
             let decision = apply_vision_gate("call mom friday", &gate);
             assert!(!decision.keep_image);
-            assert_eq!(
-                decision.discard_reason.as_deref(),
-                Some(match screen_type {
-                    "lockscreen" => "Phone lockscreen",
-                    "homescreen" => "Phone homescreen",
-                    _ => "Essencia app window",
-                })
-            );
+            assert_eq!(decision.discard_reason.as_deref(), Some(reason));
             assert_eq!(decision.stage2_text, "call mom friday");
         }
     }
@@ -1388,5 +1873,109 @@ RULES:
         // Unknown bytes and empty input fall back to PNG (screenshot default).
         assert_eq!(sniff_image_mime(b"GIF89a?"), "image/png");
         assert_eq!(sniff_image_mime(&[]), "image/png");
+    }
+
+    #[test]
+    fn parse_vision_json_rejects_unknown_screen_type_variants() {
+        for bad in ["widget", "useful", "screenshot", "photo", "essencia_ui", ""] {
+            let raw = format!(
+                r#"{{"screen_type":"{bad}","discard_reason":null,"ocr_text":"","scene":"x"}}"#
+            );
+            assert!(
+                matches!(parse_vision_json(&raw), Err(AiError::Parse(_))),
+                "expected Parse error for screen_type={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_vision_json_salvages_clean_screen_type_and_partial_ocr() {
+        // Cut off mid-`ocr_text`: scene + partial OCR are recovered.
+        let truncated = r#"{"screen_type":"useful_content","discard_reason":null,"scene":"A concert ticket","ocr_text":"Event: Friday 19:0"#;
+        let gate = parse_vision_json(truncated).expect("truncated JSON salvages");
+        assert_eq!(gate.screen_type, "useful_content");
+        assert_eq!(gate.discard_reason, None);
+        assert_eq!(gate.scene, "A concert ticket");
+        assert_eq!(gate.ocr_text, "Event: Friday 19:0");
+
+        // Cut off mid-`scene` (before any OCR): salvage still succeeds.
+        let cut_in_scene = r#"{"screen_type":"lockscreen","discard_reason":"Phone lockscreen","scene":"A phone lock s"#;
+        let gate = parse_vision_json(cut_in_scene).expect("truncation before OCR salvages");
+        assert_eq!(gate.screen_type, "lockscreen");
+        assert_eq!(gate.discard_reason.as_deref(), Some("Phone lockscreen"));
+        assert_eq!(gate.scene, "A phone lock s");
+        assert!(gate.ocr_text.is_empty());
+
+        // Think block + fence wrapper around a truncated reply.
+        let wrapped = format!(
+            "<think>classify</think>\n```json\n{}\n```",
+            r#"{"screen_type":"homescreen","discard_reason":null,"scene":"Empty home"#
+        );
+        let gate = parse_vision_json(&wrapped).expect("wrapped truncation salvages");
+        assert_eq!(gate.screen_type, "homescreen");
+    }
+
+    #[test]
+    fn spaced_json_truncated_vision_reply_salvages() {
+        // Standard spaced JSON (`"key": "value"`) cut off mid-`ocr_text`.
+        let spaced = r#"{"screen_type": "useful_content", "discard_reason": null, "scene": "A transit card", "ocr_text": "Zone 2 to central, fare 2.50"#;
+        let gate = parse_vision_json(spaced).expect("spaced truncated JSON salvages");
+        assert_eq!(gate.screen_type, "useful_content");
+        assert_eq!(gate.discard_reason, None);
+        assert_eq!(gate.scene, "A transit card");
+        assert_eq!(gate.ocr_text, "Zone 2 to central, fare 2.50");
+
+        // Cut off mid-`scene` with spaced separators: salvage still succeeds.
+        let cut_in_scene = r#"{"screen_type": "lockscreen", "discard_reason": "Phone lockscreen", "scene": "A phone lock s"#;
+        let gate = parse_vision_json(cut_in_scene).expect("spaced truncation before OCR salvages");
+        assert_eq!(gate.screen_type, "lockscreen");
+        assert_eq!(gate.discard_reason.as_deref(), Some("Phone lockscreen"));
+        assert_eq!(gate.scene, "A phone lock s");
+        assert!(gate.ocr_text.is_empty());
+    }
+
+    #[test]
+    fn truncated_vision_json_without_clean_screen_type_stays_a_parse_error() {
+        for bad in [
+            r#"{"screen_typ":"useful_content","scene":"x"#,
+            r#"{"screen_type":null,"scene":"x"#,
+            r#"{"screen_type":"essencia_ui","scene":"x"#,
+            r#"{"discard_reason":null,"scene":"x"#,
+        ] {
+            assert!(
+                matches!(parse_vision_json(bad), Err(AiError::Parse(_))),
+                "expected Parse error for truncated reply {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_references_visual_overrides_discard_gate_but_not_unrelated_notes() {
+        let gate = VisionGateResult {
+            screen_type: "homescreen".to_owned(),
+            discard_reason: Some("Phone homescreen".to_owned()),
+            ocr_text: "20:15".to_owned(),
+            scene: "A dark theme widget grid with a photo.".to_owned(),
+        };
+
+        let visual_note = "screenshot with clock, weather, dark theme widgets and a photo";
+        assert!(user_references_visual(visual_note));
+        let overridden = apply_vision_gate(visual_note, &gate);
+        assert!(overridden.keep_image);
+        assert_eq!(overridden.discard_reason, None);
+        assert!(overridden.stage2_text.contains("Image scene:"));
+        assert!(overridden.stage2_text.contains("Image text:"));
+
+        let unrelated = "call the dentist tomorrow about moving my appointment";
+        assert!(!user_references_visual(unrelated));
+        let discarded = apply_vision_gate(unrelated, &gate);
+        assert!(!discarded.keep_image);
+        assert_eq!(
+            discarded.discard_reason.as_deref(),
+            Some("Phone homescreen")
+        );
+
+        // Substring inside a larger word must not trigger the override.
+        assert!(!user_references_visual("turn off screensaver"));
     }
 }
