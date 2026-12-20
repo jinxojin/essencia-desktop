@@ -64,7 +64,7 @@ pub const VISION_GATE_PROMPT: &str = r#"Inspect the image and output ONLY one JS
 
 RULES:
 - "screen_type" must be one of: "lockscreen", "homescreen", "useful_content".
-  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
+  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons (even with notification previews).
   - "homescreen": app launcher grid, empty desktop, or wallpaper.
   - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
 - "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
@@ -928,7 +928,7 @@ Output: {"title":"Envoyer le contrat","summary":"Envoyer le contrat mardi à 10h
 
 RULES:
 - "screen_type" must be one of: "lockscreen", "homescreen", "useful_content".
-  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons.
+  - "lockscreen": phone/watch lock screen showing clock, date, weather widget, or lock icons (even with notification previews).
   - "homescreen": app launcher grid, empty desktop, or wallpaper.
   - "useful_content": receipt, event card, checklist, note, document, sign, photo, or app screen with real information.
 - "discard_reason": null if "screen_type" is "useful_content"; otherwise a short phrase (e.g. "Phone lockscreen").
