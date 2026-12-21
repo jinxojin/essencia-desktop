@@ -827,11 +827,41 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         text = fenced;
     }
     let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    if end < start {
-        return None;
+    // Balanced-brace scan from the first '{': track depth plus in_string /
+    // escaped state so braces inside string values never terminate the
+    // object, and a stray trailing '}' (Qwen 3.5's merged `}}` token) is
+    // dropped instead of poisoning serde_json. Byte scan is UTF-8 safe:
+    // '{', '}', '"', '\\' never occur inside multi-byte sequences.
+    // Returns None when braces never balance, so truncated JSON still
+    // triggers the grammar-enforced retry.
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (cursor, &byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=cursor]);
+                }
+            }
+            b'"' => in_string = true,
+            _ => {}
+        }
     }
-    Some(&text[start..=end])
+    None
 }
 
 /// Drop a leading `<think>...</think>` reasoning block, returning the text
@@ -880,7 +910,7 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
 mod tests {
     use super::{
         GateDecision, SYSTEM_PROMPT, VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate,
-        capture_extraction_response_format, chat_payload, extract_capture,
+        capture_extraction_response_format, chat_payload, extract_capture, extract_json_object,
         image_only_discarded_extraction, lock_text_only_extraction, parse_llm_json,
         parse_vision_json, retriable_rejection, should_retry_text_only, sniff_image_mime,
         strip_image_context_labels, user_references_visual, vision_gate_response_format,
@@ -1129,6 +1159,51 @@ RULES:
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn trailing_extra_brace_from_doubled_token_parses() {
+        // Qwen 3.5's merged `}}` token emits one extra closing brace after
+        // valid JSON; the scanner must stop at the true object close instead
+        // of letting serde_json fail with "trailing characters" (which wastes
+        // a full grammar-enforced retry).
+        let doubled = format!("{SAMPLE}}}");
+        let extraction = parse_llm_json(&doubled).expect("trailing }} parses");
+        assert_eq!(extraction.title, "Wireframe review");
+        assert_eq!(extract_json_object(&doubled), Some(SAMPLE));
+    }
+
+    #[test]
+    fn braces_and_escaped_quotes_in_strings_do_not_end_object_early() {
+        // `}` and escaped quotes inside a string value must not terminate the
+        // scan; the trailing `}}` after the true close is dropped.
+        let tricky =
+            r#"{"title":"Tricky","summary":"a } \" b }","tags":["plants"],"extracted_tasks":[]}}"#;
+        let expected =
+            r#"{"title":"Tricky","summary":"a } \" b }","tags":["plants"],"extracted_tasks":[]}"#;
+        assert_eq!(extract_json_object(tricky), Some(expected));
+        let extraction = parse_llm_json(tricky).expect("escaped braces parse");
+        assert_eq!(extraction.summary, "a } \" b }");
+    }
+
+    #[test]
+    fn truncated_unbalanced_json_stays_a_parse_error() {
+        // Braces never balance -> None, so the grammar-enforced retry fires.
+        assert_eq!(extract_json_object(r#"{"title":"cut"#), None);
+        assert!(matches!(
+            parse_llm_json(r#"{"title":"cut"#),
+            Err(AiError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn second_trailing_object_is_not_returned() {
+        // `{...}{...}` returns only the first complete object.
+        let second = r#"{"title":"Second","summary":"x.","tags":[],"extracted_tasks":[]}"#;
+        let both = format!("{SAMPLE}{second}");
+        assert_eq!(extract_json_object(&both), Some(SAMPLE));
+        let extraction = parse_llm_json(&both).expect("first object only");
+        assert_eq!(extraction.title, "Wireframe review");
     }
 
     #[test]
