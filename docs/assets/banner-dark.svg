@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 150" width="640" height="150" role="img" aria-label="Essencia Desktop">
+  <rect width="640" height="150" rx="20" fill="#0B0B0C" stroke="#242426" stroke-width="1.5"/>
+  <g fill="#262629">
+    <circle cx="32" cy="30" r="2"/><circle cx="44" cy="30" r="2"/><circle cx="56" cy="30" r="2"/>
+    <circle cx="32" cy="42" r="2"/><circle cx="44" cy="42" r="2"/><circle cx="56" cy="42" r="2"/>
+    <circle cx="584" cy="108" r="2"/><circle cx="596" cy="108" r="2"/><circle cx="608" cy="108" r="2"/>
+    <circle cx="584" cy="120" r="2"/><circle cx="596" cy="120" r="2"/><circle cx="608" cy="120" r="2"/>
+  </g>
+  <circle cx="164" cy="72" r="7" fill="#D71921"/>
+  <text x="188" y="84" fill="#F5F5F7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="44" font-weight="600" letter-spacing="8">ESSENCIA</text>
+  <text x="320" y="116" text-anchor="middle" fill="#8E8E93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" letter-spacing="3">LOCAL-FIRST WORKSPACE · ON-DEVICE AI · P2P SYNC</text>
+</svg>

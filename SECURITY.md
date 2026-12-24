@@ -1,0 +1,30 @@
+# Security Policy
+
+## Supported Versions
+
+Essencia Desktop is pre-1.0. Security fixes target the latest release on `main`. Older tags do not receive backports until a supported release line exists.
+
+## Reporting a Vulnerability
+
+Do **not** open a public GitHub issue for a security vulnerability. This covers keyring storage, encrypted pairing/sync, backup import parsing, model downloads, and the single-instance IPC socket.
+
+Report vulnerabilities privately with [GitHub Security Advisories](https://github.com/jinxojin/essencia-desktop/security/advisories/new). Include:
+
+- Affected version/tag (or commit SHA) and OS/window-system version
+- Clear reproduction steps or proof of concept
+- Potential impact
+
+Do **not** include personal captures, vault keys, pairing codes, or keyring credentials in reports.
+
+## Security Model Overview
+
+- **Identity & keys:** the peer-sync device identity (device id + vault key) lives strictly in the OS credential store (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows) via `keyring 4.2`. The vault key is never written to SQLite, config files, or logs.
+- **Peer Sync:** Essencia encrypts end to end (`X25519` + `ChaCha20-Poly1305`) over `iroh` QUIC with sealed, HLC/dual-stamped event batches. Sync stays LAN-only unless the user explicitly opts into the relay (`Allow relay (VPN & 5G)`).
+- **Vault conflicts:** pairing two workspaces under different vault keys requires an explicit Merge & pair or two-step Erase & pair confirmation; nothing is silently overwritten.
+- **Media & downloads:** synced media blobs are verified against their BLAKE3 content address on arrival. Curated local-AI model downloads are verified against pinned SHA-256 digests with an atomic rename on success.
+- **Local scope:** engines run on `127.0.0.1` only, the IPC socket lives under `$XDG_RUNTIME_DIR`, and there is no cloud sync, no account, and no telemetry.
+
+## Out of Scope
+
+- Vulnerabilities in upstream `llama.cpp` / `whisper.cpp` binaries (report upstream).
+- Social-engineering attacks against the user's own pairing codes.
