@@ -6,15 +6,14 @@ name: CI
 # The Cargo manifest reaches two path dependencies in the sibling mobile
 # repo (ADR-0008/0009): `../essencia-mobile/crates/essencia-core` and
 # `../essencia-mobile/crates/essencia-transport`. Every job therefore checks
-# out both repos side by side — desktop into `open-essential`, mobile into
+# out both repos side by side — desktop into `essencia-desktop`, mobile into
 # `essencia-mobile` — and runs every cargo step with
-# `working-directory: open-essential`, so `../essencia-mobile` resolves
+# `working-directory: essencia-desktop`, so `../essencia-mobile` resolves
 # exactly as it does on a maintainer's machine.
 #
-# The mobile repo is configurable because it is not published yet:
-# `vars.ESSENCIA_MOBILE_REPO` overrides the default
-# `<github.repository_owner>/essencia-mobile`, and a private sibling needs
-# `secrets.ESSENCIA_MOBILE_TOKEN` (falls back to the built-in token).
+# The mobile repo defaults to `<github.repository_owner>/essencia`
+# (`vars.ESSENCIA_MOBILE_REPO` overrides it if needed, and a private sibling
+# uses `secrets.ESSENCIA_MOBILE_TOKEN`, falling back to the built-in token).
 #
 # `fail-fast: false` keeps a Linux red build from hiding a Windows or macOS
 # regression, and vice versa. Linux-only steps (apt packages, the free-disk
@@ -64,12 +63,12 @@ jobs:
       - name: Check out desktop repo
         uses: actions/checkout@v4
         with:
-          path: open-essential
+          path: essencia-desktop
 
       - name: Check out sibling essencia-mobile (path deps, ADR-0008)
         uses: actions/checkout@v4
         with:
-          repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia-mobile', github.repository_owner) }}
+          repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia', github.repository_owner) }}
           path: essencia-mobile
           token: ${{ secrets.ESSENCIA_MOBILE_TOKEN || github.token }}
           persist-credentials: false
@@ -112,7 +111,7 @@ jobs:
         run: |
           test -d ../essencia-mobile/crates/essencia-core
           test -d ../essencia-mobile/crates/essencia-transport
-        working-directory: open-essential
+        working-directory: essencia-desktop
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -120,28 +119,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: open-essential
+          workspaces: essencia-desktop
 
       # rustfmt output is line-ending sensitive (CRLF on Windows), so the
       # format check has exactly one canonical home: Linux.
       - name: Format check
         if: matrix.os == 'ubuntu-latest'
-        working-directory: open-essential
+        working-directory: essencia-desktop
         run: cargo fmt --check
 
       - name: Check (all features)
-        working-directory: open-essential
+        working-directory: essencia-desktop
         run: cargo check --all-features
 
       - name: Clippy (all features, warnings are failures)
-        working-directory: open-essential
+        working-directory: essencia-desktop
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       # AGENTS rule 7: the 5-layer boundary suite must stay green on every OS.
       - name: Boundary tests (tests/boundaries.rs)
-        working-directory: open-essential
+        working-directory: essencia-desktop
         run: cargo test --test boundaries
 
       - name: Test
-        working-directory: open-essential
+        working-directory: essencia-desktop
         run: cargo test

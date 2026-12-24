@@ -15,12 +15,12 @@
   <developer id="com.github.jinxojin">
     <name>jinxojin</name>
   </developer>
-  <name>Essencia</name>
+  <name>Essencia Desktop</name>
   <summary>Local-first notes, tasks and captures — no accounts, no cloud</summary>
   <description>
     <p>
-      Essencia is an independent, open-source desktop client for Essential
-      Space, inspired by the Nothing OS design language. It is not
+      Essencia Desktop is an independent, open-source Linux companion for
+      Essencia Mobile, inspired by the Nothing OS design language. It is not
       affiliated with, endorsed by, or sponsored by Essential or Nothing
       Technology Ltd.
     </p>
@@ -40,9 +40,9 @@
     <category>Office</category>
     <category>Utility</category>
   </categories>
-  <url type="homepage">https://github.com/jinxojin/essencia</url>
-  <url type="bugtracker">https://github.com/jinxojin/essencia/issues</url>
-  <url type="vcs-browser">https://github.com/jinxojin/essencia</url>
+  <url type="homepage">https://github.com/jinxojin/essencia-desktop</url>
+  <url type="bugtracker">https://github.com/jinxojin/essencia-desktop/issues</url>
+  <url type="vcs-browser">https://github.com/jinxojin/essencia-desktop</url>
   <launchable type="desktop-id">io.essencia.Essencia.desktop</launchable>
   <!--
     OARS-1.1 with no descriptors = everything rated "none" (AppStream omits

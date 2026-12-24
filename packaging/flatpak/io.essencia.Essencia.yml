@@ -38,7 +38,7 @@ finish-args:
   # Microphone capture + playback for Quick Capture voice notes (cpal →
   # PipeWire/PulseAudio).
   - --socket=pulseaudio
-  # Peer sync (iroh QUIC over UDP) and Essential Space MCP over HTTPS.
+  # Peer sync (iroh QUIC over UDP).
   - --share=network
   # Secret Service keyring (keyring 4.2 over zbus) and `notify-send` task
   # reminders (ADR-0010) both need the D-Bus session bus. The full session
@@ -123,25 +123,25 @@ modules:
       # Both repos sit side-by-side in the module build dir, which is what
       # Cargo.toml's `../essencia-mobile/crates/...` path deps (ADR-0008)
       # require.
-      - cd open-essential && cargo build --release
-      - install -Dm755 open-essential/target/release/essencia /app/bin/essencia
-      - install -Dm644 open-essential/LICENSE /app/share/doc/io.essencia.Essencia/LICENSE
-      - install -Dm644 open-essential/THIRD_PARTY_NOTICES.md /app/share/doc/io.essencia.Essencia/THIRD_PARTY_NOTICES.md
-      - install -Dm644 open-essential/assets/branding/essencia.svg /app/share/icons/hicolor/scalable/apps/io.essencia.Essencia.svg
-      - install -Dm644 open-essential/packaging/linux/essencia.desktop /app/share/applications/io.essencia.Essencia.desktop
+      - cd essencia-desktop && cargo build --release
+      - install -Dm755 essencia-desktop/target/release/essencia /app/bin/essencia
+      - install -Dm644 essencia-desktop/LICENSE /app/share/doc/io.essencia.Essencia/LICENSE
+      - install -Dm644 essencia-desktop/THIRD_PARTY_NOTICES.md /app/share/doc/io.essencia.Essencia/THIRD_PARTY_NOTICES.md
+      - install -Dm644 essencia-desktop/assets/branding/essencia.svg /app/share/icons/hicolor/scalable/apps/io.essencia.Essencia.svg
+      - install -Dm644 essencia-desktop/packaging/linux/essencia.desktop /app/share/applications/io.essencia.Essencia.desktop
       # Flatpak convention: the desktop entry points at the app-id wrapper
       # and references the icon by component id. StartupWMClass stays the
       # real WM_CLASS (`essencia`) winit reports inside the sandbox.
       - sed -i -e 's|^Exec=essencia$|Exec=io.essencia.Essencia|' -e 's|^Icon=essencia$|Icon=io.essencia.Essencia|' /app/share/applications/io.essencia.Essencia.desktop
-      - install -Dm644 open-essential/packaging/flatpak/io.essencia.Essencia.metainfo.xml /app/share/metainfo/io.essencia.Essencia.metainfo.xml
+      - install -Dm644 essencia-desktop/packaging/flatpak/io.essencia.Essencia.metainfo.xml /app/share/metainfo/io.essencia.Essencia.metainfo.xml
     sources:
-      # Placeholder tracking: pin both to commits once the repos are
-      # published (Flathub requires pinned sources; see header comment).
+      # Placeholder tracking: pin both to commits once cut for Flathub
+      # (Flathub requires pinned sources; see header comment).
+      - type: git
+        url: https://github.com/jinxojin/essencia-desktop.git
+        branch: main
+        dest: essencia-desktop
       - type: git
         url: https://github.com/jinxojin/essencia.git
-        branch: main
-        dest: open-essential
-      - type: git
-        url: https://github.com/jinxojin/essencia-mobile.git
-        branch: main
+        branch: master
         dest: essencia-mobile

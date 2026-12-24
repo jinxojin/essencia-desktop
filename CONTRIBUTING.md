@@ -18,8 +18,8 @@ Before larger changes, read `AGENTS.md`, `docs/ARCHITECTURE.md`,
   resolves it via `vars.ESSENCIA_MOBILE_REPO`):
 
   ```sh
-  git clone <desktop repo> open-essential
-  git clone <essencia-mobile repo> ../essencia-mobile
+  git clone https://github.com/jinxojin/essencia-desktop.git
+  git clone https://github.com/jinxojin/essencia.git essencia-mobile
   ```
 
   Without that sibling checkout every cargo command fails at manifest
@@ -185,5 +185,5 @@ verified before using Unicode symbols in UI text.
 
 Keep pull requests focused ("remaster", not overhaul), bind status/sync copy
 to `AppState` rather than hardcoding strings, and never invent undocumented
-Nothing MCP capabilities — implement only what `docs/` or an accepted ADR
+Nothing cloud capabilities — implement only what `docs/` or an accepted ADR
 says.
