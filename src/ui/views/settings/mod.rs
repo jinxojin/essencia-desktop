@@ -5,7 +5,7 @@
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
 //! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! pairing/LAN/UFW helpers, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
 //! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
@@ -16,7 +16,6 @@
 mod about;
 mod appearance;
 mod hotkeys;
-mod integrations;
 mod local_ai;
 mod peer_sync;
 mod storage;
@@ -67,8 +66,8 @@ fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage
         .into()
 }
 
-/// Settings: appearance, MCP connection/sync, and about note. Settled-form
-/// delegation of [`settings_with_motion`].
+/// Settings: appearance, local AI, storage, peer sync, and about note.
+/// Settled-form delegation of [`settings_with_motion`].
 pub fn settings(state: &AppState) -> Element<'_, AppMessage> {
     settings_with_motion(state, &MotionState::from_state(state))
 }
@@ -108,7 +107,6 @@ pub fn settings_with_motion<'a>(
                     SettingsTab::PeerSync => {
                         "Pair this device with ESSA pairing codes and manage paired devices"
                     }
-                    SettingsTab::Integrations => "Optional Nothing Essential Space MCP connection",
                     SettingsTab::About => "Essencia version info and open-source licenses",
                 };
                 let row_body = Row::with_children(vec![
@@ -179,11 +177,6 @@ pub fn settings_with_motion<'a>(
                 SettingsTab::PeerSync => column![back_header, peer_sync::peer_sync_section(state)]
                     .spacing(spacing::MD)
                     .into(),
-                SettingsTab::Integrations => {
-                    column![back_header, integrations::mcp_connection_section(state)]
-                        .spacing(spacing::MD)
-                        .into()
-                }
                 SettingsTab::About => column![back_header, about, licenses]
                     .spacing(spacing::MD)
                     .into(),

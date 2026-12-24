@@ -5,7 +5,7 @@
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
 //! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! pairing/LAN/UFW helpers, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
 //! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
@@ -35,7 +35,7 @@ use super::{busy_line, card_description, card_title};
 /// the Desktop LAN listen, and the Linux UFW helper), a "Paired devices" card
 /// (clean list, Sync now, Unpair), and a "Media sync" card carrying Mobile's
 /// exact switch copy. Status and errors render from `state.peer_sync` only —
-/// visually and functionally separate from the Essential MCP connection panel.
+/// visually and functionally separate from any other panel.
 pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
@@ -810,8 +810,7 @@ mod tests {
         );
         assert_eq!(state.settings_tab, Some(SettingsTab::PeerSync));
         assert!(state.peer_sync.loading);
-        // Peer-sync load state never bleeds into MCP status.
+        // Peer-sync load state never bleeds into the sync status.
         assert!(!state.sync_status.connected);
-        assert!(state.mcp_error.is_none());
     }
 }

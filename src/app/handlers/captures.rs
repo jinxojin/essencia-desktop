@@ -46,31 +46,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if title.is_empty() && body.is_empty() {
                 return effects;
             }
-            if state.sync_status.connected {
-                if !state.sync_status.capabilities.can_write_todos {
-                    state.mcp_error = Some(
-                        "Essential MCP is connected without todos_write scope; creating todos is disabled."
-                            .to_owned(),
-                    );
-                    return effects;
-                }
-                let content = match (title.is_empty(), body.is_empty()) {
-                    (false, false) => format!("{title} — {body}"),
-                    (false, true) => title,
-                    (true, false) => body,
-                    (true, true) => return effects,
-                };
-                let due_hint = (!due.is_empty()).then_some(due);
-                state.quick_capture = QuickCaptureDraft::default();
-                state.quick_capture_field = QuickCaptureField::Title;
-                state.quick_capture_open = false;
-                state.mcp_error = None;
-                effects.push(AppEffect::Mcp(McpEffect::McpCreateTodo {
-                    content,
-                    due_hint,
-                }));
-                return effects;
-            }
             let id = new_local_id();
             let now = now_local();
             let created_at = Some(format_local_iso(now));
@@ -194,8 +169,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("clipboard captured");
         }
         CaptureMessage::SelectCapture(id) => {
-            if let Some(capture) = state.captures.iter().find(|c| c.id == id) {
-                let kind = capture.kind;
+            if state.captures.iter().any(|c| c.id == id) {
                 // Switching to another capture always stops the inline
                 // voice memo player: the inspector belongs to one capture.
                 if state.audio_playback.is_active()
@@ -206,22 +180,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 }
                 state.selected_capture = Some(id.clone());
                 debug!("capture selected for inspector");
-                if state.sync_status.connected
-                    && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
-                {
-                    let needs_fetch = state
-                        .capture_details
-                        .get(&id)
-                        .is_none_or(|d| !d.loaded && !d.loading);
-                    if needs_fetch {
-                        let entry = state.capture_details.entry(id.clone()).or_default();
-                        entry.loading = true;
-                        effects.push(AppEffect::Mcp(McpEffect::McpFetchDetail {
-                            capture_id: id,
-                            kind,
-                        }));
-                    }
-                }
             }
         }
         CaptureMessage::DeselectCapture => {
@@ -235,30 +193,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.selected_capture = None;
         }
         CaptureMessage::ToggleTaskComplete(id) => {
-            if state.sync_status.connected {
-                if !state.sync_status.capabilities.can_write_todos {
-                    state.mcp_error =
-                        Some("Cannot update todo: todos_write scope was not granted.".to_owned());
-                    return effects;
-                }
-                if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
-                    let currently_completed = task.status == TaskStatus::Completed;
-                    let expected_updated_at = task.updated_at.clone();
-                    task.status = if currently_completed {
-                        TaskStatus::Upcoming
-                    } else {
-                        TaskStatus::Completed
-                    };
-                    // The due label is never rewritten with the completion
-                    // status: tasks keep their real due timestamp display.
-                    effects.push(AppEffect::Mcp(McpEffect::McpToggleTodo {
-                        todo_id: id,
-                        currently_completed,
-                        expected_updated_at,
-                    }));
-                }
-                return effects;
-            }
             let mut toggled_status: Option<TaskStatus> = None;
             if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
                 task.status = match task.status {
@@ -422,12 +356,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }
         }
         CaptureMessage::DeleteCapture(id) => {
-            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
-                state.mcp_error = Some(
-                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
-                );
-                return effects;
-            }
             if !state.captures.iter().any(|c| c.id == id) {
                 return effects;
             }
@@ -456,12 +384,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("capture deleted across all references");
         }
         CaptureMessage::TrashCapture(id) => {
-            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
-                state.mcp_error = Some(
-                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
-                );
-                return effects;
-            }
             let Some(capture) = state.captures.iter().find(|c| c.id == id).cloned() else {
                 return effects;
             };
@@ -517,13 +439,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("capture restored from trash");
         }
         CaptureMessage::RequestPermanentlyDeleteCapture(id) => {
-            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
-                state.confirming_permanent_delete_id = None;
-                state.mcp_error = Some(
-                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
-                );
-                return effects;
-            }
             let known = state.captures.iter().any(|c| c.id == id)
                 || state.trashed_captures.iter().any(|c| c.id == id);
             if !known {
@@ -538,12 +453,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 return effects;
             }
             state.confirming_permanent_delete_id = None;
-            if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
-                state.mcp_error = Some(
-                    "Essential MCP v1.0 does not expose recording or note deletion.".to_owned(),
-                );
-                return effects;
-            }
             let known = state.captures.iter().any(|c| c.id == id)
                 || state.trashed_captures.iter().any(|c| c.id == id);
             if !known {
@@ -608,7 +517,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             };
             let title = capture.title.clone();
             let body = capture.body.clone();
-            let kind = capture.kind;
             // Opening inline edit from the right-click context menu must also
             // open the detail inspector for that capture (and stop any audio
             // playing for a previously inspected capture).
@@ -624,21 +532,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.inline_edit.edit_body_draft = body;
             state.context_menu = None;
             debug!("inline capture edit started");
-            if state.sync_status.connected && matches!(kind, CaptureKind::Voice | CaptureKind::Note)
-            {
-                let needs_fetch = state
-                    .capture_details
-                    .get(&id)
-                    .is_none_or(|d| !d.loaded && !d.loading);
-                if needs_fetch {
-                    let entry = state.capture_details.entry(id.clone()).or_default();
-                    entry.loading = true;
-                    effects.push(AppEffect::Mcp(McpEffect::McpFetchDetail {
-                        capture_id: id,
-                        kind,
-                    }));
-                }
-            }
         }
         CaptureMessage::EditTitleChanged(title) => {
             if state.inline_edit.editing_capture_id.is_some() {
@@ -726,13 +619,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             );
         }
         CaptureMessage::DeleteTask(id) => {
-            if state.sync_status.connected {
-                state.mcp_error = Some(
-                    "Todo deletion while connected uses the Essential MCP todos_delete scope."
-                        .to_owned(),
-                );
-                return effects;
-            }
             if !state.tasks.iter().any(|t| t.id == id) {
                 return effects;
             }
@@ -743,13 +629,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("task deleted");
         }
         CaptureMessage::DeleteEvent(id) => {
-            if state.sync_status.connected {
-                state.mcp_error = Some(
-                    "Event deletion while connected uses the Essential MCP event scopes."
-                        .to_owned(),
-                );
-                return effects;
-            }
             if !state.events.iter().any(|e| e.id == id) {
                 return effects;
             }
@@ -760,11 +639,6 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("event deleted");
         }
         CaptureMessage::DeleteCollection(id) => {
-            if state.sync_status.connected {
-                state.mcp_error =
-                    Some("Essential MCP v1.0 does not expose collection endpoints.".to_owned());
-                return effects;
-            }
             if !state.collections.iter().any(|c| c.id == id) {
                 return effects;
             }

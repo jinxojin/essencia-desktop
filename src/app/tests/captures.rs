@@ -814,8 +814,6 @@ fn search_close_paths_reset_query_selection_and_cached_hits() {
     state.search_overlay.local_search_capture_ids =
         Some(vec!["0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned()]);
     state.search_overlay.local_search_task_ids = Some(vec!["task-1".to_owned()]);
-    state.search_overlay.mcp_search_captures = Some(Vec::new());
-    state.search_overlay.mcp_search_tasks = Some(Vec::new());
 
     // ToggleSearch (close) wipes everything back to the idle state.
     update(&mut state, AppMessage::ToggleSearch);
@@ -824,8 +822,6 @@ fn search_close_paths_reset_query_selection_and_cached_hits() {
     assert_eq!(state.search_overlay.search_selected_index, 0);
     assert!(state.search_overlay.local_search_capture_ids.is_none());
     assert!(state.search_overlay.local_search_task_ids.is_none());
-    assert!(state.search_overlay.mcp_search_captures.is_none());
-    assert!(state.search_overlay.mcp_search_tasks.is_none());
 
     // CloseOverlay wipes the same state.
     update(&mut state, AppMessage::ToggleSearch);
@@ -842,21 +838,17 @@ fn search_close_paths_reset_query_selection_and_cached_hits() {
     assert_eq!(state.search_overlay.search_selected_index, 0);
     assert!(state.search_overlay.local_search_capture_ids.is_none());
 
-    // OpenSearchResult wipes it too, while still materialising the
-    // remote hit into the library before the cache clears.
+    // OpenSearchResult wipes it too, and a known capture still opens.
     update(&mut state, AppMessage::ToggleSearch);
     update(
         &mut state,
         AppMessage::SearchQueryChanged("sample".to_owned()),
     );
-    let remote = state.captures[0].clone();
-    state.search_overlay.mcp_search_captures = Some(vec![remote.clone()]);
-    update(&mut state, AppMessage::OpenSearchResult(remote.id.clone()));
+    let target = state.captures[0].clone();
+    update(&mut state, AppMessage::OpenSearchResult(target.id.clone()));
     assert!(!state.search_overlay.search_open);
     assert!(state.search_overlay.search_query.is_empty());
     assert_eq!(state.search_overlay.search_selected_index, 0);
-    assert!(state.search_overlay.mcp_search_captures.is_none());
-    assert!(state.captures.iter().any(|c| c.id == remote.id));
 
     // SearchActivateSelected (Enter on the highlighted row) wipes it too.
     update(&mut state, AppMessage::ToggleSearch);
@@ -1472,14 +1464,6 @@ fn delete_task_and_collection_are_wired_end_to_end() {
         )
         .is_empty()
     );
-    // Connected refusal: honest banner, no destructive local effect.
-    state.sync_status.connected = true;
-    let fx = update_with_effects(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::DeleteTask("task-1".to_owned())),
-    );
-    assert!(fx.is_empty());
-    assert!(state.mcp_error.is_some());
 }
 
 #[test]

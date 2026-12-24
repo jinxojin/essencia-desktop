@@ -36,13 +36,13 @@ platform (cross-cutting, imported by services only)
      devices, listener/sync flags, vault conflict, `SyncPrefs` mirrors, LAN
      firewall probe) and `ToastState` (one slot, `ToastTone`, id-gated
      expiry). Both are plain data: `Debug` redacts pairing codes and paste
-     drafts, and no MCP/sync-field drives either.
+     drafts, and no sync-field drives either.
 2. **`src/ui` — Iced shell (Layer 2).** `iced` + `app` only. Theme tokens
    mirror `design/TOKENS.toml`. **Never imports `database` or
-   `integrations`** — UI != DB/MCP is the core boundary rule. Additions:
-   - **Mobile drill-down Settings** — seven sub-menu tabs
+   `integrations`** — UI != DB is the core boundary rule. Additions:
+   - **Mobile drill-down Settings** — six sub-menu tabs
      (`SettingsTab::ALL`: Appearance, LocalAi, Hotkeys, Storage, PeerSync,
-     Integrations, About) rendered one panel at a time with a back header,
+     About) rendered one panel at a time with a back header,
      mirroring the mobile settings drill-down.
    - **Copyable error banners** — `copyable_error_banner` +
      `compact_copy_button` in `src/ui/components/feedback.rs` surface
@@ -71,7 +71,7 @@ platform (cross-cutting, imported by services only)
      with that tag (`AppMessage::SearchByTag`).
 3. **`src/database` — persistence (Layer 3).** Local-first SQLite + FTS5
    (`sqlx 0.9` + embedded migrations `0001`–`0008`, WAL mode, source-scoped
-   MCP-ready metadata). No UI, app, services, or integrations imports.
+   workspace metadata). No UI, app, services, or integrations imports.
    Migration additions:
    - **`migrations/0004_capture_tags.sql`** — `capture_tags (capture_id,
      tag)` with a composite primary key (duplicate tags impossible at the
@@ -86,10 +86,9 @@ platform (cross-cutting, imported by services only)
      `vault_meta` cursors, `paired_devices`, and the sealed `sync_events`
      log. Byte-identical to mobile's copy of the shared schema; `0001`–`0007`
      are never edited (additive only).
-4. **`src/integrations` — external world (Layer 4).** Essential Space MCP v1.0
-   (`reqwest` JSON-RPC 2.0 + OAuth 2.1 PKCE + `keyring 4.2` OS credential store),
-   the offline synthetic `mock` provider, the managed-AI support modules, and
-   the peer-sync transport.
+4. **`src/integrations` — external world (Layer 4).** The `keyring 4.2` OS
+   credential store for peer-sync identity, the offline synthetic `mock`
+   provider, the managed-AI support modules, and the peer-sync transport.
    No UI, app, services, or database imports. Additions:
    - `src/integrations/ai/catalog.rs` — curated `ModelPreset` catalog
      (`Lite` / `Balanced` / `Quality` / `Custom`), `ComputeTarget`
@@ -206,12 +205,12 @@ it only sees `PeerSyncState`, counts, and honest status strings.
 ## Data flow (implemented)
 
 UI emits `AppMessage` → `app::update` mutates state → services perform
-DB/MCP/AI/backup/peer-sync work asynchronously (`Task`s) → result messages
+DB/AI/backup/peer-sync work asynchronously (`Task`s) → result messages
 update state → UI re-renders. The UI never learns *how* data was fetched. IPC
 triggers arrive through the Layer 1 runtime as the same `AppMessage`s as
 in-app hotkeys, and the managed AI supervisor sits behind the same
-`EffectFamily` dispatch (Store/Mcp/Media/Ai/Hotkey/Notify) as every other
-service — `EffectFamily` is exhaustive, so a future effect cannot fall
-through a silent catch-all. Transient feedback is the single global toast
+`AppEffect` dispatch (Store/PeerSync/Media/Ai/Hotkey/Backup/Notify) as every
+other service — the effect enum is exhaustive, so a future effect cannot
+fall through a silent catch-all. Transient feedback is the single global toast
 (`AppState::toast` → `views::toast_overlay`); errors stay pinned until
 dismissed.

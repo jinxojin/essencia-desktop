@@ -390,18 +390,12 @@ fn smart_rule_matches(rule: &str, capture: &Capture, all: &[Capture]) -> bool {
     };
     derive::smart_rule_matches(rule, &subject, &web_ids)
 }
-/// Captures matching the query: live Essential MCP remote hits when
-/// connected, local FTS5 BM25-ordered hits when the store has answered, and
-/// the substring filter as the fallback before the store replies.
+/// Captures matching the query: local FTS5 BM25-ordered hits when the store
+/// has answered, and the substring filter as the fallback before it replies.
 pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
-    }
-    if state.sync_status.connected
-        && let Some(remote) = state.search_overlay.mcp_search_captures.as_ref()
-    {
-        return remote.iter().collect();
     }
     if let Some(ids) = state.search_overlay.local_search_capture_ids.as_ref() {
         return ids
@@ -416,18 +410,12 @@ pub fn search_captures<'a>(state: &'a AppState, query: &str) -> Vec<&'a Capture>
         .collect()
 }
 
-/// Tasks matching the query: live Essential MCP remote todo hits when
-/// connected, local FTS5 BM25-ordered hits when the store has answered, and
-/// the substring filter as the fallback before the store replies.
+/// Tasks matching the query: local FTS5 BM25-ordered hits when the store
+/// has answered, and the substring filter as the fallback before it replies.
 pub fn search_tasks<'a>(state: &'a AppState, query: &str) -> Vec<&'a SpaceTask> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
-    }
-    if state.sync_status.connected
-        && let Some(remote) = state.search_overlay.mcp_search_tasks.as_ref()
-    {
-        return remote.iter().collect();
     }
     if let Some(ids) = state.search_overlay.local_search_task_ids.as_ref() {
         return ids

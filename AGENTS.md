@@ -11,7 +11,7 @@ the design language of Nothing OS. It is not affiliated with, endorsed by,
 or sponsored by Nothing Technology Ltd. Never claim affiliation, use
 Nothing trademarks as ours, or imply an official product.
 
-Never invent or assume undocumented Nothing MCP capabilities. Only implement
+Never invent or assume undocumented Nothing cloud capabilities. Only implement
 integration behavior that is documented in `docs/` or an accepted ADR;
 otherwise record it as unknown and stop.
 
@@ -67,15 +67,15 @@ platform (cross-cutting; imported by services only)
 
 - `src/app` (L1): state, messages, transitions. std + `tracing` only.
 - `src/ui` (L2): Iced shell; `iced` + `app` only. UI never touches
-  database/integrations — UI != DB/MCP is the core rule.
+  database/integrations — UI != DB is the core rule.
 - `src/database` (L3): persistence (SQLite planned, Phase 5). No UI imports.
-- `src/integrations` (L4): MCP/HTTP/keyring (planned). No UI imports.
+- `src/integrations` (L4): HTTP/keyring/local-AI/peer transport. No UI imports.
 - `src/services` (L5): coordinates database + integrations. Never imports
   `ui`. `platform` is for services only.
 
-Data flow: UI emits `AppMessage` → `app::update` → services do DB/MCP work
-asynchronously → result messages update state → UI re-renders. The UI never
-learns how data was fetched.
+Data flow: UI emits `AppMessage` → `app::update` → services do DB/AI/peer
+work asynchronously → result messages update state → UI re-renders. The UI
+never learns how data was fetched.
 
 ## Validation (all must pass, 0 errors/warnings)
 

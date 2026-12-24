@@ -51,8 +51,7 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 | serde_json | 1.0.156 | MIT OR Apache-2.0 | 1.71 | |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | 1.62 | `clock`, `std`, `serde` only (ADR-0004) |
 | uuid | 1.29.3 | Apache-2.0 OR MIT | 1.89 | `v4`, `v7` |
-| url | 2.5.9 | MIT OR Apache-2.0 | 1.63 | MCP/OAuth endpoint parsing |
-| base64 | 0.22.1 | MIT OR Apache-2.0 | 1.48 | OAuth/PKCE + pairing payloads |
+| base64 | 0.22.1 | MIT OR Apache-2.0 | 1.48 | Pairing payloads |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | 1.88 | SHA-256 for pairing/hash checks |
 
 ### Networking & peer sync

@@ -22,27 +22,24 @@ Essencia is an **independent project inspired by the design language
 of Nothing OS**. It has **no official affiliation, endorsement, or
 sponsorship from Nothing Technology Ltd.** We do not ship Nothing assets or
 trademarks, and we never claim or invent capabilities of Nothing's own
-products (including any unreleased Essential Space MCP server) beyond what
+products (including any unreleased Nothing cloud services) beyond what
 public, documented specifications actually state.
 
 ## Product principles
 
 1. **Do less, do it well** — the shell stays quiet; features earn their
    screen space.
-2. **Local-first, nothing MCP strictly optional** — all captures, tasks,
-   collections, events, and tags persist locally in SQLite with FTS5
-   full-text search (`--db <path>` and `--memory` supported), and OAuth
-   secrets for optional integrations live exclusively in the OS keyring.
-   Nothing Essential Space MCP v1.0 is an optional add-on (`Settings →
-   Integrations`) that merges `source_id = "mcp:essential"` rows without
-   ever touching local data; no core feature depends on it.
+2. **Local-first, no cloud** — all captures, tasks, collections, events,
+   and tags persist locally in SQLite with FTS5 full-text search
+   (`--db <path>` and `--memory` supported), and secrets for optional
+   integrations live exclusively in the OS keyring. There is no cloud
+   sync and no remote workspace source; nothing leaves this machine.
 3. **Local AI that just works** — the app probes the machine and manages
    inference end-to-end (see below); captures fall back instantly to the
    deterministic `chrono` task parser when AI is off or unavailable.
 4. **Honest status** — the UI always states what is connected (`LOCAL ·
-   MCP OFFLINE` until an official or compatible Essential Space MCP server
-   is configured; Peer Sync reports its own device-to-device state and never
-   borrows the MCP label) and surfaces every failure verbatim in a copyable
+   OFFLINE`; Peer Sync reports its own device-to-device state and never
+   borrows the sync label) and surfaces every failure verbatim in a copyable
    error banner or the pinned error toast.
 5. **Own your data** — one click exports the whole workspace to portable
    Markdown + JSON (plus an optional `media/<hash>` sidecar), a backup can be
@@ -106,8 +103,7 @@ In-app hotkeys stay identical: `Ctrl+N` tap (quick capture) / hold (voice),
 ## Peer Sync (device-to-device, opt-in)
 
 `Settings → Peer Sync` syncs this workspace with your own Essencia Mobile
-devices directly — no account, no server, no Essential Space MCP
-involvement. Shared `essencia-core` domain/derive code and the
+devices directly — no account, no server, no cloud involvement. Shared `essencia-core` domain/derive code and the
 `essencia-transport` wire protocol (ADR-0008, ADR-0009) keep both platforms
 byte-compatible.
 
@@ -186,8 +182,7 @@ byte-compatible.
   location, reset/clear, **Export backup** with an `Include media files`
   toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,
   paste-to-pair, vault conflict, Sync now, LAN listener, media sync,
-  firewall helper, paired devices), **Integrations** (optional MCP; honest
-  `LOCAL · MCP OFFLINE` status), and **About**
+  firewall helper, paired devices), and **About**
   (app version, shared `CORE_VERSION`, and local-first statement). All
   failures render copyable error banners.
 - **Global toast** — one floating toast above every tab, modal, and
@@ -219,7 +214,8 @@ Pure local filesystem I/O — no network.
 
 - Cloning or reverse-engineering Nothing OS, private APIs, or Nothing devices.
 - Cloud accounts or telemetry.
-- Claiming or assuming unreleased MCP endpoints before they are published.
+- Claiming or assuming unreleased Nothing cloud endpoints before they are
+  published.
 - Grabbing global hotkeys from the compositor (triggers arrive via the IPC
   CLI instead).
 - Running a hosted sync service: Peer Sync is device-to-device, and the

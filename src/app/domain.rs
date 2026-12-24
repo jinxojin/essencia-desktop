@@ -9,12 +9,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::services::{
-    AiConfig, AiHealthStatus, AiRuntimeMode, CaptureDetailRecord, CapturePipelineOutput,
-    CaptureRecord, ClipboardRecord, CollectionRecord, ComputeTarget, EventRecord,
-    ExtractedLinkRecord, ExtractedTaskSpec, GgufKind, LanFirewallKind, LanFirewallProbe,
-    ManagedAiConfig, ManagedAiSnapshot, McpWorkspaceSnapshot, ModelPreset, SearchHitIds,
-    ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord,
-    TodoSuggestionRecord, TranscriptChunkRecord, VaultConflict, WorkspaceData,
+    AiConfig, AiHealthStatus, AiRuntimeMode, CapturePipelineOutput, CaptureRecord, ClipboardRecord,
+    CollectionRecord, ComputeTarget, EventRecord, ExtractedLinkRecord, ExtractedTaskSpec, GgufKind,
+    LanFirewallKind, LanFirewallProbe, ManagedAiConfig, ManagedAiSnapshot, ModelPreset,
+    SearchHitIds, ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord,
+    VaultConflict, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -32,7 +31,8 @@ pub enum WorkspaceView {
     Collections,
     /// Search across captures and tasks.
     Search,
-    /// Application settings (including MCP connection and sync status).
+    /// Application settings (appearance, Local AI, hotkeys, storage, peer
+    /// sync, and about).
     Settings,
     /// Trash: captures soft-deleted for 30 days before auto-purge (Slice 2).
     Trash,
@@ -57,23 +57,20 @@ pub enum SettingsTab {
     /// Local SQLite + FTS5 storage location and workspace reset/clear controls.
     Storage,
     /// Device-to-device peer sync: ESSA1 pairing code, fingerprint, and the
-    /// paired-devices list. Completely separate from Essential MCP.
+    /// paired-devices list. Completely separate from cloud sync.
     PeerSync,
-    /// Optional Nothing Essential Space MCP connection and sync log.
-    Integrations,
     /// Independent GPL-3.0 local-first info and dev load-state previews.
     About,
 }
 
 impl SettingsTab {
     /// Ordered list of all Settings sub-menu tabs.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::LocalAi,
         Self::Hotkeys,
         Self::Storage,
         Self::PeerSync,
-        Self::Integrations,
         Self::About,
     ];
 
@@ -85,7 +82,6 @@ impl SettingsTab {
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
             Self::PeerSync => "Peer Sync",
-            Self::Integrations => "Integrations",
             Self::About => "About",
         }
     }
@@ -253,7 +249,7 @@ pub struct SpaceTask {
     pub status: TaskStatus,
     /// Capture identifier tied to this task, if any.
     pub capture_id: Option<String>,
-    /// Optional priority label (`HIGH`, `MEDIUM`, `LOW`) from Essential MCP.
+    /// Optional priority label (`HIGH`, `MEDIUM`, `LOW`).
     pub priority: Option<String>,
     /// Last remote `updatedAt` (RFC3339) copied verbatim for `expectedUpdatedAt`.
     pub updated_at: Option<String>,
@@ -760,16 +756,17 @@ impl From<CapturePipelineOutput> for AiProcessedCapture {
     }
 }
 
-/// Honest MCP sync status held in app state.
+/// Honest local sync status held in app state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStatus {
-    /// `true` while connected to a live Essential Space MCP server.
+    /// `true` while a live remote workspace source is connected (never in
+    /// the local-first build).
     pub connected: bool,
-    /// Mode label such as `"LOCAL · MCP OFFLINE"` or `"ESSENTIAL MCP · LIVE"`.
+    /// Mode label such as `"LOCAL · OFFLINE"`.
     pub mode_label: &'static str,
     /// Honest explanation note.
     pub note: &'static str,
-    /// Scope-gated capabilities of the active workspace source.
+    /// Capability flags of the active workspace source.
     pub capabilities: WorkspaceCapabilities,
 }
 
@@ -1098,10 +1095,9 @@ pub struct PendingPairRequest {
 }
 
 /// Pure Layer-1 peer-sync state (Settings -> Peer Sync). Deliberately
-/// separate from [`SyncStatus`] (Essential MCP):
-/// neither ever drives this panel, and this panel never claims an MCP
-/// connection. `Debug` redacts the pairing code and paste draft, both of
-/// which can carry vault material.
+/// separate from [`SyncStatus`]: neither ever drives this panel, and this
+/// panel never claims a cloud connection. `Debug` redacts the pairing code
+/// and paste draft, both of which can carry vault material.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PeerSyncState {
     /// `true` once an info payload has loaded successfully.
@@ -1128,7 +1124,7 @@ pub struct PeerSyncState {
     pub unpairing_device_id: Option<String>,
     /// Device id armed for the inline unpair confirmation, if any.
     pub pending_unpair_device_id: Option<String>,
-    /// Honest peer-sync status line (never mentions MCP state).
+    /// Honest peer-sync status line (never claims a cloud connection).
     pub status: String,
     /// Recoverable peer-sync error banner, if any.
     pub error: Option<String>,
@@ -1272,122 +1268,6 @@ pub fn peer_sync_status_line(paired_count: usize, sealed_event_count: i64) -> St
         format!(
             "{paired_count} paired device(s) · {sealed_event_count} sealed events · Sync now dials paired devices directly"
         )
-    }
-}
-
-/// Pending AI-suggested action item on an Essential recording.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TodoSuggestion {
-    pub suggestion_id: String,
-    pub record_id: String,
-    pub content: String,
-    pub priority: Option<String>,
-    pub due_label: String,
-}
-
-impl From<TodoSuggestionRecord> for TodoSuggestion {
-    fn from(r: TodoSuggestionRecord) -> Self {
-        Self {
-            suggestion_id: r.suggestion_id,
-            record_id: r.record_id,
-            content: r.content,
-            priority: r.priority,
-            due_label: r.due_label,
-        }
-    }
-}
-
-/// Lazy-loaded detail for a live Essential MCP recording or note.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CaptureDetail {
-    pub loading: bool,
-    pub loaded: bool,
-    pub key_points: Vec<String>,
-    pub attachments: Vec<String>,
-    pub todo_suggestions: Vec<TodoSuggestion>,
-    pub transcript: Option<String>,
-    pub transcript_next_offset: Option<u64>,
-    pub transcript_has_more: bool,
-    pub loading_transcript: bool,
-}
-
-/// Pure app-layer payload carrying a full synced Essential MCP workspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpSyncData {
-    pub captures: Vec<Capture>,
-    pub tasks: Vec<SpaceTask>,
-    pub granted_scopes: Vec<String>,
-    pub server_label: String,
-    pub capabilities: WorkspaceCapabilities,
-    pub warnings: Vec<String>,
-}
-
-impl From<McpWorkspaceSnapshot> for McpSyncData {
-    fn from(snap: McpWorkspaceSnapshot) -> Self {
-        Self {
-            captures: snap.captures.into_iter().map(Capture::from).collect(),
-            tasks: snap.tasks.into_iter().map(SpaceTask::from).collect(),
-            granted_scopes: snap.granted_scopes,
-            server_label: snap.server_label,
-            capabilities: snap.capabilities,
-            warnings: snap.warnings,
-        }
-    }
-}
-
-/// Pure app-layer payload for a lazily fetched recording or note detail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureDetailData {
-    pub capture_id: String,
-    pub title: String,
-    pub summary: String,
-    pub body: String,
-    pub key_points: Vec<String>,
-    pub audio_duration: Option<String>,
-    pub attachments: Vec<String>,
-    pub linked_capture_ids: Vec<String>,
-    pub todo_suggestions: Vec<TodoSuggestion>,
-    pub confirmed_todos: Vec<SpaceTask>,
-}
-
-impl From<CaptureDetailRecord> for CaptureDetailData {
-    fn from(r: CaptureDetailRecord) -> Self {
-        Self {
-            capture_id: r.capture_id,
-            title: r.title,
-            summary: r.summary,
-            body: r.body,
-            key_points: r.key_points,
-            audio_duration: r.audio_duration,
-            attachments: r.attachments,
-            linked_capture_ids: r.linked_capture_ids,
-            todo_suggestions: r
-                .todo_suggestions
-                .into_iter()
-                .map(TodoSuggestion::from)
-                .collect(),
-            confirmed_todos: r.confirmed_todos.into_iter().map(SpaceTask::from).collect(),
-        }
-    }
-}
-
-/// Pure app-layer payload for one transcript passage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriptChunkData {
-    pub capture_id: String,
-    pub text: String,
-    pub next_offset: Option<u64>,
-    pub has_more: bool,
-}
-
-impl From<TranscriptChunkRecord> for TranscriptChunkData {
-    fn from(r: TranscriptChunkRecord) -> Self {
-        Self {
-            capture_id: r.capture_id,
-            text: r.text,
-            next_offset: r.next_offset,
-            has_more: r.has_more,
-        }
     }
 }
 
@@ -1614,32 +1494,6 @@ impl From<&Collection> for CollectionRecord {
             capture_ids: collection.capture_ids.clone(),
         }
     }
-}
-
-/// Lifecycle state of the Essential Space MCP OAuth connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum McpAuthState {
-    /// No MCP session active (local standalone/sample mode).
-    #[default]
-    Disconnected,
-    /// Discovering OAuth endpoints and registering public client.
-    StartingOAuth,
-    /// Waiting for browser redirect or pasted callback URL.
-    AwaitingCallback {
-        auth_url: String,
-        redirect_uri: String,
-        loopback_active: bool,
-    },
-    /// Exchanging authorization code for tokens and fetching initial workspace.
-    ExchangingCode,
-    /// Refreshing live workspace data from Essential MCP.
-    Syncing,
-    /// Connected to Essential Space MCP v1.0.
-    Connected {
-        server_label: String,
-        granted_scopes: Vec<String>,
-        health_note: Option<String>,
-    },
 }
 
 /// Load state of the currently selected view.
@@ -2261,7 +2115,7 @@ mod tests {
     fn sync_status_conversion_is_honestly_offline() {
         let status = SyncStatus::from(SpaceService::new().sync_status());
         assert!(!status.connected);
-        assert_eq!(status.mode_label, "LOCAL · MCP OFFLINE");
+        assert_eq!(status.mode_label, "LOCAL · OFFLINE");
     }
 
     #[test]

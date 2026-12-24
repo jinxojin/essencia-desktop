@@ -17,7 +17,6 @@ pub mod blobs;
 pub mod core;
 pub mod datetime;
 pub mod export;
-pub mod mcp;
 pub mod media;
 pub mod peer_sync;
 pub mod store;
@@ -49,7 +48,7 @@ pub use crate::integrations::peer_transport::{PeerTransportError, SessionStats};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
-    LocalAiProcessor, McpUploadSlot, check_ai_health, discard_unneeded_image, fallback_process,
+    LocalAiProcessor, check_ai_health, discard_unneeded_image, fallback_process,
     tasks_from_candidates,
 };
 pub use ai_catalog::{
@@ -72,11 +71,6 @@ pub use datetime::{
 pub use export::{
     ExportSummary, export_workspace_backup, render_capture_markdown, render_collections_markdown,
     render_json_backup, render_tasks_markdown, sanitize_filename,
-};
-pub use mcp::{
-    CaptureDetailRecord, MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, McpOAuthPrompt,
-    McpSearchPayload, McpWorkspaceService, McpWorkspaceSnapshot, TodoSuggestionRecord,
-    TranscriptChunkRecord,
 };
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, RecordedVoiceData,
@@ -264,9 +258,9 @@ pub struct ClipboardRecord {
 /// Honest sync status handed to the app layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInfo {
-    /// `false` while no Essential Space MCP server is connected.
+    /// `false` in the local-first build: no cloud workspace source exists.
     pub connected: bool,
-    /// Mode label, e.g. `"LOCAL · MCP OFFLINE"`.
+    /// Mode label, e.g. `"LOCAL · OFFLINE"`.
     pub mode_label: &'static str,
     /// Honest explanation note.
     pub note: &'static str,
@@ -281,28 +275,28 @@ pub struct WorkspaceCapabilities {
     pub local_full: bool,
     /// Active source has no write/delete capabilities at all.
     pub read_only: bool,
-    /// Whether `essential_search` is available (`search_read`).
+    /// Whether remote search is available for this source.
     #[serde(default)]
     pub can_search_remote: bool,
-    /// Whether recordings/transcripts can be read (`records_read`).
+    /// Whether recordings/transcripts can be read from this source.
     #[serde(default)]
     pub can_read_records: bool,
-    /// Whether notes can be read (`notes_read`).
+    /// Whether notes can be read from this source.
     #[serde(default)]
     pub can_read_notes: bool,
-    /// Whether confirmed todos can be read (`todos_read`).
+    /// Whether confirmed todos can be read from this source.
     #[serde(default)]
     pub can_read_todos: bool,
-    /// Whether todos can be created, edited, completed, or accepted (`todos_write`).
+    /// Whether todos can be created, edited, completed, or accepted.
     #[serde(default)]
     pub can_write_todos: bool,
-    /// Whether confirmed todos can be soft-deleted (`todos_delete`).
+    /// Whether confirmed todos can be soft-deleted.
     #[serde(default)]
     pub can_delete_todos: bool,
-    /// Whether notes/captures can be created directly (true locally, false on Essential MCP v1.0).
+    /// Whether notes/captures can be created directly.
     #[serde(default)]
     pub can_create_capture: bool,
-    /// Whether notes/captures can be deleted (true locally, false on Essential MCP v1.0).
+    /// Whether notes/captures can be deleted.
     #[serde(default)]
     pub can_delete_capture: bool,
 }
@@ -326,25 +320,24 @@ impl WorkspaceCapabilities {
     }
 }
 
-/// Pluggable sync boundary: a future Essential Space MCP server adapter
-/// implements this trait; [`OfflineMcpAdapter`] is the honest offline stub.
+/// Pluggable sync boundary: a remote workspace source adapter implements
+/// this trait; [`LocalSyncAdapter`] is the honest local-first stub.
 pub trait SyncAdapter {
     /// Current honest connection status.
     fn status(&self) -> SyncInfo;
 }
 
-/// Sync mode label used while no MCP server exists.
-pub const OFFLINE_SYNC_MODE_LABEL: &str = "LOCAL · MCP OFFLINE";
+/// Sync mode label used while no remote source exists.
+pub const OFFLINE_SYNC_MODE_LABEL: &str = "LOCAL · OFFLINE";
 
 /// Honest explanation shown next to the sync mode label.
-pub const OFFLINE_SYNC_NOTE: &str =
-    "No Essential Space MCP server is connected yet; all data stays on this device.";
+pub const OFFLINE_SYNC_NOTE: &str = "All data stays on this device; Essencia has no cloud sync.";
 
-/// The honest offline adapter: never connected, changes stay local only.
+/// The honest local-first adapter: never connected, changes stay local only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OfflineMcpAdapter;
+pub struct LocalSyncAdapter;
 
-impl SyncAdapter for OfflineMcpAdapter {
+impl SyncAdapter for LocalSyncAdapter {
     fn status(&self) -> SyncInfo {
         SyncInfo {
             connected: false,
@@ -360,7 +353,7 @@ impl SyncAdapter for OfflineMcpAdapter {
 /// honest mock layer, and the sync status flows through [`SyncAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceService {
-    adapter: OfflineMcpAdapter,
+    adapter: LocalSyncAdapter,
     captures: Vec<CaptureRecord>,
     events: Vec<EventRecord>,
     tasks: Vec<TaskRecord>,
@@ -384,7 +377,7 @@ impl SpaceService {
     #[cfg(test)]
     fn seeded() -> Self {
         Self {
-            adapter: OfflineMcpAdapter,
+            adapter: LocalSyncAdapter,
             captures: mock::sample_captures()
                 .into_iter()
                 .map(Self::to_capture_record)
@@ -422,7 +415,7 @@ impl SpaceService {
     #[cfg(not(test))]
     fn empty() -> Self {
         Self {
-            adapter: OfflineMcpAdapter,
+            adapter: LocalSyncAdapter,
             captures: Vec::new(),
             events: Vec::new(),
             tasks: Vec::new(),
@@ -557,15 +550,15 @@ mod tests {
         let service = SpaceService::new();
         let status = service.sync_status();
         assert!(!status.connected);
-        assert_eq!(status.mode_label, "LOCAL · MCP OFFLINE");
-        assert!(status.note.contains("MCP"));
+        assert_eq!(status.mode_label, "LOCAL · OFFLINE");
+        assert!(status.note.contains("cloud sync"));
         assert!(status.capabilities.local_full);
         assert!(!status.capabilities.read_only);
     }
 
     #[test]
     fn sync_adapter_trait_is_object_safe_and_pluggable() {
-        let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter);
+        let adapter: Box<dyn SyncAdapter> = Box::new(LocalSyncAdapter);
         assert!(!adapter.status().connected);
     }
 

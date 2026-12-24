@@ -7,7 +7,7 @@
 //!   [`database`] or [`integrations`].
 //! - [`services`] — business-logic boundary stub.
 //! - [`database`] — persistence boundary stub.
-//! - [`integrations`] — external integration (MCP, HTTP, keyring) boundary stub.
+//! - [`integrations`] — external integration (HTTP, keyring, local AI) boundary stub.
 //! - [`platform`] — OS/wayland/window-system boundary stub.
 
 pub mod app;

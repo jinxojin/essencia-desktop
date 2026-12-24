@@ -3,9 +3,8 @@
 //! This module must never import `iced`, the database layer, or the
 //! integrations layer. It holds application state, messages, and
 //! state-transition logic in plain Rust, coordinating through
-//! [`crate::services`] only. All data is synthetic sample data and the MCP
-//! sync status is honestly offline until an Essential Space MCP server is
-//! wired in.
+//! [`crate::services`] only. Everything is local-first: the honest sync
+//! status never claims a cloud connection.
 
 pub mod ai_runtime;
 pub mod domain;
@@ -13,7 +12,6 @@ pub mod for_you;
 pub mod handlers;
 pub mod ipc_runtime;
 pub mod lan_listener;
-pub mod mcp_runtime;
 pub mod queries;
 pub mod reminders;
 pub mod store_runtime;
@@ -33,17 +31,16 @@ use queries::auto_related_captures;
 pub use ai_runtime::AiRuntime;
 pub use domain::{
     AiConfigData, AiCustomPathField, AiExtractedTask, AiHealthData, AiProcessedCapture,
-    BackupExportOutcome, BackupImportOutcome, Capture, CaptureDetail, CaptureDetailData,
-    CaptureKind, ClipboardAttach, ClipboardPreview, Collection, ContextMenuState,
-    ContextMenuTarget, ExtractedLink, GgufKindData, GlobalHotkeyAction, GlobalHotkeyBackend,
-    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
-    INFO_TOAST_TTL_MS, ImageLightboxState, LanFirewallInfoData, LanFirewallKindData,
-    LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, McpAuthState,
-    McpSyncData, NavDestination, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync,
-    PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome,
-    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
-    StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone, TodoSuggestion,
-    TranscriptChunkData, VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
+    BackupExportOutcome, BackupImportOutcome, Capture, CaptureKind, ClipboardAttach,
+    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink, GgufKindData,
+    GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
+    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, ImageLightboxState,
+    LanFirewallInfoData, LanFirewallKindData, LocalSearchHits, LocalWorkspaceData,
+    ManagedAiConfigData, ManagedAiStatusData, NavDestination, PairedDeviceSummary,
+    PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome,
+    PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip,
+    SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, ToastState,
+    ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
     WorkspaceView,
 };
 pub use for_you::{
@@ -52,7 +49,6 @@ pub use for_you::{
     pending_tasks, task_due_date, task_due_datetime, task_due_label, task_is_overdue, todays_tasks,
     tomorrows_tasks, upcoming_tasks,
 };
-pub use mcp_runtime::McpRuntime;
 pub use queries::{
     ScheduleEntry, ShareFormat, captures_in_collection, filtered_captures,
     format_capture_share_text, format_collection_share_text, library_filtered_captures,
@@ -75,8 +71,8 @@ pub use crate::services::{
 };
 
 use crate::services::{
-    MCP_CONNECTED_MODE_LABEL, MCP_CONNECTED_NOTE, SpaceService, format_created_label,
-    format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
+    SpaceService, format_created_label, format_local_iso, format_relative_label, is_overdue,
+    now_local, parse_due_input,
 };
 
 /// Presentation mode toggled by the user (Light / Dark / Extra Dark OLED).
@@ -184,9 +180,8 @@ pub enum QuickCaptureField {
 /// Phase 4D covers Essential Space navigation, quick capture, clipboard
 /// capture, task toggles, collection membership and drafts, library
 /// filtering, deletion, and simulated load/error/empty transitions. Search
-/// typing is non-mutating; every state-changing action records a
-/// [`PendingChange`] so the sync screen can honestly show what would be
-/// sent once an MCP server exists.
+/// typing is non-mutating; every state-changing action persists to the local
+/// SQLite workspace.
 ///
 /// `PartialEq` only (no `Eq`): [`AppMessage::Capture`] carries an `f32`
 /// scrub fraction, which is reflexive but not transitive under `Eq`.
@@ -229,7 +224,7 @@ pub enum CaptureMessage {
     /// visible again (ignored when unknown).
     RestoreCapture(String),
     /// Request the inline confirmation before permanently deleting a capture.
-    /// No-op when unknown or deletion is refused under Essential MCP.
+    /// No-op when unknown.
     RequestPermanentlyDeleteCapture(String),
     /// Confirm the inline permanent-delete confirmation for this capture:
     /// remove it from active/trashed lists, linked tasks, memberships, and
@@ -447,7 +442,7 @@ pub enum AiMessage {
 pub enum PeerSyncMessage {
     /// Load (or refresh) the peer-sync identity panel: device id,
     /// fingerprint, pairing code, paired devices, and sealed-event count.
-    /// Separate from Essential MCP sync — never touches `sync_status`.
+    /// Separate from cloud sync — never touches `sync_status`.
     PeerSyncInfoRequested,
     /// Peer-sync info reply from the [`StoreRuntime`].
     PeerSyncInfoLoaded(Result<Box<PeerSyncInfoData>, String>),
@@ -544,87 +539,6 @@ pub enum PeerSyncMessage {
     /// are delivered here too and never raise an error banner (the phone
     /// may simply be offline).
     PeerSyncAutoSyncFinished(Result<Box<PeerSyncSyncOutcome>, String>),
-}
-
-/// Mcp-domain message payloads.
-#[derive(Debug, Clone, PartialEq)]
-pub enum McpMessage {
-    /// Begin Essential MCP OAuth 2.1 PKCE login using the desktop browser + loopback listener.
-    McpConnectBrowser,
-    /// Begin Essential MCP OAuth 2.1 PKCE login in manual callback-URL mode (remote/headless).
-    McpConnectManual,
-    /// OAuth discovery + client registration succeeded; display auth URL to user.
-    McpOAuthStarted {
-        auth_url: String,
-        redirect_uri: String,
-        loopback_active: bool,
-    },
-    /// OAuth discovery, registration, or loopback failed before code exchange.
-    McpOAuthFailed(String),
-    /// User edited the manual OAuth callback URL text field.
-    McpCallbackDraftChanged(String),
-    /// Submit the pasted OAuth callback URL to finish code exchange.
-    McpSubmitManualCallback,
-    /// Cancel an in-progress OAuth sign-in flow.
-    McpCancelAuth,
-    /// Refresh recordings, notes, and confirmed todos from Essential MCP.
-    McpSyncRequested,
-    /// Live workspace sync (or OAuth completion) returned from Essential MCP.
-    McpWorkspaceSynced(Result<Box<McpSyncData>, String>),
-    /// Run `essential_health` connection diagnostic.
-    McpCheckHealth,
-    /// Result of `essential_health`.
-    McpHealthResult(Result<String, String>),
-    /// Request the inline confirmation to disconnect Essential MCP.
-    McpDisconnectRequested,
-    /// Confirm disconnecting: revoke OAuth tokens, clear OS keyring, and
-    /// return to local mode.
-    McpDisconnectConfirmed,
-    /// Dismiss the pending MCP disconnect confirmation.
-    McpDisconnectCancelled,
-    /// Result of disconnect + keyring clear.
-    McpDisconnected(Result<(), String>),
-    /// Lazy-loaded detail for a recording summary or full note.
-    McpDetailLoaded {
-        capture_id: String,
-        result: Result<Box<CaptureDetailData>, String>,
-    },
-    /// Request the next (or first) paginated transcript passage for a recording.
-    McpLoadTranscript(String),
-    /// Paginated transcript passage returned by `essential_get_record_transcript`.
-    McpTranscriptLoaded {
-        capture_id: String,
-        result: Result<TranscriptChunkData, String>,
-    },
-    /// Promote an AI-suggested action item on a recording into a confirmed todo.
-    McpAcceptTodoSuggestion {
-        record_id: String,
-        suggestion_id: String,
-    },
-    /// Result of `essential_accept_todo_suggestion`.
-    McpSuggestionAccepted {
-        record_id: String,
-        suggestion_id: String,
-        /// Boxed to keep the enum variant size bounded.
-        result: Result<Box<SpaceTask>, String>,
-    },
-    /// Soft-delete a confirmed Essential todo (`todos_delete`).
-    McpDeleteTodo(String),
-    /// Result of `essential_create_todo` / `essential_complete_todo` / `essential_update_todo`.
-    McpTodoMutated(Result<Box<SpaceTask>, String>),
-    /// Result of `essential_delete_todo`.
-    McpTodoDeleted {
-        todo_id: String,
-        result: Result<(), String>,
-    },
-    /// Remote search (`essential_search` + `essential_list_todos`) completed.
-    McpSearchCompleted {
-        seq: u64,
-        query: String,
-        result: Result<(Vec<Capture>, Vec<SpaceTask>), String>,
-    },
-    /// Dismiss any non-destructive Essential MCP error banner.
-    McpDismissError,
 }
 
 /// Hotkey-domain message payloads.
@@ -785,7 +699,6 @@ pub enum AppMessage {
     /// session are never re-announced.
     TaskReminderTick,
     /// Full local SQLite workspace loaded by the [`StoreRuntime`] (Phase 5D).
-    /// Never overwrites live connected MCP captures/tasks.
     WorkspaceLoaded(Result<Box<LocalWorkspaceData>, String>),
     /// Local FTS5 BM25 search hits returned by the [`StoreRuntime`];
     /// replies with a stale `seq` or changed query are dropped.
@@ -826,8 +739,6 @@ pub enum AppMessage {
     Ai(AiMessage),
     /// PeerSync-domain message payloads.
     PeerSync(PeerSyncMessage),
-    /// Mcp-domain message payloads.
-    Mcp(McpMessage),
     /// Hotkey-domain message payloads.
     Hotkey(HotkeyMessage),
     /// Backup-domain message payloads.
@@ -1123,48 +1034,6 @@ pub enum PeerSyncEffect {
     },
 }
 
-/// Mcp-domain effect payloads.
-#[derive(Debug, Clone, PartialEq)]
-pub enum McpEffect {
-    McpStartOAuth {
-        open_browser: bool,
-    },
-    McpCompleteManualCallback(String),
-    McpCancelOAuth,
-    McpSyncWorkspace,
-    McpCheckHealth,
-    McpDisconnect,
-    McpFetchDetail {
-        capture_id: String,
-        kind: CaptureKind,
-    },
-    McpFetchTranscript {
-        capture_id: String,
-        offset: u64,
-    },
-    McpSearchRemote {
-        seq: u64,
-        query: String,
-    },
-    McpCreateTodo {
-        content: String,
-        due_hint: Option<String>,
-    },
-    McpToggleTodo {
-        todo_id: String,
-        currently_completed: bool,
-        expected_updated_at: Option<String>,
-    },
-    McpAcceptSuggestion {
-        record_id: String,
-        suggestion_id: String,
-    },
-    McpDeleteTodo {
-        todo_id: String,
-        expected_updated_at: Option<String>,
-    },
-}
-
 /// Hotkey-domain effect payloads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HotkeyEffect {
@@ -1269,8 +1138,6 @@ pub enum AppEffect {
     Ai(AiEffect),
     /// PeerSync-domain effect payloads.
     PeerSync(PeerSyncEffect),
-    /// Mcp-domain effect payloads.
-    Mcp(McpEffect),
     /// Hotkey-domain effect payloads.
     Hotkey(HotkeyEffect),
     /// Backup-domain effect payloads.
@@ -1278,17 +1145,11 @@ pub enum AppEffect {
 }
 
 impl AppEffect {
-    /// `true` when the effect belongs to [`McpRuntime`] (live Essential MCP).
-    pub fn is_mcp(&self) -> bool {
-        matches!(self, Self::Mcp(_))
-    }
-
     /// `true` when the effect belongs to [`StoreRuntime`] (local SQLite).
     pub fn is_store(&self) -> bool {
         match self {
             Self::PeerSync(_) | Self::Backup(_) => true,
-            Self::Mcp(_)
-            | Self::NotifyTaskDue { .. }
+            Self::NotifyTaskDue { .. }
             | Self::Capture(
                 CaptureEffect::MediaCaptureScreen { .. }
                 | CaptureEffect::MediaPasteClipboard { .. }
@@ -1560,12 +1421,8 @@ pub struct SearchOverlayState {
     pub search_selected_index: usize,
     /// Whether the centered Search modal dialog is open.
     pub search_open: bool,
-    /// Monotonic sequence number for dropping stale async remote search replies.
+    /// Monotonic sequence number for dropping stale async search replies.
     pub search_seq: u64,
-    /// Latest live remote search captures (when connected to Essential MCP).
-    pub mcp_search_captures: Option<Vec<Capture>>,
-    /// Latest live remote search tasks (when connected to Essential MCP).
-    pub mcp_search_tasks: Option<Vec<SpaceTask>>,
     /// Local FTS5 capture hit ids for the current query, BM25 order first
     /// (`None` until the store answers — falls back to substring filter).
     pub local_search_capture_ids: Option<Vec<String>>,
@@ -1647,21 +1504,13 @@ pub struct AppState {
     pub selected_collection: Option<String>,
     /// Draft name for a new collection being created.
     pub collection_draft: String,
-    /// Honest MCP sync status (never claims a connection).
+    /// Honest local sync status (never claims a cloud connection).
     pub sync_status: SyncStatus,
-    /// Device-to-device peer-sync panel state (Phase B4a/D11) — fully
-    /// separate from MCP `sync_status`.
+    /// Device-to-device peer-sync panel state (Phase B4a/D11) — separate
+    /// from [`AppState::sync_status`].
     pub peer_sync: PeerSyncState,
     /// Services facade producing sample data and the sync boundary.
     pub service: SpaceService,
-    /// Live Essential Space MCP OAuth lifecycle state.
-    pub mcp_auth: McpAuthState,
-    /// Draft input for pasting an OAuth callback URL manually.
-    pub mcp_callback_draft: String,
-    /// Recoverable inline Essential MCP error banner, if any.
-    pub mcp_error: Option<String>,
-    /// Lazy-loaded detail cache (key points, attachments, suggestions, transcript) keyed by capture id.
-    pub capture_details: BTreeMap<String, CaptureDetail>,
     /// Recoverable local persistence error banner, if any (Phase 5D).
     pub persistence_error: Option<String>,
     /// Human-readable local store location (empty until first load).
@@ -1690,9 +1539,6 @@ pub struct AppState {
     pub confirming_permanent_delete_id: Option<String>,
     /// `true` while the inline "Clear workspace?" confirmation is raised.
     pub confirming_clear_workspace: bool,
-    /// `true` while the inline "Disconnect Essential MCP?" confirmation is
-    /// raised.
-    pub confirming_mcp_disconnect: bool,
     /// Grouped InlineEditState state.
     pub inline_edit: InlineEditState,
     /// Open right-click context menu on a capture or collection, if any.
@@ -1727,7 +1573,7 @@ pub struct AppState {
     pub toast_seq: u64,
 }
 /// Initial honest status line for the offline space.
-pub const INITIAL_STATUS: &str = "Local space — MCP offline · synthetic sample data";
+pub const INITIAL_STATUS: &str = "Local space · synthetic sample data";
 
 /// Application window/shell title.
 pub const APP_TITLE: &str = "Essencia";
@@ -1756,13 +1602,9 @@ pub const AI_STATUS_PROCESSING: &str = "processing";
 /// Fallback title for a voice capture recorded without a typed title.
 pub const VOICE_CAPTURE_TITLE: &str = "Voice memo";
 
-/// Extracted-task due label meaning "no due date" (mirrors the service
-/// pipeline's no-due label); never sent as an MCP `due_hint`.
-const AI_NO_DUE_LABEL: &str = "No due date";
-
 /// Honest status line once the real SQLite workspace has been loaded.
 pub fn store_status(db_location: &str) -> String {
-    format!("Local SQLite workspace · {db_location} · MCP offline")
+    format!("Local SQLite workspace · {db_location}")
 }
 
 /// Starts Peer Sync's LAN listener when it is idle and the user has not
@@ -1831,10 +1673,6 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         sync_status: SyncStatus::from(service.sync_status()),
         peer_sync: PeerSyncState::default(),
         service,
-        mcp_auth: McpAuthState::Disconnected,
-        mcp_callback_draft: String::new(),
-        mcp_error: None,
-        capture_details: BTreeMap::new(),
         persistence_error: None,
         db_location: String::new(),
         store_backed: false,
@@ -1847,7 +1685,6 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         confirming_empty_trash: false,
         confirming_permanent_delete_id: None,
         confirming_clear_workspace: false,
-        confirming_mcp_disconnect: false,
         inline_edit: InlineEditState::default(),
         context_menu: None,
         cursor_position: (0.0, 0.0),
@@ -1982,14 +1819,6 @@ fn refresh_custom_gguf_kinds(state: &mut AppState) {
         });
 }
 
-fn upsert_task(tasks: &mut Vec<SpaceTask>, updated: SpaceTask) {
-    if let Some(existing) = tasks.iter_mut().find(|t| t.id == updated.id) {
-        *existing = updated;
-    } else {
-        tasks.insert(0, updated);
-    }
-}
-
 /// Mint a fresh local entity identifier (ADR-0008 §5): UUIDv7, so ids minted
 /// across devices sort by creation time — the canonical id `essencia-core`
 /// uses for new entities (`ids::new_entity_id()`). Seeded sample/mock ids
@@ -1999,8 +1828,8 @@ fn new_local_id() -> String {
     Uuid::now_v7().to_string()
 }
 
-/// Format a recording length as `MM:SS` (or `H:MM:SS` past an hour),
-/// mirroring the MCP layer's duration labels from raw milliseconds.
+/// Format a recording length as `MM:SS` (or `H:MM:SS` past an hour)
+/// from raw milliseconds.
 fn format_duration_ms(duration_ms: u64) -> String {
     let total_secs = duration_ms / 1000;
     let secs = total_secs % 60;
@@ -2084,7 +1913,7 @@ fn context_menu_target_present(state: &AppState, target: &ContextMenuTarget) -> 
 }
 
 /// Closes the Search overlay and wipes it back to the clean idle Spotlight
-/// state: empty query, zero highlight, and no cached local or remote hits.
+/// state: empty query, zero highlight, and no cached local hits.
 /// Any in-flight async search reply is dropped later because its query no
 /// longer matches the (now empty) live query.
 fn close_search(state: &mut AppState) {
@@ -2093,13 +1922,11 @@ fn close_search(state: &mut AppState) {
     state.search_overlay.search_selected_index = 0;
     state.search_overlay.local_search_capture_ids = None;
     state.search_overlay.local_search_task_ids = None;
-    state.search_overlay.mcp_search_captures = None;
-    state.search_overlay.mcp_search_tasks = None;
 }
 
 /// Applies a new Spotlight query: resets the highlight and hit caches, bumps
-/// the search sequence, and routes the lookup to the offline store (FTS5) or
-/// the live MCP server. Shared by `SearchQueryChanged` and `SearchByTag`.
+/// the search sequence, and routes the lookup to the local store (FTS5).
+/// Shared by `SearchQueryChanged` and `SearchByTag`.
 fn apply_search_query(state: &mut AppState, query: String, effects: &mut Vec<AppEffect>) {
     state.search_overlay.search_query = query;
     state.search_overlay.search_selected_index = 0;
@@ -2107,22 +1934,12 @@ fn apply_search_query(state: &mut AppState, query: String, effects: &mut Vec<App
     state.search_overlay.local_search_capture_ids = None;
     state.search_overlay.local_search_task_ids = None;
     let trimmed = state.search_overlay.search_query.trim().to_owned();
-    if trimmed.is_empty() {
-        state.search_overlay.mcp_search_captures = None;
-        state.search_overlay.mcp_search_tasks = None;
-    } else if !state.sync_status.connected {
-        // Offline: FTS5 BM25 answers the local query (Phase 5D).
+    if !trimmed.is_empty() {
+        // FTS5 BM25 answers the local query (Phase 5D).
         effects.push(AppEffect::StoreSearch {
             seq: state.search_overlay.search_seq,
             query: trimmed,
         });
-    } else if state.sync_status.capabilities.can_search_remote
-        || state.sync_status.capabilities.can_read_todos
-    {
-        effects.push(AppEffect::Mcp(McpEffect::McpSearchRemote {
-            seq: state.search_overlay.search_seq,
-            query: trimmed,
-        }));
     }
 }
 

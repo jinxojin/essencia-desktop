@@ -1,16 +1,7 @@
 //! Layer 4 — honest offline sample data for the Essential Space core.
 //!
 //! Every value produced here is 100% synthetic and generic: no personal
-//! information, no real captures, and no implied cloud connection. MCP sync
-//! metadata is deliberately honest — `connected: false` until an
-//! Essential Space MCP server is actually released and wired in.
-
-/// Sync mode label used while no MCP server exists.
-pub const MOCK_SYNC_MODE_LABEL: &str = "LOCAL · MCP OFFLINE";
-
-/// Honest explanation shown next to the sync mode label.
-pub const MOCK_SYNC_NOTE: &str =
-    "No Essential Space MCP server is connected yet; all data is synthetic local sample data.";
+//! information, no real captures, and no implied cloud connection.
 
 /// Placeholder clipboard text (fully synthetic).
 pub const MOCK_CLIPBOARD_TEXT: &str =
@@ -131,17 +122,6 @@ pub struct MockClipboardPreview {
     pub text: String,
     /// Source label such as `"Clipboard · sample"`.
     pub source_label: String,
-}
-
-/// Honest MCP sync metadata — never claims a connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MockSyncInfo {
-    /// Always `false`: no Essential Space MCP server is connected.
-    pub connected: bool,
-    /// Always [`MOCK_SYNC_MODE_LABEL`].
-    pub mode_label: &'static str,
-    /// Always [`MOCK_SYNC_NOTE`].
-    pub note: &'static str,
 }
 
 /// Synthetic extracted link on example.com.
@@ -824,15 +804,6 @@ pub fn clipboard_preview() -> MockClipboardPreview {
     }
 }
 
-/// Honest offline MCP sync metadata.
-pub fn sync_info() -> MockSyncInfo {
-    MockSyncInfo {
-        connected: false,
-        mode_label: MOCK_SYNC_MODE_LABEL,
-        note: MOCK_SYNC_NOTE,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,14 +980,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn sync_metadata_is_honestly_offline() {
-        let info = sync_info();
-        assert!(!info.connected);
-        assert_eq!(info.mode_label, "LOCAL · MCP OFFLINE");
-        assert!(info.note.contains("MCP"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Headless end-to-end desktop smoke harness (`open-essential`).
+//! Headless end-to-end desktop smoke harness (`essencia-desktop`).
 //!
 //! Exercises the exact desktop runtime stack (`AppState`, `update_with_effects`,
 //! `StoreRuntime` SQLite/FTS5, `AiRuntime`, `IpcServer`, and Iced root view
@@ -201,7 +201,6 @@ fn smoke_boot_renders_all_views_settings_tabs_and_themes() {
         SettingsTab::Hotkeys,
         SettingsTab::Storage,
         SettingsTab::PeerSync,
-        SettingsTab::Integrations,
         SettingsTab::About,
     ];
 

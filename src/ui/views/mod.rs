@@ -779,8 +779,7 @@ pub fn context_menu_target_visible(state: &AppState, target: &ContextMenuTarget)
 }
 
 /// One flat menu row: semibold `BODY` label on the shared
-/// [`list_row_button`] chrome; `None` renders it inert (e.g. Delete while
-/// Essential MCP is connected).
+/// [`list_row_button`] chrome; `None` renders it inert.
 fn context_menu_item(
     mode: ThemeMode,
     label: &'static str,
@@ -824,8 +823,8 @@ fn context_menu_subitem(
 /// `CloseOverlay` tier in the core) plus the menu card pinned at the anchor
 /// — the last tracked cursor position. Captures offer Edit, an expandable
 /// Share submenu (Copy as Plaintext / Copy as Markdown), and Move to Trash;
-/// collections offer Share plus Delete collection (manual collections only,
-/// hidden while MCP is connected). Every item rides shared button chrome —
+/// collections offer Share plus Delete collection (manual collections only).
+/// Every item rides shared button chrome —
 /// zero inline style closures.
 pub fn context_menu_overlay<'a>(
     state: &'a AppState,
@@ -904,7 +903,7 @@ pub fn context_menu_overlay<'a>(
                 .iter()
                 .find(|collection| collection.id == *id)
                 .is_some_and(|collection| collection.smart);
-            if !smart && !state.sync_status.connected {
+            if !smart {
                 items.push(divider_subtle(mode).into());
                 items.push(context_menu_item(
                     mode,

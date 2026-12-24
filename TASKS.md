@@ -50,9 +50,9 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   `SpaceEvent`, `SpaceTask` across `Upcoming`/`Overdue`/`Completed`,
   `Collection` manual & smart, `ClipboardPreview`, `QuickCaptureDraft`,
   `SyncStatus`, `PendingChange` — 100% synthetic local sample data).
-- [x] `SpaceService` facade + pluggable `SyncAdapter` trait (`OfflineMcpAdapter`)
+- [x] `SpaceService` facade + pluggable `SyncAdapter` trait (`LocalSyncAdapter`)
   in `src/services/mod.rs` delegating to honest offline mock data in
-  `src/integrations/mock.rs` (`LOCAL · MCP OFFLINE`).
+  `src/integrations/mock.rs` (`LOCAL · OFFLINE`).
 - [x] Desktop Essential Space UI shell in `src/ui/views/` (`sidebar.rs`,
   `for_you.rs`, `library.rs`, `inspector.rs`, `collections.rs`, `settings.rs`,
   `modals.rs`, `media.rs`, `mod.rs`): fixed 260px sidebar with top geometric
@@ -62,7 +62,7 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   + 2-column masonry grid (two independent-height columns via the pure
   `masonry_columns` partition), 340px right Detail Inspector (uppercase Doto
   summary, tasks, links, related captures, collections, delete), `Collections`,
-  and `Settings` (appearance + MCP connection status).
+  and `Settings` (appearance + honest local sync status).
 - [x] Centered modal overlays replace the old inline panels: playful centered
   Quick Capture dialog and dead-middle Spotlight Search (`modals.rs`) —
   Round 1: one unified widget tree with a stable input `Id` so focus, caret,
@@ -82,16 +82,19 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 
 ## Phase 5 — Persistence (SQLite + FTS5) — ✅ done (2026-12-07)
 - [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` + `iced/tokio` (`rust-version = 1.94`, ADR-0002).
-- [x] MCP-ready, source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 BM25 search (`src/database`), std platform data path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
+- [x] Source-scoped SQLite schema & triggers (`migrations/0001_initial.sql`), FTS5 BM25 search (`src/database`), std platform data path (`src/platform`), and `SpaceStore` + `WorkspaceSnapshot` (`src/services/store.rs`).
 - [x] Opaque `StoreRuntime` & `AppEffect` persistence pipeline (`src/app/store_runtime.rs`, `src/app/mod.rs`), `--db <path>` / `--memory` CLI flags with session-only `--dark`/`--no-motion` overrides (`src/ui/mod.rs`), Settings DB location + Clear workspace, and non-destructive persistence error banners.
 
-## Phase 6 — Essential Space MCP client & OAuth 2.1 — 🔄 in progress (client proven against server; upstream account gate active)
-- [x] Verified read-only MCP v1.0 discovery against `https://mcp.essential.com/mcp` (`docs/MCP_SPEC.md`, 13 tools, OAuth 2.1 PKCE + RFC 7591 at `https://mcp.nothing.tech`).
-- [x] Adopted `reqwest 0.13.5` + `keyring 4.2.0` + `uuid`/`sha2`/`base64`/`url` (ADR-0003).
-- [x] OAuth 2.1 PKCE (`S256`) + desktop loopback + manual callback URL fallback + OS keyring token store (`src/integrations/mcp/`).
-- [x] Live JSON-RPC 2.0 client for all 13 verified Essential MCP tools (`essential_health`, `essential_search`, records/summary/transcript, notes, confirmed todos CRUD + AI suggestions) with automatic `401` refresh and `409` optimistic-concurrency handling.
-- [x] Capability-gated `services` / `app` / Settings / Inspector / Quick Capture UI wiring.
-- [ ] Live end-to-end test against user's Essential Space account + optional offline SQLite mirror integration.
+## Phase 6 — Essential Space MCP client & OAuth 2.1 — ❌ removed (2026-12-24)
+The optional Essential Space cloud MCP integration was retired before the
+public release: Essencia is strictly local-first with device-to-device Peer
+Sync as the only cross-device path. Removed: `src/integrations/mcp/`,
+`src/services/mcp.rs`, `src/app/mcp_runtime.rs`, `src/app/handlers/mcp.rs`,
+`src/ui/views/settings/integrations.rs`, `docs/MCP_SPEC.md`, the
+`McpMessage`/`McpEffect` families, the Settings → Integrations tab, and the
+`url` dependency. `SyncInfo`/`SyncAdapter`/`LocalSyncAdapter` remain as honest
+offline stubs (`LOCAL · OFFLINE`). Historical detail lives in the git history
+and in ADR-0003 (immutable; left as written).
 
 ## Phase 6b — Peer sync, backup parity, prompt v5 — ✅ done (2026-12-12 → 2026-12-16)
 Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
@@ -189,8 +192,8 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
 
 ## Phase 9 — Release hardening — 🔄 in progress (3-OS CI matrix + Linux release shipped 2026-12-16)
 - [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as
-  `open-essential` with the sibling `essencia-mobile` beside it
-  (`vars.ESSENCIA_MOBILE_REPO`, default `<owner>/essencia-mobile`, optional
+  `essencia-desktop` with the sibling `essencia-mobile` beside it
+  (`vars.ESSENCIA_MOBILE_REPO`, default `<owner>/essencia`, optional
   `secrets.ESSENCIA_MOBILE_TOKEN` for a private sibling), now on a
   `fail-fast: false` **3-OS matrix: `ubuntu-latest`, `windows-latest`,
   `macos-14`**. `AWS_LC_SYS_USE_SYSTEM=0` on every OS; apt build deps

@@ -1,8 +1,7 @@
 //! OS keyring identity store for the Peer Sync engine (Phase B1 / D5).
 //!
 //! A device's peer-sync identity is the pair `(DeviceId, VaultKey)` that the
-//! sync engine signs and seals its event log with. Following the MCP OAuth
-//! token rule (`crate::integrations::mcp::keyring`), this material lives
+//! sync engine signs and seals its event log with. Secret material lives
 //! strictly inside the platform credential store (Secret Service on Linux,
 //! Keychain on macOS, Credential Manager on Windows) via `keyring 4.2` —
 //! the vault key is never written to SQLite, config files, or logs.
@@ -21,7 +20,7 @@ use essencia_core::ids::DeviceId;
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 
-/// Service name registered in the OS credential store (shared with MCP).
+/// Service name registered in the OS credential store.
 pub const PEER_SYNC_KEYRING_SERVICE: &str = "essencia";
 /// Account name for the active peer-sync identity entry.
 pub const PEER_SYNC_KEYRING_ACCOUNT: &str = "peer-sync-identity-v1";

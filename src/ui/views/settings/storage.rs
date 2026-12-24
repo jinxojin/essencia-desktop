@@ -5,7 +5,7 @@
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
 //! SQLite storage with backup/export/import and workspace clear, Peer Sync
-//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! pairing/LAN/UFW helpers, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
 //! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
@@ -49,7 +49,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         card_title(mode, "On this device"),
         card_description(
             mode,
-            "Nothing leaves this machine unless Essential MCP is connected.",
+            "Nothing leaves this machine; Essencia has no cloud sync.",
         ),
         divider_subtle(mode).into(),
         meta_pair(mode, "Database".to_owned(), location).into(),
@@ -244,11 +244,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
                 mode,
                 ButtonVariant::Destructive,
                 "Clear workspace",
-                if state.sync_status.connected {
-                    None
-                } else {
-                    Some(AppMessage::RequestClearWorkspace)
-                },
+                Some(AppMessage::RequestClearWorkspace),
             )
             .into(),
         );

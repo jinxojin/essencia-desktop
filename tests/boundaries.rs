@@ -1,6 +1,6 @@
 //! Integration tests across the 5-layer boundaries: pure app state drives
 //! theme selection, boundary stub types stay inert, layer isolation is
-//! enforced by source inspection, MCP sync stays honestly offline, and the
+//! enforced by source inspection, local sync stays honestly offline, and the
 //! Essential Space mock flows work end-to-end.
 
 use essencia::app::{
@@ -11,7 +11,7 @@ use essencia::app::{
 use essencia::database::DatabaseConfig;
 use essencia::integrations::IntegrationRegistry;
 use essencia::platform::PlatformTarget;
-use essencia::services::{OfflineMcpAdapter, ServiceRegistry, SpaceService, SyncAdapter};
+use essencia::services::{LocalSyncAdapter, ServiceRegistry, SpaceService, SyncAdapter};
 use essencia::ui::theme::{DARK_TOKENS, EXTRA_DARK_TOKENS, LIGHT_TOKENS, palette_for, theme_for};
 
 #[test]
@@ -94,7 +94,6 @@ fn app_layer_stays_pure_rust() {
     for rel in [
         "src/app/mod.rs",
         "src/app/domain.rs",
-        "src/app/mcp_runtime.rs",
         "src/app/store_runtime.rs",
         "src/app/ai_runtime.rs",
         "src/app/ipc_runtime.rs",
@@ -105,7 +104,6 @@ fn app_layer_stays_pure_rust() {
         "src/app/handlers/captures.rs",
         "src/app/handlers/ai.rs",
         "src/app/handlers/peer_sync.rs",
-        "src/app/handlers/mcp.rs",
         "src/app/handlers/hotkeys.rs",
         "src/app/handlers/backup.rs",
         "src/app/tests/mod.rs",
@@ -224,7 +222,6 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/services/ai_supervisor/whisper_installer.rs",
         "src/services/media.rs",
         "src/services/blobs.rs",
-        "src/services/mcp.rs",
         "src/services/store.rs",
         "src/services/peer_sync.rs",
         "src/services/datetime.rs",
@@ -265,11 +262,6 @@ fn services_and_integrations_layers_stay_one_way() {
         "src/integrations/ai/llm.rs",
         "src/integrations/ai/catalog.rs",
         "src/integrations/ai/downloader.rs",
-        "src/integrations/mcp/mod.rs",
-        "src/integrations/mcp/types.rs",
-        "src/integrations/mcp/keyring.rs",
-        "src/integrations/mcp/oauth.rs",
-        "src/integrations/mcp/client.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(!source.contains("use iced") && !source.contains("iced::"));
@@ -311,7 +303,6 @@ fn ui_layer_touches_only_app_and_iced() {
         "src/ui/views/settings/hotkeys.rs",
         "src/ui/views/settings/storage.rs",
         "src/ui/views/settings/peer_sync.rs",
-        "src/ui/views/settings/integrations.rs",
         "src/ui/views/settings/about.rs",
         "src/ui/views/media.rs",
         "src/ui/components/surfaces.rs",
@@ -348,10 +339,10 @@ fn ui_layer_touches_only_app_and_iced() {
 
 #[test]
 fn offline_sync_metadata_is_honest() {
-    let info = OfflineMcpAdapter.status();
+    let info = LocalSyncAdapter.status();
     assert!(!info.connected);
-    assert_eq!(info.mode_label, "LOCAL · MCP OFFLINE");
-    assert!(info.note.contains("No Essential Space MCP server"));
+    assert_eq!(info.mode_label, "LOCAL · OFFLINE");
+    assert!(info.note.contains("cloud sync"));
     assert!(info.note.contains("stays on this device"));
 }
 
@@ -398,11 +389,11 @@ fn space_service_and_boot_start_empty() {
 fn sync_adapter_boundary_is_pluggable_and_honestly_offline() {
     let service = SpaceService::new();
     assert!(!service.sync_status().connected);
-    assert_eq!(service.sync_status().mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(service.sync_status().mode_label, "LOCAL · OFFLINE");
 
-    let adapter: Box<dyn SyncAdapter> = Box::new(OfflineMcpAdapter);
+    let adapter: Box<dyn SyncAdapter> = Box::new(LocalSyncAdapter);
     assert!(!adapter.status().connected);
-    assert_eq!(adapter.status().mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(adapter.status().mode_label, "LOCAL · OFFLINE");
 }
 
 #[test]
@@ -502,14 +493,14 @@ fn end_to_end_essential_space_flow() {
 
     // Sync stays honest and offline through every local mutation.
     assert!(!state.sync_status.connected);
-    assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(state.sync_status.mode_label, "LOCAL · OFFLINE");
 }
 
 #[test]
 fn initial_status_is_honest_about_local_offline_space() {
     let state = boot();
     assert_eq!(state.status, app::INITIAL_STATUS);
-    assert!(state.status.contains("MCP offline"));
+    assert!(state.status.contains("Local space"));
     assert!(state.status.contains("synthetic"));
 }
 

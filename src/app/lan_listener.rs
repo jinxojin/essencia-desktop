@@ -46,8 +46,8 @@ pub(super) fn is_local_write_effect(effect: &AppEffect) -> bool {
 }
 
 /// Opaque async handle bridging local [`AppEffect`]s to [`SpaceStore`]
-/// (SQLite + FTS5 persistence). MCP effects belong to [`super::McpRuntime`]
-/// and are ignored here.
+/// (SQLite + FTS5 persistence). Effects owned by other runtimes are
+/// ignored here.
 /// Cooperative cancellation for the foreground LAN listener (Phase
 /// B4b-2): the listen task selects on [`LanCancelToken::wait`] while
 /// blocked accepting a peer, so toggling the listener off lands
@@ -384,8 +384,8 @@ impl StoreRuntime {
 
     /// Waits for the next LAN-listener lane event and delivers it
     /// (pair prompt, accepted-peer notice, expiry clear, or session
-    /// finish; mirrors `McpRuntime::await_loopback`). `None` when the
-    /// listener was toggled off (or never started) with no events queued.
+    /// finish). `None` when the listener was toggled off (or never
+    /// started) with no events queued.
     pub async fn await_lan_listen(self) -> Option<AppMessage> {
         loop {
             if let Some(message) = self.lan_events.lock().await.pop_front() {

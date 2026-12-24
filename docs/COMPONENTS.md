@@ -197,8 +197,8 @@ never adds a second floating surface.
 ## DrillDownSettings
 
 Mobile-style drill-down settings: one tab per screen from `SettingsTab::ALL`
-(Appearance, Local AI, Hotkeys, Storage, Peer Sync, Integrations, About) —
-seven tabs — never a long scroll of stacked sections. Anatomy: back header
+(Appearance, Local AI, Hotkeys, Storage, Peer Sync, About) —
+six tabs — never a long scroll of stacked sections. Anatomy: back header
 (Ghost back button + tab
 name `UI_FONT_SEMIBOLD` md=18), tab rows body 14 semibold with one-line
 description small `text_secondary`, selected row surface_raised.
@@ -321,8 +321,8 @@ width inside surface panels), so no single-row multi-column cramping:
   below the collection name instead of sharing one row.
 - The voice player is two rows: Play/Pause + `MM:SS / MM:SS` readout on
   Row 1, full-width seek slider on Row 2.
-- Footer states the persistence truth (`local SQLite · …`, session-only
-  local space, or `Connected to Essential Space MCP`) without echoing
+- Footer states the persistence truth (`local SQLite · …` or session-only
+  local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
   stay neutral icon buttons — never red.
 
@@ -359,7 +359,7 @@ controls, and custom path fields (src/ui/views/settings.rs).
 
 The device-to-device surface (`views::settings::peer_sync_panel`), rendered
 as one `surface_panel` column of section labels, `meta_pair` rows, and
-toggles. It reports **only** direct sync state — never Essential MCP status
+toggles. It reports **only** direct sync state — never cloud status
 and never `sync_status.mode_label`.
 
 - Header: `PEER SYNC` label + one SMALL explainer ("pairing codes carry this
@@ -422,8 +422,8 @@ docs/ARCHITECTURE.md §Backup.
   `button()` with custom styles, no inline `container::Style` closures.
 - Row typography is the DataRow spec everywhere (UI body title, MONO
   caption metadata), shared across views.
-- Sync status (`sync_status.mode_label`, `LOCAL · MCP OFFLINE`) is stated in
-  exactly two places — the Sidebar brand header and Settings → Integrations.
+- Sync status (`sync_status.mode_label`, `LOCAL · OFFLINE`) is stated in
+  exactly one place — the Sidebar brand header.
   View heroes and sublines (For You included) never duplicate it, and
   Settings → Peer Sync never borrows it (its status line describes direct
   device-to-device sync only).

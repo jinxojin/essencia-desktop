@@ -5,7 +5,7 @@
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
 //! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! pairing/LAN/UFW helpers, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
 //! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
@@ -44,7 +44,7 @@ const OPEN_SOURCE_LICENSE_ROWS: [(&str, &str); 6] = [
     ),
     ("iced · tokio · tracing · tracing-subscriber · ashpd", "MIT"),
     (
-        "sqlx · serde · serde_json · chrono · url · base64 · sha2 · qrcode · reqwest · iroh · keyring · arboard",
+        "sqlx · serde · serde_json · chrono · base64 · sha2 · qrcode · reqwest · iroh · keyring · arboard",
         "MIT OR Apache-2.0",
     ),
     ("global-hotkey · mdns-sd · uuid", "Apache-2.0 OR MIT"),

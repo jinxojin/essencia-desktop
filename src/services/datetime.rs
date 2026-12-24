@@ -7,7 +7,7 @@
 //! deterministic against a fixed wall clock.
 //!
 //! Stored timestamp format is the floating local `YYYY-MM-DDTHH:MM:SS`
-//! wire shape used by Essential Space MCP `dueDate` (ADR-0004).
+//! wire shape (ADR-0004).
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 

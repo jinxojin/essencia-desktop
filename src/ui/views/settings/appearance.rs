@@ -5,7 +5,7 @@
 //! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
 //! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
 //! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, Essential MCP integration, and About licenses.
+//! pairing/LAN/UFW helpers, and About licenses.
 //! Load-state preview controls are showcase-only (examples/design_showcase.rs),
 //! never rendered here. Styling is delegated to Layer 2 primitives and
 //! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce

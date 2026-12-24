@@ -13,12 +13,6 @@ use iced::{Alignment, Element, Length};
 
 use super::{capture_card, list_row_button, owned_row, scroll_body, section_label};
 
-/// Collection deletion is a local-store operation: hidden while Essential MCP
-/// is connected, where the app layer rejects `AppMessage::DeleteCollection`.
-fn allows_collection_delete(state: &AppState) -> bool {
-    !state.sync_status.connected
-}
-
 /// Wraps a collection row in a right-press hotspot that raises the context
 /// menu (Share → Copy as Plaintext / Markdown, Delete collection). Left
 /// presses keep selecting the collection through the inner list-row button.
@@ -37,7 +31,6 @@ fn wrap_collection_right_press(
 pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let can_delete_collections = allows_collection_delete(state);
 
     let controls = Row::with_children(vec![
         container(labeled_input(
@@ -122,7 +115,7 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                         ])
                         .align_y(Alignment::Center)
                         .spacing(spacing::SM)
-                    } else if can_delete_collections {
+                    } else {
                         owned_row(vec![
                             row,
                             icon_button(
@@ -137,8 +130,6 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                         ])
                         .align_y(Alignment::Center)
                         .spacing(spacing::SM)
-                    } else {
-                        owned_row(vec![row])
                     };
                     let row = wrap_collection_right_press(row.into(), collection.id.clone());
                     if index > 0 {
@@ -267,7 +258,6 @@ mod tests {
     #[test]
     fn collections_offers_delete_for_manual_collections_only() {
         let mut state = boot_with_theme(ThemeMode::Dark);
-        assert!(allows_collection_delete(&state));
         let smart = state.collections.iter().any(|c| c.smart);
         assert!(smart, "sample workspace seeds a smart collection");
 
@@ -287,12 +277,6 @@ mod tests {
             "manual collection delete dispatch removes it"
         );
         let _element: Element<'_, AppMessage> = collections(&state);
-
-        // Connected MCP: the delete affordance is hidden, view still renders.
-        let mut connected = boot_with_theme(ThemeMode::Dark);
-        connected.sync_status.connected = true;
-        assert!(!allows_collection_delete(&connected));
-        let _element: Element<'_, AppMessage> = collections(&connected);
     }
 
     #[test]

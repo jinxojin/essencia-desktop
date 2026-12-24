@@ -12,8 +12,8 @@ use iced::widget::{Column, Row, Space, button, column, container, image, slider,
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, McpMessage, TaskStatus,
-    ThemeMode, format_mm_ss,
+    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, TaskStatus, ThemeMode,
+    format_mm_ss,
 };
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated, clickable_chip,
@@ -45,14 +45,10 @@ pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
 }
 
 /// Honest footer copy — never echoes `sync_status.mode_label`, which lives
-/// only in the Sidebar brand header and Settings → Integrations
-/// (DESIGN_SYSTEM rule 8). A connected MCP reports its own connection
-/// truth; a store-backed local space persists immediately; an in-memory
-/// local space states that changes stay in this session.
+/// only in the Sidebar brand header (DESIGN_SYSTEM rule 8). A store-backed
+/// local space persists immediately; an in-memory local space states that
+/// changes stay in this session.
 fn footer_note(state: &AppState) -> String {
-    if state.sync_status.connected {
-        return "Connected to Essential Space MCP".to_owned();
-    }
     if state.store_backed {
         return "local SQLite · changes persist immediately".to_owned();
     }
@@ -310,13 +306,11 @@ pub fn inspector_with_motion<'a>(
         }
         if let Some(duration) = &capture.audio_duration {
             // A local WAV memo copied into the media directory plays honestly:
-            // say it is saved locally instead of blaming a missing MCP server.
+            // say it is saved locally instead of implying anything unavailable.
             let cue = if capture.audio_path.is_some() {
                 format!("{duration} voice memo · saved locally")
-            } else if state.sync_status.connected {
-                format!("{duration} recording · audio download not exposed by Essential MCP v1.0")
             } else {
-                format!("{duration} voice memo · audio playback needs an MCP server")
+                format!("{duration} voice memo")
             };
             original = original.push(
                 text(cue)
@@ -394,7 +388,6 @@ pub fn inspector_with_motion<'a>(
     };
 
     let linked: Vec<&crate::app::SpaceTask> = app::tasks_for_capture(state, &capture.id);
-    let can_delete_tasks = !state.sync_status.connected;
     // Narrow panel: an empty LINKED TASKS card populates a quiet honest line
     // instead of rendering a hollow header-only panel.
     let task_rows: Vec<Element<'static, AppMessage>> = if linked.is_empty() {
@@ -461,24 +454,20 @@ pub fn inspector_with_motion<'a>(
                         task.id.clone(),
                     ))),
                 );
-                let row = if can_delete_tasks {
-                    owned_row(vec![
-                        row,
-                        icon_button(
-                            mode,
-                            ButtonVariant::Ghost,
-                            "×",
-                            "Delete task",
-                            Some(AppMessage::Capture(CaptureMessage::DeleteTask(
-                                task.id.clone(),
-                            ))),
-                        ),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::SM)
-                } else {
-                    owned_row(vec![row])
-                };
+                let row = owned_row(vec![
+                    row,
+                    icon_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "×",
+                        "Delete task",
+                        Some(AppMessage::Capture(CaptureMessage::DeleteTask(
+                            task.id.clone(),
+                        ))),
+                    ),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM);
                 if index > 0 {
                     column![divider_subtle(mode), row]
                         .spacing(spacing::XS)
@@ -602,192 +591,26 @@ pub fn inspector_with_motion<'a>(
     .spacing(spacing::XS);
     let collections = surface_panel(mode, collections).width(Length::Fill);
 
-    let detail_opt = state.capture_details.get(&capture.id);
-    let mut mcp_panels: Vec<Element<'static, AppMessage>> = Vec::new();
-    if let Some(detail) = detail_opt {
-        if detail.loading {
-            mcp_panels.push(
-                surface_panel(
-                    mode,
-                    text("Loading full detail from Essential MCP…")
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill),
-                )
-                .width(Length::Fill)
-                .into(),
-            );
-        }
-        if !detail.key_points.is_empty() {
-            let mut items: Vec<Element<'static, AppMessage>> =
-                vec![section_label(mode, "KEY POINTS")];
-            items.extend(detail.key_points.iter().map(|pt| {
-                text(format!("• {pt}"))
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into()
-            }));
-            mcp_panels.push(
-                surface_panel(mode, Column::with_children(items).spacing(spacing::XS))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        if !detail.attachments.is_empty() {
-            let mut items: Vec<Element<'static, AppMessage>> =
-                vec![section_label(mode, "ATTACHMENTS")];
-            items.extend(detail.attachments.iter().map(|att| {
-                text(att.clone())
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill)
-                    .into()
-            }));
-            mcp_panels.push(
-                surface_panel(mode, Column::with_children(items).spacing(spacing::XS))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        if !detail.todo_suggestions.is_empty() {
-            let can_write = state.sync_status.capabilities.can_write_todos;
-            let mut items: Vec<Element<'static, AppMessage>> = vec![
-                Row::with_children(vec![
-                    section_label(mode, "SUGGESTED TASKS"),
-                    ai_processing_badge(mode, "AI SUGGESTED"),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .into(),
-            ];
-            for sug in &detail.todo_suggestions {
-                let row = Row::with_children(vec![
-                    column![
-                        text(sug.content.clone())
-                            .font(UI_FONT)
-                            .size(typography::SMALL)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill),
-                        text(sug.due_label.clone())
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted)),
-                    ]
-                    .spacing(spacing::XS)
-                    .width(Length::Fill)
-                    .into(),
-                    action_button(
-                        mode,
-                        ButtonVariant::Primary,
-                        "Accept",
-                        if can_write {
-                            Some(AppMessage::Mcp(McpMessage::McpAcceptTodoSuggestion {
-                                record_id: sug.record_id.clone(),
-                                suggestion_id: sug.suggestion_id.clone(),
-                            }))
-                        } else {
-                            None
-                        },
-                    )
-                    .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM);
-                items.push(row.into());
-            }
-            mcp_panels.push(
-                surface_panel(mode, Column::with_children(items).spacing(spacing::SM))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-    }
-
-    if state.sync_status.connected
-        && capture.kind == CaptureKind::Voice
-        && state.sync_status.capabilities.can_read_records
-    {
-        let mut items: Vec<Element<'static, AppMessage>> = vec![section_label(mode, "TRANSCRIPT")];
-        let loading_tx = detail_opt.is_some_and(|d| d.loading_transcript);
-        let has_more = detail_opt.is_some_and(|d| d.transcript_has_more);
-        let existing = detail_opt.and_then(|d| d.transcript.as_ref());
-        if let Some(tx) = existing {
-            items.push(
-                text(tx.clone())
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        if loading_tx {
-            items.push(
-                text("Loading transcript passage…")
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .into(),
-            );
-        } else if existing.is_none() || has_more {
-            let label = if existing.is_none() {
-                "Load transcript"
-            } else {
-                "Load next passage"
-            };
-            items.push(
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    label,
-                    Some(AppMessage::Mcp(McpMessage::McpLoadTranscript(
-                        capture.id.clone(),
-                    ))),
-                )
-                .into(),
-            );
-        }
-        mcp_panels.push(
-            surface_panel(mode, Column::with_children(items).spacing(spacing::SM))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-
     // Slice 3 (UI polish): the soft-delete region is a neutral side-by-side
     // icon pair — pencil `Edit capture` on the LEFT, bin `Move to Trash`
     // beside it. Trash is reversible (`TrashCapture`, 30-day undo window;
     // permanent purge lives in the Trash view), so neither button carries
     // the red `Destructive` fill. Hidden while the inline editor is open
-    // (don't trash mid-edit); a read-only MCP source swaps the bin for an
-    // honest read-only note while Edit stays available (local editing).
-    let mut action_children: Vec<Element<'static, AppMessage>> = vec![edit_icon_button(
-        mode,
-        Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
-            capture.id.clone(),
-        ))),
-    )];
-    if state.sync_status.connected && !state.sync_status.capabilities.can_delete_capture {
-        action_children.push(
-            text("Recordings and notes are read-only in Essential MCP v1.0.")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
-    } else {
-        action_children.push(trash_icon_button(
+    // (don't trash mid-edit).
+    let action_children: Vec<Element<'static, AppMessage>> = vec![
+        edit_icon_button(
+            mode,
+            Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
+                capture.id.clone(),
+            ))),
+        ),
+        trash_icon_button(
             mode,
             Some(AppMessage::Capture(CaptureMessage::TrashCapture(
                 capture.id.clone(),
             ))),
-        ));
-    }
+        ),
+    ];
     let delete_section: Element<'static, AppMessage> = container(
         Row::with_children(action_children)
             .spacing(spacing::SM)
@@ -809,7 +632,6 @@ pub fn inspector_with_motion<'a>(
         sections.push(tags);
     }
     sections.push(original);
-    sections.extend(mcp_panels);
     sections.push(tasks.into());
     sections.push(related.into());
     if !state.collections.is_empty() {
@@ -927,7 +749,7 @@ mod tests {
         let capture = app::selected_capture(&blank).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&blank, capture);
 
-        // A locally saved memo shows the honest copy, not the MCP placeholder.
+        // A locally saved memo shows the honest local copy.
         let mut voice = with_selection(ThemeMode::Light, "cap-voice-1");
         if let Some(capture) = voice.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
             capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
@@ -1050,19 +872,6 @@ mod tests {
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
 
-        // Connected MCP: the footer states the connection truth without
-        // echoing the sync mode label (rule 8); delete affordance hidden.
-        let mut connected = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
-        connected.sync_status.connected = true;
-        let connected_note = footer_note(&connected);
-        assert_eq!(connected_note, "Connected to Essential Space MCP");
-        assert!(
-            !connected_note.contains(connected.sync_status.mode_label),
-            "footer must not duplicate the sync mode label: {connected_note}"
-        );
-        let capture = app::selected_capture(&connected).unwrap();
-        let _element: Element<'_, AppMessage> = inspector(&connected, capture);
-
         // In-memory local mode states that changes stay in this session.
         let memory = with_selection(ThemeMode::Dark, "cap-voice-1");
         assert_eq!(
@@ -1086,38 +895,6 @@ mod tests {
             AppMessage::Capture(CaptureMessage::DeleteTask(task.clone())),
         );
         assert!(!state.tasks.iter().any(|t| t.id == task));
-        let capture = app::selected_capture(&state).unwrap();
-        let _element: Element<'_, AppMessage> = inspector(&state, capture);
-    }
-
-    #[test]
-    fn inspector_renders_mcp_key_points_suggestions_and_transcript() {
-        use crate::app::{CaptureDetail, TodoSuggestion};
-        let mut state = with_selection(ThemeMode::Dark, "cap-voice-1");
-        state.sync_status.connected = true;
-        state.sync_status.capabilities.can_read_records = true;
-        state.sync_status.capabilities.can_write_todos = true;
-        state.sync_status.capabilities.can_delete_capture = false;
-        state.capture_details.insert(
-            "cap-voice-1".to_owned(),
-            CaptureDetail {
-                loading: false,
-                loaded: true,
-                key_points: vec!["Ship OAuth PKCE".to_owned()],
-                attachments: vec!["notes.pdf (application/pdf)".to_owned()],
-                todo_suggestions: vec![TodoSuggestion {
-                    suggestion_id: "sug-1".to_owned(),
-                    record_id: "cap-voice-1".to_owned(),
-                    content: "Accept AI suggestion".to_owned(),
-                    priority: Some("HIGH".to_owned()),
-                    due_label: "Tomorrow".to_owned(),
-                }],
-                transcript: Some("Sample transcript passage.".to_owned()),
-                transcript_next_offset: Some(26),
-                transcript_has_more: true,
-                loading_transcript: false,
-            },
-        );
         let capture = app::selected_capture(&state).unwrap();
         let _element: Element<'_, AppMessage> = inspector(&state, capture);
     }

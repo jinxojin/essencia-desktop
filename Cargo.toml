@@ -31,7 +31,6 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runti
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 
 # ADR-0007: Wayland portal global shortcuts (Tier 2). Pure-Rust zbus + tokio,

@@ -6,7 +6,7 @@
 //! Mirrors [`super::store_runtime`]: the handle is `Clone`, shared across
 //! clones via `Arc`, and every return value is an app-domain
 //! [`AppMessage`]. Media effects live under [`CaptureEffect`] and AI
-//! effects under [`AiEffect`]; store and MCP effects are ignored here.
+//! effects under [`AiEffect`]; store effects are ignored here.
 //!
 //! Strict isolation: only `std`, `tokio`, and `crate::services` — never
 //! `crate::platform`, `crate::integrations`, `crate::database`, or `iced`.

@@ -1,11 +1,10 @@
 //! Layer 5 — modular Quick Capture AI pipeline (ADR-0005).
 //!
 //! [`CaptureProcessor`] is the single interface shared by the local AI
-//! stack ([`LocalAiProcessor`], delegating to `crate::integrations::ai`)
-//! and the future Nothing Essential Space MCP upload adapter
-//! ([`McpUploadSlot`]). When the local models are unreachable the pipeline
-//! falls back to the deterministic chrono-based extraction here so
-//! captures are never lost (`ai_status = "fallback"`).
+//! stack ([`LocalAiProcessor`], delegating to `crate::integrations::ai`).
+//! When the local models are unreachable the pipeline falls back to the
+//! deterministic chrono-based extraction here so captures are never lost
+//! (`ai_status = "fallback"`).
 //!
 //! Strict isolation: no `iced`, no UI layer, no application layer.
 
@@ -947,7 +946,7 @@ pub struct CapturePipelineOutput {
 }
 
 /// Shared interface for every capture-intelligence backend: the local AI
-/// stack today and a future MCP upload adapter tomorrow (ADR-0005 § 1).
+/// stack (ADR-0005 § 1).
 /// Note: `async fn` in a trait makes this interface non-object-safe; use
 /// enum dispatch through [`CapturePipeline`] instead of `dyn`.
 pub trait CaptureProcessor {
@@ -1071,28 +1070,11 @@ fn whisper_ocr_hint(ocr_text: &str) -> Option<String> {
     (!hint.is_empty()).then_some(hint)
 }
 
-/// Documented extension point for the Nothing Essential Space MCP upload
-/// adapter (ADR-0005 § 1): when a future MCP v1.1 exposes
-/// `create_recording` / `create_note`, a new adapter in the integrations
-/// layer implements [`CaptureProcessor`] and swaps in through
-/// [`CapturePipeline::Mcp`] without touching the UI or app state. Until
-/// then this slot honestly stays on the deterministic fallback path.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct McpUploadSlot;
-
-impl CaptureProcessor for McpUploadSlot {
-    async fn process(&self, input: CapturePipelineInput) -> CapturePipelineOutput {
-        fallback_process(&input, now_local())
-    }
-}
-
 /// Enum-dispatched pipeline selector so callers stay object-safe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturePipeline {
     /// Local Gemma 4 E2B + Whisper stack (default desktop capture path).
     Local(LocalAiProcessor),
-    /// Reserved Nothing Essential Space MCP upload slot.
-    Mcp(McpUploadSlot),
 }
 
 impl Default for CapturePipeline {
@@ -1105,7 +1087,6 @@ impl CaptureProcessor for CapturePipeline {
     async fn process(&self, input: CapturePipelineInput) -> CapturePipelineOutput {
         match self {
             Self::Local(processor) => processor.process(input).await,
-            Self::Mcp(processor) => processor.process(input).await,
         }
     }
 }
@@ -1604,21 +1585,6 @@ mod tests {
         assert!(!output.ai_discarded_image);
         assert!(png.exists(), "fallback preserves the raw screenshot");
         let _ = tokio::fs::remove_file(&png).await;
-    }
-
-    #[tokio::test]
-    async fn mcp_upload_slot_placeholder_falls_back() {
-        let input = CapturePipelineInput {
-            capture_id: "cap-slot".to_owned(),
-            text: "todo: file the receipt friday".to_owned(),
-            image_path: None,
-            audio_path: None,
-        };
-        let pipeline = CapturePipeline::Mcp(McpUploadSlot);
-        let output = pipeline.process(input).await;
-        assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
-        assert_eq!(output.title, "File the receipt");
-        assert_eq!(output.extracted_tasks.len(), 1);
     }
 
     #[tokio::test]

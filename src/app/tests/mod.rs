@@ -33,7 +33,7 @@ fn boot_seeds_synthetic_space_data() {
     assert_eq!(state.collections.len(), 5);
     assert!(state.clipboard_preview.is_some());
     assert!(!state.sync_status.connected);
-    assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(state.sync_status.mode_label, "LOCAL · OFFLINE");
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn local_mutations_stay_honestly_offline() {
         AppMessage::Capture(CaptureMessage::QuickCaptureSave),
     );
     assert!(!state.sync_status.connected);
-    assert_eq!(state.sync_status.mode_label, "LOCAL · MCP OFFLINE");
+    assert_eq!(state.sync_status.mode_label, "LOCAL · OFFLINE");
 }
 
 fn reminder_task(id: &str, due_at: Option<&str>, status: TaskStatus) -> SpaceTask {
@@ -819,7 +819,7 @@ fn local_mutations_emit_store_effects() {
 }
 
 #[test]
-fn clear_workspace_requires_confirmation_and_refuses_when_connected() {
+fn clear_workspace_requires_confirmation() {
     let mut state = boot();
     let fx = update_with_effects(&mut state, AppMessage::RequestClearWorkspace);
     assert!(fx.is_empty(), "request only arms confirmation");
@@ -843,27 +843,11 @@ fn clear_workspace_requires_confirmation_and_refuses_when_connected() {
     assert!(state.events.is_empty());
     assert!(state.collections.is_empty());
     assert!(state.selected_capture.is_none());
-    // Connected refusal: no destructive effect, honest banner instead.
-    state.sync_status.connected = true;
-    let fx = update_with_effects(&mut state, AppMessage::RequestClearWorkspace);
-    assert!(fx.is_empty());
-    assert!(!state.confirming_clear_workspace);
-    assert!(state.mcp_error.is_some());
 }
 
 #[test]
-fn effect_routing_helpers_split_mcp_and_store_families() {
-    assert!(AppEffect::Mcp(McpEffect::McpCheckHealth).is_mcp());
-    assert!(!AppEffect::Mcp(McpEffect::McpCheckHealth).is_store());
-    assert!(
-        AppEffect::Mcp(McpEffect::McpSearchRemote {
-            seq: 1,
-            query: "x".to_owned()
-        })
-        .is_mcp()
-    );
+fn effect_routing_helpers_split_store_families() {
     assert!(AppEffect::StoreReloadWorkspace.is_store());
-    assert!(!AppEffect::StoreReloadWorkspace.is_mcp());
     assert!(
         AppEffect::StoreSearch {
             seq: 1,
@@ -986,7 +970,7 @@ fn store_mode_fallback_labels_drop_sample_suffix() {
 }
 
 #[test]
-fn delete_event_removes_from_state_and_refuses_when_connected() {
+fn delete_event_removes_from_state() {
     let mut state = boot();
     let fx = update_with_effects(
         &mut state,
@@ -1007,15 +991,17 @@ fn delete_event_removes_from_state_and_refuses_when_connected() {
         )
         .is_empty()
     );
-    // Connected refusal: honest banner, no destructive local effect.
-    state.sync_status.connected = true;
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::DeleteEvent("evt-2".to_owned())),
     );
-    assert!(fx.is_empty());
-    assert!(state.mcp_error.is_some());
-    assert!(state.events.iter().any(|e| e.id == "evt-2"));
+    assert_eq!(
+        fx,
+        vec![AppEffect::Capture(CaptureEffect::StoreDeleteEvent {
+            event_id: "evt-2".to_owned()
+        })]
+    );
+    assert!(!state.events.iter().any(|e| e.id == "evt-2"));
 }
 
 #[test]

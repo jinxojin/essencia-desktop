@@ -6,7 +6,6 @@ mod ai;
 mod backup;
 mod captures;
 mod hotkeys;
-mod mcp;
 mod peer_sync;
 
 /// Drop every pending inline destructive confirmation when the user leaves
@@ -15,7 +14,6 @@ fn clear_pending_confirmations(state: &mut AppState) {
     state.confirming_empty_trash = false;
     state.confirming_permanent_delete_id = None;
     state.confirming_clear_workspace = false;
-    state.confirming_mcp_disconnect = false;
     state.peer_sync.pending_unpair_device_id = None;
     state.peer_sync.vault_erase_armed = false;
     state.managed_ai.pending_delete_preset = None;
@@ -29,7 +27,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         AppMessage::Capture(message) => return captures::update(state, message),
         AppMessage::Ai(message) => return ai::update(state, message),
         AppMessage::PeerSync(message) => return peer_sync::update(state, message),
-        AppMessage::Mcp(message) => return mcp::update(state, message),
         AppMessage::Hotkey(message) => return hotkeys::update(state, message),
         AppMessage::Backup(message) => return backup::update(state, message),
         AppMessage::ToggleTheme => {
@@ -286,22 +283,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
         }
         AppMessage::OpenSearchResult(id) => {
-            // Materialise a remote hit into the library BEFORE the reset
-            // below clears Search's cached hits.
-            let remote_hit = if state.captures.iter().any(|c| c.id == id) {
-                None
-            } else {
-                state
-                    .search_overlay
-                    .mcp_search_captures
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|c| c.id == id))
-                    .cloned()
-            };
             close_search(state);
-            if let Some(hit) = remote_hit {
-                state.captures.insert(0, hit);
-            }
             if state.captures.iter().any(|c| c.id == id) {
                 if matches!(state.view, WorkspaceView::Settings | WorkspaceView::Search) {
                     state.view = WorkspaceView::Library;
@@ -357,13 +339,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
         }
         AppMessage::WorkspaceLoaded(result) => match result {
             Ok(data) => {
-                if state.sync_status.connected {
-                    // MCP priority: live connected captures/tasks are never
-                    // overwritten by local store rows.
-                    state.load_state = ViewLoadState::Ready;
-                    state.persistence_error = None;
-                    return effects;
-                }
                 let data = *data;
                 state.captures = data.captures;
                 state.tasks = data.tasks;
@@ -384,7 +359,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 refresh_custom_gguf_kinds(state);
                 state.db_location = data.db_location;
                 state.store_backed = true;
-                // Honest status: the SQLite workspace is live, MCP is not.
                 state.status = store_status(&state.db_location);
                 if let Some(selected) = state.selected_capture.as_deref()
                     && !state.captures.iter().any(|c| c.id == selected)
@@ -461,13 +435,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.persistence_error = None;
         }
         AppMessage::RequestClearWorkspace => {
-            if state.sync_status.connected {
-                state.confirming_clear_workspace = false;
-                state.mcp_error = Some(
-                    "Cannot clear the local workspace while Essential MCP is connected.".to_owned(),
-                );
-                return effects;
-            }
             state.confirming_clear_workspace = true;
             debug!("clear-workspace confirmation requested");
         }
@@ -476,12 +443,6 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 return effects;
             }
             state.confirming_clear_workspace = false;
-            if state.sync_status.connected {
-                state.mcp_error = Some(
-                    "Cannot clear the local workspace while Essential MCP is connected.".to_owned(),
-                );
-                return effects;
-            }
             state.captures.clear();
             state.tasks.clear();
             state.events.clear();

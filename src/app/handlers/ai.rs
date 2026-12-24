@@ -38,10 +38,6 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                 capture: Box::new(capture.clone()),
             }));
-            // Auto-push extracted todos to Essential MCP only while a live
-            // connection with write capability exists.
-            let push_todos =
-                state.sync_status.connected && state.sync_status.capabilities.can_write_todos;
             for extracted in processed.extracted_tasks {
                 let task_id = new_local_id();
                 let task = SpaceTask {
@@ -59,14 +55,6 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 effects.push(AppEffect::Capture(CaptureEffect::StoreSaveTask {
                     task: Box::new(task),
                 }));
-                if push_todos {
-                    let due_hint = (extracted.due_label != AI_NO_DUE_LABEL)
-                        .then(|| extracted.due_label.clone());
-                    effects.push(AppEffect::Mcp(McpEffect::McpCreateTodo {
-                        content: extracted.title,
-                        due_hint,
-                    }));
-                }
             }
             debug!(capture_id = %processed.capture_id, "AI capture processed");
         }

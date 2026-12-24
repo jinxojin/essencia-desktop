@@ -494,103 +494,6 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
         fx.iter()
             .any(|e| matches!(e, AppEffect::Capture(CaptureEffect::StoreSaveTask { .. })))
     );
-    // Offline MCP: no todo push.
-    assert!(
-        !fx.iter()
-            .any(|e| matches!(e, AppEffect::Mcp(McpEffect::McpCreateTodo { .. })))
-    );
-}
-
-#[test]
-fn ai_processed_pushes_todos_only_while_mcp_is_connected() {
-    let mut state = boot();
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
-    );
-    update(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged("raw".to_owned())),
-    );
-    let sub_fx = update_with_effects(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
-    );
-    assert!(
-        sub_fx
-            .iter()
-            .any(|e| matches!(e, AppEffect::Ai(AiEffect::AiProcessCapture { .. }))),
-        "submit queues the AI pipeline"
-    );
-    let capture_id = state.captures.last().unwrap().id.clone();
-    // A live MCP connection with `todos_write` (as established by a
-    // successful workspace sync) makes the processed todos auto-push.
-    state.sync_status = SyncStatus {
-        connected: true,
-        mode_label: crate::app::MCP_CONNECTED_MODE_LABEL,
-        note: crate::app::MCP_CONNECTED_NOTE,
-        capabilities: WorkspaceCapabilities {
-            local_full: false,
-            read_only: false,
-            can_search_remote: true,
-            can_read_records: true,
-            can_read_notes: false,
-            can_read_todos: true,
-            can_write_todos: true,
-            can_delete_todos: false,
-            can_create_capture: false,
-            can_delete_capture: false,
-        },
-    };
-    let processed = AiProcessedCapture {
-        capture_id,
-        title: "File receipt".to_owned(),
-        summary: "File receipt".to_owned(),
-        body: "File receipt".to_owned(),
-        transcript: None,
-        image_asset: None,
-        ai_status: "completed".to_owned(),
-        ai_discarded_image: false,
-        extracted_tasks: vec![
-            AiExtractedTask {
-                title: "File receipt".to_owned(),
-                due_label: "No due date".to_owned(),
-                due_at: None,
-                status: TaskStatus::Upcoming,
-            },
-            AiExtractedTask {
-                title: "Pay invoice".to_owned(),
-                due_label: "friday".to_owned(),
-                due_at: None,
-                status: TaskStatus::Upcoming,
-            },
-        ],
-        tags: Vec::new(),
-    };
-    let fx = update_with_effects(
-        &mut state,
-        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
-    );
-    let todos: Vec<&AppEffect> = fx
-        .iter()
-        .filter(|e| matches!(e, AppEffect::Mcp(McpEffect::McpCreateTodo { .. })))
-        .collect();
-    assert_eq!(todos.len(), 2, "every extracted task pushes an MCP todo");
-    assert!(
-        matches!(
-            todos[0],
-            AppEffect::Mcp(McpEffect::McpCreateTodo{ content, due_hint: None })
-                if content == "File receipt"
-        ),
-        "no-due label must not leak into the due hint"
-    );
-    assert!(
-        matches!(
-            todos[1],
-            AppEffect::Mcp(McpEffect::McpCreateTodo{ due_hint: Some(hint), .. }) if hint == "friday"
-        ),
-        "real due hints ride along"
-    );
 }
 
 #[test]
@@ -1008,7 +911,6 @@ fn effect_predicates_route_media_and_ai_effects() {
         .is_ai()
     );
     assert!(AppEffect::StoreClearWorkspace.is_store());
-    assert!(AppEffect::Mcp(McpEffect::McpSyncWorkspace).is_mcp());
 }
 
 #[test]

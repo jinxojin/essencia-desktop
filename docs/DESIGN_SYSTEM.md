@@ -53,9 +53,8 @@ checkable by grep/inspection alone.
    `examples/design_showcase.rs` (and the Settings About tab by explicit
    design). Production views render real state or the honest EmptyState.
 8. **One sync-status statement per screen.** `state.sync_status.mode_label`
-   (`LOCAL · MCP OFFLINE`) lives in the Sidebar brand header and Settings →
-   Integrations only; view heroes, sublines, and section headers must never
-   duplicate it. Empty sections use the shared `empty_state` primitive —
+   (`LOCAL · OFFLINE`) lives in the Sidebar brand header only; view heroes,
+   sublines, and section headers must never duplicate it. Empty sections use the shared `empty_state` primitive —
    full-width centered container, `spacing::LG` vertical / `spacing::MD`
    horizontal token padding — never a hand-rolled left-aligned placeholder.
 9. **Narrow-panel stacking.** In the 340px Detail Inspector (and any panel
@@ -244,7 +243,7 @@ never rely on hue alone.
   viewport instead of wrapping.
 - Transient feedback is the single global floating toast (rule 11); Settings
   → Peer Sync reports direct device-to-device state only (pairing code, QR,
-  paired devices, sync counts, LAN firewall), never Essential MCP status.
+  paired devices, sync counts, LAN firewall), never cloud-sync status.
 - Mobile-only token `widgetSurface` (#1B1B1B, mobile ADR-0097) is scoped to
   launcher widgets and has **no desktop token or counterpart**; desktop keeps
   its three-tier surface scale.

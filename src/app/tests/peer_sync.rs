@@ -26,11 +26,11 @@ fn sample_peer_info() -> PeerSyncInfoData {
 }
 
 #[test]
-fn peer_sync_tab_sits_between_storage_and_integrations() {
-    assert_eq!(SettingsTab::ALL.len(), 7);
+fn peer_sync_tab_sits_between_storage_and_about() {
+    assert_eq!(SettingsTab::ALL.len(), 6);
     assert_eq!(SettingsTab::ALL[3], SettingsTab::Storage);
     assert_eq!(SettingsTab::ALL[4], SettingsTab::PeerSync);
-    assert_eq!(SettingsTab::ALL[5], SettingsTab::Integrations);
+    assert_eq!(SettingsTab::ALL[5], SettingsTab::About);
     assert_eq!(SettingsTab::PeerSync.label(), "Peer Sync");
 }
 
@@ -176,9 +176,9 @@ fn peer_sync_info_loaded_with_paired_device_still_auto_starts_off_tab() {
 }
 
 #[test]
-fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
+fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_sync_status() {
     let mut state = boot();
-    let mcp_before = state.sync_status.clone();
+    let sync_before = state.sync_status.clone();
 
     // Selecting the tab loads info exactly once (and auto-starts the
     // LAN listener so a phone can scan the pairing QR code right away).
@@ -201,7 +201,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     assert!(fx.is_empty(), "in-flight load is not duplicated");
 
-    // Copy before load: honest peer error, MCP untouched.
+    // Copy before load: honest peer error, sync status untouched.
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncCopyCodeRequested),
@@ -210,8 +210,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
         state.peer_sync.error.as_deref(),
         Some("Pairing code is not loaded yet.")
     );
-    assert_eq!(state.sync_status, mcp_before);
-    assert!(state.mcp_error.is_none());
+    assert_eq!(state.sync_status, sync_before);
 
     // Info load populates the panel; status is peer-only copy.
     update(
@@ -227,7 +226,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert!(state.peer_sync.status.contains("No paired devices"));
     assert!(state.peer_sync.status.contains("3 sealed events"));
     assert_eq!(state.peer_sync.error, None);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Debug must never leak the vault-bearing pairing code or draft.
     update(
@@ -248,7 +247,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     assert!(state.peer_sync.pairing_code_copied);
     assert!(state.peer_sync.status.contains("copied"));
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Empty paste is a peer error with no effect; a real paste emits a
     // trimmed pair effect and marks the request in flight.
@@ -299,7 +298,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     assert!(!state.peer_sync.pairing_in_progress);
     assert!(state.peer_sync.paste_draft.is_empty());
     assert_eq!(state.peer_sync.paired_devices.len(), 1);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Unpair is two-step: request arms, cancel clears with no effect, and
     // confirm removes the device and refreshes.
@@ -365,7 +364,7 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
     );
     assert!(state.peer_sync.paired_devices.is_empty());
     assert_eq!(state.peer_sync.unpairing_device_id, None);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Failures land in the peer channel only.
     update(
@@ -378,14 +377,13 @@ fn peer_sync_load_copy_pair_and_unpair_transitions_stay_off_mcp_status() {
         state.peer_sync.error.as_deref(),
         Some("invalid pairing code: bad")
     );
-    assert!(state.mcp_error.is_none());
     assert!(state.persistence_error.is_none());
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
     );
     assert_eq!(state.peer_sync.error, None);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 }
 
 #[test]
@@ -557,9 +555,9 @@ fn sample_sync_outcome(workspace_changed: bool) -> PeerSyncSyncOutcome {
 }
 
 #[test]
-fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
+fn peer_sync_sync_now_and_listen_transitions_stay_off_sync_status() {
     let mut state = boot();
-    let mcp_before = state.sync_status.clone();
+    let sync_before = state.sync_status.clone();
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
@@ -586,7 +584,7 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     assert!(fx.is_empty(), "duplicate sync-now is a no-op");
 
     // Success with changed workspace: last_sync recorded, reload +
-    // info refresh emitted, MCP status untouched.
+    // info refresh emitted, sync status untouched.
     let fx = update_with_effects(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncFinished(Ok(Box::new(
@@ -610,7 +608,7 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
     assert_eq!(last.sent, 3);
     assert_eq!(last.blobs_received, 1);
     assert!(last.summary.contains("Synced with 1 peer(s)"));
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Failure lands only in the peer channel.
     update(
@@ -629,7 +627,7 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
         state.peer_sync.error.as_deref(),
         Some("Sync now reached no peers")
     );
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
@@ -696,7 +694,7 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
             .applied,
         2
     );
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Vault adoption feedback surfaces on the peer channel only.
     let summary = PairedDeviceSummary {
@@ -723,14 +721,13 @@ fn peer_sync_sync_now_and_listen_transitions_stay_off_mcp_status() {
         "adoption notice shown: {:?}",
         state.peer_sync.vault_notice
     );
-    assert_eq!(state.sync_status, mcp_before);
-    assert!(state.mcp_error.is_none());
+    assert_eq!(state.sync_status, sync_before);
 }
 
 #[test]
 fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     let mut state = boot();
-    let mcp_before = state.sync_status.clone();
+    let sync_before = state.sync_status.clone();
     let mut info = sample_peer_info();
     info.paired_devices = vec![PairedDeviceSummary {
         device_id: "b1b2b3b4b5b6b7b8".to_owned(),
@@ -873,7 +870,7 @@ fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     assert!(fx.is_empty());
     assert_eq!(state.peer_sync.error, None);
     assert_eq!(state.peer_sync.status, status_before);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Silent auto-sync success with inbound change reloads quietly.
     let fx = update_with_effects(
@@ -906,7 +903,7 @@ fn sample_peer_info_with_pair() -> PeerSyncInfoData {
 #[test]
 fn peer_sync_pair_request_banner_transitions() {
     let mut state = boot();
-    let mcp_before = state.sync_status.clone();
+    let sync_before = state.sync_status.clone();
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncInfoLoaded(Ok(Box::new(
@@ -1036,13 +1033,13 @@ fn peer_sync_pair_request_banner_transitions() {
     );
     assert!(state.peer_sync.pending_pair_request.is_none());
 
-    assert_eq!(state.sync_status, mcp_before, "MCP status untouched");
+    assert_eq!(state.sync_status, sync_before, "sync status untouched");
 }
 
 #[test]
-fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
+fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_sync_status() {
     let mut state = boot();
-    let mcp_before = state.sync_status.clone();
+    let sync_before = state.sync_status.clone();
 
     // Loaded probe: UFW + subnet + preview ride the info payload.
     update(
@@ -1079,7 +1076,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     );
     assert!(fx.is_empty(), "duplicate apply is a no-op");
 
-    // Success: feedback + status, applying cleared, MCP untouched.
+    // Success: feedback + status, applying cleared, sync untouched.
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncApplyLanFirewallFinished(Ok(
@@ -1096,7 +1093,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
     );
     assert!(state.peer_sync.status.contains("Allowed incoming UDP"));
     assert_eq!(state.peer_sync.error, None);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Copy fallback: marks copied + feedback (the shell writes the
     // clipboard); an empty preview is an honest peer error.
@@ -1112,7 +1109,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
             .as_deref()
             .is_some_and(|msg| msg.contains("copied"))
     );
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
 
     // Failure (e.g. Polkit cancel 126) lands in the peer channel only.
     update(
@@ -1131,7 +1128,7 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
         Some("Firewall change cancelled (pkexec exit 126).")
     );
     assert_eq!(state.peer_sync.lan_firewall_feedback, None);
-    assert_eq!(state.sync_status, mcp_before);
+    assert_eq!(state.sync_status, sync_before);
     update(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
@@ -1164,209 +1161,11 @@ fn peer_sync_lan_firewall_apply_and_copy_transitions_stay_off_mcp_status() {
             .as_deref()
             .is_some_and(|err| err.contains("No firewall command preview"))
     );
-    assert_eq!(bare.sync_status, mcp_before);
+    assert_eq!(bare.sync_status, sync_before);
 }
 
 #[test]
-fn mcp_connect_sync_detail_suggestion_and_disconnect_flow() {
-    let mut state = boot();
-    let start_fx = update_with_effects(&mut state, AppMessage::Mcp(McpMessage::McpConnectManual));
-    assert_eq!(state.mcp_auth, McpAuthState::StartingOAuth);
-    assert_eq!(
-        start_fx,
-        vec![AppEffect::Mcp(McpEffect::McpStartOAuth {
-            open_browser: false
-        })]
-    );
-
-    let collections_before = state.collections.len();
-    assert!(collections_before > 0, "mock boots with sample collections");
-    let sync = McpSyncData {
-        captures: vec![Capture {
-            id: "rec-1".to_owned(),
-            kind: CaptureKind::Voice,
-            title: "Weekly standup".to_owned(),
-            summary: "Discussed MCP client".to_owned(),
-            body: String::new(),
-            audio_duration: Some("03:20".to_owned()),
-            image_caption: None,
-            image_asset: None,
-            audio_path: None,
-            transcript: None,
-            ai_status: crate::services::DEFAULT_AI_STATUS.to_owned(),
-            ai_discarded_image: false,
-            tags: Vec::new(),
-            links: Vec::new(),
-            collection_ids: Vec::new(),
-            related_ids: Vec::new(),
-            created_label: "2026-12-07 10:00".to_owned(),
-            created_at: Some("2026-12-07T10:00:00".to_owned()),
-            deleted_at: None,
-        }],
-        tasks: vec![SpaceTask {
-            id: "todo-1".to_owned(),
-            title: "Ship Essential MCP".to_owned(),
-            due_label: "Tomorrow".to_owned(),
-            status: TaskStatus::Upcoming,
-            capture_id: Some("rec-1".to_owned()),
-            priority: Some("HIGH".to_owned()),
-            updated_at: Some("2026-12-07T10:00:00Z".to_owned()),
-            due_at: None,
-        }],
-        granted_scopes: vec![
-            "search_read".to_owned(),
-            "records_read".to_owned(),
-            "todos_read".to_owned(),
-            "todos_write".to_owned(),
-        ],
-        server_label: "Essential 1.0".to_owned(),
-        capabilities: WorkspaceCapabilities {
-            local_full: false,
-            read_only: false,
-            can_search_remote: true,
-            can_read_records: true,
-            can_read_notes: false,
-            can_read_todos: true,
-            can_write_todos: true,
-            can_delete_todos: false,
-            can_create_capture: false,
-            can_delete_capture: false,
-        },
-        warnings: vec!["recordings: upstream device gate".to_owned()],
-    };
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpWorkspaceSynced(Ok(Box::new(sync)))),
-    );
-    assert!(state.sync_status.connected);
-    assert!(
-        state
-            .mcp_error
-            .as_deref()
-            .is_some_and(|e| e.contains("upstream device gate"))
-    );
-    assert_eq!(state.captures.len(), 1);
-    assert_eq!(
-        state.collections.len(),
-        collections_before,
-        "C6: a workspace sync must never clear local collections"
-    );
-
-    // Selecting a live recording lazily fetches its full summary/suggestions.
-    let fx = update_with_effects(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::SelectCapture("rec-1".to_owned())),
-    );
-    assert_eq!(
-        fx,
-        vec![AppEffect::Mcp(McpEffect::McpFetchDetail {
-            capture_id: "rec-1".to_owned(),
-            kind: CaptureKind::Voice,
-        })]
-    );
-
-    // Deleting captures is refused honestly in Essential MCP v1.0.
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::Capture(CaptureMessage::DeleteCapture("rec-1".to_owned())),
-    );
-    assert_eq!(state.captures.len(), 1);
-    assert!(state.mcp_error.is_some());
-
-    // Disconnecting is two-step: request arms, cancel clears with no effect,
-    // and confirm restores local mode cleanly.
-    let disc_fx = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnectRequested),
-    );
-    assert!(
-        disc_fx.is_empty(),
-        "disconnect request only arms confirmation"
-    );
-    assert!(state.confirming_mcp_disconnect);
-    let disc_fx = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnectCancelled),
-    );
-    assert!(disc_fx.is_empty());
-    assert!(!state.confirming_mcp_disconnect);
-    let disc_fx = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnectConfirmed),
-    );
-    assert!(disc_fx.is_empty(), "confirm without request is inert");
-    update(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnectRequested),
-    );
-    let disc_fx = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnectConfirmed),
-    );
-    assert_eq!(disc_fx, vec![AppEffect::Mcp(McpEffect::McpDisconnect)]);
-    assert!(!state.confirming_mcp_disconnect);
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),
-    );
-    assert!(!state.sync_status.connected);
-    assert_eq!(state.mcp_auth, McpAuthState::Disconnected);
-}
-
-#[test]
-fn mcp_search_drops_stale_sequence_numbers() {
-    let mut state = boot();
-    state.sync_status.connected = true;
-    state.sync_status.capabilities.can_search_remote = true;
-
-    let fx1 = update_with_effects(
-        &mut state,
-        AppMessage::SearchQueryChanged("alpha".to_owned()),
-    );
-    let fx2 = update_with_effects(
-        &mut state,
-        AppMessage::SearchQueryChanged("beta".to_owned()),
-    );
-    assert_eq!(
-        fx1,
-        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
-            seq: 1,
-            query: "alpha".to_owned()
-        })]
-    );
-    assert_eq!(
-        fx2,
-        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
-            seq: 2,
-            query: "beta".to_owned()
-        })]
-    );
-
-    // Stale seq=1 response must be ignored.
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpSearchCompleted {
-            seq: 1,
-            query: "alpha".to_owned(),
-            result: Ok((Vec::new(), Vec::new())),
-        }),
-    );
-    assert!(state.search_overlay.mcp_search_captures.is_none());
-
-    // Matching seq=2 response is accepted.
-    let _ = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpSearchCompleted {
-            seq: 2,
-            query: "beta".to_owned(),
-            result: Ok((Vec::new(), Vec::new())),
-        }),
-    );
-    assert!(state.search_overlay.mcp_search_captures.is_some());
-}
-
-#[test]
-fn search_effect_prefers_mcp_when_connected_and_store_when_offline() {
+fn search_query_always_routes_to_the_local_store() {
     let mut state = boot();
     let fx = update_with_effects(
         &mut state,
@@ -1379,24 +1178,10 @@ fn search_effect_prefers_mcp_when_connected_and_store_when_offline() {
             query: "sample".to_owned()
         }]
     );
-    // Connected: MCP remote search wins and no local effect is emitted.
-    state.sync_status.connected = true;
-    state.sync_status.capabilities.can_search_remote = true;
-    let fx = update_with_effects(
-        &mut state,
-        AppMessage::SearchQueryChanged("sample".to_owned()),
-    );
-    assert_eq!(
-        fx,
-        vec![AppEffect::Mcp(McpEffect::McpSearchRemote {
-            seq: 2,
-            query: "sample".to_owned()
-        })]
-    );
 }
 
 #[test]
-fn workspace_loaded_hydrates_local_mode_but_never_overwrites_live_mcp() {
+fn workspace_loaded_hydrates_local_mode_and_surfaces_store_errors() {
     // Local mode: full hydration including preferences.
     let mut state = boot();
     update(&mut state, AppMessage::HideSidebar);
@@ -1413,89 +1198,20 @@ fn workspace_loaded_hydrates_local_mode_but_never_overwrites_live_mcp() {
     assert_eq!(state.db_location, "in-memory");
     assert_eq!(state.load_state, ViewLoadState::Ready);
 
-    // Connected: live MCP captures/tasks are preserved untouched.
-    let mut connected = boot();
-    connected.sync_status.connected = true;
-    connected.captures = vec![capture("rec-live-1", "Live recording")];
-    connected.tasks = vec![SpaceTask {
-        id: "todo-live-1".to_owned(),
-        title: "Live todo".to_owned(),
-        due_label: "Tomorrow".to_owned(),
-        status: TaskStatus::Upcoming,
-        capture_id: None,
-        priority: Some("HIGH".to_owned()),
-        updated_at: Some("2026-12-07T10:00:00Z".to_owned()),
-        due_at: None,
-    }];
-    let captures_before = connected.captures.clone();
-    let tasks_before = connected.tasks.clone();
-    let _ = update_with_effects(
-        &mut connected,
-        AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
-    );
-    assert_eq!(connected.captures, captures_before);
-    assert_eq!(connected.tasks, tasks_before);
-
     // Error path lands in the persistence banner and can be dismissed.
     let _ = update_with_effects(
-        &mut connected,
+        &mut state,
         AppMessage::WorkspaceLoaded(Err("db locked".to_owned())),
     );
-    assert_eq!(connected.persistence_error.as_deref(), Some("db locked"));
-    update(&mut connected, AppMessage::DismissPersistenceError);
-    assert!(connected.persistence_error.is_none());
+    assert_eq!(state.persistence_error.as_deref(), Some("db locked"));
+    update(&mut state, AppMessage::DismissPersistenceError);
+    assert!(state.persistence_error.is_none());
     let _ = update_with_effects(
-        &mut connected,
+        &mut state,
         AppMessage::PersistenceFailed("write failed".to_owned()),
     );
-    assert_eq!(connected.persistence_error.as_deref(), Some("write failed"));
-    let fx = update_with_effects(&mut connected, AppMessage::DismissPersistenceError);
+    assert_eq!(state.persistence_error.as_deref(), Some("write failed"));
+    let fx = update_with_effects(&mut state, AppMessage::DismissPersistenceError);
     assert!(fx.is_empty());
-    assert!(connected.persistence_error.is_none());
-}
-
-#[test]
-fn mcp_disconnect_resets_only_mcp_state_and_never_sample_data() {
-    let mut state = boot();
-    state.sync_status.connected = true;
-    state.captures = vec![capture("rec-live-1", "Live recording")];
-    let fx = update_with_effects(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpDisconnected(Ok(()))),
-    );
-    assert_eq!(fx, vec![AppEffect::StoreReloadWorkspace]);
-    assert!(!state.sync_status.connected);
-    assert_eq!(state.status, INITIAL_STATUS);
-    // The store reload reply then restores honest local hydration.
-}
-
-#[test]
-fn mcp_workspace_sync_keeps_local_events_and_collections() {
-    let mut state = boot();
-    let events_before = state.events.len();
-    let collections_before = state.collections.len();
-    assert!(events_before > 0 && collections_before > 0);
-    update(
-        &mut state,
-        AppMessage::Mcp(McpMessage::McpWorkspaceSynced(Ok(Box::new(
-            crate::app::McpSyncData {
-                captures: Vec::new(),
-                tasks: Vec::new(),
-                granted_scopes: Vec::new(),
-                server_label: "sync-test".to_owned(),
-                capabilities: Default::default(),
-                warnings: Vec::new(),
-            },
-        )))),
-    );
-    assert_eq!(
-        state.events.len(),
-        events_before,
-        "events must survive sync"
-    );
-    assert_eq!(
-        state.collections.len(),
-        collections_before,
-        "local collections must survive sync"
-    );
+    assert!(state.persistence_error.is_none());
 }

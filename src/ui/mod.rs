@@ -16,9 +16,9 @@ use crate::app::ipc_runtime::{
 use crate::app::{
     self, APP_TITLE, AiMessage, AiRuntime, AppEffect, AppMessage, AppState, CaptureMessage,
     GlobalHotkeyBackend, GlobalHotkeyBindings, HotkeyCombo, HotkeyEffect, HotkeyMessage, IpcServer,
-    McpMessage, McpRuntime, PeerSyncMessage, QuickCaptureField, SidebarMode, StoreOpenTarget,
-    StoreRuntime, ThemeMode, TriggerCommand, VoiceCaptureMode, WorkspaceView,
-    default_ipc_socket_path, trigger_to_app_message,
+    PeerSyncMessage, QuickCaptureField, SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode,
+    TriggerCommand, VoiceCaptureMode, WorkspaceView, default_ipc_socket_path,
+    trigger_to_app_message,
 };
 use crate::ui::keyboard::{keyboard_event_to_message, sidebar_nav_shortcut};
 use crate::ui::motion::{MotionState, is_active_pulse};
@@ -401,8 +401,6 @@ pub struct ShellState {
     pub app: AppState,
     /// Per-widget damped springs synced from `app` every transition.
     pub motion: MotionState,
-    /// Optional opaque live Essential MCP runtime (`None` in pure unit tests).
-    mcp: Option<McpRuntime>,
     /// Optional opaque local SQLite + FTS5 runtime (`None` in pure unit
     /// tests, so [`ShellState::new`] stays zero-IO).
     store: Option<StoreRuntime>,
@@ -455,7 +453,6 @@ impl ShellState {
         ShellState {
             app,
             motion,
-            mcp: None,
             store: None,
             ai_runtime: AiRuntime::new(),
             cli: LaunchOptions::default(),
@@ -470,30 +467,12 @@ impl ShellState {
         }
     }
 
-    /// Wrap `app` with the live OS-keyring-backed Essential MCP runtime
-    /// and the local [`StoreRuntime`] opened for `options.store_target()`.
+    /// Wrap `app` with the local [`StoreRuntime`] opened for
+    /// `options.store_target()`.
     pub fn with_live_runtimes(app: AppState, options: &LaunchOptions) -> Self {
         let mut shell = Self::new(app);
         shell.cli = options.clone();
-        match McpRuntime::new_default() {
-            Ok(runtime) => shell.mcp = Some(runtime),
-            Err(err) => {
-                tracing::warn!(%err, "Essential MCP runtime unavailable on boot");
-            }
-        }
         shell.store = Some(StoreRuntime::new(options.store_target()));
-        shell
-    }
-
-    /// Wrap `app` with the live OS-keyring-backed Essential MCP runtime enabled.
-    pub fn with_live_mcp(app: AppState) -> Self {
-        let mut shell = Self::new(app);
-        match McpRuntime::new_default() {
-            Ok(runtime) => shell.mcp = Some(runtime),
-            Err(err) => {
-                tracing::warn!(%err, "Essential MCP runtime unavailable on boot");
-            }
-        }
         shell
     }
 }
@@ -626,12 +605,10 @@ fn dispatch_hover(shell: &mut ShellState, target: Option<AppMessage>) -> Task<Ui
     let (ui_task, effects) = update_app(&mut shell.app, message);
     shell.motion.sync_targets(&shell.app);
     batch_effects(
-        shell.mcp.as_ref(),
         shell.store.as_ref(),
         &shell.ai_runtime,
         ui_task.map(UiMessage::App),
         effects,
-        false,
         false,
         false,
     )
@@ -952,11 +929,6 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
                 open_main.map(|_| UiMessage::Noop),
                 options.boot_task().map(UiMessage::App),
             ];
-            if let Some(mcp) = shell.mcp.clone() {
-                boot_tasks.push(Task::perform(mcp.boot_auto_sync(), |opt| {
-                    opt.map_or(UiMessage::Noop, UiMessage::App)
-                }));
-            }
             if let Some(store) = shell.store.clone() {
                 boot_tasks.push(Task::perform(store.boot_load(), UiMessage::App));
             }
@@ -1320,36 +1292,21 @@ fn update_app(state: &mut AppState, message: AppMessage) -> (Task<AppMessage>, V
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "runtime handles plus three edge-triggered await arms; grouping would obscure the dispatch"
+    reason = "runtime handles plus two edge-triggered await arms; grouping would obscure the dispatch"
 )]
 fn batch_effects(
-    mcp: Option<&McpRuntime>,
     store: Option<&StoreRuntime>,
     ai: &AiRuntime,
     ui_task: Task<UiMessage>,
     effects: Vec<AppEffect>,
-    start_loopback: bool,
     start_lan_listen: bool,
     start_auto_sync: bool,
 ) -> Task<UiMessage> {
     let mut tasks = vec![ui_task];
-    if let Some(runtime) = mcp {
-        if start_loopback {
-            let rt = runtime.clone();
-            tasks.push(Task::perform(rt.await_loopback(), |opt| {
-                opt.map_or(UiMessage::Noop, UiMessage::App)
-            }));
-        }
-        for effect in effects.iter().filter(|effect| effect.is_mcp()) {
-            let rt = runtime.clone();
-            tasks.push(Task::perform(rt.execute(effect.clone()), UiMessage::App));
-        }
-    }
     if let Some(runtime) = store {
         if start_lan_listen {
             // Foreground LAN listener (re)armed: await its next lane
-            // event (mirrors the MCP loopback await above) and deliver
-            // it back into the pure app core.
+            // event and deliver it back into the pure app core.
             let rt = runtime.clone();
             tasks.push(Task::perform(rt.await_lan_listen(), |opt| {
                 opt.map_or(UiMessage::Noop, UiMessage::App)
@@ -1608,14 +1565,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             }
         }
         UiMessage::App(message) => {
-            let start_loopback = matches!(
-                message,
-                AppMessage::Mcp(McpMessage::McpOAuthStarted {
-                    loopback_active: true,
-                    ..
-                })
-            );
-            // Edge-triggered like the loopback await: a LAN listener that
+            // Edge-triggered: a LAN listener that
             // just started gets its await task, and every lane event the
             // await delivers (pair prompt, accepted-peer notice, expiry
             // clear, session finish) re-arms it so the next event (e.g.
@@ -1725,12 +1675,10 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 ));
             }
             tasks.push(batch_effects(
-                shell.mcp.as_ref(),
                 shell.store.as_ref(),
                 &shell.ai_runtime,
                 ui_task.map(UiMessage::App),
                 effects,
-                start_loopback,
                 start_lan_listen,
                 start_auto_sync,
             ));
@@ -2560,7 +2508,6 @@ mod tests {
     #[test]
     fn shell_state_new_is_zero_io_with_no_runtimes() {
         let shell = ShellState::new(LaunchOptions::default().boot());
-        assert!(shell.mcp.is_none(), "new() must not build the MCP runtime");
         assert!(shell.store.is_none(), "new() must not open the store");
         assert_eq!(shell.cli, LaunchOptions::default());
         assert_eq!(shell.essential_hold_seq, 0);

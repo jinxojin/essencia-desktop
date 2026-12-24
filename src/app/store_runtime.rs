@@ -3,10 +3,10 @@
 //! [`AppEffect`]s without ever importing `crate::services`,
 //! `crate::database`, or `sqlx`.
 //!
-//! Mirrors [`super::mcp_runtime`]: the handle is `Clone`, the underlying
-//! [`SpaceStore`] is opened lazily exactly once (shared across clones via
-//! `Arc<tokio::sync::OnceCell>`), and every return value is an app-domain
-//! type — no store, sqlx, or database types leak out of this module.
+//! The handle is `Clone`, the underlying [`SpaceStore`] is opened lazily
+//! exactly once (shared across clones via `Arc<tokio::sync::OnceCell>`), and
+//! every return value is an app-domain type — no store, sqlx, or database
+//! types leak out of this module.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -366,15 +366,15 @@ impl StoreRuntime {
     }
 
     /// Execute one [`AppEffect`] asynchronously and map to an [`AppMessage`].
-    /// `None` is returned for MCP effects (they belong to
-    /// [`super::McpRuntime`]) and for successful mutations that need no UI
-    /// feedback; failures surface as [`AppMessage::PersistenceFailed`].
+    /// `None` is returned for effects owned by other runtimes and for
+    /// successful mutations that need no UI feedback; failures surface as
+    /// [`AppMessage::PersistenceFailed`].
     pub async fn execute(self, effect: AppEffect) -> Option<AppMessage> {
-        // Peer-sync effects reply on their own channel (never the MCP or
-        // generic persistence banners) and need an owned store handle.
+        // Peer-sync effects reply on their own channel (never the generic
+        // persistence banners) and need an owned store handle.
         let effect = match effect {
             AppEffect::PeerSync(effect) => return self.execute_peer_sync(effect).await,
-            AppEffect::Mcp(_) | AppEffect::NotifyTaskDue { .. } => return None,
+            AppEffect::NotifyTaskDue { .. } => return None,
             AppEffect::Capture(effect) => match effect {
                 CaptureEffect::MediaCaptureScreen { .. }
                 | CaptureEffect::MediaPasteClipboard { .. }
@@ -700,7 +700,7 @@ impl StoreRuntime {
                 )))
             }
 
-            // Non-store effects (peer-sync, MCP, task notifications, media,
+            // Non-store effects (peer-sync, task notifications, media,
             // AI-runtime, and hotkey-runtime) already returned above.
             _ => None,
         };
@@ -845,7 +845,7 @@ mod tests {
     use super::*;
     use crate::app::{
         AppMessage, Capture, CaptureKind, CaptureMessage, GlobalHotkeyBindings, LocalWorkspaceData,
-        McpEffect, SidebarMode, StoreOpenTarget, ThemeMode,
+        SidebarMode, StoreOpenTarget, ThemeMode,
     };
 
     fn sample_capture(id: &str, title: &str) -> Capture {
@@ -1435,22 +1435,6 @@ mod tests {
             .expect("linked task");
         assert_eq!(linked.status, crate::app::TaskStatus::Upcoming);
         assert!(linked.due_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn mcp_effects_are_ignored() {
-        assert_eq!(
-            runtime()
-                .execute(AppEffect::Mcp(McpEffect::McpCheckHealth))
-                .await,
-            None
-        );
-        assert_eq!(
-            runtime()
-                .execute(AppEffect::Mcp(McpEffect::McpSyncWorkspace))
-                .await,
-            None
-        );
     }
 
     #[tokio::test]
