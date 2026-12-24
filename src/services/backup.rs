@@ -560,10 +560,25 @@ pub async fn import_backup_merge(
             .await
             .map_err(err("save capture"))?;
         // `save_capture` stores rows active; trash stamps the row into
-        // Trash (a no-op when the row is already trashed).
-        let _ = store
-            .trash_capture(super::LOCAL_SOURCE_ID, &capture.id)
-            .await;
+        // Trash (a no-op when the row is already trashed). Keep the backup's
+        // original stamp so the 30-day purge clock and the sealed
+        // `trashed_at` sync event match what mobile would have written.
+        let stamp = capture.deleted_at.clone();
+        let ok = match &stamp {
+            Some(stamp) => {
+                store
+                    .trash_capture_at(super::LOCAL_SOURCE_ID, &capture.id, stamp)
+                    .await
+            }
+            None => {
+                store
+                    .trash_capture(super::LOCAL_SOURCE_ID, &capture.id)
+                    .await
+            }
+        };
+        // A failed re-trash would silently leave an "imported trashed"
+        // capture active in Library and search, so surface it.
+        ok.map_err(err("trash imported capture"))?;
         summary.trashed_captures += 1;
     }
 
@@ -994,6 +1009,47 @@ mod tests {
                 .verify_and_read(&image_hash)
                 .expect("image"),
             b"mobile-image"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn import_merge_preserves_the_original_trash_stamp() {
+        let root = temp_root("trash-stamp");
+        // A mobile-shaped backup whose trashed capture was binned long ago.
+        let mut capture = CoreCapture::note("Old trash", "stamped weeks ago", SyncStamp::legacy());
+        capture.trashed_at = Some("2026-11-01T08:00:00".to_owned());
+        let capture_id = capture.id.as_str().to_owned();
+        let backup = super::super::core::backup::WorkspaceBackup {
+            captures: Vec::new(),
+            events: Vec::new(),
+            tasks: Vec::new(),
+            collections: Vec::new(),
+            trashed_captures: vec![capture],
+        };
+        let folder = root.join("trash-backup");
+        std::fs::create_dir_all(&folder).expect("backup dir");
+        std::fs::write(folder.join("backup.json"), backup.to_json().expect("json"))
+            .expect("write backup.json");
+
+        let dest = isolated_store(&root.join("blobs-dst")).await;
+        let summary = import_backup_merge(&dest, &folder).await.expect("import");
+        assert_eq!(summary.trashed_captures, 1);
+
+        // Re-stamping "now" would restart the 30-day auto-purge clock and seal
+        // a wrong `trashed_at` into the sync event, so the payload stamp must
+        // survive the import verbatim (mobile carries it straight through).
+        let row = dest
+            .database()
+            .get_capture(super::super::LOCAL_SOURCE_ID, &capture_id)
+            .await
+            .expect("get capture")
+            .expect("trashed capture stored");
+        assert_eq!(
+            row.deleted_at.as_deref(),
+            Some("2026-11-01T08:00:00"),
+            "the backup's original trash stamp must be preserved"
         );
 
         let _ = std::fs::remove_dir_all(&root);

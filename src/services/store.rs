@@ -1897,16 +1897,32 @@ impl SpaceStore {
     /// and search until [`Self::restore_capture`] or a permanent purge.
     pub async fn trash_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         let stamp = datetime::format_local_iso(datetime::now_local());
+        self.trash_capture_at(source_id, capture_id, &stamp).await
+    }
+
+    /// Same as [`Self::trash_capture`], but stamps `deleted_at` with a caller
+    /// supplied local timestamp instead of "now". Backup import uses this to
+    /// preserve the trashed capture's *original* trash stamp: re-stamping
+    /// "now" would restart the 30-day auto-purge clock (purge compares
+    /// `deleted_at < cutoff`) and would seal a wrong `trashed_at` into the
+    /// capture's sync event, diverging from mobile which carries the payload
+    /// stamp straight through.
+    pub async fn trash_capture_at(
+        &self,
+        source_id: &str,
+        capture_id: &str,
+        stamp: &str,
+    ) -> Result<bool, DbError> {
         if dual_sync_target(source_id, capture_id) {
             return self
                 .mutate_capture_synced(
                     source_id,
                     capture_id,
-                    SyncedCaptureMutation::Trash { stamp: &stamp },
+                    SyncedCaptureMutation::Trash { stamp },
                 )
                 .await;
         }
-        self.db.trash_capture(source_id, capture_id, &stamp).await
+        self.db.trash_capture(source_id, capture_id, stamp).await
     }
 
     /// Take one trashed capture out of Trash, bringing it and its linked

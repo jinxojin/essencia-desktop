@@ -681,15 +681,21 @@ impl PeerSyncService {
             device: event.device_id.clone(),
             deleted: event.op == Op::Delete,
         };
+        // Header wins for the AI stamp too — except the legacy case: a ZERO
+        // ai_hlc means "never enriched" and must normalize to the reserved
+        // legacy stamp, or copies of one capture carry different
+        // `(ZERO, author)` stamps that never compare equal and `ai_wins`
+        // oscillates across sessions (`DeviceId::legacy()` sorts lowest).
+        // Mirrors mobile `engine.rs` so both devices agree on AI ownership.
         let incoming_ai = match event.ai_hlc {
-            Some(hlc) => AiStamp {
+            Some(hlc) if hlc != Hlc::ZERO => AiStamp {
                 hlc,
                 device: event
                     .ai_device
                     .clone()
                     .unwrap_or_else(|| event.device_id.clone()),
             },
-            None => AiStamp::legacy(),
+            _ => AiStamp::legacy(),
         };
         let db = self.store.database();
         // SyncPrefs singleton: no entity table backs it — the stamp lives
@@ -1376,6 +1382,7 @@ mod tests {
     use crate::integrations::peer_sync::MemorySyncSecretStore;
     use crate::services::core::domain::{CaptureKind, TaskStatus};
     use crate::services::store::StoreOpenMode;
+    use crate::services::{CaptureRecord, DEFAULT_AI_STATUS};
     use std::sync::Arc;
 
     fn test_identity(
@@ -1687,6 +1694,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.summary, "A summary", "newer AI stamp wins");
+    }
+
+    #[tokio::test]
+    async fn zero_ai_hlc_normalizes_to_legacy_and_never_outranks_local() {
+        let vault = crate::services::core::crypto::VaultKey::generate();
+        let capture_id = EntityId::new();
+        let (a, b) = pair_of(&vault).await;
+        let capture = sample_capture(&capture_id, "Title", "body");
+        // A never-enriched capture carries the reserved legacy AI stamp, and
+        // mobile always populates the header from it — so `ai_hlc` arrives as
+        // `Some(Hlc::ZERO)`, never `None`.
+        assert_eq!(capture.ai_stamp.hlc, Hlc::ZERO);
+        // Author the capture locally on A so the export carries A's own real
+        // device id (the vault-only seed above signs as the reserved legacy
+        // device, which would make both branches of the match identical).
+        let record = CaptureRecord {
+            id: capture_id.as_str().to_owned(),
+            kind: crate::services::ServiceCaptureKind::Note,
+            title: "Title".to_owned(),
+            summary: "body".to_owned(),
+            body: String::new(),
+            audio_duration: None,
+            image_caption: None,
+            image_asset: None,
+            audio_path: None,
+            transcript: None,
+            ai_status: DEFAULT_AI_STATUS.to_owned(),
+            ai_discarded_image: false,
+            tags: Vec::new(),
+            links: Vec::new(),
+            collection_ids: Vec::new(),
+            related_ids: Vec::new(),
+            created_label: String::new(),
+            created_at: None,
+            deleted_at: None,
+        };
+        a.store
+            .save_capture(LOCAL_SOURCE_ID, &record)
+            .await
+            .expect("save capture on A");
+        let a_events = export_all(&a, &b.device).await;
+        assert!(!a_events.is_empty(), "A exports the never-enriched capture");
+        assert_eq!(a_events[0].ai_hlc, Some(Hlc::ZERO));
+        assert_eq!(a_events[0].device_id.as_str(), "a1a2a3a4a5a6a7a8");
+        // B has never seen the capture, so this lands as an insert and takes
+        // the incoming AI stamp verbatim.
+        b.service.apply_peer_batch(&a_events).await.unwrap();
+        // Before normalization this compared `AiStamp { ZERO, author }` >
+        // `AiStamp { ZERO, legacy }` (the legacy device id sorts lowest), so
+        // the incoming stamp "won" and the row recorded the *author* as the
+        // AI origin. Normalized, it must resolve to the reserved legacy stamp.
+        let stamp = stamp_of(b.store.as_ref(), "capture", capture_id.as_str())
+            .await
+            .expect("capture stamp");
+        let legacy_device = DeviceId::legacy().as_str().to_owned();
+        assert_eq!(
+            stamp.ai_origin_device.as_deref(),
+            Some(legacy_device.as_str()),
+            "a ZERO ai_hlc must normalize to the legacy AI stamp, not the author: {stamp:?}"
+        );
+        let zero_hlc = Hlc::ZERO.encode();
+        assert_eq!(
+            stamp.ai_hlc.as_deref(),
+            Some(zero_hlc.as_str()),
+            "the normalized AI stamp shares the legacy epoch encoding"
+        );
     }
 
     #[tokio::test]
