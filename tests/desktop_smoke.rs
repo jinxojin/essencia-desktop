@@ -18,10 +18,14 @@ use essencia::app::{
     self, AiCustomPathField, AiEffect, AiMessage, AiRuntime, AppEffect, AppMessage, AppState,
     BackupEffect, BackupMessage, CaptureMessage, ForYouBucket, HiddenCaptureIds, HotkeyAction,
     HotkeyCombo, HotkeyMessage, ModelPreset, PeerSyncMessage, SettingsTab, StoreOpenTarget,
-    StoreRuntime, TaskStatus, ThemeMode, TriggerCommand, WorkspaceView, completed_tasks,
-    for_you_snapshot, open_task_count, trigger_to_app_message, update_with_effects,
+    StoreRuntime, TaskStatus, ThemeMode, WorkspaceView, completed_tasks, for_you_snapshot,
+    open_task_count, update_with_effects,
 };
-use essencia::services::{IpcServer, MemorySyncSecretStore, send_trigger};
+#[cfg(unix)]
+use essencia::app::{TriggerCommand, trigger_to_app_message};
+use essencia::services::MemorySyncSecretStore;
+#[cfg(unix)]
+use essencia::services::{IpcServer, send_trigger};
 use essencia::ui::motion::MotionState;
 use essencia::ui::{LaunchOptions, views};
 
@@ -47,6 +51,7 @@ impl TempWorkspace {
         self.dir.join("essencia.db")
     }
 
+    #[cfg(unix)]
     fn socket_path(&self) -> PathBuf {
         self.dir.join("essencia_smoke.sock")
     }
@@ -422,6 +427,7 @@ fn smoke_local_ai_quality_4b_preset_custom_spaces_and_reasoning_persistence() {
     );
 }
 
+#[cfg(unix)] // IpcServer binds a Unix domain socket; Windows has none
 #[test]
 fn smoke_ipc_socket_trigger_round_trip() {
     let ws = TempWorkspace::new("ipc");

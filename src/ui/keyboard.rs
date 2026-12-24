@@ -124,7 +124,9 @@ fn named_label(named: Named) -> Option<&'static str> {
 /// state-free, so the subscription closure stays zero-sized. When
 /// [`AppState`] is capturing a **global** hotkey (`rebinding_global_hotkey`),
 /// the Super tier matters: `modifiers.logo()` flows into the candidate's
-/// `super_key` so users can bind `Super + Alt/Shift + letter` combos.
+/// `super_key` so users can bind `Super + Alt/Shift + letter` combos. On
+/// macOS iced reports Cmd as the Logo bit, so a Cmd press never claims
+/// the Super tier — it is the command key there.
 /// [`crate::ui::update_shell`] resolves the candidate against `shell.app.hotkey_bindings`: rebind
 /// capture, the Essential Key gesture, paste gating, sidebar navigation,
 /// and the remaining workspace shortcuts all live there. Unmodified or
@@ -144,7 +146,10 @@ pub(super) fn hotkey_candidate_message(
             combo: HotkeyCombo {
                 command: modifiers.command(),
                 alt: modifiers.alt(),
-                super_key: modifiers.logo(),
+                // macOS folds Cmd into the Logo bit (`command()` == `logo()`
+                // there), so only claim Super when Logo is pressed apart
+                // from the command key — a Cmd press stays command-only.
+                super_key: modifiers.logo() && !modifiers.command(),
                 shift: modifiers.shift(),
                 key: label,
             },
@@ -302,7 +307,8 @@ mod tests {
             combo: HotkeyCombo {
                 command: modifiers.command(),
                 alt: modifiers.alt(),
-                super_key: modifiers.logo(),
+                // Mirrors hotkey_candidate_message's Super folding.
+                super_key: modifiers.logo() && !modifiers.command(),
                 shift: modifiers.shift(),
                 key: key.to_owned(),
             },
@@ -893,10 +899,12 @@ mod tests {
             None,
             "auto-repeat never re-fires, even with Super held"
         );
+        // The platform command modifier (Ctrl, or Cmd≡Logo on macOS) + Alt
+        // is a command combo, never a Super combo.
         assert!(matches!(
             hotkey_candidate_message(
                 Key::Character("e"),
-                Modifiers::CTRL | Modifiers::ALT,
+                Modifiers::COMMAND | Modifiers::ALT,
                 false
             ),
             Some(UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate{ combo, .. })))
