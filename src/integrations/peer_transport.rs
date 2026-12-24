@@ -48,7 +48,17 @@ pub fn parse_endpoint_id(raw: &str) -> Result<EndpointId, PeerTransportError> {
         .map_err(|_| err(format!("invalid peer node id: {raw:?}")))
 }
 
-/// ALPN for the sync protocol (mobile ADR-0002/0003).
+/// ALPN for the sync protocol (mobile ADR-0002/0003). Frozen wire value,
+/// identical to `essencia_transport::iroh_transport::ALPN`.
+///
+/// Unlike [`PAIR_ALPN`], that constant is *not* exported at the transport
+/// crate root and the sibling module is `#[cfg(all(feature = "store",
+/// feature = "iroh"))]`-gated; `Cargo.toml` consumes `essencia-transport`
+/// with `default-features = false` (ADR-0008: `store` stays off so no
+/// rusqlite/FFI link conflicts enter this sqlx binary). A direct
+/// `assert_eq!` therefore cannot name it, so the
+/// `frozen_sync_wire_values_match_the_sibling_transport_crate` test pins the
+/// value against the sibling source instead.
 pub const ALPN: &[u8] = b"essencia-sync/v1";
 /// ALPN for vault-authenticated pair requests (`essencia-pair/v1`,
 /// mobile Slice 1). Frozen wire value, identical to
@@ -157,6 +167,9 @@ pub fn notify_pair_request_os(label: &str, enabled: bool) {
 }
 /// mDNS service type for Essencia sync peers (mobile ADR-0004; mdns-sd
 /// 0.22 requires the full `._tcp.local.` suffix on register and browse).
+/// Frozen wire value, identical to `essencia_transport::lan_discovery::
+/// SERVICE_TYPE` — see [`ALPN`] for why that constant is pinned by source
+/// guard rather than `assert_eq!` (the `lan-discovery` feature is off here).
 pub const MDNS_SERVICE_TYPE: &str = "_essencia-sync._tcp.local.";
 /// Cap on addresses taken from one announcement (spoof/bloat guard).
 const MAX_ADDRS: usize = 16;
@@ -1686,6 +1699,53 @@ mod tests {
         assert_eq!(PAIR_ALPN, b"essencia-pair/v1");
         assert_eq!(PAIR_ALPN, essencia_transport::PAIR_ALPN);
         assert_eq!(PAIR_DECISION_TIMEOUT, std::time::Duration::from_secs(60));
+    }
+
+    /// Sibling `essencia-transport` sources, embedded so the two feature-
+    /// gated wire constants can be cross-checked without turning `store`,
+    /// `iroh` or `lan-discovery` on (all three would drag rusqlite into the
+    /// sqlx desktop binary, which Cargo.toml deliberately avoids).
+    const TRANSPORT_IROH_SRC: &str =
+        include_str!("../../../essencia-mobile/crates/essencia-transport/src/iroh_transport.rs");
+    const TRANSPORT_LAN_SRC: &str =
+        include_str!("../../../essencia-mobile/crates/essencia-transport/src/lan_discovery.rs");
+
+    /// Extracts the quoted literal on the right-hand side of
+    /// `pub const <name>: … = <rhs>;`, dropping any `b` byte-string prefix, so
+    /// the guard fails loudly if the sibling renames, re-types or re-values
+    /// the constant.
+    fn const_str_rhs(source: &str, name: &str) -> String {
+        let marker = format!("pub const {name}:");
+        let line = source
+            .lines()
+            .find(|line| line.starts_with(&marker))
+            .unwrap_or_else(|| panic!("sibling transport crate no longer declares {marker}"));
+        let rhs = line
+            .split_once('=')
+            .expect("const declaration has no '='")
+            .1
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        let rhs = rhs.strip_prefix('b').unwrap_or(rhs);
+        let inner = rhs
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("sibling const {name} is not a string literal: {rhs:?}"));
+        inner.to_owned()
+    }
+
+    #[test]
+    fn frozen_sync_wire_values_match_the_sibling_transport_crate() {
+        let sync_alpn = String::from_utf8(ALPN.to_vec()).expect("ALPN is UTF-8");
+        assert_eq!(const_str_rhs(TRANSPORT_IROH_SRC, "ALPN"), sync_alpn);
+        assert_eq!(
+            const_str_rhs(TRANSPORT_LAN_SRC, "SERVICE_TYPE"),
+            MDNS_SERVICE_TYPE
+        );
+        // Both ALPNs stay registered on the listener, or a peer that dials
+        // the value we pin here would be refused outright.
+        assert_eq!(ALPN, b"essencia-sync/v1");
     }
 
     #[test]

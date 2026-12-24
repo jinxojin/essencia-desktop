@@ -122,6 +122,38 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   global info toast, and a test-gated `notify-send` on Linux — zero new
   dependencies, zero migrations.
 
+## Cross-repo migration lockstep — `essencia-mobile` cdece8b (Commit A)
+
+Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
+
+- `migrations/0001`–`0008` are **byte-identical** to
+  `essencia-mobile/crates/essencia-core/migrations/0001`–`0008` (verified with
+  `diff`), so schema, sync columns and trash columns stay in lockstep.
+- **`0009_local_search_index.sql` is deliberately NOT adopted.** Mobile's 0009
+  (ADR-0109 Phase 1) drops and rebuilds `captures_fts` as
+  `(capture_id, title, summary, body, transcript, image_caption, tags, links)`,
+  removing the `kind`, `links_text` and `source_id` columns that shared
+  migration 0001 creates. Desktop search still binds them —
+  `src/database/fts.rs::CAPTURE_SEARCH_SQL` filters on `captures_fts.source_id`
+  and indexes `kind`/`links_text` — so copying 0009 verbatim would break every
+  capture search with `no such column: source_id`. Desktop therefore stays on
+  0001's trigger-maintained FTS shape and has **no 0009**; adopting mobile's
+  expanded index needs a desktop-side FTS rewrite first (tracked below), not a
+  migration copy.
+- Frozen wire constants are pinned by test, not by trust:
+  `src/integrations/peer_transport.rs` cross-checks `ALPN` and
+  `MDNS_SERVICE_TYPE` against the sibling `essencia-transport` sources
+  (`PAIR_ALPN` stays a direct `assert_eq!` since it is root-exported). The
+  source-level guard exists because desktop consumes `essencia-transport` with
+  `default-features = false`, leaving `store`/`iroh`/`lan-discovery` off per
+  ADR-0008.
+
+- [ ] Port mobile ADR-0109 Phase 1 (expanded `captures_fts` + local-only
+      `capture_embeddings`) *after* reworking `src/database/fts.rs` to the
+      mobile column set, then adopt 0009 as a shared migration.
+- [ ] Mirror this lockstep note into `../essencia-mobile/docs/DESIGN_SYNC.md`
+      and its `TASKS.md` (out of scope for this task: sibling repo untouched).
+
 ## Phase 7 — Accessibility & input polish — ✅ done (2026-12-16)
 - [x] Keyboard-only navigation audit: `Tab`/`Shift+Tab` now fall back to
   `operation::focus_next`/`focus_previous` outside Quick Capture
