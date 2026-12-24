@@ -69,7 +69,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
     match &state.mcp_auth {
         McpAuthState::Disconnected => {
             body.push(
-                text("Connect via OAuth 2.1 PKCE (mcp.nothing.tech) to prioritize live Essential recordings, notes, and confirmed todos. Tokens stay in your OS keyring.")
+                text("OAuth 2.1 PKCE (mcp.nothing.tech) · live recordings, notes, and todos · tokens stay in the OS keyring.")
                     .font(UI_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))
@@ -100,7 +100,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
         }
         McpAuthState::StartingOAuth => {
             body.push(
-                text("Discovering mcp.nothing.tech metadata & registering public PKCE client…")
+                text("Discovering metadata & registering PKCE client…")
                     .font(MONO_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))
@@ -124,11 +124,10 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
         } => {
             let status_hint = if *loopback_active {
                 format!(
-                    "Browser opened · listening on {redirect_uri}. If you authorized from another device, paste the callback URL below."
+                    "Browser opened · listening on {redirect_uri} · paste the callback URL below if needed."
                 )
             } else {
-                "Open the authorization URL below, approve scopes, then paste the redirected callback URL."
-                    .to_owned()
+                "Approve scopes, then paste the callback URL below.".to_owned()
             };
             body.push(
                 text(status_hint)
@@ -201,7 +200,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
         McpAuthState::ExchangingCode => {
             body.push(ai_processing_badge(mode, "EXCHANGING CODE"));
             body.push(
-                text("Exchanging OAuth code, saving tokens to OS keyring, and syncing Essential Space…")
+                text("Exchanging code · saving tokens to the keyring · syncing Essential Space…")
                     .font(MONO_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))
@@ -212,7 +211,7 @@ pub(super) fn mcp_connection_section<'a>(state: &'a AppState) -> Element<'a, App
         McpAuthState::Syncing => {
             body.push(ai_processing_badge(mode, "SYNCING"));
             body.push(
-                text("Syncing live recordings, notes, and confirmed todos from Essential MCP…")
+                text("Syncing recordings, notes, and todos from Essential MCP…")
                     .font(MONO_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))

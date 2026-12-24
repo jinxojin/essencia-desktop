@@ -91,7 +91,7 @@ pub(super) fn appearance_section<'a>(
                 .size(typography::BODY)
                 .color(extra_label_color)
                 .width(Length::Fill),
-            text("Pure-black OLED variant of Dark. Available while Dark is selected.")
+            text("Pure black on OLED · needs Dark.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(extra_desc_color)
@@ -159,7 +159,7 @@ pub(super) fn appearance_section<'a>(
             card_title(mode, "Theme"),
             card_description(
                 mode,
-                "Choose how Essencia looks. Light and Dark are fixed tiers; Extra dark adds the pure-black OLED variant.",
+                "Light and Dark are fixed tiers · Extra dark adds pure black.",
             ),
             Row::with_children(theme_pills)
                 .align_y(Alignment::Center)
@@ -192,10 +192,7 @@ pub(super) fn appearance_section<'a>(
         mode,
         column![
             card_title(mode, "Behavior"),
-            card_description(
-                mode,
-                "Motion and workspace habits on this machine.",
-            ),
+            card_description(mode, "Motion and capture habits."),
             divider_subtle(mode),
             animated_switch_row(
                 mode,
@@ -204,21 +201,18 @@ pub(super) fn appearance_section<'a>(
                 motion.reduced_motion_toggle.clamped(),
                 |_| AppMessage::ToggleReducedMotion,
             ),
-            card_description(
-                mode,
-                "Cuts slide, spring, and press animations across the workspace.",
-            ),
+            card_description(mode, "Cuts slide, spring, and press animations."),
             divider_subtle(mode),
             clipboard_switch,
             card_description(
                 mode,
-                "Suggests a Quick Capture when new clipboard content looks like a note or screenshot.",
+                "Suggests Quick Capture for note-like clipboard content.",
             ),
             divider_subtle(mode),
             reminders_switch,
             card_description(
                 mode,
-                "Opt-in nudges for tasks with a due date; the shell checks every 30 seconds while open.",
+                "Opt-in nudges for due tasks · checked every 30s while open.",
             ),
         ]
         .spacing(spacing::SM),

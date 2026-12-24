@@ -49,7 +49,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         card_title(mode, "On this device"),
         card_description(
             mode,
-            "Captures, tasks, and collections persist locally; nothing leaves this machine unless Essential MCP is connected.",
+            "Nothing leaves this machine unless Essential MCP is connected.",
         ),
         divider_subtle(mode).into(),
         meta_pair(mode, "Database".to_owned(), location).into(),
@@ -82,7 +82,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         card_title(mode, "Backup"),
         card_description(
             mode,
-            "Export every capture (tags, transcripts, links), task, and collection to a timestamped folder with Markdown notes and a lossless backup.json. With media on below, image and voice files ride along under media/ so an import restores them too. Import merges a backup folder back in — newer local changes win, nothing is deleted.",
+            "Timestamped backup.json export · import merges, newer local changes win, nothing deleted.",
         ),
     ];
     if state.backup.export_in_progress {
@@ -101,7 +101,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         .into(),
     );
     backup_body.push(
-        text("Copy image and voice files into the backup folder under media/, named by content hash. Off exports text only — imported notes keep transcripts and captions but have no pictures or playable audio.")
+        text("Copies media under media/ · off exports text only.")
             .font(UI_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))

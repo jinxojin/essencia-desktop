@@ -106,7 +106,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Shortcuts"),
-        text("Click a keycap, then press any Ctrl/Cmd or Alt combo to rebind (on macOS, Cmd in place of Ctrl). Esc cancels; plain keys cannot be bound and Ctrl+1–9 stay reserved for workspace navigation.")
+        text("Click a keycap, then press a Ctrl/Cmd or Alt combo (macOS: Cmd) · Esc cancels · Ctrl+1–9 reserved for navigation.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -172,7 +172,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
             )
             .into(),
-            text("Restores the original bundled shortcut table.")
+            text("Restores bundled defaults.")
                 .font(UI_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))
@@ -248,7 +248,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     ];
     let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Global shortcuts"),
-        text("Click a keycap, then press a Super combo (Super + Alt/Shift + a letter) to rebind; Esc cancels. Ctrl combos are rejected — the OS runtime cannot express them.")
+        text("Click a keycap, then press a Super combo · Esc cancels · Ctrl combos rejected by the OS runtime.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -332,7 +332,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 Some(AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings)),
             )
             .into(),
-            text("Restores Super+Alt+E (capture), Super+Alt+R (voice), Super+Alt+K (search).")
+            text("Restores Super+Alt+E / R / K.")
                 .font(UI_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))
@@ -346,7 +346,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     ipc_body.push(divider_subtle(mode).into());
     match status.backend {
         GlobalHotkeyBackend::Native => ipc_body.push(
-            text("Native OS hotkeys are active — saved rebinds register immediately.")
+            text("Native hotkeys active · rebinds register immediately.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -362,7 +362,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                     Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
                 )
                 .into(),
-                text("Opens the desktop's own GlobalShortcuts dialog — portal-bound shortcuts stay user-owned.")
+                text("Opens the GlobalShortcuts dialog · portal shortcuts stay user-owned.")
                     .font(UI_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_muted))
@@ -375,7 +375,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         ),
         GlobalHotkeyBackend::CompositorConfig => {
             ipc_body.push(
-                text("This compositor drives global binds itself — copy the generated lines into its config, or trigger the CLI from any binds you already have.")
+                text("This compositor drives binds itself — copy the lines into its config, or trigger the CLI.")
                     .font(UI_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))
@@ -389,8 +389,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
             ] {
                 ipc_body.push(meta_pair(mode, label.to_owned(), command.to_owned()).into());
             }
-            if let Some(snippet) =
-                global_compositor_snippet(&status, &state.global_hotkey_bindings)
+            if let Some(snippet) = global_compositor_snippet(&status, &state.global_hotkey_bindings)
             {
                 ipc_body.push(
                     Row::with_children(vec![
@@ -417,7 +416,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                             Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
                         )
                         .into(),
-                        text("Opt-in: replaces the managed block in your Niri config and keeps a .bak backup.")
+                        text("Replaces the managed Niri block · keeps a .bak backup.")
                             .font(UI_FONT)
                             .size(typography::CAPTION)
                             .color(parse_hex(tokens.text_muted))

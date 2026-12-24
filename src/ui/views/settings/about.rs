@@ -55,7 +55,7 @@ const OPEN_SOURCE_LICENSE_ROWS: [(&str, &str); 6] = [
 /// What this app itself is under, in one sentence, with the pointer to the
 /// full notices file (copyleft first — the user's rights before the credits).
 fn open_source_headline() -> String {
-    "Essencia is distributed under GPL-3.0-or-later. The full, version-pinned third-party list (including the transitive graph) lives in THIRD_PARTY_NOTICES.md at the repository root, kept in sync with Cargo.lock.".to_owned()
+    "GPL-3.0-or-later · full list: THIRD_PARTY_NOTICES.md, pinned to Cargo.lock.".to_owned()
 }
 
 /// Mono pointer to the three files a recipient needs for compliance.
@@ -84,7 +84,7 @@ fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .width(Length::Fill),
             card_description(
                 mode,
-                "Essencia is an independent, local-first, GPL-3.0-or-later desktop client: captures, derived tasks, collections, and local AI run on this machine with no cloud requirement or affiliation with Nothing Technology Ltd.",
+                "Independent, local-first, GPL-3.0-or-later · no cloud required · no affiliation with Nothing Technology Ltd.",
             ),
             note,
         ]

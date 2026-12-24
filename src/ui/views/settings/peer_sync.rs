@@ -46,7 +46,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
         card_title(mode, "This device"),
         card_description(
             mode,
-            "Device-to-device sync for this workspace, separate from Essential MCP. Pairing codes carry this workspace's vault key — share them only with devices you trust.",
+            "Device-to-device sync · pairing codes carry the vault key — share only with trusted devices.",
         ),
     ];
 
@@ -159,7 +159,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
                         .into(),
                     Column::with_children(vec![
                         code_text,
-                        text("Scan with the other device's camera to pair instantly.")
+                        text("Scan with the other device's camera.")
                             .font(UI_FONT)
                             .size(typography::SMALL)
                             .color(parse_hex(tokens.text_secondary))
@@ -193,7 +193,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     );
     if peer.pairing_code_copied {
         body.push(
-            text("Pairing code copied — compare fingerprints on both devices before trusting the pair.")
+            text("Copied — compare fingerprints on both devices before trusting the pair.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -277,7 +277,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             .into(),
         );
         body.push(
-            text("Merge & pair re-seals this desktop's sync log under the other device's vault and keeps every local record here. Erase desktop & pair permanently deletes this desktop's local workspace first, then pairs under the other device's vault.")
+            text("Merge re-seals this desktop's log under the peer vault, keeping local records · Erase deletes this workspace first, then pairs.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -286,7 +286,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
         );
         if peer.vault_erase_armed {
             body.push(
-                text("Erase armed: this desktop's local captures, tasks, collections, and sync log will be permanently deleted. Press the erase button again to confirm, or Cancel to keep everything.")
+                text("Erase armed: local captures, tasks, collections, and sync log are permanently deleted · press erase again to confirm, or Cancel.")
                     .font(UI_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_primary))
@@ -358,7 +358,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
         .into(),
     );
     body.push(
-        text("With a paired device, Desktop listens on LAN automatically while open and quietly syncs a few seconds after you make changes; toggling off pauses automatic listening.")
+        text("Listens on LAN while paired and open · syncs seconds after changes · off pauses.")
             .font(UI_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
@@ -369,7 +369,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
         body.push(busy_line(mode, "Updating the LAN listener…"));
     } else if peer.lan_listening {
         body.push(
-            text("Listening for a peer on this network — turn off to pause automatic listening.")
+            text("Listening on this network · turn off to pause.")
                 .font(UI_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))
@@ -387,7 +387,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     body.push(divider_subtle(mode).into());
     body.push(section_label(mode, "LAN FIREWALL (LINUX)"));
     body.push(
-        text("If your firewall blocks incoming peer sync, allow UDP from your own LAN subnet only. This changes your system firewall through a system authorization prompt — nothing changes until you press Allow.")
+        text("Allow UDP from your own LAN subnet only · system authorization prompt — nothing changes until you press Allow.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -481,7 +481,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     );
     if peer.lan_firewall_copied {
         body.push(
-            text("Firewall command copied — paste it into a terminal on sessions without a system authorization prompt.")
+            text("Copied — paste into a terminal if no authorization prompt appears.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -509,7 +509,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     if peer.paired_devices.is_empty() {
         paired_body.push(card_description(
             mode,
-            "No paired devices yet. Pair this computer with your phone to sync notes and finished processing.",
+            "No paired devices · pair your phone to sync notes.",
         ));
     } else {
         for (idx, device) in peer.paired_devices.iter().enumerate() {
@@ -674,7 +674,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             card_title(mode, "Media sync"),
             card_description(
                 mode,
-                "Which media kinds travel with peer sync. These preferences are shared with your paired devices and converge automatically; turning one off skips that media in the next sync.",
+                "Shared with paired devices · off skips that media next sync.",
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
@@ -682,7 +682,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             }),
             card_description(
                 mode,
-                "Send and receive picture blobs with paired devices. Turning this off keeps captures and lets synced pictures arrive on the next sync after it is back on.",
+                "Off keeps pictures local until back on.",
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
@@ -690,7 +690,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             }),
             card_description(
                 mode,
-                "Send and receive voice memo audio with paired devices. Turning this off keeps recordings local until it is back on.",
+                "Off keeps recordings local until back on.",
             ),
             divider_subtle(mode),
             toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
@@ -698,9 +698,9 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
             }),
             card_description(
                 mode,
-                "Reach paired devices over the internet when you are on a VPN or mobile data, not just the same Wi-Fi. Off by default; sync stays encrypted and only paired devices can connect.",
+                "Reach peers over VPN or mobile data · off by default · encrypted, paired devices only.",
             ),
-            text("Flipping this restarts the listener so it takes effect right away.")
+            text("Restarts the listener immediately.")
                 .font(UI_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_muted))

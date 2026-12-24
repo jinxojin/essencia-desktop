@@ -398,9 +398,9 @@ and never `sync_status.mode_label`.
   feedback line on success, cancel (exit 126), or "no supported firewall".
 - `PAIRED DEVICES`: rows carrying the device label (body 14 semibold),
   MONO caption device id, optional `node_id` / `server_url` MONO lines, and a
-  Destructive `Unpair`; the empty state is a quiet "No paired devices yet."
-  line, never a hollow header. The panel closes with the honest peer-sync
-  status line.
+  Destructive `Unpair`; the empty state is a quiet "No paired devices ·
+  pair your phone to sync notes." line, never a hollow header. The panel
+  closes with the honest peer-sync status line.
 
 ## BackupPanel (Settings → Storage)
 

@@ -9,8 +9,8 @@ use crate::app::{
     VoiceCaptureMode,
 };
 use crate::ui::components::controls::{
-    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, icon_button, labeled_input,
-    modal_close_control, quiet_text_button, search_icon,
+    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, clickable_chip, icon_button,
+    labeled_input, modal_close_control, quiet_text_button, search_icon,
 };
 use crate::ui::components::feedback::{ai_processing_badge, empty_state};
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
@@ -167,6 +167,22 @@ pub fn format_voice_duration(elapsed_ms: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
+/// Quick-date pill target body: appends the natural-language due word
+/// (`"Today"`/`"Tomorrow"`) to the trimmed draft body, so the existing
+/// Process → AI extraction path sees the due. Idempotent when the body
+/// already ends with the word (case-insensitive) — a second tap re-sends
+/// the body unchanged instead of duplicating the word.
+fn quick_capture_body_with_due_word(body: &str, word: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.to_lowercase().ends_with(&word.to_lowercase()) {
+        body.to_owned()
+    } else if trimmed.is_empty() {
+        word.to_owned()
+    } else {
+        format!("{trimmed} {word}")
+    }
+}
+
 /// Compact Essential Quick Capture floating bar: a clean `ESSENTIAL CAPTURE`
 /// header (title + close only — hotkey copy lives in Settings → Hotkeys), a
 /// visual context row (in-flight screen capture copy, crisp screen thumbnail
@@ -175,7 +191,8 @@ pub fn format_voice_duration(elapsed_ms: u64) -> String {
 /// `quick_capture.voice_mode`: a single auto-focused natural-language input
 /// (bound to the exact field [`AppMessage::QuickCaptureTextChanged`] /
 /// [`AppMessage::QuickCaptureSubmit`] use — the draft `body`) with
-/// `Long voice` / `Cancel` / `Process` in text mode, or a live Essential
+/// `Long voice` / `Cancel` / `Process` in text mode with a compact
+/// `Today`/`Tomorrow` quick-date pill row, or a live Essential
 /// Yellow recording strip stacked in two full-width rows while recording:
 /// Row 1 badge + live `MM:SS` + segmented RMS meter, Row 2 `Discard` (Ghost)
 /// and `Stop & Process` (Execute) at full natural width.
@@ -302,7 +319,31 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         ])
         .align_y(Alignment::Center)
         .spacing(spacing::SM);
-        column![input, footer].spacing(spacing::MD).into()
+        // Compact quick-date pills (Today / Tomorrow): append the due word to
+        // the draft body through the exact QuickCaptureTextChanged binding, so
+        // Process → AI extraction sees the due. Quick Capture is a single
+        // input — the draft `due_label` has no visible field and is only
+        // consumed by the unexposed QuickCaptureSave path, so the pills write
+        // the body instead of dead state. A chip renders selected when the
+        // body already ends with its word.
+        let body_trimmed = state.quick_capture.body.trim();
+        let due_pills: Vec<Element<'_, AppMessage>> = ["Today", "Tomorrow"]
+            .into_iter()
+            .map(|word| {
+                clickable_chip(
+                    mode,
+                    word,
+                    body_trimmed.to_lowercase().ends_with(&word.to_lowercase()),
+                    AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                        quick_capture_body_with_due_word(&state.quick_capture.body, word),
+                    )),
+                )
+            })
+            .collect();
+        let due_row = Row::with_children(due_pills)
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM);
+        column![input, due_row, footer].spacing(spacing::MD).into()
     } else {
         // Recording strip: Essential Yellow badge + live MM:SS + segmented
         // RMS meter (Essential Yellow lit cells over `divider_strong`
@@ -1050,6 +1091,47 @@ mod tests {
             .expect("submission appended a capture");
         assert_eq!(submitted.body, "Ship it");
         assert_eq!(submitted.ai_status, "processing");
+    }
+
+    #[test]
+    fn quick_capture_date_pills_append_due_word_idempotently() {
+        // Pure helper: append the due word to the trimmed body, never
+        // duplicate it (case-insensitive idempotence).
+        assert_eq!(
+            quick_capture_body_with_due_word("Remind me about this", "Tomorrow"),
+            "Remind me about this Tomorrow"
+        );
+        assert_eq!(
+            quick_capture_body_with_due_word("  Buy milk  ", "Today"),
+            "Buy milk Today"
+        );
+        assert_eq!(quick_capture_body_with_due_word("", "Today"), "Today");
+        assert_eq!(
+            quick_capture_body_with_due_word("Call dad tomorrow", "Tomorrow"),
+            "Call dad tomorrow"
+        );
+
+        // The pill row rides the exact QuickCaptureTextChanged binding the
+        // Process button uses, and the panel constructs with a due set.
+        let mut state = boot_with_theme(ThemeMode::Light);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::EssentialKeyTapText),
+        );
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                "Remind me about this".to_owned(),
+            )),
+        );
+        let _ = quick_capture_panel(&state);
+        let due_body = quick_capture_body_with_due_word(&state.quick_capture.body, "Today");
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(due_body)),
+        );
+        assert_eq!(state.quick_capture.body, "Remind me about this Today");
+        let _ = quick_capture_panel(&state);
     }
 
     #[test]
