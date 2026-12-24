@@ -989,10 +989,51 @@ pub enum PortalConfigOutcome {
     Unsupported(&'static str),
 }
 
+/// The native manager is shared through `Arc<GlobalHotkeyHandle>` handles
+/// behind the runtime lock in `ipc_runtime`, and the upstream managers hold
+/// raw platform handles (`HWND` on Windows, `CFMachPortRef` on macOS) that
+/// are neither `Send` nor `Sync`. Wrap them on those platforms so the
+/// static runtime slot compiles; every access still goes through the
+/// handle's serialized paths.
+#[cfg(not(target_os = "linux"))]
+struct SyncManager(GlobalHotKeyManager);
+
+#[cfg(not(target_os = "linux"))]
+unsafe impl Send for SyncManager {}
+
+#[cfg(not(target_os = "linux"))]
+unsafe impl Sync for SyncManager {}
+
+#[cfg(not(target_os = "linux"))]
+impl std::ops::Deref for SyncManager {
+    type Target = GlobalHotKeyManager;
+
+    fn deref(&self) -> &GlobalHotKeyManager {
+        &self.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+type ManagerSlot = GlobalHotKeyManager;
+#[cfg(not(target_os = "linux"))]
+type ManagerSlot = SyncManager;
+
 struct NativeHandle {
-    manager: GlobalHotKeyManager,
+    manager: ManagerSlot,
     hotkeys: Mutex<Vec<HotKey>>,
     ids: Arc<Mutex<HashMap<u32, TriggerCommand>>>,
+}
+
+/// Box the freshly created manager for the platform slot type.
+fn into_manager_slot(manager: GlobalHotKeyManager) -> ManagerSlot {
+    #[cfg(target_os = "linux")]
+    {
+        manager
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SyncManager(manager)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1276,7 +1317,7 @@ fn start_native(
     Some(GlobalHotkeyHandle {
         capability: GlobalHotkeyCapability::Native,
         inner: HandleInner::Native(Box::new(NativeHandle {
-            manager,
+            manager: into_manager_slot(manager),
             hotkeys: Mutex::new(hotkeys),
             ids,
         })),
