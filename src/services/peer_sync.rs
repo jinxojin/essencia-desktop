@@ -1670,6 +1670,11 @@ mod tests {
         // B-authored events are never paged back to B.
         let a_events = export_all(&a, &b.device).await;
         assert!(a_events.iter().all(|e| e.device_id.as_str() != b.device));
+        // Keep the two enrichments in distinct wall-clock milliseconds:
+        // the AI-stamp merge is a strict `>`, so stamps landing in the
+        // same millisecond tie and the incoming enrichment is stale
+        // (observed on the fast CI runner, 2026-12-24 run 51642826346).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         // A enriches now too (its AI stamp is newer than B's).
         a.store
             .enrich_capture_ai(
