@@ -336,10 +336,11 @@ mod tests {
 
     #[test]
     fn absolute_dest_passes_through_absolute_paths() {
-        assert_eq!(
-            absolute_dest(Path::new("/tmp/essencia/shot.png")).to_str(),
-            Some("/tmp/essencia/shot.png")
-        );
+        // A platform-native absolute path ("/tmp/..." is only absolute on
+        // Unix; Windows resolves it against the current drive instead).
+        let shot = std::env::temp_dir().join("essencia").join("shot.png");
+        assert!(shot.is_absolute());
+        assert_eq!(absolute_dest(&shot), shot);
         let resolved = absolute_dest(Path::new("shot.png"));
         assert!(
             resolved.is_absolute(),

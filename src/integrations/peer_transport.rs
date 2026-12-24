@@ -312,7 +312,28 @@ pub async fn bind_memory_endpoint(
 
 /// Publishes `endpoint`'s bound sockets into `lookup`.
 pub fn advertise_endpoint(lookup: &MemoryLookup, endpoint: &Endpoint) {
-    let addrs: BTreeSet<_> = endpoint.bound_sockets().into_iter().collect();
+    // On Windows a QUIC socket bound to the unspecified address
+    // (`0.0.0.0` / `[::]`) is not dialable, so map it to the matching
+    // loopback address before advertising; on every other OS it is
+    // reachable either way.
+    let addrs: BTreeSet<SocketAddr> = endpoint
+        .bound_sockets()
+        .into_iter()
+        .map(|addr| {
+            if addr.ip().is_unspecified() {
+                SocketAddr::new(
+                    if addr.is_ipv4() {
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    },
+                    addr.port(),
+                )
+            } else {
+                addr
+            }
+        })
+        .collect();
     lookup.add_endpoint_info(EndpointInfo::from_parts(
         endpoint.id(),
         EndpointData::from(addrs),

@@ -4320,6 +4320,9 @@ mod tests {
                 .execute(store.database().pool())
                 .await
                 .expect("reset migration bookkeeping");
+            // Windows holds a file lock until the pool closes; an explicit
+            // close makes the reopening below reliable on every OS.
+            store.close().await;
         }
         // Reopening runs the embedded migration set: 0005 drops only the
         // seeded demo events, the user event survives.
@@ -4329,7 +4332,8 @@ mod tests {
         let data = store.load_workspace().await.unwrap();
         assert_eq!(data.events.len(), 1, "only the user event survives");
         assert_eq!(data.events[0].id, "evt-user");
-        std::fs::remove_file(&path).expect("temp db cleanup");
+        store.close().await;
+        cleanup_db_files(&path);
     }
 
     #[tokio::test]

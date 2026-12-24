@@ -1914,6 +1914,7 @@ mod tests {
     /// tail instead of waiting out the health timeout. The health probes
     /// point at a closed port so the test never reaches the network.
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn wait_engine_ready_reports_early_exit_with_stderr() {
         let config = AiConfig {
             llm_base_url: "http://127.0.0.1:1".to_owned(),
@@ -2328,6 +2329,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     }
 
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn warm_llm_survives_while_child_lives_and_fingerprint_matches() {
         let supervisor = AiSupervisor::new();
         let desired = sample_engine_config();
@@ -2365,6 +2367,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     }
 
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn warm_llm_restarts_once_its_child_has_exited() {
         let supervisor = AiSupervisor::new();
         let desired = sample_engine_config();
@@ -2477,6 +2480,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     }
 
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn warm_whisper_survives_while_child_lives_and_fingerprint_matches() {
         let supervisor = AiSupervisor::new();
         let desired = sample_whisper_config();
@@ -2517,6 +2521,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     }
 
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn warm_whisper_restarts_once_its_child_has_exited() {
         let supervisor = AiSupervisor::new();
         let desired = sample_whisper_config();
@@ -2685,6 +2690,7 @@ ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
     /// expiry transitions states to `Idle` in the exact lock step that takes
     /// the child out for reaping.
     #[tokio::test]
+    #[cfg(unix)] // spawns /bin/sh as the fake engine; no POSIX shell on Windows
     async fn idle_watcher_holds_lock_across_expiry_decision_and_child_extraction() {
         let supervisor = AiSupervisor::new();
         let child = tokio::process::Command::new("/bin/sh")

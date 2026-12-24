@@ -236,13 +236,15 @@ mod tests {
                 "/opt/oe-bin/whisper.cpp",
             ]
         );
+        // Platform-native separators (Windows joins with `\`), not literals.
+        let build_dir = src.join("build").display().to_string();
         assert_eq!(
             whisper_configure_args(src),
             [
                 "-S",
                 "/opt/oe-bin/whisper.cpp",
                 "-B",
-                "/opt/oe-bin/whisper.cpp/build",
+                build_dir.as_str(),
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DWHISPER_BUILD_SERVER=ON",
@@ -253,7 +255,7 @@ mod tests {
             whisper_build_args(src),
             [
                 "--build",
-                "/opt/oe-bin/whisper.cpp/build",
+                build_dir.as_str(),
                 "--config",
                 "Release",
                 "--target",

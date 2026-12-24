@@ -1,7 +1,8 @@
 name: CI
 
 # CI across the three desktop targets from docs/PLATFORM_SUPPORT.md:
-# ubuntu-latest (primary), windows-latest, and macos-14 (Apple silicon).
+# ubuntu-latest (primary), windows-latest, and macos-15 (Apple silicon;
+# macos-14 was retired by GitHub on 2026-11-02 and its jobs are cancelled).
 #
 # The Cargo manifest reaches two path dependencies in the sibling mobile
 # repo (ADR-0008/0009): `../essencia-mobile/crates/essencia-core` and
@@ -43,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       # Runner disks are small and this build compiles aws-lc, iroh, iced
       # and sqlx from source — same reclaim the mobile repo's CI uses.
@@ -103,7 +104,7 @@ jobs:
           }
 
       # macOS: clang (from the Xcode toolchain), cmake and pkg-config are all
-      # preinstalled on the macos-14 image; sqlx's bundled SQLite and cpal's
+      # preinstalled on the macos-15 image; sqlx's bundled SQLite and cpal's
       # CoreAudio backend need no extra system packages. Nothing to install.
 
       - name: Verify the sibling path deps resolved
