@@ -1,17 +1,12 @@
-//! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
-//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
-//! and one subject per `surface_panel` card — while preserving every
-//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
-//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, and About licenses.
-//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
-//! never rendered here. Styling is delegated to Layer 2 primitives and
-//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
-//! motion switches are spring-animated pills driven by
-//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
-//! Light/Dark pill selector that dispatches `ToggleTheme`.
+//! Settings destination: card-based tabs mirroring Mobile's `Settings*Page.kt`
+//! rhythm — sentence-case card titles (`card_title`/`card_description`),
+//! `divider_subtle` groupings, and one subject per `surface_panel` card — while
+//! preserving every Desktop-specific control: theme and icon-style pills, Extra
+//! dark (OLED), Reduce motion, Clipboard auto-detect, Task due reminders,
+//! hotkey/Global shortcut rebinds, SQLite storage with backup/export/import and
+//! workspace clear, Peer Sync pairing/LAN/UFW helpers, and About licenses +
+//! support card. Styling is delegated to Layer 2 primitives and `styles::*` —
+//! no inline style closures.
 
 mod about;
 mod appearance;
@@ -21,15 +16,18 @@ mod peer_sync;
 mod storage;
 
 use crate::app::{AppMessage, AppState, SettingsTab, ThemeMode};
-use crate::ui::components::controls::{ButtonVariant, action_button};
-use crate::ui::components::surfaces::{divider_subtle, list_row_button, surface_panel};
+use crate::ui::components::controls::svg_icon;
+use crate::ui::components::surfaces::{
+    divider_subtle, list_row_button, page_header, surface_panel,
+};
+use crate::ui::icons::UiIcon;
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use iced::widget::{Column, Row, column, text};
+use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use iced::widget::{Column, Row, button, column, text};
 use iced::{Alignment, Element, Length};
 
-use super::{scroll_body, section_label};
+use super::scroll_body;
 
 /// Detail-card section title (Mobile's `SettingsCardTitle`,
 /// `SettingsParts.kt`): sentence-case, body SemiBold on `text_primary`. Every
@@ -54,9 +52,7 @@ fn card_description<'a>(mode: ThemeMode, body: &'static str) -> Element<'a, AppM
         .into()
 }
 
-/// Plain busy readout while a backup request is in flight. Mobile dropped the
-/// yellow pill here (2026-12-15 audit): the disabled controls carry the state,
-/// the line only narrates it, and labels never swap.
+/// Plain busy readout while a backup or sync request is in flight.
 fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage> {
     text(label)
         .font(UI_FONT)
@@ -66,50 +62,72 @@ fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage
         .into()
 }
 
+fn tab_icon(tab: SettingsTab) -> UiIcon {
+    match tab {
+        SettingsTab::Appearance => UiIcon::Appearance,
+        SettingsTab::LocalAi => UiIcon::Brain,
+        SettingsTab::Hotkeys => UiIcon::Keyboard,
+        SettingsTab::Storage => UiIcon::Floppy,
+        SettingsTab::PeerSync => UiIcon::Sync,
+        SettingsTab::About => UiIcon::About,
+    }
+}
+
 /// Settings: appearance, local AI, storage, peer sync, and about note.
 /// Settled-form delegation of [`settings_with_motion`].
 pub fn settings(state: &AppState) -> Element<'_, AppMessage> {
     settings_with_motion(state, &MotionState::from_state(state))
 }
 
-/// Settings with spring-animated appearance switches: the Extra dark (OLED)
-/// pill tracks `motion.extra_dark_toggle` (interactive under a dark tier,
-/// dimmed under Light mode) and the Reduce motion pill tracks
-/// `motion.reduced_motion_toggle`, all dispatching the exact same app-core
-/// messages as before. Theme itself is a Light/Dark pill selector that
-/// dispatches `ToggleTheme` (its spring still drives the Extra dark switch's
-/// dark-tier enablement).
+/// Settings with spring-animated appearance switches (mascot frame defaults
+/// to `0`; see [`settings_with_motion_and_mascot`] for animated mascot views).
 pub fn settings_with_motion<'a>(
     state: &'a AppState,
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
+    settings_with_motion_and_mascot(state, motion, 0)
+}
+
+/// Settings with spring-animated appearance switches and animated Pica mascot
+/// frame (used by Peer Sync empty state).
+pub fn settings_with_motion_and_mascot<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+    mascot_frame: u8,
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
-    let appearance = appearance::appearance_section(state, motion);
-    let (about, licenses) = about::about_sections(state);
 
     match state.settings_tab {
         None => {
-            let mut rows: Vec<Element<'a, AppMessage>> = vec![section_label(mode, "SETTINGS")];
+            let mut rows: Vec<Element<'a, AppMessage>> = Vec::new();
             for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
                 if idx > 0 {
                     rows.push(divider_subtle(mode).into());
                 }
                 let subtitle = match tab {
                     SettingsTab::Appearance => {
-                        "Theme, Extra dark (OLED), reduced motion, clipboard auto-detect, and task due reminders"
+                        "Theme, icon style, Extra dark (OLED), motion, and reminders"
                     }
-                    SettingsTab::LocalAi => "Engine mode, compute target, and model packs",
+                    SettingsTab::LocalAi => "Models, speech recognition, engine, and files",
                     SettingsTab::Hotkeys => "Quick Capture tap/hold and workspace shortcuts",
-                    SettingsTab::Storage => {
-                        "Local SQLite database, reset sample data, and clear workspace"
-                    }
+                    SettingsTab::Storage => "Database, media, and backups",
                     SettingsTab::PeerSync => {
                         "Pair this device with ESSA pairing codes and manage paired devices"
                     }
-                    SettingsTab::About => "Essencia version info and open-source licenses",
+                    SettingsTab::About => {
+                        "Essencia version info, support, and open-source licenses"
+                    }
                 };
                 let row_body = Row::with_children(vec![
+                    svg_icon(
+                        pack,
+                        tab_icon(tab),
+                        false,
+                        20.0,
+                        parse_hex(tokens.text_secondary),
+                    ),
                     column![
                         text(tab.label())
                             .font(UI_FONT_SEMIBOLD)
@@ -123,11 +141,13 @@ pub fn settings_with_motion<'a>(
                     .spacing(spacing::XS)
                     .width(Length::Fill)
                     .into(),
-                    text("›")
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::MD)
-                        .color(parse_hex(tokens.text_muted))
-                        .into(),
+                    svg_icon(
+                        pack,
+                        UiIcon::ChevronRight,
+                        false,
+                        16.0,
+                        parse_hex(tokens.text_muted),
+                    ),
                 ])
                 .align_y(Alignment::Center)
                 .spacing(spacing::MD);
@@ -138,24 +158,44 @@ pub fn settings_with_motion<'a>(
                     Some(AppMessage::SelectSettingsTab(Some(tab))),
                 ));
             }
-            scroll_body(
+            let content = column![
+                page_header(mode, "Settings", None),
                 surface_panel(mode, Column::with_children(rows).spacing(spacing::SM))
                     .width(Length::Fill),
-            )
+            ]
+            .spacing(spacing::MD)
+            .width(Length::Fill);
+            scroll_body(content)
         }
         Some(tab) => {
+            let back_btn = button(
+                Row::with_children(vec![
+                    svg_icon(
+                        pack,
+                        UiIcon::ArrowBack,
+                        false,
+                        16.0,
+                        parse_hex(tokens.text_secondary),
+                    ),
+                    text("Settings")
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::XS),
+            )
+            .padding([spacing::XS, spacing::SM])
+            .style(styles::ghost_button(mode))
+            .on_press(AppMessage::SelectSettingsTab(None));
+
             let back_header = Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "← Settings",
-                    Some(AppMessage::SelectSettingsTab(None)),
-                )
-                .into(),
+                back_btn.into(),
                 text(tab.label())
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::LG)
+                    .color(parse_hex(tokens.text_display))
                     .into(),
             ])
             .align_y(Alignment::Center)
@@ -163,6 +203,7 @@ pub fn settings_with_motion<'a>(
 
             let active_content: Element<'a, AppMessage> = match tab {
                 SettingsTab::Appearance => {
+                    let appearance = appearance::appearance_section(state, motion);
                     column![back_header, appearance].spacing(spacing::MD).into()
                 }
                 SettingsTab::LocalAi => column![back_header, local_ai::local_ai_section(state)]
@@ -174,12 +215,18 @@ pub fn settings_with_motion<'a>(
                 SettingsTab::Storage => column![back_header, storage::local_storage_section(state)]
                     .spacing(spacing::MD)
                     .into(),
-                SettingsTab::PeerSync => column![back_header, peer_sync::peer_sync_section(state)]
-                    .spacing(spacing::MD)
-                    .into(),
-                SettingsTab::About => column![back_header, about, licenses]
-                    .spacing(spacing::MD)
-                    .into(),
+                SettingsTab::PeerSync => column![
+                    back_header,
+                    peer_sync::peer_sync_section_with_mascot(state, mascot_frame),
+                ]
+                .spacing(spacing::MD)
+                .into(),
+                SettingsTab::About => {
+                    let (about, support, licenses) = about::about_sections(state);
+                    column![back_header, about, support, licenses]
+                        .spacing(spacing::MD)
+                        .into()
+                }
             };
             scroll_body(active_content)
         }

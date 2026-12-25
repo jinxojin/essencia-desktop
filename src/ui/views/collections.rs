@@ -2,16 +2,22 @@
 //! create a collection, pick one, browse its members. All styling is
 //! delegated to Layer 2 primitives and `styles::*` — no inline style closures.
 
-use crate::app::{self, AppMessage, AppState, CaptureMessage, ContextMenuTarget};
-use crate::ui::components::controls::{ButtonVariant, action_button, icon_button, labeled_input};
-use crate::ui::components::feedback::empty_state;
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::app::{self, AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget};
+use crate::ui::components::controls::{
+    ButtonVariant, action_button, button_with_tooltip, labeled_input, svg_icon_button,
+};
+use crate::ui::components::feedback::{confirmation_banner, empty_state_with_mascot};
+use crate::ui::components::surfaces::{divider_subtle, page_header, surface_panel};
+use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 use iced::widget::{Column, Row, column, container, mouse_area, text};
 use iced::{Alignment, Element, Length};
 
-use super::{capture_card, list_row_button, owned_row, scroll_body, section_label};
+use super::library::{capture_height_proxy, enriched_capture_card, masonry_columns};
+use super::{
+    LIBRARY_MAX_WIDTH, list_row_button, owned_row, scroll_body_with_max_width, section_label,
+};
 
 /// Wraps a collection row in a right-press hotspot that raises the context
 /// menu (Share → Copy as Plaintext / Markdown, Delete collection). Left
@@ -27,10 +33,21 @@ fn wrap_collection_right_press(
         .into()
 }
 
-/// Collections: create a collection, pick one, browse its members.
+/// Collections: create a collection, pick one, browse its members in a
+/// balanced 2-pane desktop layout.
 pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
+    collections_with_mascot(state, 0)
+}
+
+/// Collections workspace carrying an explicit Pica mascot animation frame
+/// (`0..=2`).
+pub fn collections_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppMessage> {
     let mode = state.theme;
+    let icon_pack = state.icon_pack;
     let tokens = tokens_for(mode);
+
+    let create_msg = (!state.collection_draft.trim().is_empty())
+        .then_some(AppMessage::Capture(CaptureMessage::SubmitCollectionDraft));
 
     let controls = Row::with_children(vec![
         container(labeled_input(
@@ -44,24 +61,20 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
         ))
         .width(Length::Fill)
         .into(),
-        action_button(
-            mode,
-            ButtonVariant::Primary,
-            "Create",
-            Some(AppMessage::Capture(CaptureMessage::SubmitCollectionDraft)),
-        )
-        .padding([spacing::SMD, spacing::MLG])
-        .into(),
+        action_button(mode, ButtonVariant::Primary, "Create", create_msg).into(),
     ])
     .align_y(Alignment::End)
     .spacing(spacing::MD);
 
     let mut list_children: Vec<Element<AppMessage>> = vec![section_label(mode, "COLLECTIONS")];
     if state.collections.is_empty() {
-        list_children.push(empty_state(
+        list_children.push(empty_state_with_mascot(
             mode,
+            PicaPose::Library,
+            mascot_frame,
             "No collections yet",
             "Name one above to group related captures into a theme.",
+            None,
         ));
     } else {
         list_children.extend(
@@ -75,63 +88,81 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                     // Smart membership is evaluated live from the rule, so the
                     // count tracks the current library rather than a frozen set.
                     let member_count = app::captures_in_collection(state, &collection.id).len();
+                    let mut label_col = column![
+                        text(collection.name.clone())
+                            .font(UI_FONT_SEMIBOLD)
+                            .size(typography::BODY)
+                            .color(parse_hex(tokens.text_display))
+                            .width(Length::Fill)
+                    ]
+                    .spacing(2.0)
+                    .width(Length::Fill);
+                    if collection.smart {
+                        label_col = label_col.push(
+                            text(format!(
+                                "Smart · rule '{}' · read-only",
+                                collection.rule.as_deref().unwrap_or("auto")
+                            ))
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted)),
+                        );
+                    }
                     let row = list_row_button(
                         mode,
                         selected,
                         Row::with_children(vec![
-                            text(collection.name.clone())
-                                .font(UI_FONT_SEMIBOLD)
-                                .size(typography::BODY)
-                                .color(parse_hex(tokens.text_display))
-                                .width(Length::Fill)
+                            label_col.into(),
+                            text(member_count.to_string())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
                                 .into(),
-                            text(format!(
-                                "{} capture{}",
-                                member_count,
-                                if member_count == 1 { "" } else { "s" }
-                            ))
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into(),
                         ])
                         .align_y(Alignment::Center)
-                        .spacing(spacing::MD),
+                        .spacing(spacing::SM),
                         Some(AppMessage::Capture(CaptureMessage::SelectCollection(Some(
                             collection.id.clone(),
                         )))),
                     );
-                    let row = if collection.smart {
-                        owned_row(vec![
-                            row,
-                            text(format!(
-                                "rule '{}' · read-only",
-                                collection.rule.as_deref().unwrap_or("auto")
-                            ))
-                            .font(UI_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into(),
-                        ])
-                        .align_y(Alignment::Center)
-                        .spacing(spacing::SM)
+                    let row: Element<'static, AppMessage> = if collection.smart {
+                        row
+                    } else if state.confirming_collection_delete_id.as_deref()
+                        == Some(collection.id.as_str())
+                    {
+                        let confirm = confirmation_banner(
+                            mode,
+                            format!("Delete \"{}\"?", collection.name),
+                            "Captures stay in your Library; only the collection is removed.",
+                            "Delete",
+                            AppMessage::Capture(CaptureMessage::DeleteCollection(
+                                collection.id.clone(),
+                            )),
+                            AppMessage::Capture(CaptureMessage::CancelDeleteCollection),
+                        );
+                        column![row, confirm].spacing(spacing::XS).into()
                     } else {
-                        owned_row(vec![
-                            row,
-                            icon_button(
+                        let delete_btn = button_with_tooltip(
+                            mode,
+                            svg_icon_button(
                                 mode,
+                                icon_pack,
+                                UiIcon::Delete,
+                                false,
+                                16.0,
                                 ButtonVariant::Ghost,
-                                "×",
-                                "Delete collection",
-                                Some(AppMessage::Capture(CaptureMessage::DeleteCollection(
-                                    collection.id.clone(),
-                                ))),
+                                Some(AppMessage::Capture(
+                                    CaptureMessage::RequestDeleteCollection(collection.id.clone()),
+                                )),
                             ),
-                        ])
-                        .align_y(Alignment::Center)
-                        .spacing(spacing::SM)
+                            "Delete collection",
+                        );
+                        owned_row(vec![row, delete_btn])
+                            .align_y(Alignment::Center)
+                            .spacing(spacing::XS)
+                            .into()
                     };
-                    let row = wrap_collection_right_press(row.into(), collection.id.clone());
+                    let row = wrap_collection_right_press(row, collection.id.clone());
                     if index > 0 {
                         column![divider_subtle(mode), row]
                             .spacing(spacing::XS)
@@ -142,9 +173,13 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                 }),
         );
     }
-    let list = Column::with_children(list_children).spacing(spacing::XS);
+    let list_pane = surface_panel(
+        mode,
+        Column::with_children(list_children).spacing(spacing::XS),
+    )
+    .width(Length::FillPortion(2));
 
-    let members: Element<'static, AppMessage> = match &state.selected_collection {
+    let members_pane: Element<'static, AppMessage> = match &state.selected_collection {
         Some(id) => {
             let members = app::captures_in_collection(state, id);
             let smart = state
@@ -165,54 +200,85 @@ pub fn collections(state: &AppState) -> Element<'_, AppMessage> {
                 );
             }
             if members.is_empty() {
-                column_children.push(empty_state(
+                column_children.push(empty_state_with_mascot(
                     mode,
+                    PicaPose::Library,
+                    mascot_frame,
                     "Empty collection",
                     if smart {
                         "Captures matching the rule appear here automatically."
                     } else {
                         "Toggle membership from a capture's inspector."
                     },
+                    None,
                 ));
             } else {
-                column_children.extend(members.iter().map(|capture| {
-                    capture_card(
-                        mode,
-                        capture,
-                        state.selected_capture.as_deref() == Some(capture.id.as_str()),
+                let (left_cards, right_cards) =
+                    masonry_columns(&members, |capture| capture_height_proxy(capture));
+                let column_of = |cards: Vec<&Capture>| -> Column<'static, AppMessage> {
+                    Column::with_children(
+                        cards
+                            .iter()
+                            .map(|capture| {
+                                container(enriched_capture_card(
+                                    mode,
+                                    icon_pack,
+                                    capture,
+                                    state.selected_capture.as_deref() == Some(capture.id.as_str()),
+                                ))
+                                .width(Length::Fill)
+                                .into()
+                            })
+                            .collect::<Vec<Element<'static, AppMessage>>>(),
                     )
-                }));
+                    .spacing(spacing::SM)
+                    .width(Length::Fill)
+                };
+                column_children.push(
+                    Row::with_children(vec![
+                        column_of(left_cards).into(),
+                        column_of(right_cards).into(),
+                    ])
+                    .spacing(spacing::SM)
+                    .align_y(Alignment::Start)
+                    .width(Length::Fill)
+                    .into(),
+                );
             }
             surface_panel(
                 mode,
                 Column::with_children(column_children).spacing(spacing::SM),
             )
-            .width(Length::Fill)
+            .width(Length::FillPortion(3))
             .into()
         }
         None => surface_panel(
             mode,
             column![
                 section_label(mode, "IN THIS COLLECTION"),
-                text("Select a collection to see its captures.")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_muted)),
+                empty_state_with_mascot(
+                    mode,
+                    PicaPose::Library,
+                    mascot_frame,
+                    "Select a collection",
+                    "Choose a collection on the left to browse its captures.",
+                    None,
+                ),
             ]
             .spacing(spacing::SM),
         )
-        .width(Length::Fill)
+        .width(Length::FillPortion(3))
         .into(),
     };
 
-    scroll_body(
-        column![
-            controls,
-            surface_panel(mode, list),
-            divider_subtle(mode),
-            members
-        ]
-        .spacing(spacing::MD),
+    let panes = Row::with_children(vec![list_pane.into(), members_pane])
+        .spacing(spacing::MD)
+        .align_y(Alignment::Start)
+        .width(Length::Fill);
+
+    scroll_body_with_max_width(
+        column![page_header(mode, "Collections", None), controls, panes].spacing(spacing::MD),
+        LIBRARY_MAX_WIDTH,
     )
 }
 
@@ -270,6 +336,26 @@ mod tests {
             .clone();
         update(
             &mut state,
+            AppMessage::Capture(CaptureMessage::RequestDeleteCollection(manual_id.clone())),
+        );
+        assert_eq!(
+            state.confirming_collection_delete_id.as_deref(),
+            Some(manual_id.as_str()),
+            "request arms inline collection delete confirmation"
+        );
+        let _armed: Element<'_, AppMessage> = collections(&state);
+        drop(_armed);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::CancelDeleteCollection),
+        );
+        assert!(state.confirming_collection_delete_id.is_none());
+        assert!(
+            state.collections.iter().any(|c| c.id == manual_id),
+            "cancel leaves the collection intact"
+        );
+        update(
+            &mut state,
             AppMessage::Capture(CaptureMessage::DeleteCollection(manual_id.clone())),
         );
         assert!(
@@ -294,5 +380,17 @@ mod tests {
             AppMessage::Capture(CaptureMessage::SelectCollection(Some(smart_id))),
         );
         let _element: Element<'_, AppMessage> = collections(&state);
+        for frame in 0..=2 {
+            let _element: Element<'_, AppMessage> = collections_with_mascot(&state, frame);
+        }
+    }
+
+    #[test]
+    fn collections_create_disabled_when_draft_blank() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        state.collection_draft = "   ".to_owned();
+        let _ = collections(&state);
+        state.collection_draft = "Reading list".to_owned();
+        let _ = collections(&state);
     }
 }

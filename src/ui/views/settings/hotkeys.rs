@@ -1,33 +1,28 @@
-//! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
-//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
-//! and one subject per `surface_panel` card — while preserving every
-//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
-//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, and About licenses.
-//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
-//! never rendered here. Styling is delegated to Layer 2 primitives and
-//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
-//! motion switches are spring-animated pills driven by
-//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
-//! Light/Dark pill selector that dispatches `ToggleTheme`.
+//! Settings → Hotkeys tab: click-to-rebind in-app shortcuts, read-only
+//! workspace navigation and dismiss reference, and three-tier global shortcuts
+//! (Native / Wayland Portal / Compositor config + opt-in Niri apply).
 
 use crate::app::ipc_runtime::global_compositor_snippet;
 use crate::app::{
     AppMessage, AppState, GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction, HotkeyMessage,
     ThemeMode, WorkspaceView,
 };
-use crate::ui::components::controls::{ButtonVariant, action_button};
+use crate::ui::components::controls::{ButtonVariant, action_button, svg_icon};
 use crate::ui::components::feedback::compact_copy_button;
-use crate::ui::components::surfaces::{divider_subtle, keycap, keycap_button, surface_panel};
+use crate::ui::components::surfaces::{
+    divider_subtle, keycap, surface_panel, surface_raised_panel,
+};
+use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 use crate::ui::views::{SIDEBAR_NAV_VIEWS, meta_pair, view_label};
-use iced::widget::{Column, Row, column, container, text};
+use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
 use super::card_title;
+
+/// Wide right-aligned keycap column so `"CTRL+1 / 2 / 3 / 4 / 5 / ,"` never clips.
+const HOTKEY_KEYCAP_WIDTH: f32 = 228.0;
 
 /// Keycap copy for workspace navigation, generated from the canonical
 /// sidebar nav list so the hotkey reference can never drift from the
@@ -64,20 +59,41 @@ fn nav_shortcut_detail() -> &'static str {
         .as_str()
 }
 
-/// Scannable, click-to-rebind hotkey settings (customisable hotkeys slice).
-/// Each of the six customisable shortcuts renders its live binding as a
-/// clickable keycap: pressing the keycap enters rebind mode
-/// ([`AppMessage::BeginHotkeyRebind`]), a Command/Alt combo press then saves
-/// it via [`AppMessage::CommitHotkeyCandidate`] (validation + conflict copy
-/// live in app-core), `Esc` cancels, and Reset restores the bundled
-/// defaults. `CTRL+1–N` and `ESC` stay fixed and are rendered read-only.
-/// The GLOBAL SHORTCUTS card (ADR-0007 slice 3) upgrades the old static IPC
-/// cheat-sheet into an interactive three-tier surface: a live backend badge,
-/// Super-combo click-to-rebind keycaps (feedback copy in app-core), Reset,
-/// the Wayland portal Configure button, and the live Tier-3 compositor
-/// snippet with Copy plus the opt-in Niri Apply.
+/// Wide click-to-rebind keycap button aligned cleanly inside the 228px slot.
+fn hotkey_keycap_button<'a>(
+    mode: ThemeMode,
+    label: String,
+    on_press: Option<AppMessage>,
+    active: bool,
+) -> Element<'a, AppMessage> {
+    let variant = if active {
+        ButtonVariant::Execute
+    } else {
+        ButtonVariant::Secondary
+    };
+    let btn = button(
+        text(label)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .align_x(Alignment::Center),
+    )
+    .padding([spacing::XS, spacing::SM])
+    .style(variant.style_fn(mode));
+    let btn = match on_press {
+        Some(message) => btn.on_press(message),
+        None => btn,
+    };
+    container(btn)
+        .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
+        .align_x(Alignment::End)
+        .into()
+}
+
+/// Scannable, click-to-rebind hotkey settings plus three-tier global shortcuts.
 pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
+    let pack = state.icon_pack;
+
     let customisable: [(HotkeyAction, &'static str); 6] = [
         (
             HotkeyAction::EssentialKey,
@@ -102,8 +118,21 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         (HotkeyAction::Settings, "Opens the Settings workspace."),
     ];
 
-    let mut body: Vec<Element<'a, AppMessage>> = vec![
+    let shortcuts_header = Row::with_children(vec![
+        svg_icon(
+            pack,
+            UiIcon::Keyboard,
+            false,
+            18.0,
+            parse_hex(tokens.text_secondary),
+        ),
         card_title(mode, "Shortcuts"),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        shortcuts_header.into(),
         text("Click a keycap and press a Ctrl/Cmd or Alt combo. Esc cancels.")
             .font(UI_FONT)
             .size(typography::SMALL)
@@ -118,19 +147,12 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         }
         let rebinding = state.hotkey_rebind.rebinding_hotkey == Some(action);
         let keycap_label = if rebinding {
-            "PRESS KEYS...".to_owned()
+            "PRESS KEYS…".to_owned()
         } else {
             state.hotkey_bindings.combo(action).label()
         };
         body.push(
             Row::with_children(vec![
-                keycap_button(
-                    mode,
-                    keycap_label,
-                    Some(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(action))),
-                    rebinding,
-                )
-                .into(),
                 column![
                     text(action.label())
                         .font(UI_FONT_SEMIBOLD)
@@ -144,6 +166,12 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 .spacing(spacing::XS)
                 .width(Length::Fill)
                 .into(),
+                hotkey_keycap_button(
+                    mode,
+                    keycap_label,
+                    Some(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(action))),
+                    rebinding,
+                ),
             ])
             .align_y(Alignment::Center)
             .spacing(spacing::MD)
@@ -182,7 +210,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         .into(),
     );
 
-    // Fixed, non-rebindable reference rows (same badge anatomy as before).
+    // Fixed, non-rebindable reference rows in the same right-aligned slot.
     let fixed_rows: [(&'static str, &'static str, &'static str); 2] = [
         (
             nav_shortcut_keycap(),
@@ -199,9 +227,6 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         body.push(divider_subtle(mode).into());
         body.push(
             Row::with_children(vec![
-                container(keycap(mode, shortcut))
-                    .width(Length::Fixed(164.0))
-                    .into(),
                 column![
                     text(title)
                         .font(UI_FONT_SEMIBOLD)
@@ -215,6 +240,10 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 .spacing(spacing::XS)
                 .width(Length::Fill)
                 .into(),
+                container(keycap(mode, shortcut))
+                    .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
+                    .align_x(Alignment::End)
+                    .into(),
             ])
             .align_y(Alignment::Center)
             .spacing(spacing::MD)
@@ -222,13 +251,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         );
     }
 
-    // GLOBAL SHORTCUTS card (ADR-0007 slice 3): live runtime badge, the
-    // three OS-level actions as click-to-rebind keycaps (the shell captures
-    // Super combos through `CommitGlobalHotkeyRebind`), Reset to defaults,
-    // and backend-specific affordances — the portal Configure dialog on
-    // Tier 2, and the live-generated compositor snippet + Copy plus the
-    // opt-in Niri Apply on Tier 3. All feedback copy lives in app-core's
-    // `global_hotkey_rebind_feedback`.
+    // GLOBAL SHORTCUTS card (ADR-0007 slice 3).
     let status = state.global_hotkey_status.clone();
     let global_rows: [(GlobalHotkeyAction, &'static str); 3] = [
         (
@@ -276,21 +299,12 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         }
         let rebinding = state.hotkey_rebind.rebinding_global_hotkey == Some(action);
         let keycap_label = if rebinding {
-            "PRESS KEYS...".to_owned()
+            "PRESS KEYS…".to_owned()
         } else {
             state.global_hotkey_bindings.combo(action).label()
         };
         ipc_body.push(
             Row::with_children(vec![
-                keycap_button(
-                    mode,
-                    keycap_label,
-                    Some(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
-                        action,
-                    ))),
-                    rebinding,
-                )
-                .into(),
                 column![
                     text(action.label())
                         .font(UI_FONT_SEMIBOLD)
@@ -304,6 +318,14 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 .spacing(spacing::XS)
                 .width(Length::Fill)
                 .into(),
+                hotkey_keycap_button(
+                    mode,
+                    keycap_label,
+                    Some(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+                        action,
+                    ))),
+                    rebinding,
+                ),
             ])
             .align_y(Alignment::Center)
             .spacing(spacing::MD)
@@ -389,18 +411,37 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
             }
             if let Some(snippet) = global_compositor_snippet(&status, &state.global_hotkey_bindings)
             {
+                let snippet_header = Row::with_children(vec![
+                    text(if status.detail.as_deref() == Some("niri") {
+                        "~/.config/niri/config.kdl"
+                    } else {
+                        "Compositor snippet"
+                    })
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+                    compact_copy_button(mode, AppMessage::CopyToClipboard(snippet.clone())),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM);
+
                 ipc_body.push(
-                    Row::with_children(vec![
-                        text(snippet.clone())
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill)
-                            .into(),
-                        compact_copy_button(mode, AppMessage::CopyToClipboard(snippet)),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::SM)
+                    surface_raised_panel(
+                        mode,
+                        column![
+                            snippet_header,
+                            divider_subtle(mode),
+                            text(snippet)
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_primary))
+                                .width(Length::Fill),
+                        ]
+                        .spacing(spacing::SM),
+                    )
+                    .width(Length::Fill)
                     .into(),
                 );
             }
@@ -428,7 +469,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
             }
         }
         GlobalHotkeyBackend::Inactive => ipc_body.push(
-            text("Detecting the global hotkey backend...")
+            text("Detecting the global hotkey backend…")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_muted))
@@ -451,12 +492,13 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::SettingsTab;
-    use crate::app::{HotkeyEffect, ThemeMode, boot_with_theme, update, update_with_effects};
+    use crate::app::{
+        HotkeyEffect, SettingsTab, ThemeMode, boot_with_theme, update, update_with_effects,
+    };
     use crate::ui::views::settings::settings;
+
     #[test]
     fn hotkey_reference_tracks_the_canonical_sidebar_nav_list() {
-        // Keycap enumerates exactly one digit per sidebar entry (4 today).
         assert_eq!(
             nav_shortcut_keycap(),
             format!(
@@ -468,7 +510,6 @@ mod tests {
             ),
         );
         assert!(nav_shortcut_keycap().contains("4"), "Ctrl+4 must be listed");
-        // Detail copy names every sidebar destination plus Settings.
         let detail = nav_shortcut_detail();
         for view in SIDEBAR_NAV_VIEWS.iter() {
             assert!(
@@ -483,12 +524,10 @@ mod tests {
     #[test]
     fn hotkey_section_renders_live_bindings_rebind_mode_and_feedback() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        // Defaults render the bundled keycaps.
         state.settings_tab = Some(SettingsTab::Hotkeys);
         let _ = settings(&state);
         assert_eq!(state.hotkey_bindings.search.label(), "CTRL+K");
 
-        // Click-to-rebind: the keycap dispatches BeginHotkeyRebind.
         update(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
@@ -497,10 +536,8 @@ mod tests {
             state.hotkey_rebind.rebinding_hotkey,
             Some(HotkeyAction::Search)
         );
-        let _ = settings(&state); // "PRESS KEYS..." row builds without panic
+        let _ = settings(&state);
 
-        // A combo owned by another action shows conflict copy and the row
-        // stays in capture mode.
         update(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
@@ -532,7 +569,6 @@ mod tests {
         );
         let _ = settings(&state);
 
-        // A valid combo saves and the section re-renders with the new keycap.
         update(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(HotkeyAction::Search)),
@@ -579,11 +615,9 @@ mod tests {
         assert!(state.hotkey_bindings.sidebar.alt);
         let _ = settings(&state);
 
-        // Esc from the keyboard mapper cancels capture mode.
         update(&mut state, AppMessage::CloseOverlay);
         assert_eq!(state.hotkey_rebind.rebinding_hotkey, None);
 
-        // Reset restores the bundled table.
         update(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings),
@@ -594,9 +628,6 @@ mod tests {
 
     #[test]
     fn global_shortcuts_card_renders_across_all_backend_tiers() {
-        // Every detected backend renders — and the rebind-capture state
-        // renders over it — without ever panicking on missing detail/snippet
-        // data (Tier 3 cosmic has no bind format; Tier 3 niri adds Apply).
         let statuses = [
             crate::app::GlobalHotkeyStatus::default(),
             crate::app::GlobalHotkeyStatus {
@@ -651,7 +682,6 @@ mod tests {
         );
         let _ = settings(&state);
 
-        // Conflict with the Search default: capture stays open, copy names both sides.
         let _ = update_with_effects(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
@@ -676,7 +706,6 @@ mod tests {
             Some(GlobalHotkeyAction::Capture)
         );
 
-        // Ctrl-bearing combos are rejected by the runtime contract.
         let _ = update_with_effects(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
@@ -694,7 +723,6 @@ mod tests {
             Some(GlobalHotkeyAction::Capture)
         );
 
-        // A free Super+Alt+T saves, clears capture, and persists the table.
         let effects = update_with_effects(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::CommitGlobalHotkeyRebind {
@@ -717,7 +745,6 @@ mod tests {
             )]
         ));
 
-        // Reset restores the bundled table.
         update(
             &mut state,
             AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings),

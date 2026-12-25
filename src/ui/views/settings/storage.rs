@@ -1,26 +1,17 @@
-//! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
-//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
-//! and one subject per `surface_panel` card — while preserving every
-//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
-//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace clear, Peer Sync
-//! pairing/LAN/UFW helpers, and About licenses.
-//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
-//! never rendered here. Styling is delegated to Layer 2 primitives and
-//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
-//! motion switches are spring-animated pills driven by
-//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
-//! Light/Dark pill selector that dispatches `ToggleTheme`.
+//! Settings → Storage tab, mirroring Mobile's `SettingsStoragePage.kt` card
+//! rhythm: an "On this device" card (database location + honest `AppState`
+//! counts + persistence error), a "Backup" card (export/import with status
+//! chips and media switch), and a "Workspace" danger card behind an inline
+//! `confirmation_banner`. Zero `std::fs` calls inside the view layer.
 
 use crate::app::{AppMessage, AppState, BackupMessage};
 use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, action_button, labeled_input_advanced, toggle_switch,
+    ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, toggle_switch,
 };
 use crate::ui::components::feedback::{
     compact_copy_button, confirmation_banner, copyable_error_banner,
 };
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 use crate::ui::views::meta_pair;
@@ -29,10 +20,6 @@ use iced::{Alignment, Element, Length};
 
 use super::{busy_line, card_description, card_title};
 
-/// Settings → Storage tab, mirroring Mobile's `SettingsStoragePage.kt` card
-/// rhythm: a "On this device" card (database location + persistence error),
-/// a "Backup" card (export/import with the media switch), and the Desktop-only
-/// "Workspace" card (clear). Every control keeps its exact app-core message.
 pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
@@ -41,15 +28,34 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     } else {
         state.db_location.clone()
     };
+    let storage_mode = if state.store_backed {
+        "SQLite (local)"
+    } else {
+        "In-memory session"
+    };
 
-    // Card 1 — On this device: the active database location plus the
-    // persistence error banner (with its non-destructive dismiss) whenever
-    // the store reported a failure.
+    // Card 1 — On this device: honest metrics from AppState only (no std::fs).
     let mut device_body: Vec<Element<'a, AppMessage>> = vec![
-        card_title(mode, "On this device"),
+        card_header(mode, "On this device", None),
         card_description(mode, "Stored locally on this machine. No cloud sync."),
         divider_subtle(mode).into(),
+        meta_pair(mode, "Mode".to_owned(), storage_mode.to_owned()).into(),
         meta_pair(mode, "Database".to_owned(), location).into(),
+        divider_subtle(mode).into(),
+        meta_pair(
+            mode,
+            "Captures".to_owned(),
+            state.captures.len().to_string(),
+        )
+        .into(),
+        meta_pair(mode, "Tasks".to_owned(), state.tasks.len().to_string()).into(),
+        meta_pair(
+            mode,
+            "Collections".to_owned(),
+            state.collections.len().to_string(),
+        )
+        .into(),
+        meta_pair(mode, "Events".to_owned(), state.events.len().to_string()).into(),
     ];
     if let Some(err) = &state.persistence_error {
         device_body.push(copyable_error_banner(
@@ -73,14 +79,30 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     )
     .width(Length::Fill);
 
-    // Card 2 — Backup: one title, one description, the media switch, and the
-    // export/import actions with their clean status lines.
+    // Card 2 — Backup: clear status chip in header, media toggle, tidy
+    // Export and Import sections.
+    let backup_status_chip: Option<Element<'a, AppMessage>> = if state.backup.export_in_progress {
+        Some(chip(mode, "Exporting…", true))
+    } else if state.backup.import_in_progress {
+        Some(chip(mode, "Importing…", true))
+    } else if matches!(state.backup.last_export_result, Some(Err(_)))
+        || matches!(state.backup.last_import_result, Some(Err(_)))
+    {
+        Some(chip(mode, "Last action failed", false))
+    } else if state.backup.last_export_result.is_some() || state.backup.last_import_result.is_some()
+    {
+        Some(chip(mode, "Up to date", false))
+    } else {
+        None
+    };
+
     let mut backup_body: Vec<Element<'a, AppMessage>> = vec![
-        card_title(mode, "Backup"),
+        card_header(mode, "Backup", backup_status_chip),
         card_description(
             mode,
             "Export or import a timestamped backup.json. Imports merge without deleting local data.",
         ),
+        divider_subtle(mode).into(),
     ];
     if state.backup.export_in_progress {
         backup_body.push(busy_line(mode, "Exporting…"));
@@ -123,6 +145,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             let path = outcome.folder.clone();
             backup_body.push(
                 Row::with_children(vec![
+                    chip(mode, "Exported", false),
                     text(path.clone())
                         .font(MONO_FONT)
                         .size(typography::CAPTION)
@@ -160,7 +183,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     backup_body.push(
         container(labeled_input_advanced(
             mode,
-            "BACKUP FOLDER OR backup.json PATH",
+            "Backup folder or backup.json path",
             "/home/user/exports/essencia-backup-20261212-093000",
             state.backup.backup_import_path.as_str(),
             |path| AppMessage::Backup(BackupMessage::BackupImportPathChanged(path)),
@@ -193,12 +216,18 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     match &state.backup.last_import_result {
         Some(Ok(outcome)) => {
             backup_body.push(
-                text(outcome.summary_line())
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into(),
+                Row::with_children(vec![
+                    chip(mode, "Imported", false),
+                    text(outcome.summary_line())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
             );
         }
         Some(Err(err)) => {
@@ -216,8 +245,8 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     )
     .width(Length::Fill);
 
-    // Card 3 — Workspace (Desktop-only): clear the local workspace behind an
-    // inline two-step confirmation (never a modal).
+    // Card 3 — Workspace (danger card): clear the local workspace behind an
+    // inline two-step confirmation banner.
     let mut workspace_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Workspace"),
         card_description(mode, "Remove all local captures, tasks, and collections."),
@@ -257,14 +286,12 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::SettingsTab;
-    use crate::app::{ThemeMode, boot_with_theme, update, update_with_effects};
+    use crate::app::{SettingsTab, ThemeMode, boot_with_theme, update, update_with_effects};
     use crate::ui::views::settings::settings;
+
     #[test]
     fn settings_surfaces_db_location_and_persistence_error_with_dismiss() {
         let mut state = boot_with_theme(ThemeMode::Light);
-        // Before any load: the section renders the honest "not opened yet"
-        // placeholder.
         let _ = settings(&state);
         state.db_location = "in-memory".to_owned();
         let _ = settings(&state);
@@ -275,7 +302,6 @@ mod tests {
         assert!(state.persistence_error.is_none());
         let _ = settings(&state);
 
-        // Persistence failures from the store render the same banner.
         update(
             &mut state,
             AppMessage::PersistenceFailed("write failed".to_owned()),
@@ -315,34 +341,31 @@ mod tests {
                 &mut state,
                 AppMessage::SelectSettingsTab(Some(SettingsTab::Storage)),
             );
-            // Idle: no request yet, button enabled.
             assert!(!state.backup.export_in_progress);
             assert!(state.backup.last_export_result.is_none());
             let _ = settings(&state);
-            // Exporting: badge renders and the button goes inert.
             update_with_effects(
                 &mut state,
                 AppMessage::Backup(BackupMessage::ExportBackupRequested),
             );
             assert!(state.backup.export_in_progress);
             let _ = settings(&state);
-            // Succeeded: exported path row + copy button.
             update(
                 &mut state,
-                AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(crate::app::BackupExportOutcome {
-                    folder:
-                        "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
-                            .to_owned(),
-                    media_referenced: 2,
-                    media_exported: 2,
-                    media_skipped: 0,
-                }))),
+                AppMessage::Backup(BackupMessage::ExportBackupFinished(Ok(
+                    crate::app::BackupExportOutcome {
+                        folder:
+                            "/home/user/.local/share/essencia/exports/essencia-backup-20261209-101500"
+                                .to_owned(),
+                        media_referenced: 2,
+                        media_exported: 2,
+                        media_skipped: 0,
+                    },
+                ))),
             );
-            // Import block renders in its idle state too.
             let _ = settings(&state);
             assert!(!state.backup.export_in_progress);
             let _ = settings(&state);
-            // Failed: copyable error banner instead of a path row.
             update_with_effects(
                 &mut state,
                 AppMessage::Backup(BackupMessage::ExportBackupRequested),

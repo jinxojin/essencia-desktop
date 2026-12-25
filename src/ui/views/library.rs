@@ -5,29 +5,222 @@
 //! app's independent vertical alignment.
 
 use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
-use iced::widget::{Column, Row, column, container, scrollable};
-use iced::{Alignment, Element, Length, Padding};
+use iced::widget::{Column, Row, Space, column, container, image, scrollable, text};
+use iced::{Alignment, ContentFit, Element, Length, Padding};
 
-use crate::app::{self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage};
-use crate::ui::components::controls::clickable_pill_with_count;
-use crate::ui::components::feedback::empty_state;
-use crate::ui::theme::{spacing, styles};
+use crate::app::{
+    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, ThemeMode,
+};
+use crate::ui::components::controls::{
+    ButtonVariant, action_button, chip, clickable_pill_with_count, svg_icon,
+};
+use crate::ui::components::feedback::empty_state_with_mascot;
+use crate::ui::components::surfaces::{card_button_with_processing, media_frame, page_header};
+use crate::ui::icons::{PicaPose, UiIcon};
+use crate::ui::motion::AI_PROCESSING_STATUS;
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
+use super::for_you::humanize_date_label;
 use super::{
-    LIBRARY_MAX_WIDTH, capture_card, capture_preview, kind_title, scroll_body_with_max_width,
+    LIBRARY_MAX_WIDTH, capture_preview, kind_title, media, scroll_body_with_max_width,
+    wrap_capture_right_press,
 };
 
+/// Maximum number of tag pills rendered directly on a library capture card.
+const MAX_CARD_TAGS: usize = 3;
+
 /// Approximate rendered card height used only to balance the two masonry
-/// columns: base text card + optional 140px image frame + conditional preview.
+/// columns: base text card + optional media/placeholder frame + metadata row +
+/// conditional preview and tag pills.
 pub fn capture_height_proxy(capture: &Capture) -> f32 {
-    let mut height = 96.0;
+    let mut height = 120.0;
     if capture.image_asset.is_some() {
         height += 148.0;
+    } else if capture.kind == CaptureKind::Screenshot {
+        height += 112.0;
     }
     if let Some(preview) = capture_preview(capture) {
         height += (preview.chars().count().min(240) / 50) as f32 * 18.0 + 18.0;
     }
+    if capture.tags.iter().any(|t| !t.trim().is_empty()) {
+        height += 28.0;
+    }
     height
+}
+
+/// Icon representing a capture kind inside compact card badges.
+fn kind_icon(kind: CaptureKind) -> UiIcon {
+    match kind {
+        CaptureKind::Voice => UiIcon::Microphone,
+        CaptureKind::Screenshot => UiIcon::ShareImage,
+        CaptureKind::Web => UiIcon::Api,
+        CaptureKind::Note => UiIcon::About,
+    }
+}
+
+/// Compact subtle pill displaying a capture kind icon + label or duration.
+fn card_meta_pill(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: Option<UiIcon>,
+    label: String,
+    mono: bool,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.text_secondary);
+    let mut row = Row::new().spacing(spacing::XS).align_y(Alignment::Center);
+    if let Some(icon) = icon {
+        row = row.push(svg_icon(pack, icon, false, 12.0, ink));
+    }
+    row = row.push(
+        text(label)
+            .font(if mono { MONO_FONT } else { UI_FONT_SEMIBOLD })
+            .size(typography::CAPTION)
+            .color(ink),
+    );
+    container(row)
+        .padding([2.0, spacing::SM])
+        .style(styles::chip_style(mode))
+        .into()
+}
+
+/// Enriched capture card used by Library and Collections:
+/// - rounded `media_frame` thumbnail with `ContentFit::Cover` (matching card
+///   surface so Extra Dark has zero stark black pillarbox bars)
+/// - tasteful broken/missing-media placeholder instead of silently hiding the
+///   frame when an image capture has no resolvable handle
+/// - subtle kind badge with pack-aware `UiIcon`, optional voice duration chip,
+///   and concise humanized creation timestamp
+/// - up to 3 subtle wrapped tag pills when tags exist
+pub(super) fn enriched_capture_card(
+    mode: ThemeMode,
+    pack: IconPack,
+    capture: &Capture,
+    selected: bool,
+) -> Element<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let processing = capture.ai_status == AI_PROCESSING_STATUS;
+    let mut card = column![].spacing(spacing::SM);
+
+    if let Some(handle) = capture
+        .image_asset
+        .as_deref()
+        .and_then(media::sample_image_handle)
+    {
+        card = card.push(
+            media_frame(
+                mode,
+                image(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(140.0))
+                    .content_fit(ContentFit::Cover),
+            )
+            .width(Length::Fill)
+            .clip(true),
+        );
+    } else if capture.image_asset.is_some() || capture.kind == CaptureKind::Screenshot {
+        let placeholder = container(
+            column![
+                svg_icon(
+                    pack,
+                    UiIcon::ShareImage,
+                    false,
+                    20.0,
+                    parse_hex(tokens.text_muted),
+                ),
+                text("Media unavailable")
+                    .font(UI_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted)),
+            ]
+            .spacing(spacing::XS)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(104.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+        card = card.push(
+            media_frame(mode, placeholder)
+                .width(Length::Fill)
+                .clip(true),
+        );
+    }
+
+    let mut meta = Row::new()
+        .spacing(spacing::XS)
+        .align_y(Alignment::Center)
+        .push(card_meta_pill(
+            mode,
+            pack,
+            Some(kind_icon(capture.kind)),
+            kind_title(capture.kind).to_owned(),
+            false,
+        ));
+    if let Some(duration) = capture
+        .audio_duration
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        meta = meta.push(card_meta_pill(mode, pack, None, duration.to_owned(), true));
+    }
+    meta = meta.push(Space::new().width(Length::Fill)).push(
+        text(humanize_date_label(&capture.created_label))
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_secondary)),
+    );
+    card = card.push(meta.width(Length::Fill));
+
+    let title_text = if capture.title.trim().is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        capture.title.clone()
+    };
+    card = card.push(
+        text(title_text)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill),
+    );
+
+    if let Some(preview) = capture_preview(capture) {
+        card = card.push(
+            text(preview.to_owned())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        );
+    }
+
+    let tag_pills: Vec<Element<'static, AppMessage>> = capture
+        .tags
+        .iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .take(MAX_CARD_TAGS)
+        .map(|tag| chip(mode, tag.to_owned(), false))
+        .collect();
+    if !tag_pills.is_empty() {
+        card = card.push(Row::with_children(tag_pills).spacing(spacing::XS).wrap());
+    }
+
+    wrap_capture_right_press(
+        card_button_with_processing(
+            mode,
+            selected,
+            processing,
+            card,
+            Some(AppMessage::Capture(CaptureMessage::SelectCapture(
+                capture.id.clone(),
+            ))),
+        ),
+        capture.id.clone(),
+    )
 }
 
 /// Pure, testable masonry partition: greedily assign each item (in original
@@ -52,10 +245,17 @@ pub fn masonry_columns<T: Clone>(items: &[T], height_of: impl Fn(&T) -> f32) -> 
 }
 
 /// The Library workspace body (mirroring mobile `LibraryScreen.kt`): pinned
-/// superscript-count kind-filter pills over a scrollable 2-column staggered
-/// masonry of clean capture cards.
+/// header + superscript-count kind-filter pills over a scrollable 2-column
+/// staggered masonry of enriched capture cards.
 pub fn library(state: &AppState) -> Element<'static, AppMessage> {
+    library_with_mascot(state, 0)
+}
+
+/// The Library workspace body carrying an explicit Pica mascot animation frame
+/// (`0..=2`).
+pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'static, AppMessage> {
     let mode = state.theme;
+    let icon_pack = state.icon_pack;
 
     let counts = app::library_source_counts(state);
     // Pinned filter pills (matching For You and mobile LibraryScreen.kt):
@@ -99,19 +299,58 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
         .style(styles::scrollable_style(mode))
         .into();
 
+    let pinned_header = container(
+        container(column![page_header(mode, "Library", None), pinned_pills].spacing(spacing::SM))
+            .width(Length::Fill)
+            .max_width(LIBRARY_MAX_WIDTH),
+    )
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .padding(Padding {
+        top: 0.0,
+        right: spacing::SMD,
+        bottom: 0.0,
+        left: 0.0,
+    });
+
     let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
 
     let filtered = app::library_filtered_captures(state);
     if filtered.is_empty() {
-        let title = if state.library_filter.is_none() {
-            "No captures yet"
+        let (title, hint, cta) = if state.library_filter.is_none() {
+            (
+                "No captures yet",
+                "Capture a note, screenshot, or voice memo to start your library.",
+                action_button(
+                    mode,
+                    ButtonVariant::Primary,
+                    "New capture",
+                    Some(AppMessage::Capture(CaptureMessage::ToggleQuickCapture)),
+                )
+                .into(),
+            )
         } else {
-            "No captures of this kind"
+            (
+                "No captures of this kind",
+                "Switch the filter or capture something new.",
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Show all",
+                    Some(AppMessage::Capture(CaptureMessage::SelectLibraryFilter(
+                        None,
+                    ))),
+                )
+                .into(),
+            )
         };
-        body.push(empty_state(
+        body.push(empty_state_with_mascot(
             mode,
+            PicaPose::Library,
+            mascot_frame,
             title,
-            "Switch the filter or capture something new.",
+            hint,
+            Some(cta),
         ));
     } else {
         // Independent-height 2-column masonry: two Fill-width columns whose
@@ -124,8 +363,9 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
                 cards
                     .iter()
                     .map(|capture| {
-                        container(capture_card(
+                        container(enriched_capture_card(
                             mode,
+                            icon_pack,
                             capture,
                             state.selected_capture.as_deref() == Some(capture.id.as_str()),
                         ))
@@ -150,7 +390,7 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
     }
 
     column![
-        pinned_pills,
+        pinned_header,
         scroll_body_with_max_width(column(body).spacing(spacing::MD), LIBRARY_MAX_WIDTH)
     ]
     .spacing(spacing::SM)
@@ -231,5 +471,34 @@ mod tests {
         update(&mut state, AppMessage::RequestClearWorkspace);
         update(&mut state, AppMessage::ConfirmClearWorkspace);
         let _empty: Element<'static, AppMessage> = library(&state);
+        for frame in 0..=2 {
+            let _empty: Element<'static, AppMessage> = library_with_mascot(&state, frame);
+        }
+    }
+
+    #[test]
+    fn enriched_cards_handle_missing_media_duration_and_tags() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_state(mode);
+            let mut missing = state.captures[0].clone();
+            missing.kind = CaptureKind::Screenshot;
+            missing.image_asset = Some("/nonexistent/missing.png".to_owned());
+            missing.tags = vec![
+                "design".to_owned(),
+                "desktop".to_owned(),
+                "ui".to_owned(),
+                "extra-ignored".to_owned(),
+            ];
+            let _card = enriched_capture_card(mode, IconPack::Classic, &missing, false);
+            let _card_dot = enriched_capture_card(mode, IconPack::DotMatrix, &missing, true);
+
+            let mut voice = state.captures[0].clone();
+            voice.kind = CaptureKind::Voice;
+            voice.image_asset = None;
+            voice.audio_duration = Some("1:42".to_owned());
+            state.captures.push(missing);
+            state.captures.push(voice);
+            let _lib = library_with_mascot(&state, 1);
+        }
     }
 }

@@ -1067,6 +1067,7 @@ fn search_activate_selected_toggles_highlighted_task() {
     let tasks = search_tasks(&state, "sample");
     assert!(!tasks.is_empty());
     let wanted = tasks[0].id.clone();
+    let expected_capture = tasks[0].capture_id.clone();
     let status_before = tasks[0].status;
     assert_ne!(status_before, TaskStatus::Completed);
     drop(tasks);
@@ -1078,12 +1079,19 @@ fn search_activate_selected_toggles_highlighted_task() {
     update(&mut state, AppMessage::SearchActivateSelected);
     assert!(!state.search_overlay.search_open);
     assert_eq!(state.search_overlay.search_selected_index, 0);
-    let toggled = state
+    let after = state
         .tasks
         .iter()
         .find(|t| t.id == wanted)
         .expect("highlighted task");
-    assert_eq!(toggled.status, TaskStatus::Completed);
+    if let Some(cid) = expected_capture {
+        // Activating a linked task opens its parent capture instead of
+        // mutating completion status directly from Spotlight.
+        assert_eq!(after.status, status_before);
+        assert_eq!(state.selected_capture.as_deref(), Some(cid.as_str()));
+    } else {
+        assert_eq!(after.status, TaskStatus::Completed);
+    }
 }
 
 #[test]

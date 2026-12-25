@@ -271,6 +271,10 @@ pub enum CaptureMessage {
     DeleteTask(String),
     /// Delete a captured event everywhere (ignored when unknown).
     DeleteEvent(String),
+    /// Arm the inline delete confirmation for a manual collection.
+    RequestDeleteCollection(String),
+    /// Disarm the inline collection delete confirmation without deleting.
+    CancelDeleteCollection,
     /// Delete a collection everywhere, cleaning its memberships (ignored
     /// when unknown).
     DeleteCollection(String),
@@ -1547,6 +1551,8 @@ pub struct AppState {
     pub confirming_empty_trash: bool,
     /// Capture id armed for the inline permanent-delete confirmation.
     pub confirming_permanent_delete_id: Option<String>,
+    /// Collection id armed for the inline collection-delete confirmation.
+    pub confirming_collection_delete_id: Option<String>,
     /// `true` while the inline "Clear workspace?" confirmation is raised.
     pub confirming_clear_workspace: bool,
     /// Grouped InlineEditState state.
@@ -1695,6 +1701,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         trashed_captures: Vec::new(),
         confirming_empty_trash: false,
         confirming_permanent_delete_id: None,
+        confirming_collection_delete_id: None,
         confirming_clear_workspace: false,
         inline_edit: InlineEditState::default(),
         context_menu: None,

@@ -638,7 +638,20 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }));
             debug!("event deleted");
         }
+        CaptureMessage::RequestDeleteCollection(id) => {
+            if !state.collections.iter().any(|c| c.id == id && !c.smart) {
+                state.confirming_collection_delete_id = None;
+                return effects;
+            }
+            state.confirming_collection_delete_id = Some(id);
+        }
+        CaptureMessage::CancelDeleteCollection => {
+            state.confirming_collection_delete_id = None;
+        }
         CaptureMessage::DeleteCollection(id) => {
+            if state.confirming_collection_delete_id.as_deref() == Some(id.as_str()) {
+                state.confirming_collection_delete_id = None;
+            }
             if !state.collections.iter().any(|c| c.id == id) {
                 return effects;
             }

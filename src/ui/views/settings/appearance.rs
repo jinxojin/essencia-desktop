@@ -1,32 +1,23 @@
-//! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
-//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
-//! and one subject per `surface_panel` card — while preserving every
-//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
-//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, and About licenses.
-//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
-//! never rendered here. Styling is delegated to Layer 2 primitives and
-//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
-//! motion switches are spring-animated pills driven by
-//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
-//! Light/Dark pill selector that dispatches `ToggleTheme`.
+//! Settings → Appearance tab: Theme pills (Light / Dark) with Extra dark
+//! (OLED), Icon style pills (Classic / Dot Matrix), and Behavior controls
+//! (Reduce motion, Clipboard auto-detect, Task due reminders).
 
-use crate::app::{AppMessage, AppState, CaptureMessage, SettingsTab, ThemeMode};
+use crate::app::{AppMessage, AppState, CaptureMessage, IconPack, ThemeMode};
 use crate::ui::components::controls::{
-    animated_toggle_switch, animated_toggle_switch_inert, clickable_chip, toggle_switch,
+    animated_toggle_switch, animated_toggle_switch_inert, toggle_switch,
 };
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use iced::widget::{Column, Row, column, text};
+use crate::ui::theme::{
+    highlight_fill, highlight_ink, parse_hex, spacing, styles, tokens_for, typography,
+};
+use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
 use super::{card_description, card_title};
 
-/// Labelled spring-animated pill row (used by Dark mode and Reduce motion).
+/// Labelled spring-animated pill row (used by Reduce motion).
 fn animated_switch_row<'a>(
     mode: ThemeMode,
     label: &'static str,
@@ -46,6 +37,47 @@ fn animated_switch_row<'a>(
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::MD)
+}
+
+/// Equal-weight selector pill with full-opacity active highlight (no dimmed
+/// disabled look and no no-op re-dispatch when already selected).
+fn selector_pill<'a>(
+    mode: ThemeMode,
+    label: &'static str,
+    selected: bool,
+    on_press: Option<AppMessage>,
+) -> Element<'a, AppMessage> {
+    if selected {
+        container(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .color(highlight_ink(mode))
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([spacing::SM, spacing::MD])
+        .align_x(Alignment::Center)
+        .style(styles::state_badge_style(
+            highlight_ink(mode),
+            highlight_fill(mode),
+        ))
+        .into()
+    } else {
+        let btn = button(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([spacing::SM, spacing::MD])
+        .style(styles::pill_button_style(mode, false));
+        match on_press {
+            Some(msg) => btn.on_press(msg).into(),
+            None => btn.into(),
+        }
+    }
 }
 
 pub(super) fn appearance_section<'a>(
@@ -82,8 +114,6 @@ pub(super) fn appearance_section<'a>(
     } else {
         styles::with_alpha(parse_hex(tokens.text_secondary), 0.5)
     };
-    // Mobile's `SettingsSwitchSection` anatomy: title and description stacked
-    // in one column, the switch centred against the combined block.
     let extra_dark_row: Element<'a, AppMessage> = Row::with_children(vec![
         column![
             text("Extra dark")
@@ -105,31 +135,39 @@ pub(super) fn appearance_section<'a>(
     .spacing(spacing::MD)
     .into();
 
-    // Theme selector pills (Mobile `EssenciaPillRow`). Desktop has no System
-    // tier, so the two fixed themes are the pills: tapping the other pill
-    // dispatches `ToggleTheme`, and tapping the already-selected pill
-    // re-selects the Appearance tab — an idempotent no-op in app-core rather
-    // than an accidental flip.
+    // Theme selector pills: only the inactive pill dispatches ToggleTheme;
+    // the active pill renders cleanly at full opacity with no no-op message.
     let dark_selected = state.theme.is_dark();
     let theme_pills: Vec<Element<'a, AppMessage>> = [("Light", false), ("Dark", true)]
         .into_iter()
         .map(|(label, wants_dark)| {
             let selected = dark_selected == wants_dark;
-            clickable_chip(
+            selector_pill(
                 mode,
                 label,
                 selected,
-                if selected {
-                    AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance))
-                } else {
-                    AppMessage::ToggleTheme
-                },
+                (!selected).then_some(AppMessage::ToggleTheme),
             )
         })
         .collect();
 
-    // Bound with an explicit element type: `.into()` inside the column
-    // macro cannot infer the target element (E0283).
+    // Icon style selector pills (Mobile SettingsAppearancePage.kt:95-112).
+    let icon_pills: Vec<Element<'a, AppMessage>> = [
+        ("Classic", IconPack::Classic),
+        ("Dot Matrix", IconPack::DotMatrix),
+    ]
+    .into_iter()
+    .map(|(label, pack)| {
+        let selected = state.icon_pack == pack;
+        selector_pill(
+            mode,
+            label,
+            selected,
+            (!selected).then_some(AppMessage::SetIconPack(pack)),
+        )
+    })
+    .collect();
+
     let clipboard_switch: Element<'_, AppMessage> = toggle_switch(
         mode,
         "Clipboard auto-detect",
@@ -139,8 +177,6 @@ pub(super) fn appearance_section<'a>(
     .width(Length::Fill)
     .into();
 
-    // Opt-in task due reminders (mobile ADR-0099 parity, ADR-0010): off by
-    // default; enabling arms the shell's 30-second reminder timer.
     let reminders_switch: Element<'_, AppMessage> = toggle_switch(
         mode,
         "Task due reminders",
@@ -150,27 +186,41 @@ pub(super) fn appearance_section<'a>(
     .width(Length::Fill)
     .into();
 
-    // Card 1 — Theme (Mobile `SettingsAppearancePage.kt`): title, description,
-    // the selector pills, a divider, and the Extra dark switch.
+    // Card 1 — Theme (Mobile SettingsAppearancePage.kt).
     let theme_card = surface_panel(
         mode,
         column![
-            card_title(mode, "Theme"),
+            card_header(mode, "Theme", None),
             card_description(mode, "Light or Dark theme."),
             Row::with_children(theme_pills)
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
-                .wrap(),
+                .width(Length::Fill),
             divider_subtle(mode),
             extra_dark_row,
         ]
         .spacing(spacing::SM),
     )
+    .padding(spacing::MD)
     .width(Length::Fill);
 
-    // Card 2 — Behavior: Desktop-only controls Mobile has no page for, kept
-    // functional (Reduce motion stays spring-animated) and grouped into the
-    // same card rhythm.
+    // Card 2 — Icon style (Mobile SettingsAppearancePage.kt:95-112).
+    let icon_style_card = surface_panel(
+        mode,
+        column![
+            card_header(mode, "Icon style", None),
+            card_description(mode, "Classic or Dot Matrix glyphs across the app."),
+            Row::with_children(icon_pills)
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .width(Length::Fill),
+        ]
+        .spacing(spacing::SM),
+    )
+    .padding(spacing::MD)
+    .width(Length::Fill);
+
+    // Card 3 — Behavior (Desktop-only controls grouped concisely).
     let behavior_card = surface_panel(
         mode,
         column![
@@ -194,16 +244,18 @@ pub(super) fn appearance_section<'a>(
         ]
         .spacing(spacing::SM),
     )
+    .padding(spacing::MD)
     .width(Length::Fill);
 
-    column![theme_card, behavior_card].spacing(spacing::MD)
+    column![theme_card, icon_style_card, behavior_card].spacing(spacing::MD)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ThemeMode, boot_with_theme, update};
+    use crate::app::{SettingsTab, ThemeMode, boot_with_theme, update};
     use crate::ui::views::settings::settings_with_motion;
+
     #[test]
     fn settings_switches_are_spring_animated_for_theme_and_reduced_motion() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
@@ -211,14 +263,12 @@ mod tests {
             let mut motion = MotionState::from_state(&state);
             let _ = settings_with_motion(&state, &motion);
 
-            // Dark mode pill slides along the theme spring mid-flight.
             update(&mut state, AppMessage::ToggleTheme);
             motion.sync_targets(&state);
             motion.tick_dt(1.0 / 60.0);
             assert!(motion.theme_toggle.is_animating());
             let _ = settings_with_motion(&state, &motion);
 
-            // Reduce motion pill animates, and enabling it snaps everything.
             update(&mut state, AppMessage::ToggleReducedMotion);
             motion.sync_targets(&state);
             assert!(state.reduced_motion);
@@ -226,7 +276,6 @@ mod tests {
             assert_eq!(motion.reduced_motion_toggle.value(), 1.0);
             let _ = settings_with_motion(&state, &motion);
 
-            // Settled endpoints rebuild the static layout exactly.
             update(&mut state, AppMessage::ToggleReducedMotion);
             motion.sync_targets(&state);
             for _ in 0..600 {
@@ -289,7 +338,6 @@ mod tests {
 
     #[test]
     fn nested_extra_dark_switch_is_spring_animated_and_inert_in_light() {
-        // Under Dark mode the nested switch drives its own spring.
         let mut state = boot_with_theme(ThemeMode::Dark);
         let mut motion = MotionState::from_state(&state);
         let _ = settings_with_motion(&state, &motion);
@@ -306,8 +354,6 @@ mod tests {
         }
         assert_eq!(motion.extra_dark_toggle.value(), 1.0);
 
-        // Under Light mode the row is inert: the preference moves, the
-        // theme never flips dark, and the view still constructs dimmed.
         let mut light = boot_with_theme(ThemeMode::Light);
         let mut light_motion = MotionState::from_state(&light);
         update(&mut light, AppMessage::ToggleExtraDark);
@@ -315,5 +361,26 @@ mod tests {
         assert_eq!(light.theme, ThemeMode::Light);
         assert!(light.extra_dark_preferred);
         let _ = settings_with_motion(&light, &light_motion);
+    }
+
+    #[test]
+    fn icon_style_pills_switch_pack_and_rebuild_appearance() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
+            );
+            assert_eq!(state.icon_pack, IconPack::Classic);
+            let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+
+            update(&mut state, AppMessage::SetIconPack(IconPack::DotMatrix));
+            assert_eq!(state.icon_pack, IconPack::DotMatrix);
+            let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+
+            update(&mut state, AppMessage::SetIconPack(IconPack::Classic));
+            assert_eq!(state.icon_pack, IconPack::Classic);
+            let _ = settings_with_motion(&state, &MotionState::from_state(&state));
+        }
     }
 }

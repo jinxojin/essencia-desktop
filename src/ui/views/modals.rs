@@ -1,46 +1,73 @@
 //! Modal + search destinations (Task 4D; split out of `secondary` in Task 4I-2):
-//! the Search routing page, the Spotlight search dialog overlay, and the
-//! inline Quick Capture drawer. Dialog chrome comes from Layer 2
-//! (`components::modal_close_control`, `components::search_icon`) and
-//! `styles::borderless_input_style` — no inline style closures.
+//! the Search routing page, the Spotlight search dialog overlay, the Quick
+//! Capture composer card, and the centered image lightbox. Dialog chrome comes
+//! from Layer 2 (`components::*`, `styles::*`) — no inline style closures.
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, CaptureMessage, ImageLightboxState, SpaceTask, TaskStatus,
-    VoiceCaptureMode,
+    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ImageLightboxState,
+    SpaceTask, TaskStatus, VoiceCaptureMode,
 };
 use crate::ui::components::controls::{
-    ButtonVariant, InputHint, action_button, checkbox_glyph_animated, clickable_chip, icon_button,
-    labeled_input, modal_close_control, quiet_text_button, search_icon,
+    ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated_pack,
+    clickable_chip, icon_label_button, labeled_input, modal_close_control_pack, quiet_text_button,
+    search_icon_pack, svg_icon, svg_icon_button,
 };
-use crate::ui::components::feedback::{ai_processing_badge, empty_state};
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::components::feedback::empty_state_with_mascot;
+use crate::ui::components::surfaces::{card_header, divider_subtle, section_card};
+use crate::ui::icons::{PICA_BRAND_SVG, PicaPose, UiIcon};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::scrollable::Direction as ScrollDirection;
 use iced::widget::{
-    Column, Row, Space, column, container, image, mouse_area, opaque, scrollable, text, text_input,
+    Column, Row, Space, column, container, image, mouse_area, opaque, scrollable, svg,
+    svg::Handle as SvgHandle, text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use super::media;
-use super::{capture_card, kind_title, list_row_button, meta_pair, scroll_body, section_label};
+use super::{capture_card, kind_title, list_row_button, scroll_body, section_label};
+
+/// Maps a capture kind to its pack-aware [`UiIcon`] glyph for search results.
+fn capture_kind_icon(kind: CaptureKind) -> UiIcon {
+    match kind {
+        CaptureKind::Note => UiIcon::ForYou,
+        CaptureKind::Voice => UiIcon::Microphone,
+        CaptureKind::Screenshot => UiIcon::ShareImage,
+        CaptureKind::Web => UiIcon::Search,
+    }
+}
+
+/// Display title for a capture, falling back to `"(untitled)"` when blank.
+fn display_capture_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 /// Search: one input filters captures and tasks across the local library.
+/// Settled-frame delegation of [`search_with_mascot`].
 pub fn search(state: &AppState) -> Element<'_, AppMessage> {
+    search_with_mascot(state, 0)
+}
+
+/// Search view carrying the active Pica mascot animation frame (`0..=2`).
+pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
+    let tokens = tokens_for(mode);
     let query = state.search_overlay.search_query.clone();
 
     let input = container(labeled_input(
         mode,
-        "SEARCH YOUR LOCAL SPACE",
-        "Type to filter captures and tasks",
+        "SEARCH",
+        "Search captures, notes, transcripts, tasks…",
         &state.search_overlay.search_query,
         AppMessage::SearchQueryChanged,
-        Some(InputHint {
-            text: "Typing changes only the view state — never the sync log.",
-            error: false,
-        }),
+        None,
         true,
     ))
     .width(Length::Fill);
@@ -50,63 +77,143 @@ pub fn search(state: &AppState) -> Element<'_, AppMessage> {
 
     let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
     if query.is_empty() {
-        sections.push(empty_state(
+        sections.push(empty_state_with_mascot(
             mode,
+            PicaPose::Search,
+            mascot_frame,
             "Search is idle",
-            "Enter a few characters to filter the library.",
+            "Enter a few characters to filter your captures and tasks.",
+            None,
         ));
     } else if capture_hits.is_empty() && task_hits.is_empty() {
-        sections.push(empty_state(
+        sections.push(empty_state_with_mascot(
             mode,
+            PicaPose::Search,
+            mascot_frame,
             "No matches",
-            "Nothing in this local space matches that query.",
+            "Nothing matches that query. Try another word or capture kind.",
+            None,
         ));
     } else {
-        let mut cap_children: Vec<Element<'static, AppMessage>> = vec![section_label(
-            mode,
-            format!(
-                "CAPTURES · {} HIT{}",
+        if !capture_hits.is_empty() {
+            let cap_count = format!(
+                "{} HIT{}",
                 capture_hits.len(),
-                if capture_hits.len() == 1 { "" } else { "ES" }
-            ),
-        )];
-        cap_children.extend(capture_hits.iter().map(|capture| {
-            capture_card(
-                mode,
-                capture,
-                state.selected_capture.as_deref() == Some(capture.id.as_str()),
-            )
-        }));
-        sections.push(
-            surface_panel(
-                mode,
-                Column::with_children(cap_children).spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
-
-        let mut task_children: Vec<Element<'static, AppMessage>> = vec![section_label(
-            mode,
-            format!(
-                "TASKS · {} HIT{}",
-                task_hits.len(),
-                if task_hits.len() == 1 { "" } else { "ES" }
-            ),
-        )];
-        task_children.extend(
-            task_hits
+                if capture_hits.len() == 1 { "" } else { "S" }
+            );
+            let cap_children: Vec<Element<'static, AppMessage>> = capture_hits
                 .iter()
-                .map(|task| meta_pair(mode, task.title.clone(), task.due_label.clone()).into()),
-        );
-        sections.push(
-            surface_panel(
+                .map(|capture| {
+                    capture_card(
+                        mode,
+                        capture,
+                        state.selected_capture.as_deref() == Some(capture.id.as_str()),
+                    )
+                })
+                .collect();
+            sections.push(section_card(
                 mode,
-                Column::with_children(task_children).spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
+                card_header(
+                    mode,
+                    "Captures",
+                    Some(
+                        text(cap_count)
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .into(),
+                    ),
+                ),
+                Column::with_children(cap_children)
+                    .spacing(spacing::SM)
+                    .width(Length::Fill)
+                    .into(),
+            ));
+        }
+
+        if !task_hits.is_empty() {
+            let task_count = format!(
+                "{} HIT{}",
+                task_hits.len(),
+                if task_hits.len() == 1 { "" } else { "S" }
+            );
+            let task_children: Vec<Element<'static, AppMessage>> = task_hits
+                .iter()
+                .enumerate()
+                .map(|(index, task)| {
+                    let completed = task.status == TaskStatus::Completed;
+                    let ink = parse_hex(if completed {
+                        tokens.text_muted
+                    } else {
+                        tokens.text_primary
+                    });
+                    let due_ink = parse_hex(if task.status == TaskStatus::Overdue {
+                        tokens.error
+                    } else {
+                        tokens.text_muted
+                    });
+                    let row_content = Row::with_children(vec![
+                        svg_icon(
+                            pack,
+                            UiIcon::Check,
+                            false,
+                            14.0,
+                            parse_hex(if completed {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            }),
+                        ),
+                        text(task.title.clone())
+                            .font(UI_FONT)
+                            .size(typography::BODY)
+                            .color(ink)
+                            .width(Length::Fill)
+                            .into(),
+                        text(task.due_label.clone())
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(due_ink)
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM);
+                    let row = list_row_button(
+                        mode,
+                        false,
+                        row_content,
+                        task.capture_id
+                            .as_ref()
+                            .map(|cid| AppMessage::OpenSearchResult(cid.clone())),
+                    );
+                    if index > 0 {
+                        column![divider_subtle(mode), row]
+                            .spacing(spacing::XS)
+                            .into()
+                    } else {
+                        row
+                    }
+                })
+                .collect();
+            sections.push(section_card(
+                mode,
+                card_header(
+                    mode,
+                    "Tasks",
+                    Some(
+                        text(task_count)
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .into(),
+                    ),
+                ),
+                Column::with_children(task_children)
+                    .spacing(spacing::SM)
+                    .width(Length::Fill)
+                    .into(),
+            ));
+        }
     }
 
     scroll_body(column![input, column(sections).spacing(spacing::MD)].spacing(spacing::MD))
@@ -183,47 +290,50 @@ fn quick_capture_body_with_due_word(body: &str, word: &str) -> String {
     }
 }
 
-/// Compact Essential Quick Capture floating bar: a clean `ESSENTIAL CAPTURE`
-/// header (title + close only — hotkey copy lives in Settings → Hotkeys), a
-/// visual context row (in-flight screen capture copy, crisp screen thumbnail
-/// with 1-click `Discard image`, and a plain `Paste` button that is hidden
-/// while recording), then a body that switches on
-/// `quick_capture.voice_mode`: a single auto-focused natural-language input
-/// (bound to the exact field [`AppMessage::QuickCaptureTextChanged`] /
-/// [`AppMessage::QuickCaptureSubmit`] use — the draft `body`) with
-/// `Long voice` / `Cancel` / `Process` in text mode with a compact
-/// `Today`/`Tomorrow` quick-date pill row, or a live Essential
-/// Yellow recording strip stacked in two full-width rows while recording:
-/// Row 1 badge + live `MM:SS` + segmented RMS meter, Row 2 `Discard` (Ghost)
-/// and `Stop & Process` (Execute) at full natural width.
+/// Compact floating Quick Capture composer card: `20×20` Pica brand mark +
+/// sentence-case `"Quick capture"` header with `ESC` keycap and pack-aware
+/// close icon, visual context row (calm screen-capture indicator or rounded
+/// thumbnail with `UiIcon::Close` remove button), bordered input with concise
+/// placeholder, integrated composer toolbar (`Today`/`Tomorrow` chips with
+/// `UiIcon::Calendar`, `Paste`, `Voice` with `UiIcon::Microphone`, and
+/// `Process` Execute CTA disabled when empty and no image is attached), or a
+/// dedicated red recording pill (`styles::recording_pill_style`) while recording.
 pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
     let voice_mode = state.quick_capture.voice_mode;
 
+    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+        .width(20.0)
+        .height(20.0);
     let header = Row::with_children(vec![
-        text("ESSENCIA CAPTURE")
+        brand_mark.into(),
+        text("Quick capture")
             .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
             .into(),
         Space::new().width(Length::Fill).into(),
-        modal_close_control(mode).into(),
+        modal_close_control_pack(mode, pack).into(),
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
 
-    // Visual context row: honest capture-in-flight copy, the screen
-    // thumbnail (once landed) with a non-destructive one-click discard, and
-    // the compact clipboard paste action (Ctrl+V while open).
+    // Visual context row: calm capture-in-flight indicator and optional
+    // rounded screen thumbnail with a compact `UiIcon::Close` remove button.
     let mut context_children: Vec<Element<'static, AppMessage>> = Vec::new();
     if state.quick_capture.screen_capturing {
         context_children.push(
-            text("Capturing screen…")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .into(),
+            container(
+                text("Capturing screen…")
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted)),
+            )
+            .padding([spacing::XS, spacing::SM])
+            .style(styles::chip_style(mode))
+            .into(),
         );
     }
     if let Some(path) = state.quick_capture.attached_image.as_deref()
@@ -238,27 +348,69 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                         .content_fit(ContentFit::Contain),
                 )
                 .width(Length::Fill)
+                .clip(true)
                 .style(styles::media_frame_style(mode))
                 .into(),
-                action_button(
+                button_with_tooltip(
                     mode,
-                    ButtonVariant::Ghost,
-                    "Discard image",
-                    Some(AppMessage::Capture(
-                        CaptureMessage::QuickCaptureDiscardImage,
-                    )),
-                )
-                .into(),
+                    svg_icon_button(
+                        mode,
+                        pack,
+                        UiIcon::Close,
+                        false,
+                        14.0,
+                        ButtonVariant::Ghost,
+                        Some(AppMessage::Capture(
+                            CaptureMessage::QuickCaptureDiscardImage,
+                        )),
+                    ),
+                    "Remove image",
+                ),
             ])
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Start)
             .spacing(spacing::SM)
             .into(),
         );
     }
-    // The clipboard paste affordance only helps while typing a text
-    // capture — it stays out of the recording strip entirely.
-    if voice_mode == VoiceCaptureMode::Idle {
-        context_children.push(
+
+    let body: Element<'_, AppMessage> = if voice_mode == VoiceCaptureMode::Idle {
+        // Text mode: crisp bordered input carrying the draft body with the
+        // stable focus Id so `operation::focus` places the caret here on open.
+        let input = text_input(
+            "Write a note, link, or reminder…",
+            &state.quick_capture.body,
+        )
+        .id(quick_capture_title_id())
+        .on_input(|body| AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(body)))
+        .on_submit(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit))
+        .font(UI_FONT)
+        .size(typography::MD)
+        .padding([spacing::SM, spacing::MD])
+        .style(styles::input_style(mode))
+        .width(Length::Fill);
+
+        // Quick-date pills (Today / Tomorrow) paired with `UiIcon::Calendar`,
+        // plus Paste and Voice controls neatly integrated on the same row.
+        let body_trimmed = state.quick_capture.body.trim();
+        let mut toolbar_children: Vec<Element<'_, AppMessage>> = vec![svg_icon(
+            pack,
+            UiIcon::Calendar,
+            false,
+            14.0,
+            parse_hex(tokens.text_muted),
+        )];
+        for word in ["Today", "Tomorrow"] {
+            toolbar_children.push(clickable_chip(
+                mode,
+                word,
+                body_trimmed.to_lowercase().ends_with(&word.to_lowercase()),
+                AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+                    quick_capture_body_with_due_word(&state.quick_capture.body, word),
+                )),
+            ));
+        }
+        toolbar_children.push(Space::new().width(Length::Fill).into());
+        toolbar_children.push(
             action_button(
                 mode,
                 ButtonVariant::Secondary,
@@ -269,38 +421,27 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             )
             .into(),
         );
-    }
-    let context = column(context_children)
-        .spacing(spacing::SM)
-        .width(Length::Fill);
-    let body: Element<'_, AppMessage> = if voice_mode == VoiceCaptureMode::Idle {
-        // Text mode: one borderless input carrying the draft body — the
-        // exact field QuickCaptureTextChanged/QuickCaptureSubmit read —
-        // keeping the stable TITLE focus Id so `operation::focus` on open
-        // lands the caret here, and Enter submits the draft.
-        let input = container(
-            text_input(
-                "Note or reminder… e.g. 'Remind me about this tomorrow 14:00'",
-                &state.quick_capture.body,
-            )
-            .id(quick_capture_title_id())
-            .on_input(|body| AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(body)))
-            .on_submit(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit))
-            .font(UI_FONT)
-            .size(typography::MD)
-            .padding([spacing::SM, spacing::MD])
-            .style(styles::borderless_input_style(mode))
-            .width(Length::Fill),
-        )
-        .width(Length::Fill);
-        let footer = Row::with_children(vec![
-            action_button(
+        toolbar_children.push(
+            icon_label_button(
                 mode,
+                pack,
+                UiIcon::Microphone,
+                "Voice",
                 ButtonVariant::Secondary,
-                "Long voice",
                 Some(AppMessage::Capture(CaptureMessage::ToggleLongVoice)),
             )
+            .width(Length::Fixed(96.0))
             .into(),
+        );
+        let toolbar = Row::with_children(toolbar_children)
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .width(Length::Fill);
+
+        let can_submit = !body_trimmed.is_empty() || state.quick_capture.attached_image.is_some();
+        let submit_action =
+            can_submit.then_some(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit));
+        let footer = Row::with_children(vec![
             Space::new().width(Length::Fill).into(),
             action_button(
                 mode,
@@ -309,51 +450,54 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 Some(AppMessage::CloseOverlay),
             )
             .into(),
-            action_button(
+            icon_label_button(
                 mode,
-                ButtonVariant::Execute,
+                pack,
+                UiIcon::ArrowForward,
                 "Process",
-                Some(AppMessage::Capture(CaptureMessage::QuickCaptureSubmit)),
+                ButtonVariant::Execute,
+                submit_action,
             )
+            .width(Length::Fixed(116.0))
             .into(),
         ])
         .align_y(Alignment::Center)
-        .spacing(spacing::SM);
-        // Compact quick-date pills (Today / Tomorrow): append the due word to
-        // the draft body through the exact QuickCaptureTextChanged binding, so
-        // Process → AI extraction sees the due. Quick Capture is a single
-        // input — the draft `due_label` has no visible field and is only
-        // consumed by the unexposed QuickCaptureSave path, so the pills write
-        // the body instead of dead state. A chip renders selected when the
-        // body already ends with its word.
-        let body_trimmed = state.quick_capture.body.trim();
-        let due_pills: Vec<Element<'_, AppMessage>> = ["Today", "Tomorrow"]
-            .into_iter()
-            .map(|word| {
-                clickable_chip(
-                    mode,
-                    word,
-                    body_trimmed.to_lowercase().ends_with(&word.to_lowercase()),
-                    AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
-                        quick_capture_body_with_due_word(&state.quick_capture.body, word),
-                    )),
-                )
-            })
-            .collect();
-        let due_row = Row::with_children(due_pills)
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM);
-        column![input, due_row, footer].spacing(spacing::MD).into()
+        .spacing(spacing::SM)
+        .width(Length::Fill);
+
+        column![input, toolbar, divider_subtle(mode), footer]
+            .spacing(spacing::MD)
+            .into()
     } else {
-        // Recording strip: Essential Yellow badge + live MM:SS + segmented
-        // RMS meter (Essential Yellow lit cells over `divider_strong`
-        // inactive cells) + honest per-mode hint + stop/discard.
+        // Dedicated red recording strip (`styles::recording_pill_style`) —
+        // deliberately distinct from Essential Yellow AI processing badges.
         let hold = voice_mode == VoiceCaptureMode::HoldRecording;
         let strip_label = if hold {
             "RECORDING · HOLD"
         } else {
             "RECORDING · LONG"
         };
+        let pill = container(
+            Row::with_children(vec![
+                svg_icon(
+                    pack,
+                    UiIcon::Microphone,
+                    false,
+                    14.0,
+                    parse_hex(tokens.accent_ink),
+                ),
+                text(strip_label)
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.accent_ink))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::XS),
+        )
+        .padding([spacing::XS, spacing::SM])
+        .style(styles::recording_pill_style(mode));
+
         let lit = rms_active_segments(state.quick_capture.voice_rms, RMS_METER_SEGMENTS);
         let meter = Row::with_children(
             (0..RMS_METER_SEGMENTS)
@@ -364,7 +508,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                             .height(Length::Fixed(RMS_SEGMENT_HEIGHT)),
                     )
                     .style(styles::segment_cell_style(parse_hex(if index < lit {
-                        tokens.essential_yellow
+                        tokens.accent
                     } else {
                         tokens.divider_strong
                     })))
@@ -379,10 +523,8 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         } else {
             AppMessage::Capture(CaptureMessage::ToggleLongVoice)
         };
-        // Row 1: badge + live MM:SS + the segmented RMS meter, with the
-        // remaining width left as breathing room — no hint essay.
         let telemetry = Row::with_children(vec![
-            ai_processing_badge(mode, strip_label),
+            pill.into(),
             text(format_voice_duration(state.quick_capture.voice_elapsed_ms))
                 .font(MONO_FONT)
                 .size(typography::BODY)
@@ -394,8 +536,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         .align_y(Alignment::Center)
         .spacing(spacing::SM)
         .width(Length::Fill);
-        // Row 2: Discard (Ghost) left, Stop & Process (Execute) right behind
-        // a Fill spacer — both at full natural width, never squished.
+
         let actions = Row::with_children(vec![
             action_button(
                 mode,
@@ -405,12 +546,15 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             )
             .into(),
             Space::new().width(Length::Fill).into(),
-            action_button(
+            icon_label_button(
                 mode,
+                pack,
+                UiIcon::ArrowForward,
+                "Stop & process",
                 ButtonVariant::Execute,
-                "Stop & Process",
                 Some(stop_message),
             )
+            .width(Length::Fixed(164.0))
             .into(),
         ])
         .align_y(Alignment::Center)
@@ -419,10 +563,19 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
         column![telemetry, actions].spacing(spacing::MD).into()
     };
 
-    column![header, divider_subtle(mode), context, body]
+    let mut content = Column::new()
+        .push(header)
+        .push(divider_subtle(mode))
         .spacing(spacing::MD)
-        .width(Length::Fill)
-        .into()
+        .width(Length::Fill);
+    if !context_children.is_empty() {
+        content = content.push(
+            column(context_children)
+                .spacing(spacing::SM)
+                .width(Length::Fill),
+        );
+    }
+    content.push(body).into()
 }
 
 /// Stable [`iced::widget::Id`] for the Spotlight search input. Iced keys
@@ -472,19 +625,29 @@ pub fn results_slot_max_height(results_progress: f32) -> f32 {
 /// text_input is never recreated, so the first keystroke keeps focus, caret,
 /// and selection. Settled-form delegation of [`search_dialog_with_motion`].
 pub fn search_dialog(state: &AppState) -> Element<'_, AppMessage> {
-    search_dialog_with_motion(state, &MotionState::from_state(state))
+    search_dialog_with_motion_and_mascot(state, &MotionState::from_state(state), 0)
 }
 
-/// Spotlight dialog with spring-animated downward results expansion: the
-/// results slot grows toward [`SEARCH_RESULTS_MAX_HEIGHT`] along
-/// `motion.search_results`, and task rows check along their own springs.
-/// `SEARCH_BAR_HEIGHT` stays `36.0` at every progress, and the widget tree
-/// shape is invariant across idle/active/retracting states.
+/// Spotlight dialog with spring-animated downward results expansion.
+/// Settled-mascot delegation of [`search_dialog_with_motion_and_mascot`].
 pub fn search_dialog_with_motion<'a>(
     state: &'a AppState,
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
+    search_dialog_with_motion_and_mascot(state, motion, 0)
+}
+
+/// Spotlight dialog with spring-animated downward results expansion and the
+/// active Pica mascot animation frame (`0..=2`). The results slot grows
+/// toward [`SEARCH_RESULTS_MAX_HEIGHT`] along `motion.search_results`, and
+/// `SEARCH_BAR_HEIGHT` stays `36.0` at every progress.
+pub fn search_dialog_with_motion_and_mascot<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+    mascot_frame: u8,
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
     let query = state.search_overlay.search_query.trim();
     let idle = query.is_empty();
@@ -510,7 +673,7 @@ pub fn search_dialog_with_motion<'a>(
         .align_y(Alignment::Center);
 
     let search_bar = Row::with_children(vec![
-        container(search_icon(parse_hex(tokens.text_muted))).into(),
+        container(search_icon_pack(pack, false, parse_hex(tokens.text_muted))).into(),
         // Borderless and transparent: only the outer 1px modal frame shows —
         // never a second border inside the Spotlight bar.
         text_input(
@@ -526,7 +689,7 @@ pub fn search_dialog_with_motion<'a>(
         .width(Length::Fill)
         .into(),
         clear_slot.into(),
-        modal_close_control(mode).into(),
+        modal_close_control_pack(mode, pack).into(),
     ])
     .height(Length::Fixed(SEARCH_BAR_HEIGHT))
     .align_y(Alignment::Center)
@@ -537,27 +700,33 @@ pub fn search_dialog_with_motion<'a>(
     if !idle {
         let capture_list: Vec<&Capture> = app::search_captures(state, query);
         let task_list: Vec<&SpaceTask> = app::search_tasks(state, query);
-        // Keyboard cursor (`↑↓` / `SearchMoveSelection`) walks the flattened
-        // result list: captures occupy 0..capture_list.len() and tasks
-        // capture_list.len()..total. `state.search_selected_index` always
-        // stays within range while any result exists (app-core guarded).
         let selected = state.search_overlay.search_selected_index;
 
         if capture_list.is_empty() && task_list.is_empty() {
-            result_items.push(empty_state(
-            mode,
-            "No matching captures or tasks",
-            "Try another word, capture kind (note, voice, screenshot, web), or clear the query.",
-        ));
+            result_items.push(empty_state_with_mascot(
+                mode,
+                PicaPose::Search,
+                mascot_frame,
+                "No matching captures or tasks",
+                "Try another word, capture kind (note, voice, screenshot, web), or clear the query.",
+                None,
+            ));
         } else {
             if !capture_list.is_empty() {
                 result_items.push(section_label(
                     mode,
-                    format!("RELATED CAPTURES · {}", capture_list.len()),
+                    format!("CAPTURES · {}", capture_list.len()),
                 ));
                 for (index, capture) in capture_list.iter().enumerate() {
                     let row_content = column![
                         Row::with_children(vec![
+                            svg_icon(
+                                pack,
+                                capture_kind_icon(capture.kind),
+                                false,
+                                13.0,
+                                parse_hex(tokens.text_muted),
+                            ),
                             text(kind_title(capture.kind).to_uppercase())
                                 .font(MONO_FONT)
                                 .size(typography::CAPTION)
@@ -570,8 +739,9 @@ pub fn search_dialog_with_motion<'a>(
                                 .color(parse_hex(tokens.text_muted))
                                 .into(),
                         ])
+                        .spacing(spacing::XS)
                         .align_y(Alignment::Center),
-                        text(capture.title.clone())
+                        text(display_capture_title(&capture.title))
                             .font(UI_FONT_SEMIBOLD)
                             .size(typography::BODY)
                             .color(parse_hex(tokens.text_display))
@@ -602,10 +772,7 @@ pub fn search_dialog_with_motion<'a>(
             }
 
             if !task_list.is_empty() {
-                result_items.push(section_label(
-                    mode,
-                    format!("RELATED TASKS · {}", task_list.len()),
-                ));
+                result_items.push(section_label(mode, format!("TASKS · {}", task_list.len())));
                 for (index, task) in task_list.iter().enumerate() {
                     let completed = task.status == TaskStatus::Completed;
                     let ink = parse_hex(if completed {
@@ -619,7 +786,11 @@ pub fn search_dialog_with_motion<'a>(
                         tokens.text_muted
                     });
                     let row_content = Row::with_children(vec![
-                        checkbox_glyph_animated(mode, motion.task_check_progress(&task.id)),
+                        checkbox_glyph_animated_pack(
+                            mode,
+                            pack,
+                            motion.task_check_progress(&task.id),
+                        ),
                         text(task.title.clone())
                             .font(UI_FONT)
                             .size(typography::BODY)
@@ -634,13 +805,15 @@ pub fn search_dialog_with_motion<'a>(
                     ])
                     .align_y(Alignment::Center)
                     .spacing(spacing::SM);
+                    // Clicking a task hit opens its parent capture instead of
+                    // mutating completion status in place.
                     let row = list_row_button(
                         mode,
                         capture_list.len() + index == selected,
                         row_content,
-                        Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
-                            task.id.clone(),
-                        ))),
+                        task.capture_id
+                            .as_ref()
+                            .map(|cid| AppMessage::OpenSearchResult(cid.clone())),
                     );
                     if index > 0 {
                         result_items.push(
@@ -775,11 +948,23 @@ pub const IMAGE_LIGHTBOX_MAX_WIDTH: f32 = 1_100.0;
 /// basename. Zero inline Style closures — chrome comes from
 /// `styles::modal_scrim_style`, `styles::modal_card_style`, and
 /// `styles::media_frame_style`.
+/// Settled-mascot delegation of [`image_lightbox_modal_with_mascot`].
 pub fn image_lightbox_modal<'a>(
     state: &'a AppState,
     lightbox: &ImageLightboxState,
 ) -> Element<'a, AppMessage> {
+    image_lightbox_modal_with_mascot(state, lightbox, 0)
+}
+
+/// Centered dark-scrim image lightbox carrying the active Pica mascot
+/// animation frame (`0..=2`) for the missing-image empty state.
+pub fn image_lightbox_modal_with_mascot<'a>(
+    state: &'a AppState,
+    lightbox: &ImageLightboxState,
+    mascot_frame: u8,
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
 
     let header = Row::with_children(vec![
@@ -789,12 +974,18 @@ pub fn image_lightbox_modal<'a>(
             .color(parse_hex(tokens.text_display))
             .width(Length::Fill)
             .into(),
-        icon_button(
+        button_with_tooltip(
             mode,
-            ButtonVariant::Ghost,
-            "×",
+            svg_icon_button(
+                mode,
+                pack,
+                UiIcon::Close,
+                false,
+                14.0,
+                ButtonVariant::Ghost,
+                Some(AppMessage::Capture(CaptureMessage::CloseImageLightbox)),
+            ),
             "Close (Esc)",
-            Some(AppMessage::Capture(CaptureMessage::CloseImageLightbox)),
         ),
     ])
     .align_y(Alignment::Center)
@@ -809,10 +1000,13 @@ pub fn image_lightbox_modal<'a>(
         )
         .style(styles::media_frame_style(mode))
         .into(),
-        None => empty_state(
+        None => empty_state_with_mascot(
             mode,
+            PicaPose::Library,
+            mascot_frame,
             "Image unavailable",
-            "The captured file could not be read from the media directory.",
+            "The media file could not be loaded.",
+            None,
         ),
     };
 
@@ -869,36 +1063,64 @@ pub fn image_lightbox_modal<'a>(
 /// modal, so the card layout is identical in both hosts.
 pub const OVERLAY_CAPTURE_CARD_WIDTH: f32 = 560.0;
 
-/// Standalone modal card for the floating popup window opened when a global
-/// trigger fires while the main window is unfocused: NO dim scrim — the
-/// borderless popup window itself is the frame, so only the card rides a
-/// flat page-background surface. Reuses [`quick_capture_panel`] /
-/// [`search_dialog_with_motion`] unchanged, zero inline style closures.
+/// Standalone modal card for the floating popup window. Settled-mascot
+/// delegation of [`overlay_window_view_with_mascot`].
 pub fn overlay_window_view<'a>(
     state: &'a AppState,
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
+    overlay_window_view_with_mascot(state, motion, 0)
+}
+
+/// Standalone modal card carrying the active Pica mascot animation frame
+/// (`0..=2`). Anchors Spotlight in the top third of the floating frame and
+/// centers Quick Capture.
+pub fn overlay_window_view_with_mascot<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+    mascot_frame: u8,
+) -> Element<'a, AppMessage> {
     let mode = state.theme;
-    let card: Element<'_, AppMessage> = if state.search_overlay.search_open {
-        search_dialog_with_motion(state, motion)
+    let is_search = state.search_overlay.search_open;
+    let card: Element<'_, AppMessage> = if is_search {
+        search_dialog_with_motion_and_mascot(state, motion, mascot_frame)
     } else {
         quick_capture_panel(state)
     };
-    let card_width = if state.search_overlay.search_open {
+    let card_width = if is_search {
         super::SEARCH_MODAL_WIDTH
     } else {
         OVERLAY_CAPTURE_CARD_WIDTH
     };
     let card_slot: Element<'_, AppMessage> =
         container(card).width(Length::Fixed(card_width)).into();
-    container(card_slot)
+    if is_search {
+        container(
+            column![
+                Space::new().height(Length::FillPortion(1)),
+                container(card_slot)
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(2))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Start),
+            ]
+            .height(Length::Fill),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
         .padding(spacing::MD)
         .style(styles::shell_panel_style(mode))
         .into()
+    } else {
+        container(card_slot)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(spacing::MD)
+            .style(styles::shell_panel_style(mode))
+            .into()
+    }
 }
 
 #[cfg(test)]

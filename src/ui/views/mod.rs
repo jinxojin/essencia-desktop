@@ -42,8 +42,9 @@ use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 pub use modals::{
     QUICK_CAPTURE_DETAILS_ID, QUICK_CAPTURE_DUE_ID, QUICK_CAPTURE_TITLE_ID, SEARCH_INPUT_ID,
-    SEARCH_RESULTS_SCROLL_ID, overlay_window_view, quick_capture_details_id, quick_capture_due_id,
-    quick_capture_title_id, search_input_id, search_results_scroll_id,
+    SEARCH_RESULTS_SCROLL_ID, overlay_window_view, overlay_window_view_with_mascot,
+    quick_capture_details_id, quick_capture_due_id, quick_capture_title_id, search_input_id,
+    search_results_scroll_id,
 };
 
 /// Sidebar width in logical pixels.
@@ -166,7 +167,7 @@ pub fn root_main_window_with_mascot<'a>(
     state: &'a AppState,
     motion: &MotionState,
     suppress_modal_overlay: bool,
-    _mascot_frame: u8,
+    mascot_frame: u8,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
 
@@ -191,12 +192,14 @@ pub fn root_main_window_with_mascot<'a>(
         main = main.push(pair_request_banner(mode, pending));
     }
     main = main.push(match state.view {
-        WorkspaceView::ForYou => for_you::for_you_with_motion(state, motion),
-        WorkspaceView::Library => library::library(state),
-        WorkspaceView::Collections => collections::collections(state),
-        WorkspaceView::Search => modals::search(state),
-        WorkspaceView::Settings => settings::settings_with_motion(state, motion),
-        WorkspaceView::Trash => trash::trash(state),
+        WorkspaceView::ForYou => for_you::for_you_with_mascot(state, motion, mascot_frame),
+        WorkspaceView::Library => library::library_with_mascot(state, mascot_frame),
+        WorkspaceView::Collections => collections::collections_with_mascot(state, mascot_frame),
+        WorkspaceView::Search => modals::search_with_mascot(state, mascot_frame),
+        WorkspaceView::Settings => {
+            settings::settings_with_motion_and_mascot(state, motion, mascot_frame)
+        }
+        WorkspaceView::Trash => trash::trash_with_mascot(state, mascot_frame),
     });
 
     // Docked sidebar PHYSICALLY slides in from off-screen left: the outer
@@ -315,7 +318,7 @@ pub fn root_main_window_with_mascot<'a>(
         modal_overlay_animated(
             mode,
             base,
-            modals::search_dialog_with_motion(state, motion),
+            modals::search_dialog_with_motion_and_mascot(state, motion, mascot_frame),
             ModalAnchor::SpotlightMiddle,
             SEARCH_MODAL_WIDTH,
             SEARCH_MODAL_PADDING,
@@ -329,7 +332,11 @@ pub fn root_main_window_with_mascot<'a>(
     // overlays included — while open. Its scrim closes on backdrop click,
     // and Esc reaches it via the app-layer `CloseOverlay` top tier.
     let top: Element<'_, AppMessage> = if let Some(lightbox) = &state.image_lightbox {
-        stack![modal_layer, modals::image_lightbox_modal(state, lightbox)].into()
+        stack![
+            modal_layer,
+            modals::image_lightbox_modal_with_mascot(state, lightbox, mascot_frame)
+        ]
+        .into()
     } else {
         modal_layer
     };

@@ -541,13 +541,12 @@ pub fn modal_overlay_animated<'a>(
             })
             .style(styles::modal_scrim_alpha_style(mode, progress)),
         ModalAnchor::SpotlightMiddle => {
-            // Top spacer takes exactly 9/20 of the viewport height (both
-            // children are Fill), pinning the card's top edge at the dead
-            // middle; the card is `Start`-aligned inside the bottom 11/20
-            // region, so growth extends strictly downward.
+            // Top spacer takes 1/4–1/3 of the viewport height so the
+            // Spotlight card sits cleanly in the upper third and expands
+            // strictly downward as results grow.
             let bottom_region = container(opaque(dialog_card))
                 .width(Length::Fill)
-                .height(Length::FillPortion(11))
+                .height(Length::FillPortion(2))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Start)
                 .padding(Padding {
@@ -557,7 +556,7 @@ pub fn modal_overlay_animated<'a>(
                     left: spacing::LG,
                 });
             container(
-                column![Space::new().height(Length::FillPortion(9)), bottom_region,]
+                column![Space::new().height(Length::FillPortion(1)), bottom_region,]
                     .height(Length::Fill),
             )
             .width(Length::Fill)

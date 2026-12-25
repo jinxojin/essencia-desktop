@@ -13,6 +13,7 @@ mod peer_sync;
 fn clear_pending_confirmations(state: &mut AppState) {
     state.confirming_empty_trash = false;
     state.confirming_permanent_delete_id = None;
+    state.confirming_collection_delete_id = None;
     state.confirming_clear_workspace = false;
     state.peer_sync.pending_unpair_device_id = None;
     state.peer_sync.vault_erase_armed = false;
@@ -269,11 +270,15 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     ))
                 } else {
                     let tasks = search_tasks(state, &query);
-                    Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
-                        tasks[state.search_overlay.search_selected_index - capture_count]
-                            .id
-                            .clone(),
-                    )))
+                    let task = &tasks[state.search_overlay.search_selected_index - capture_count];
+                    task.capture_id
+                        .clone()
+                        .map(AppMessage::OpenSearchResult)
+                        .or_else(|| {
+                            Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                                task.id.clone(),
+                            )))
+                        })
                 }
             };
             match activation {
@@ -387,6 +392,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 {
                     state.confirming_permanent_delete_id = None;
                 }
+                if let Some(armed) = state.confirming_collection_delete_id.clone()
+                    && !state.collections.iter().any(|c| c.id == armed)
+                {
+                    state.confirming_collection_delete_id = None;
+                }
                 if let Some(editing) = state.inline_edit.editing_capture_id.clone()
                     && !state.captures.iter().any(|c| c.id == editing)
                 {
@@ -456,6 +466,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.selected_capture = None;
             state.selected_collection = None;
             state.confirming_permanent_delete_id = None;
+            state.confirming_collection_delete_id = None;
             state.search_overlay.local_search_capture_ids = None;
             state.search_overlay.local_search_task_ids = None;
             effects.push(AppEffect::StoreClearWorkspace);

@@ -1,28 +1,21 @@
-//! Settings destination (Task 4D; split out of `secondary` in Task 4I-2):
-//! card-based tabs mirroring Mobile's `Settings*Page.kt` rhythm — sentence-case
-//! card titles (`card_title`/`card_description`), `divider_subtle` groupings,
-//! and one subject per `surface_panel` card — while preserving every
-//! Desktop-specific control: theme pills, Extra dark (OLED), Reduce motion,
-//! Clipboard auto-detect, Task due reminders, hotkey/Global shortcut rebinds,
-//! SQLite storage with backup/export/import and workspace reset, Peer Sync
-//! pairing/LAN/UFW helpers, and About licenses.
-//! Load-state preview controls are showcase-only (examples/design_showcase.rs),
-//! never rendered here. Styling is delegated to Layer 2 primitives and
-//! `styles::*` — no inline style closures. The Extra dark (OLED) and Reduce
-//! motion switches are spring-animated pills driven by
-//! `MotionState::extra_dark_toggle` / `reduced_motion_toggle`; theme is a
-//! Light/Dark pill selector that dispatches `ToggleTheme`.
+//! Settings → About tab: brand mark with version and source URL, voluntary
+//! Support Essencia Bitcoin tip card, and open-source license index.
 
 use crate::app::{AppMessage, AppState, ViewLoadState};
-use crate::ui::components::feedback::copyable_error_banner;
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::components::controls::{ButtonVariant, icon_label_button};
+use crate::ui::components::feedback::{compact_copy_button, copyable_error_banner};
+use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
+use crate::ui::icons::{PICA_BRAND_SVG, UiIcon};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
-use iced::widget::{column, text};
-use iced::{Element, Length};
+use iced::widget::{Column, Row, button, column, svg, svg::Handle as SvgHandle, text};
+use iced::{Alignment, Element, Length};
 
 use super::{card_description, card_title};
+
+const SOURCE_CODE_URL: &str = "https://github.com/jinxojin/essencia-desktop";
+const BITCOIN_ADDRESS: &str = "bc1qzl5k6fcvt8ddu87gcuz34vhrfs0yzym0mnxhqf";
 
 /// One-line version readout for Settings → About: the desktop app version
 /// beside the shared `essencia-core` version (carried in state from
@@ -67,26 +60,120 @@ fn open_source_reference() -> String {
 fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
-    let note: Element<'_, AppMessage> = match &state.load_state {
-        ViewLoadState::Error(message) => {
-            copyable_error_banner(mode, message, AppMessage::CopyToClipboard(message.clone()))
-        }
-        _ => text("").into(),
-    };
-    surface_panel(
-        mode,
+
+    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+        .width(48.0)
+        .height(48.0);
+
+    let header_row = Row::with_children(vec![
+        brand_mark.into(),
         column![
-            card_title(mode, "Essencia"),
+            text("Essencia")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::LG)
+                .color(parse_hex(tokens.text_display)),
             text(about_version_line(state.app_version, state.core_version))
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
                 .color(parse_hex(tokens.text_secondary))
                 .width(Length::Fill),
+        ]
+        .spacing(spacing::XS)
+        .width(Length::Fill)
+        .into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD);
+
+    let source_row = Row::with_children(vec![
+        column![
+            text("Source code")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted)),
+            text(SOURCE_CODE_URL)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        ]
+        .spacing(spacing::XS)
+        .width(Length::Fill)
+        .into(),
+        compact_copy_button(
+            mode,
+            AppMessage::CopyToClipboard(SOURCE_CODE_URL.to_owned()),
+        ),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::SM);
+
+    let mut body: Vec<Element<'a, AppMessage>> = vec![
+        header_row.into(),
+        card_description(
+            mode,
+            "Independent, local-first, GPL-3.0-or-later · no cloud required · no affiliation with Nothing Technology Ltd.",
+        ),
+        divider_subtle(mode).into(),
+        source_row.into(),
+    ];
+
+    if let ViewLoadState::Error(message) = &state.load_state {
+        body.push(copyable_error_banner(
+            mode,
+            message,
+            AppMessage::CopyToClipboard(message.clone()),
+        ));
+    }
+
+    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
+        .width(Length::Fill)
+        .into()
+}
+
+fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let pack = state.icon_pack;
+    let tokens = tokens_for(mode);
+
+    let address_box = button(
+        text(BITCOIN_ADDRESS)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SMD, spacing::MD])
+    .style(styles::model_selector_box_style(mode))
+    .on_press(AppMessage::CopyToClipboard(BITCOIN_ADDRESS.to_owned()));
+
+    let copy_button = icon_label_button(
+        mode,
+        pack,
+        UiIcon::Copy,
+        "Copy Bitcoin address",
+        ButtonVariant::Secondary,
+        Some(AppMessage::CopyToClipboard(BITCOIN_ADDRESS.to_owned())),
+    )
+    .width(Length::Fill);
+
+    surface_panel(
+        mode,
+        column![
+            card_header(mode, "Support Essencia", None),
             card_description(
                 mode,
-                "Independent, local-first, GPL-3.0-or-later · no cloud required · no affiliation with Nothing Technology Ltd.",
+                "Essencia is free and open source with no ads or paid features. If you want to support development, you can send a voluntary Bitcoin tip.",
             ),
-            note,
+            divider_subtle(mode),
+            text("BITCOIN (ON-CHAIN)")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+            address_box,
+            copy_button,
         ]
         .spacing(spacing::SM),
     )
@@ -129,8 +216,12 @@ fn licenses_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 
 pub(super) fn about_sections<'a>(
     state: &'a AppState,
-) -> (Element<'a, AppMessage>, Element<'a, AppMessage>) {
-    (about_card(state), licenses_card(state))
+) -> (
+    Element<'a, AppMessage>,
+    Element<'a, AppMessage>,
+    Element<'a, AppMessage>,
+) {
+    (about_card(state), support_card(state), licenses_card(state))
 }
 
 #[cfg(test)]
@@ -145,22 +236,24 @@ mod tests {
             about_version_line("0.1.0", "1.0.0"),
             "Essencia 0.1.0 · Core 1.0.0"
         );
-        // The boot state's carried versions feed the same line (parity
-        // with Layer 5's CORE_VERSION is asserted in the app core tests).
         let state = boot_with_theme(crate::app::ThemeMode::Light);
         assert_eq!(
             about_version_line(state.app_version, state.core_version),
             format!("Essencia {} · Core 1.0.0", env!("CARGO_PKG_VERSION"))
         );
-        // Settings (About tab included) still constructs cleanly.
         let _ = settings(&state);
     }
 
     #[test]
+    fn about_bitcoin_address_matches_canonical_value() {
+        assert_eq!(
+            BITCOIN_ADDRESS,
+            "bc1qzl5k6fcvt8ddu87gcuz34vhrfs0yzym0mnxhqf"
+        );
+    }
+
+    #[test]
     fn about_license_card_matches_the_third_party_notices_file() {
-        // The Settings → About card is only an index; THIRD_PARTY_NOTICES.md is
-        // the version-pinned source of truth. Embedded at compile time so a
-        // missing or renamed notices file fails the test, not just the card.
         let notices = include_str!("../../../../THIRD_PARTY_NOTICES.md");
         assert!(
             notices.contains("GPL-3.0-or-later"),
@@ -172,15 +265,12 @@ mod tests {
         assert!(headline.contains("THIRD_PARTY_NOTICES.md"));
         assert!(open_source_reference().contains("THIRD_PARTY_NOTICES.md"));
 
-        // Copyleft first, then the permissive groups.
         assert_eq!(
             OPEN_SOURCE_LICENSE_ROWS[0].0,
             "Essencia · essencia-core · essencia-transport"
         );
         assert_eq!(OPEN_SOURCE_LICENSE_ROWS[0].1, "GPL-3.0-or-later");
 
-        // Every crate and SPDX string the card shows is documented upstream,
-        // so the card can never advertise a license the notices file lacks.
         for (names, spdx) in OPEN_SOURCE_LICENSE_ROWS.iter() {
             assert!(
                 notices.contains(spdx),
@@ -194,7 +284,6 @@ mod tests {
             }
         }
 
-        // The About tab with the licenses card renders cleanly in every mode.
         for mode in [
             crate::app::ThemeMode::Light,
             crate::app::ThemeMode::Dark,

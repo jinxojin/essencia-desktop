@@ -13,17 +13,22 @@
 //! boundaries test enforces no `crate::services`).
 
 use chrono::{Local, NaiveDateTime};
-use iced::widget::{Column, Row, column, mouse_area, text};
+use iced::widget::{Column, column, mouse_area, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget, ThemeMode,
+    AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget, IconPack, ThemeMode,
     trash_days_remaining,
 };
-use crate::ui::components::controls::{ButtonVariant, action_button};
-use crate::ui::components::feedback::{confirmation_banner, empty_state};
-use crate::ui::components::surfaces::{divider_subtle, list_row_button, surface_panel};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::components::controls::{
+    ButtonVariant, action_button, button_with_tooltip, svg_icon_button,
+};
+use crate::ui::components::feedback::{confirmation_banner, empty_state_with_mascot};
+use crate::ui::components::surfaces::{
+    divider_subtle, list_row_button, page_header, surface_panel,
+};
+use crate::ui::icons::{PicaPose, UiIcon};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use super::{kind_title, owned_row, scroll_body, section_label};
@@ -39,74 +44,33 @@ pub fn days_remaining_label(deleted_at: Option<&str>, now: NaiveDateTime) -> Str
     }
 }
 
-/// Header control: `Empty trash`, or the inline confirmation pair (Destructive
-/// confirm + Ghost cancel) while `state.confirming_empty_trash` is raised.
-/// Disabled when Trash is already empty — the core `RequestEmptyTrash` is a
-/// no-op there, so the button stays honestly inert.
-fn empty_trash_control(state: &AppState) -> Element<'static, AppMessage> {
-    let mode = state.theme;
-    let tokens = tokens_for(mode);
-    if state.confirming_empty_trash {
-        owned_row(vec![
-            text("Empty the Trash?")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .into(),
-            action_button(
-                mode,
-                ButtonVariant::Destructive,
-                "Empty trash",
-                Some(AppMessage::Capture(CaptureMessage::ConfirmEmptyTrash)),
-            )
-            .into(),
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Cancel",
-                Some(AppMessage::Capture(CaptureMessage::CancelEmptyTrash)),
-            )
-            .into(),
-        ])
-        .spacing(spacing::SM)
-        .into()
-    } else {
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Empty trash",
-            if state.trashed_captures.is_empty() {
-                None
-            } else {
-                Some(AppMessage::Capture(CaptureMessage::RequestEmptyTrash))
-            },
-        )
-        .into()
-    }
-}
-
-/// One Trash row: title + kind meta + days-remaining countdown on the shared
-/// list-row chrome, with trailing Restore / Delete permanently actions, and a
-/// right-press hotspot matching the capture cards (Edit stays inert for
-/// trashed captures in the menu — StartEdit only resolves active captures).
-/// A permanent delete raises the shared inline confirmation banner first.
+/// One Trash row: title (`"(untitled)"` fallback) over compact kind +
+/// days-remaining mono meta inside the shared list-row chrome so narrow
+/// windows never crush titles, paired with Restore (`Primary`) and a
+/// pack-aware `UiIcon::Delete` icon button. A permanent delete raises the
+/// shared inline [`confirmation_banner`].
 fn trash_row(
     mode: ThemeMode,
+    pack: IconPack,
     capture: &Capture,
     days_label: String,
     confirming_delete: bool,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
+    let title = if capture.title.trim().is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        capture.title.clone()
+    };
     let row = list_row_button(
         mode,
         false,
-        Row::with_children(vec![
-            text(capture.title.clone())
+        column![
+            text(title)
                 .font(UI_FONT_SEMIBOLD)
                 .size(typography::BODY)
                 .color(parse_hex(tokens.text_display))
-                .width(Length::Fill)
-                .into(),
+                .width(Length::Fill),
             text(format!(
                 "{} · {}",
                 kind_title(capture.kind).to_uppercase(),
@@ -114,11 +78,10 @@ fn trash_row(
             ))
             .font(MONO_FONT)
             .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::MD),
+            .color(parse_hex(tokens.text_muted)),
+        ]
+        .spacing(2.0)
+        .width(Length::Fill),
         None,
     );
     if confirming_delete {
@@ -134,13 +97,28 @@ fn trash_row(
         );
         return column![
             mouse_area(row).on_right_press(AppMessage::OpenContextMenu(
-                ContextMenuTarget::Capture(capture.id.clone(),)
+                ContextMenuTarget::Capture(capture.id.clone())
             )),
             confirmation,
         ]
         .spacing(spacing::XS)
         .into();
     }
+    let delete_btn = button_with_tooltip(
+        mode,
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::Delete,
+            false,
+            16.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::Capture(
+                CaptureMessage::RequestPermanentlyDeleteCapture(capture.id.clone()),
+            )),
+        ),
+        "Delete permanently",
+    );
     let actions = owned_row(vec![
         row,
         action_button(
@@ -152,16 +130,9 @@ fn trash_row(
             ))),
         )
         .into(),
-        action_button(
-            mode,
-            ButtonVariant::Ghost,
-            "Delete permanently",
-            Some(AppMessage::Capture(
-                CaptureMessage::RequestPermanentlyDeleteCapture(capture.id.clone()),
-            )),
-        )
-        .into(),
+        delete_btn,
     ])
+    .align_y(Alignment::Center)
     .spacing(spacing::SM);
     mouse_area(actions)
         .on_right_press(AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
@@ -172,39 +143,71 @@ fn trash_row(
 
 /// The Trash view body for [`crate::app::WorkspaceView::Trash`].
 pub fn trash(state: &AppState) -> Element<'_, AppMessage> {
+    trash_with_mascot(state, 0)
+}
+
+/// The Trash view body carrying an explicit Pica mascot animation frame
+/// (`0..=2`).
+pub fn trash_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppMessage> {
     let mode = state.theme;
+    let icon_pack = state.icon_pack;
     let tokens = tokens_for(mode);
     let now = Local::now().naive_local();
 
-    let header = owned_row(vec![
+    let empty_trash_button = action_button(
+        mode,
+        ButtonVariant::Secondary,
+        "Empty trash",
+        if state.trashed_captures.is_empty() || state.confirming_empty_trash {
+            None
+        } else {
+            Some(AppMessage::Capture(CaptureMessage::RequestEmptyTrash))
+        },
+    );
+
+    let mut content: Vec<Element<AppMessage>> = vec![
         column![
-            text("Trash")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::MD)
-                .color(parse_hex(tokens.text_display)),
+            page_header(mode, "Trash", Some(empty_trash_button.into())),
             text("Trashed captures are removed automatically after 30 days.")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
+                .font(UI_FONT)
+                .size(typography::SMALL)
                 .color(parse_hex(tokens.text_muted)),
         ]
         .spacing(spacing::XS)
-        .width(Length::Fill)
         .into(),
-        empty_trash_control(state),
-    ])
-    .spacing(spacing::MD);
+    ];
+
+    if state.confirming_empty_trash {
+        let count = state.trashed_captures.len();
+        content.push(confirmation_banner(
+            mode,
+            "Empty the Trash?",
+            format!(
+                "This permanently removes {} trashed capture{}, their linked tasks, collection memberships, and media files. It cannot be undone.",
+                count,
+                if count == 1 { "" } else { "s" }
+            ),
+            "Empty trash",
+            AppMessage::Capture(CaptureMessage::ConfirmEmptyTrash),
+            AppMessage::Capture(CaptureMessage::CancelEmptyTrash),
+        ));
+    }
 
     let panel: Element<AppMessage> = if state.trashed_captures.is_empty() {
-        empty_state(
+        empty_state_with_mascot(
             mode,
-            "Nothing in the Trash",
-            "Trashed captures rest here for 30 days before they are permanently removed.",
+            PicaPose::Trash,
+            mascot_frame,
+            "Trash is empty",
+            "Deleted captures appear here before permanent removal.",
+            None,
         )
     } else {
         let mut rows: Vec<Element<AppMessage>> = Vec::new();
         for (index, capture) in state.trashed_captures.iter().enumerate() {
             let row = trash_row(
                 mode,
+                icon_pack,
                 capture,
                 days_remaining_label(capture.deleted_at.as_deref(), now),
                 state.confirming_permanent_delete_id.as_deref() == Some(capture.id.as_str()),
@@ -230,9 +233,10 @@ pub fn trash(state: &AppState) -> Element<'_, AppMessage> {
         .width(Length::Fill)
         .into()
     };
+    content.push(panel);
 
     // Row right-press raises the same capture context menu as the cards.
-    scroll_body(column![header, divider_subtle(mode), panel].spacing(spacing::MD))
+    scroll_body(Column::with_children(content).spacing(spacing::MD))
 }
 
 #[cfg(test)]
@@ -390,5 +394,20 @@ mod tests {
         update(&mut state, AppMessage::SelectNav(WorkspaceView::Trash));
         assert_eq!(state.view, WorkspaceView::Trash);
         let _element: Element<'_, AppMessage> = trash(&state);
+    }
+
+    #[test]
+    fn trash_handles_untitled_capture_and_mascot_frames() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        for frame in 0..=2 {
+            let _empty: Element<'_, AppMessage> = trash_with_mascot(&state, frame);
+        }
+        state.captures[0].title = "   ".to_owned();
+        let id = state.captures[0].id.clone();
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::TrashCapture(id)),
+        );
+        let _row: Element<'_, AppMessage> = trash_with_mascot(&state, 1);
     }
 }

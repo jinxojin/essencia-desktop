@@ -981,14 +981,15 @@ pub fn run() -> iced::Result {
 /// (rather than a closure) keeps the output lifetime general over every
 /// `&ShellState` borrow, which the daemon's `ViewFn` requires.
 fn root_mapped(shell: &ShellState, window: WindowId) -> Element<'_, UiMessage> {
-    if shell.overlay_window == Some(window) {
-        return views::overlay_window_view(&shell.app, &shell.motion).map(UiMessage::App);
-    }
     let mascot_frame = if shell.app.reduced_motion {
         0
     } else {
         shell.mascot_frame
     };
+    if shell.overlay_window == Some(window) {
+        return views::overlay_window_view_with_mascot(&shell.app, &shell.motion, mascot_frame)
+            .map(UiMessage::App);
+    }
     views::root_main_window_with_mascot(
         &shell.app,
         &shell.motion,

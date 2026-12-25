@@ -14,22 +14,24 @@
 //! shortcut/hotkey surfaces. Every label comes from [`crate::app`] state and
 //! derivations — the view names no timestamp type and no sample copy.
 
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::{Row, button, column, container, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, CaptureMessage, ForYouBucket, ForYouSnapshot, SpaceTask, TaskStatus,
-    ThemeMode,
+    AppMessage, AppState, CaptureMessage, ForYouBucket, ForYouSnapshot, IconPack, SpaceTask,
+    TaskStatus, ThemeMode,
 };
-use crate::ui::components::controls::{checkbox_glyph_animated, clickable_pill_with_count};
-use crate::ui::components::feedback::empty_state;
-use crate::ui::components::surfaces::{divider_subtle, surface_panel};
+use crate::ui::components::controls::{checkbox_glyph_animated_pack, clickable_pill_with_count};
+use crate::ui::components::feedback::empty_state_with_mascot;
+use crate::ui::components::surfaces::{divider_subtle, page_header, surface_panel};
+use crate::ui::icons::PicaPose;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{list_row_button, owned_row, scroll_body, section_label};
+use super::{CONTENT_MAX_WIDTH, list_row_button, owned_row, scroll_body, section_label};
 
 /// Heading of the combined tomorrow-and-later section in the unfiltered home
 /// (mobile `ForYouScreen`): the Tomorrow/Future pill buckets split it.
@@ -37,6 +39,40 @@ const UPCOMING_SECTION_TITLE: &str = "UPCOMING TASKS";
 
 /// Fallback title for a task row whose title is blank (mobile `DueTaskRow`).
 const UNTITLED_TASK_LABEL: &str = "(untitled task)";
+
+/// Reformat ISO/raw date stamps and full weekday names into concise human
+/// labels (`"Dec 23 13:52"`, `"Thu 09:00"`, `"Today 17:00"`, `"Tomorrow 09:30"`).
+/// Shared across For You and Library so timestamps read consistently.
+pub(super) fn humanize_date_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for fmt in [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return format!("{} {} {}", dt.format("%b"), dt.day(), dt.format("%H:%M"));
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return format!("{} {}", date.format("%b"), date.day());
+    }
+    for (full, short) in [
+        ("Monday ", "Mon "),
+        ("Tuesday ", "Tue "),
+        ("Wednesday ", "Wed "),
+        ("Thursday ", "Thu "),
+        ("Friday ", "Fri "),
+        ("Saturday ", "Sat "),
+        ("Sunday ", "Sun "),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(full) {
+            return format!("{short}{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
 
 /// The For-you workspace. Settled-form delegation of
 /// [`for_you_with_motion`] — checkbox endpoints render exactly as before.
@@ -48,7 +84,18 @@ pub fn for_you(state: &AppState) -> Element<'static, AppMessage> {
 /// mark draws in along `MotionState::task_check_progress(task.id)`, so
 /// toggling a task fades/fills instead of popping.
 pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'static, AppMessage> {
+    for_you_with_mascot(state, motion, 0)
+}
+
+/// The For-you workspace with spring-animated task checkboxes and an explicit
+/// Pica mascot animation frame (`0..=2`).
+pub fn for_you_with_mascot(
+    state: &AppState,
+    motion: &MotionState,
+    mascot_frame: u8,
+) -> Element<'static, AppMessage> {
     let mode = state.theme;
+    let icon_pack = state.icon_pack;
     let snapshot = crate::app::for_you_snapshot(state);
 
     let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
@@ -60,7 +107,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
             if !snapshot.overdue.is_empty() {
                 sections.push(due_tasks_section(
                     mode,
+                    icon_pack,
                     motion,
+                    mascot_frame,
                     &snapshot,
                     ForYouBucket::Overdue.section_title(),
                     &snapshot.overdue,
@@ -69,7 +118,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
             }
             sections.push(due_tasks_section(
                 mode,
+                icon_pack,
                 motion,
+                mascot_frame,
                 &snapshot,
                 ForYouBucket::Today.section_title(),
                 &snapshot.todays,
@@ -81,7 +132,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
             if !snapshot.upcoming.is_empty() {
                 sections.push(due_tasks_section(
                     mode,
+                    icon_pack,
                     motion,
+                    mascot_frame,
                     &snapshot,
                     UPCOMING_SECTION_TITLE,
                     &snapshot.upcoming,
@@ -91,7 +144,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
             if !snapshot.no_date.is_empty() {
                 sections.push(due_tasks_section(
                     mode,
+                    icon_pack,
                     motion,
+                    mascot_frame,
                     &snapshot,
                     ForYouBucket::NoDate.section_title(),
                     &snapshot.no_date,
@@ -104,7 +159,9 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
         Some(bucket) => {
             sections.push(due_tasks_section(
                 mode,
+                icon_pack,
                 motion,
+                mascot_frame,
                 &snapshot,
                 bucket.section_title(),
                 snapshot.bucket_tasks(bucket),
@@ -113,8 +170,28 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
         }
     }
 
+    let pinned_header = container(
+        container(
+            column![
+                page_header(mode, "For you", None),
+                filter_pills(mode, state, &snapshot),
+            ]
+            .spacing(spacing::SM),
+        )
+        .width(Length::Fill)
+        .max_width(CONTENT_MAX_WIDTH),
+    )
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .padding(Padding {
+        top: 0.0,
+        right: spacing::SMD,
+        bottom: 0.0,
+        left: 0.0,
+    });
+
     column![
-        filter_pills(mode, state, &snapshot),
+        pinned_header,
         scroll_body(column(sections).spacing(spacing::MD))
     ]
     .spacing(spacing::SM)
@@ -218,9 +295,12 @@ fn pending_tasks_hero(
 /// One due-date section (mobile `DueTasksSection`): section label over a
 /// single card of task rows, or the empty state when the section is empty.
 /// Callers omit a section entirely when it has no tasks and no empty state.
+#[allow(clippy::too_many_arguments)]
 fn due_tasks_section(
     mode: ThemeMode,
+    icon_pack: IconPack,
     motion: &MotionState,
+    mascot_frame: u8,
     snapshot: &ForYouSnapshot<'_>,
     title: &'static str,
     tasks: &[&SpaceTask],
@@ -230,7 +310,14 @@ fn due_tasks_section(
         return match empty {
             Some((empty_title, empty_body)) => column![
                 section_label(mode, title),
-                empty_state(mode, empty_title, empty_body)
+                empty_state_with_mascot(
+                    mode,
+                    PicaPose::ForYou,
+                    mascot_frame,
+                    empty_title,
+                    empty_body,
+                    None,
+                )
             ]
             .spacing(spacing::SM)
             .into(),
@@ -243,7 +330,7 @@ fn due_tasks_section(
         if index > 0 {
             items.push(divider_subtle(mode).into());
         }
-        items.push(due_task_row(mode, motion, snapshot, task));
+        items.push(due_task_row(mode, icon_pack, motion, snapshot, task));
     }
 
     column![
@@ -264,9 +351,11 @@ fn due_label_is_red(completed: bool, snapshot: &ForYouSnapshot<'_>, task: &Space
 /// One task row (mobile `DueTaskRow`): the checkbox toggles completion, the
 /// title taps through to its source capture when the task has one, and the due
 /// label is derived live from the structured `due_at` — never the
-/// extraction-time snapshot — red only while genuinely overdue and open.
+/// extraction-time snapshot — formatted concisely and red only while genuinely
+/// overdue and open.
 fn due_task_row(
     mode: ThemeMode,
+    icon_pack: IconPack,
     motion: &MotionState,
     snapshot: &ForYouSnapshot<'_>,
     task: &SpaceTask,
@@ -275,11 +364,12 @@ fn due_task_row(
     let completed = task.status == TaskStatus::Completed;
     let overdue = due_label_is_red(completed, snapshot, task);
 
-    let checkbox: Element<'static, AppMessage> = button(checkbox_glyph_animated(
+    let checkbox: Element<'static, AppMessage> = button(checkbox_glyph_animated_pack(
         mode,
+        icon_pack,
         motion.task_check_progress(&task.id),
     ))
-    .padding(2.0)
+    .padding([spacing::SM, spacing::SM])
     .style(styles::transparent_button_style())
     .on_press(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
         task.id.clone(),
@@ -302,7 +392,7 @@ fn due_task_row(
             }))
             .width(Length::Fill),
     )
-    .padding([2.0, spacing::XS])
+    .padding([spacing::XS, spacing::XS])
     .style(styles::transparent_button_style())
     .on_press_maybe(
         task.capture_id
@@ -311,15 +401,16 @@ fn due_task_row(
     )
     .into();
 
-    let due_label: Element<'static, AppMessage> = text(snapshot.task_due_label(task))
-        .font(MONO_FONT)
-        .size(typography::CAPTION)
-        .color(parse_hex(if overdue {
-            tokens.error
-        } else {
-            tokens.text_secondary
-        }))
-        .into();
+    let due_label: Element<'static, AppMessage> =
+        text(humanize_date_label(&snapshot.task_due_label(task)))
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(if overdue {
+                tokens.error
+            } else {
+                tokens.text_secondary
+            }))
+            .into();
 
     // The row frame itself stays inert: completion belongs to the checkbox and
     // opening to the title, exactly like mobile — nested press targets still
@@ -731,6 +822,25 @@ mod tests {
                 update(&mut state, AppMessage::ToggleForYouBucket(bucket));
                 let _element: Element<'static, AppMessage> = for_you(&state);
             }
+            let motion = MotionState::from_state(&state);
+            for frame in 0..=2 {
+                let _element: Element<'static, AppMessage> =
+                    for_you_with_mascot(&state, &motion, frame);
+            }
         }
+    }
+
+    #[test]
+    fn humanize_date_label_formats_dates_and_weekdays() {
+        assert_eq!(humanize_date_label("2026-12-23 13:52"), "Dec 23 13:52");
+        assert_eq!(humanize_date_label("2026-12-23T13:52:00"), "Dec 23 13:52");
+        assert_eq!(humanize_date_label("2020-01-01 09:00"), "Jan 1 09:00");
+        assert_eq!(humanize_date_label("2026-12-05"), "Dec 5");
+        assert_eq!(humanize_date_label("Thursday 09:00"), "Thu 09:00");
+        assert_eq!(humanize_date_label("Monday 11:30"), "Mon 11:30");
+        assert_eq!(humanize_date_label("Today 17:00"), "Today 17:00");
+        assert_eq!(humanize_date_label("Tomorrow 09:30"), "Tomorrow 09:30");
+        assert_eq!(humanize_date_label("Yesterday 15:00"), "Yesterday 15:00");
+        assert_eq!(humanize_date_label("just now"), "just now");
     }
 }
