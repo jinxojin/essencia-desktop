@@ -37,7 +37,28 @@ pub enum ScreenshotBackend {
     GnomeScreenshot,
     /// macOS `screencapture`.
     Screencapture,
+    /// Windows GDI virtual-screen capture via built-in PowerShell
+    /// (`System.Windows.Forms` + `System.Drawing`).
+    WindowsGdi,
 }
+
+/// PowerShell script executed on Windows to capture the full virtual screen as
+/// a PNG without external binaries. Reads the target path strictly from
+/// `$env:ESSENCIA_SCREENSHOT_DEST` so paths are never interpolated into source.
+pub const WINDOWS_SCREENSHOT_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'; \
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
+$bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height; \
+$graphics = $null; \
+try { \
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap); \
+    $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size); \
+    $bitmap.Save($env:ESSENCIA_SCREENSHOT_DEST, [System.Drawing.Imaging.ImageFormat]::Png); \
+} finally { \
+    if ($null -ne $graphics) { $graphics.Dispose(); } \
+    $bitmap.Dispose(); \
+}";
 
 /// Any failure surfaced by the screenshot adapter.
 #[derive(Debug)]
@@ -77,8 +98,9 @@ impl From<std::io::Error> for ScreenshotError {
 /// On Linux Niri runs first only when `NIRI_SOCKET` is present; otherwise
 /// Grim → Spectacle → XDG portal → GNOME Shell (the portal comes before
 /// `gnome-screenshot` so modern GNOME 42+ installs capture even though the
-/// tool no longer ships there). macOS uses `screencapture`; every other OS
-/// yields an empty plan (unsupported).
+/// tool no longer ships there). macOS uses `screencapture`; Windows uses
+/// built-in PowerShell + GDI (`WindowsGdi`); every other OS yields an empty
+/// plan (unsupported).
 pub fn backend_plan(os: &str, niri_socket_present: bool) -> Vec<ScreenshotBackend> {
     match os {
         "linux" => {
@@ -95,6 +117,7 @@ pub fn backend_plan(os: &str, niri_socket_present: bool) -> Vec<ScreenshotBacken
             plan
         }
         "macos" => vec![ScreenshotBackend::Screencapture],
+        "windows" => vec![ScreenshotBackend::WindowsGdi],
         _ => Vec::new(),
     }
 }
@@ -129,6 +152,17 @@ pub fn backend_command(
         ScreenshotBackend::XdgPortal => ("xdg-desktop-portal", Vec::new()),
         ScreenshotBackend::GnomeScreenshot => ("gnome-screenshot", vec!["-f".to_owned(), dest]),
         ScreenshotBackend::Screencapture => ("screencapture", vec!["-x".to_owned(), dest]),
+        ScreenshotBackend::WindowsGdi => (
+            "powershell.exe",
+            vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-WindowStyle".to_owned(),
+                "Hidden".to_owned(),
+                "-Command".to_owned(),
+                WINDOWS_SCREENSHOT_SCRIPT.to_owned(),
+            ],
+        ),
     }
 }
 
@@ -165,7 +199,14 @@ pub async fn capture_screen(dest: &Path) -> Result<PathBuf, ScreenshotError> {
             continue;
         }
         let (program, args) = backend_command(&backend, &dest_abs);
-        match Command::new(program).args(&args).status().await {
+        let mut cmd = Command::new(program);
+        cmd.args(&args);
+        if backend == ScreenshotBackend::WindowsGdi {
+            cmd.env("ESSENCIA_SCREENSHOT_DEST", &dest_abs);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.status().await {
             Ok(status) if status.success() => {
                 if wait_for_file(&dest_abs, NIRI_WRITE_TIMEOUT).await {
                     return Ok(dest_abs);
@@ -287,12 +328,20 @@ mod tests {
     }
 
     #[test]
-    fn macos_uses_screencapture_and_other_platforms_are_empty() {
+    fn macos_and_windows_plans_match_and_other_platforms_are_empty() {
         assert_eq!(
             backend_plan("macos", true),
             vec![ScreenshotBackend::Screencapture]
         );
-        assert_eq!(backend_plan("windows", true), Vec::new());
+        assert_eq!(
+            backend_plan("windows", false),
+            vec![ScreenshotBackend::WindowsGdi]
+        );
+        assert_eq!(
+            backend_plan("windows", true),
+            vec![ScreenshotBackend::WindowsGdi]
+        );
+        assert_eq!(backend_plan("freebsd", false), Vec::new());
     }
 
     #[test]
@@ -332,6 +381,27 @@ mod tests {
         let (program, args) = backend_command(&ScreenshotBackend::Screencapture, dest);
         assert_eq!(program, "screencapture");
         assert_eq!(args, vec!["-x", "/tmp/essencia/shot.png"]);
+
+        let injected = Path::new("/tmp/essencia/it's; shot.png");
+        let (program, args) = backend_command(&ScreenshotBackend::WindowsGdi, injected);
+        assert_eq!(program, "powershell.exe");
+        assert_eq!(
+            &args[..5],
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+            ]
+        );
+        assert_eq!(args.len(), 6);
+        assert!(args[5].contains("$env:ESSENCIA_SCREENSHOT_DEST"));
+        assert!(args[5].contains("finally"));
+        assert!(
+            !args[5].contains("it's; shot.png"),
+            "destination path must not be interpolated into the PowerShell script"
+        );
     }
 
     #[test]

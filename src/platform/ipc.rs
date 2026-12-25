@@ -9,7 +9,7 @@
 //!
 //! Non-Unix targets compile against inert stubs so the crate stays buildable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::default_data_dir;
@@ -73,6 +73,19 @@ pub fn default_ipc_socket_path() -> PathBuf {
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         default_data_dir(),
     )
+}
+
+/// Pure, cross-OS helper mapping a logical socket path to a deterministic
+/// Windows named pipe path (`\\.\pipe\essencia-<16 lowercase hex>`).
+pub fn windows_pipe_name(socket_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(socket_path.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!(r"\\.\pipe\essencia-{hex}")
 }
 
 #[cfg(unix)]
@@ -204,20 +217,129 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+mod imp {
+    use super::{TriggerCommand, windows_pipe_name};
+    use std::path::{Path, PathBuf};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    /// Synchronous client: open the named pipe, write `<command>\n`, and wait
+    /// for an `OK\n` ack. `Err` means "no instance handled this", so the
+    /// caller can boot a fresh window instead of exiting.
+    pub fn send_trigger(socket_path: &Path, cmd: TriggerCommand) -> Result<(), String> {
+        use std::fs::OpenOptions;
+        use std::io::{BufRead, BufReader, Write};
+
+        let pipe = windows_pipe_name(socket_path);
+        let mut stream = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .map_err(|err| format!("cannot connect to IPC pipe '{pipe}': {err}"))?;
+
+        stream
+            .write_all(cmd.as_wire().as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|err| format!("cannot send IPC trigger: {err}"))?;
+
+        let mut ack = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut ack)
+            .map_err(|err| format!("cannot read IPC ack: {err}"))?;
+        if ack.trim() == "OK" {
+            Ok(())
+        } else {
+            Err(format!(
+                "IPC instance rejected trigger with ack '{}'",
+                ack.trim()
+            ))
+        }
+    }
+
+    /// The running instance's named-pipe listener.
+    pub struct IpcServer {
+        path: PathBuf,
+        pipe_name: String,
+        listener: tokio::sync::Mutex<NamedPipeServer>,
+    }
+
+    impl IpcServer {
+        /// Bind the first named-pipe instance for `socket_path`. Fails when
+        /// another live instance already owns the single-instance slot.
+        pub async fn bind(socket_path: &Path) -> Result<Self, String> {
+            let pipe_name = windows_pipe_name(socket_path);
+            let listener = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe_name)
+                .map_err(|err| {
+                    format!(
+                        "another Essencia instance is listening on '{}': {err}",
+                        socket_path.display()
+                    )
+                })?;
+            Ok(Self {
+                path: socket_path.to_path_buf(),
+                pipe_name,
+                listener: tokio::sync::Mutex::new(listener),
+            })
+        }
+
+        /// Logical path this server is listening on.
+        pub fn socket_path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Wait for the next VALID trigger. Each connection is read until it
+        /// closes; connections sending unknown or empty wires are answered
+        /// `ERR` and skipped (more lines may follow on the same pipe), so a
+        /// stray client never deadlocks the channel. `None` means the
+        /// listener is gone.
+        pub async fn accept_next_trigger(&self) -> Option<TriggerCommand> {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+            loop {
+                let connected = {
+                    let mut guard = self.listener.lock().await;
+                    guard.connect().await.ok()?;
+                    let next = ServerOptions::new().create(&self.pipe_name).ok()?;
+                    std::mem::replace(&mut *guard, next)
+                };
+                let mut reader = tokio::io::BufReader::new(connected);
+                loop {
+                    let mut wire = String::new();
+                    let read = reader.read_line(&mut wire).await.ok()?;
+                    if read == 0 {
+                        break;
+                    }
+                    let cmd = TriggerCommand::parse_str(wire.trim());
+                    let ack: &[u8] = if cmd.is_some() { b"OK\n" } else { b"ERR\n" };
+                    if reader.get_mut().write_all(ack).await.is_err() {
+                        break;
+                    }
+                    if let Some(cmd) = cmd {
+                        return Some(cmd);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 pub use imp::{IpcServer, send_trigger};
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::TriggerCommand;
     use std::path::{Path, PathBuf};
 
-    /// Non-Unix stub: the single-instance channel is Unix-domain sockets only.
+    /// Stub for platforms without Unix sockets or Windows named pipes.
     pub fn send_trigger(_socket_path: &Path, _cmd: TriggerCommand) -> Result<(), String> {
-        Err("IPC triggers require a Unix-domain socket target".to_owned())
+        Err("IPC triggers require a Unix-domain socket or Windows named pipe target".to_owned())
     }
 
-    /// Non-Unix stub: binding always fails so callers fall back to plain launch.
+    /// Stub: binding always fails so callers fall back to plain launch.
     pub struct IpcServer {
         path: PathBuf,
     }
@@ -225,7 +347,7 @@ mod imp {
     impl IpcServer {
         pub async fn bind(socket_path: &Path) -> Result<Self, String> {
             let _ = socket_path;
-            Err("IPC sockets are only supported on Unix targets".to_owned())
+            Err("IPC sockets are only supported on Unix and Windows targets".to_owned())
         }
 
         pub fn socket_path(&self) -> &Path {
@@ -238,7 +360,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub use imp::{IpcServer, send_trigger};
 
 #[cfg(test)]
@@ -290,7 +412,29 @@ mod tests {
         assert!(live.ends_with(IPC_SOCKET_FILENAME));
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn windows_pipe_name_is_deterministic_prefixed_and_path_specific() {
+        let a = Path::new(r"C:\Users\alice\AppData\Local\Essencia\essencia.sock");
+        let b = Path::new(r"C:\Users\bob\AppData\Local\Essencia\essencia.sock");
+        let pipe_a1 = windows_pipe_name(a);
+        let pipe_a2 = windows_pipe_name(a);
+        let pipe_b = windows_pipe_name(b);
+
+        assert_eq!(pipe_a1, pipe_a2);
+        let suffix = pipe_a1
+            .strip_prefix(r"\\.\pipe\essencia-")
+            .expect("must use essencia named-pipe prefix");
+        assert_eq!(suffix.len(), 16);
+        assert!(
+            suffix
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+            "pipe suffix must be 16 lowercase hex chars: {suffix}"
+        );
+        assert_ne!(pipe_a1, pipe_b);
+    }
+
+    #[cfg(any(unix, windows))]
     fn temp_socket_dir(tag: &str) -> PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now()
@@ -325,7 +469,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn live_instance_owns_the_slot_second_bind_fails() {
         let dir = temp_socket_dir("live");
@@ -337,7 +481,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn send_trigger_round_trips_over_a_real_socket() {
         let dir = temp_socket_dir("roundtrip");
@@ -356,14 +500,14 @@ mod tests {
             .unwrap()
             .expect("client must receive the OK ack");
 
-        // With the server gone (socket file removed by Drop) the client must
-        // report failure so the caller can boot a fresh instance.
+        // With the server gone the client must report failure so the caller
+        // can boot a fresh instance.
         drop(server);
         assert!(send_trigger(&path, TriggerCommand::Capture).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn unknown_wires_get_err_and_do_not_consume_the_next_trigger() {
         let dir = temp_socket_dir("err");
@@ -373,7 +517,14 @@ mod tests {
         let client = path.clone();
         let sender = tokio::task::spawn_blocking(move || {
             use std::io::{BufRead, BufReader, Write};
+            #[cfg(unix)]
             let mut stream = std::os::unix::net::UnixStream::connect(&client).unwrap();
+            #[cfg(windows)]
+            let mut stream = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(windows_pipe_name(&client))
+                .unwrap();
             stream.write_all(b"bogus\n").unwrap();
             stream.flush().unwrap();
             let mut first = String::new();

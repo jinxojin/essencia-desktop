@@ -1287,6 +1287,25 @@ impl GlobalHotkeyRuntime {
         };
         (handle.capability(), rx, handle)
     }
+
+    /// Attempt to start the Tier-1 native global hotkey manager synchronously
+    /// on the calling thread. Returns `None` on Wayland sessions or when
+    /// native manager initialization/registration fails.
+    pub fn start_native_sync(
+        specs: Vec<GlobalShortcutSpec>,
+    ) -> Option<(
+        GlobalHotkeyCapability,
+        UnboundedReceiver<TriggerCommand>,
+        GlobalHotkeyHandle,
+    )> {
+        let session = detect_desktop_session_live();
+        if session.is_wayland() {
+            return None;
+        }
+        let (tx, rx) = unbounded_channel();
+        let handle = start_native(&specs, tx)?;
+        Some((handle.capability(), rx, handle))
+    }
 }
 
 fn start_native(

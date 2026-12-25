@@ -1,52 +1,135 @@
 # PLATFORM_SUPPORT.md
 
-## Linux (primary)
+Essencia Desktop targets Linux (primary), macOS (Apple Silicon), and Windows
+(x86_64). CI (`.github/workflows/ci.yml`) runs `check`, `clippy`, boundary
+tests, and unit/integration tests across `ubuntu-latest`, `macos-15`, and
+`windows-latest`. Release packaging (`.github/workflows/release.yml`) builds
+and publishes archives for all three platforms with a unified `SHA256SUMS`.
 
-- **Wayland (incl. Niri):** first-class. iced 0.14 defaults enable the
-  wayland backend; wgpu/tiny-skia rendering works under compositors
-  including tileable Wayland WMs like Niri. HiDPI scaling follows
-  iced's wayland fractional-scale handling.
-- **X11:** supported via iced's x11 backend (default feature set includes
-  x11). No extra configuration needed.
-- **OS global hotkeys (ADR-0007, three tiers — `src/platform/global_hotkeys.rs`):**
-  - **Tier 1 · Native** (`global-hotkey` crate): Windows, macOS, and X11 register
-    `Super+Alt+E/R/K` (Capture/Voice/Search) directly; saved rebinds re-register
-    live from Settings → Hotkeys.
+## Capability Matrix
+
+| Capability | Linux (primary) | macOS (arm64, 13+) | Windows (x86_64, 10/11) |
+| --- | --- | --- | --- |
+| **Windowing & rendering** | iced 0.14 (Wayland incl. Niri, plus X11) | iced 0.14 (Metal via wgpu) | iced 0.14 (Win32 + DirectX/Vulkan via wgpu) |
+| **App data directory** | `$XDG_DATA_HOME/essencia` (fallback `~/.local/share/essencia`) | `~/Library/Application Support/essencia` | `%LOCALAPPDATA%\essencia` (fallback `%USERPROFILE%\AppData\Local\essencia`) |
+| **Screenshots** (`src/platform/screenshot.rs`) | Niri → `grim` → Spectacle → XDG Portal (`ashpd`) → `gnome-screenshot` | `screencapture -x` (requires Screen Recording permission) | `WindowsGdi` via hidden PowerShell (`VirtualScreen` PNG, `CREATE_NO_WINDOW`) |
+| **Single-instance IPC** (`src/platform/ipc.rs`) | Unix-domain socket (`essencia --trigger <cmd>`) | Unix-domain socket (`essencia --trigger <cmd>`) | Windows named pipe (`\\.\pipe\essencia-<hash>`) |
+| **OS notifications** (`src/platform/notifications.rs`) | In-app toast + best-effort `notify-send` | In-app toast + best-effort `osascript` `display notification` | In-app toast + best-effort WinRT toast via hidden PowerShell (`CREATE_NO_WINDOW`) |
+| **Global hotkeys** (`src/platform/global_hotkeys.rs`) | 3-tier: X11 native (`global-hotkey`) · Wayland XDG portal (`ashpd`) · compositor IPC snippet (incl. opt-in Niri KDL apply) | Tier 1 native (`global-hotkey`, main-thread init); `Cmd` folding & rebind normalization | Tier 1 native (`global-hotkey`, main-thread init) |
+| **Secrets / keyring** (`src/integrations/peer_sync.rs`) | Secret Service API (`keyring 4.2`: GNOME Keyring / KWallet) | Keychain Services (`keyring 4.2`) | Windows Credential Manager (`keyring 4.2`) |
+| **Release packaging** (`.github/workflows/release.yml`) | `essencia-<ver>-linux-x86_64.tar.gz` (plus `packaging/appimage/` & `packaging/flatpak/` recipes) | `essencia-<ver>-macos-arm64.tar.gz` (ad-hoc signed `Essencia.app`, `essencia.icns`) | `essencia-<ver>-windows-x86_64.zip` (portable `essencia.exe` + `README-WINDOWS.txt`) |
+
+## Platform Details
+
+### Linux (primary)
+
+- **Wayland (incl. Niri) & X11:** first-class. iced 0.14 defaults enable both
+  wayland and x11 backends with HiDPI fractional scaling.
+- **OS global hotkeys (ADR-0007, three tiers):**
+  - **Tier 1 · Native** (`global-hotkey`): X11 registers `Super+Alt+E/R/K`
+    (Capture/Voice/Search) directly; rebinds apply live from Settings → Hotkeys.
   - **Tier 2 · Wayland portal** (`ashpd` XDG `GlobalShortcuts`): tried first on
-    every Wayland session (KDE, GNOME, COSMIC, wlroots); the Settings card shows
-    a `Configure Global Shortcuts` button that opens the desktop's own dialog —
-    portal bindings stay user-owned.
-  - **Tier 3 · Compositor IPC** (always the fallback): Niri, Hyprland, Sway, KDE
-    and GNOME config snippets are generated live from the current bindings and
-    copied via the Settings card, calling back through the single-instance IPC
-    socket (`essencia --trigger capture|voice|search`). On Niri the card
-    additionally offers an **opt-in** `Apply to ~/.config/niri/config.kdl`
-    button that replaces a clearly marked managed block and keeps a `.bak`
-    backup — never applied automatically.
-  - The card's `BACKEND` badge reports the detected tier + session
-    (e.g. `NATIVE OS HOTKEYS`, `WAYLAND PORTAL`, `COMPOSITOR CONFIG · NIRI`).
-- **Secrets:** Phase 6 adoption of `keyring` 4.2.0 defaults to the Secret
-  Service API over zbus (GNOME Keyring, KWallet via seahorse/kde). Desktops
-  without a Secret Service daemon need one installed (e.g. `gnome-keyring`
-  or `kwallet`); document this per distro at adoption time.
-- **Packaging targets:** Flatpak (preferred) and AppImage in `packaging/`
-  (Phase 8).
+    every Wayland session; Settings opens the desktop's own shortcuts dialog.
+  - **Tier 3 · Compositor IPC** (fallback): generates Niri, Hyprland, Sway, KDE,
+    and GNOME config snippets calling `essencia --trigger capture|voice|search`
+    over the single-instance Unix socket. On Niri, applying the managed KDL
+    block is opt-in and writes a `.bak` backup first.
+- **Secrets:** `keyring 4.2` uses Secret Service over D-Bus. Desktops without a
+  daemon need `gnome-keyring` or `kwallet`; headless hosts fall back to an
+  in-memory store so boot still succeeds.
+- **Packaging:** release tarball in `.github/workflows/release.yml`; AppImage
+  and Flatpak recipes in `packaging/appimage/` and `packaging/flatpak/`.
 
-## Windows
+### macOS (Apple Silicon, macOS 13+)
 
-Planned (Phase 8): native window via iced's Windows backend; secrets via
-Windows Credential Manager through `keyring`. Testing on Windows CI runners
-begins with Phase 9.
+- Renders via Metal-backed wgpu on Apple Silicon.
+- `packaging/macos/build-macos-bundle.sh` stages `Essencia.app` using
+  `packaging/macos/Info.plist.template` (`io.essencia.Essencia`,
+  `NSHighResolutionCapable`, `LSMinimumSystemVersion` `13.0`, microphone and
+  screen-capture usage descriptions), rasterizes `essencia.icns` from
+  `assets/branding/essencia.svg` via `rsvg-convert` (or `qlmanage`) + `sips` +
+  `iconutil`, and applies an ad-hoc `codesign --force --deep --sign -`.
+- Builds are ad-hoc signed (not notarized with a Developer ID certificate yet),
+  so Gatekeeper requires right-click → Open or `xattr -cr Essencia.app` on first
+  launch.
+- Screenshots use `screencapture -x`; macOS will prompt for Screen Recording
+  permission on first capture.
+- OS notifications (due-task reminders and peer-sync pair requests) dispatch
+  via `osascript` (`display notification`) with the in-app toast remaining
+  authoritative.
+- Native global hotkeys initialize synchronously on the main thread, and `Cmd`
+  rebind combos normalize to `Super` (`Cmd+Alt+E` → `Super+Alt+E`).
 
-## macOS
+### Windows (10/11 x86_64)
 
-Planned (Phase 8): iced renders via Metal-capable wgpu on Apple silicon and
-Intel; secrets via Keychain Services through `keyring`. `.app` bundling in
-`packaging/macos`.
+- Native Win32 window via iced; secrets via Windows Credential Manager; global
+  hotkeys registered natively on the main thread via `global-hotkey`.
+- Screenshots capture the virtual desktop (`VirtualScreen`) via hidden
+  PowerShell (`System.Windows.Forms` / `System.Drawing`, `CREATE_NO_WINDOW`)
+  without interpolating the destination path into the script.
+- Single-instance IPC uses a SHA-256-derived Windows named pipe
+  (`\\.\pipe\essencia-<16-hex>`).
+- OS notifications (due-task reminders and peer-sync pair requests) dispatch
+  WinRT toasts via hidden PowerShell (`ToastNotificationManager`, XML-escaped
+  env vars, `CREATE_NO_WINDOW`); the in-app toast remains authoritative.
+- `packaging/windows/package-windows.ps1` produces a portable zip containing
+  `essencia.exe`, `README-WINDOWS.txt`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+- Builds are unsigned (SmartScreen shows "More info" → "Run anyway").
+
+## 10-Minute Hardware Verification Checklists
+
+Run these checks on real hardware before promoting a release tag from
+prerelease to stable.
+
+### macOS (Apple Silicon)
+
+- [ ] Download `essencia-<ver>-macos-arm64.tar.gz` and `SHA256SUMS`; verify
+      checksum with `shasum -a 256 -c SHA256SUMS --ignore-missing`.
+- [ ] Extract archive; confirm `Essencia.app`, `LICENSE`, and
+      `THIRD_PARTY_NOTICES.md` exist and Finder displays the Essencia icon.
+- [ ] Clear quarantine if needed (`xattr -cr Essencia.app`) or right-click →
+      Open; confirm launch succeeds on macOS 13+.
+- [ ] Confirm data dir created at `~/Library/Application Support/essencia` and
+      Keychain prompt/storage works without errors on restart.
+- [ ] Verify Retina HiDPI text/icon sharpness and smooth window resize.
+- [ ] Trigger in-app screenshot capture; confirm Screen Recording permission
+      prompt appears and PNG saves into the vault after granting.
+- [ ] Trigger voice recording; confirm Microphone permission prompt appears and
+      audio waveform responds.
+- [ ] Test global hotkeys (`Super+Alt+E/R/K` and a live rebind in Settings →
+      Hotkeys) plus `Cmd+K` / `Cmd+,` in-app shortcuts.
+- [ ] Launch a second `Essencia.app/Contents/MacOS/essencia --trigger search`
+      while running; confirm single-instance IPC focuses/triggers the existing
+      window.
+- [ ] Confirm peer sync pairing UI opens, due-task reminder fires both an
+      in-app toast and a macOS notification, and quitting cleanly leaves no
+      orphan process.
+
+### Windows (10/11 x64)
+
+- [ ] Download `essencia-<ver>-windows-x86_64.zip` and `SHA256SUMS`; verify
+      SHA-256 via `Get-FileHash .\essencia-<ver>-windows-x86_64.zip -Algorithm SHA256`.
+- [ ] Extract zip; confirm `essencia.exe`, `README-WINDOWS.txt`, `LICENSE`, and
+      `THIRD_PARTY_NOTICES.md` are present.
+- [ ] Launch `essencia.exe` (via SmartScreen "More info" → "Run anyway" on
+      unsigned builds); confirm window renders cleanly with no console flicker.
+- [ ] Confirm data dir created at `%LOCALAPPDATA%\essencia` and Credential
+      Manager stores peer-sync identity across restart.
+- [ ] Test HiDPI scaling (e.g. 125%–200% display scale) and window resize.
+- [ ] Create a note and a timed task; restart and verify SQLite persistence.
+- [ ] Test native global hotkeys (`Super+Alt+E/R/K` and a live rebind in
+      Settings → Hotkeys) from another focused app.
+- [ ] Trigger voice recording and confirm microphone input works (if present).
+- [ ] Trigger screenshot capture and confirm a PNG of the virtual screen saves
+      into the vault without flashing a PowerShell console window.
+- [ ] Launch a second `essencia.exe --trigger search` while running and confirm
+      single-instance named-pipe IPC triggers the existing window.
+- [ ] Confirm due-task reminder fires an in-app toast and Windows toast
+      notification, optional Local AI model download path resolves under
+      `%LOCALAPPDATA%\essencia\models`, and app exits cleanly.
 
 ## Notes
 
-- MSRV 1.88 everywhere today; sqlx 0.9.1 would raise it to 1.94 (ADR
-  required before adoption).
-- `src/platform` is the only place allowed to know about OS/window-system
+- **MSRV:** `1.94` (edition 2024, `sqlx 0.9`; see `Cargo.toml`).
+- `src/platform` is the only layer allowed to know about OS/window-system
   specifics; feature code stays portable.

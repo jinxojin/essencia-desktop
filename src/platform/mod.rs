@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod global_hotkeys;
 pub mod hardware;
 pub mod ipc;
+pub mod notifications;
 pub mod screenshot;
 
 use std::path::{Path, PathBuf};

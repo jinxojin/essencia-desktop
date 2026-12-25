@@ -21,10 +21,10 @@ use essencia::app::{
     StoreRuntime, TaskStatus, ThemeMode, WorkspaceView, completed_tasks, for_you_snapshot,
     open_task_count, update_with_effects,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use essencia::app::{TriggerCommand, trigger_to_app_message};
 use essencia::services::MemorySyncSecretStore;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use essencia::services::{IpcServer, send_trigger};
 use essencia::ui::motion::MotionState;
 use essencia::ui::{LaunchOptions, views};
@@ -51,7 +51,7 @@ impl TempWorkspace {
         self.dir.join("essencia.db")
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn socket_path(&self) -> PathBuf {
         self.dir.join("essencia_smoke.sock")
     }
@@ -427,7 +427,7 @@ fn smoke_local_ai_quality_4b_preset_custom_spaces_and_reasoning_persistence() {
     );
 }
 
-#[cfg(unix)] // IpcServer binds a Unix domain socket; Windows has none
+#[cfg(any(unix, windows))]
 #[test]
 fn smoke_ipc_socket_trigger_round_trip() {
     let ws = TempWorkspace::new("ipc");

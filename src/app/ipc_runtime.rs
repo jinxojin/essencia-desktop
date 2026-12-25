@@ -5,7 +5,9 @@
 //! [`IpcServer`]); the app layer adds the pure [`trigger_to_app_message`]
 //! mapper that turns a wire trigger into an [`AppMessage`] transition.
 
-pub use crate::services::{IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger};
+pub use crate::services::{
+    IpcServer, TriggerCommand, default_ipc_socket_path, send_os_notification, send_trigger,
+};
 // Layer-4 global hotkey runtime vocabulary (ADR-0007), re-exported upward so
 // `crate::ui` (Slice 3) drives the runtime without naming `crate::platform`.
 pub use crate::services::{
@@ -162,6 +164,29 @@ pub fn global_hotkey_runtime_running() -> bool {
         .lock()
         .map(|slot| slot.is_some())
         .unwrap_or(false)
+}
+
+/// Start the Tier-1 native global hotkey runtime synchronously on the calling
+/// thread (used on Windows/macOS so `GlobalHotKeyManager` is initialized on the
+/// GUI main thread). Idempotent: returns the active status if already running.
+pub fn try_start_native_global_hotkeys_on_main_thread(
+    bindings: GlobalHotkeyBindings,
+) -> Option<GlobalHotkeyStatus> {
+    if let Some(handle) = HOTKEY_RUNTIME
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+    {
+        return Some(global_hotkey_status_from_capability(handle.capability()));
+    }
+    let mut rx_slot = HOTKEY_RX.try_lock().ok()?;
+    let (capability, rx, handle) =
+        GlobalHotkeyRuntime::start_native_sync(global_bindings_to_specs(&bindings))?;
+    if let Ok(mut slot) = HOTKEY_RUNTIME.lock() {
+        *slot = Some(Arc::new(handle));
+    }
+    *rx_slot = Some(rx);
+    Some(global_hotkey_status_from_capability(capability))
 }
 
 /// Start the three-tier runtime for `bindings` and report its status.

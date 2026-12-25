@@ -182,6 +182,7 @@ fn platform_layer_never_imports_upper_layers() {
         "src/platform/clipboard.rs",
         "src/platform/hardware.rs",
         "src/platform/global_hotkeys.rs",
+        "src/platform/notifications.rs",
     ] {
         let source = strip_comment_lines(&read_source(rel));
         assert!(

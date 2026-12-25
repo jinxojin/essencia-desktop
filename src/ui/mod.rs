@@ -1162,21 +1162,20 @@ fn toast_expire_task(id: u64) -> Task<AppMessage> {
     )
 }
 
-/// Best-effort Linux `notify-send` for one fired task reminder (ADR-0010):
-/// direct argv, never a shell, every failure ignored — the in-app info
-/// toast raised by the core transition is the authoritative announcement.
-/// Gated twice so unit tests can never spawn a real notification: compiled
-/// out under `cfg(test)` (mirroring the pairing transport helper) and
-/// Linux-only, with the non-Linux build doing nothing at all.
+/// Best-effort cross-platform OS notification for one fired task reminder
+/// (ADR-0010): dispatched via [`crate::app::ipc_runtime::send_os_notification`]
+/// with every failure ignored — the in-app info toast raised by the core
+/// transition is the authoritative announcement. Compiled out under
+/// `cfg(test)` so unit tests never spawn a real notification.
 fn os_notify_task_due(title: &str, due_label: &str) {
-    #[cfg(all(target_os = "linux", not(test)))]
+    #[cfg(not(test))]
     {
-        let _ = tokio::process::Command::new("notify-send")
-            .arg("Essencia task reminder")
-            .arg(format!("{title} · due {due_label}"))
-            .spawn();
+        crate::app::ipc_runtime::send_os_notification(
+            "Essencia task reminder",
+            &format!("{title} · due {due_label}"),
+        );
     }
-    #[cfg(not(all(target_os = "linux", not(test))))]
+    #[cfg(test)]
     {
         let _ = (title, due_label);
     }
@@ -1665,14 +1664,29 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             }
             if start_hotkey_runtime {
                 shell.global_hotkey_runtime_started = true;
-                tasks.push(Task::perform(
-                    start_global_hotkey_runtime(shell.app.global_hotkey_bindings.clone()),
-                    |status| {
-                        UiMessage::App(AppMessage::Hotkey(
-                            HotkeyMessage::GlobalHotkeyStatusUpdated(status),
-                        ))
-                    },
-                ));
+                let bindings = shell.app.global_hotkey_bindings.clone();
+                #[cfg(all(any(target_os = "windows", target_os = "macos"), not(test)))]
+                let sync_status =
+                    crate::app::ipc_runtime::try_start_native_global_hotkeys_on_main_thread(
+                        bindings.clone(),
+                    );
+                #[cfg(not(all(any(target_os = "windows", target_os = "macos"), not(test))))]
+                let sync_status: Option<crate::app::GlobalHotkeyStatus> = None;
+
+                if let Some(status) = sync_status {
+                    tasks.push(Task::done(UiMessage::App(AppMessage::Hotkey(
+                        HotkeyMessage::GlobalHotkeyStatusUpdated(status),
+                    ))));
+                } else {
+                    tasks.push(Task::perform(
+                        start_global_hotkey_runtime(bindings),
+                        |status| {
+                            UiMessage::App(AppMessage::Hotkey(
+                                HotkeyMessage::GlobalHotkeyStatusUpdated(status),
+                            ))
+                        },
+                    ));
+                }
             }
             tasks.push(batch_effects(
                 shell.store.as_ref(),

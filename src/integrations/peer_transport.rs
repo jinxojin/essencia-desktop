@@ -141,28 +141,24 @@ pub enum AcceptedOutcome {
     },
 }
 
-/// Best-effort desktop notification for a valid pair request.
+/// Best-effort cross-platform desktop notification for a valid pair request.
 ///
-/// Fires a non-blocking Linux `notify-send` (direct argv, never a
-/// shell) and ignores every failure — the in-app banner is the
-/// authoritative prompt. Gated twice so unit tests can never pop a
-/// real notification: `enabled` must be `true` AND the crate must not
-/// be built under `cfg(test)`.
+/// Dispatches via [`crate::platform::notifications::send_os_notification`]
+/// (direct argv / env-escaped script, never a shell) and ignores every
+/// failure — the in-app banner is the authoritative prompt. Gated twice so
+/// unit tests can never pop a real notification: `enabled` must be `true`
+/// AND the crate must not be built under `cfg(test)`.
 pub fn notify_pair_request_os(label: &str, enabled: bool) {
-    if !enabled || cfg!(test) {
-        return;
+    #[cfg(not(test))]
+    if enabled {
+        crate::platform::notifications::send_os_notification(
+            "Essencia pair request",
+            &format!("{label} wants to pair and sync"),
+        );
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(test)]
     {
-        let body = format!("{label} wants to pair and sync");
-        let _ = tokio::process::Command::new("notify-send")
-            .arg("Essencia pair request")
-            .arg(body)
-            .spawn();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = label;
+        let _ = (label, enabled);
     }
 }
 /// mDNS service type for Essencia sync peers (mobile ADR-0004; mdns-sd

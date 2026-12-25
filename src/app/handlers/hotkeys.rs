@@ -2,6 +2,21 @@
 
 use super::super::*;
 
+/// On macOS, translate `Cmd` (`command`) chords without `super_key` into
+/// `Super` chords so global shortcut validation accepts native Cmd bindings
+/// while keeping `Ctrl` rejected on Linux and Windows.
+pub fn normalize_global_rebind_combo(combo: HotkeyCombo, is_macos: bool) -> HotkeyCombo {
+    if is_macos && combo.command && !combo.super_key {
+        HotkeyCombo {
+            command: false,
+            super_key: true,
+            ..combo
+        }
+    } else {
+        combo
+    }
+}
+
 pub(super) fn update(state: &mut AppState, message: HotkeyMessage) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     match message {
@@ -61,6 +76,7 @@ pub(super) fn update(state: &mut AppState, message: HotkeyMessage) -> Vec<AppEff
             let Some(action) = state.hotkey_rebind.rebinding_global_hotkey else {
                 return effects;
             };
+            let combo = normalize_global_rebind_combo(combo, cfg!(target_os = "macos"));
             match GlobalHotkeyBindings::validate_combo(&combo) {
                 Err(reason) => {
                     // Not Super-led, Ctrl-bearing, bare, or reserved: stay
@@ -119,4 +135,46 @@ pub(super) fn update(state: &mut AppState, message: HotkeyMessage) -> Vec<AppEff
         }
     }
     effects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_normalizes_cmd_rebind_combo_to_super() {
+        let cmd_alt_e = HotkeyCombo {
+            command: true,
+            super_key: false,
+            alt: true,
+            shift: false,
+            key: "e".to_owned(),
+        };
+        let normalized = normalize_global_rebind_combo(cmd_alt_e, true);
+        assert_eq!(
+            normalized,
+            HotkeyCombo {
+                command: false,
+                super_key: true,
+                alt: true,
+                shift: false,
+                key: "e".to_owned(),
+            }
+        );
+        assert!(GlobalHotkeyBindings::validate_combo(&normalized).is_ok());
+    }
+
+    #[test]
+    fn non_macos_keeps_ctrl_rebind_combo_rejected() {
+        let ctrl_alt_e = HotkeyCombo {
+            command: true,
+            super_key: false,
+            alt: true,
+            shift: false,
+            key: "e".to_owned(),
+        };
+        let normalized = normalize_global_rebind_combo(ctrl_alt_e.clone(), false);
+        assert_eq!(normalized, ctrl_alt_e);
+        assert!(GlobalHotkeyBindings::validate_combo(&normalized).is_err());
+    }
 }

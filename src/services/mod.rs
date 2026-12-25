@@ -31,6 +31,9 @@ pub use crate::platform::default_exports_dir;
 // above this layer (app/ui/main) reach Unix-socket triggers through here.
 pub use crate::platform::ipc::{IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger};
 
+// Layer-5 re-export of the Layer-4 cross-platform desktop notifications.
+pub use crate::platform::notifications::send_os_notification;
+
 // Layer-5 re-export of the Layer-4 three-tier global hotkey runtime
 // (ADR-0007): consumers above this layer reach the runtime, capability,
 // handle, and shortcut specs through here without importing platform.

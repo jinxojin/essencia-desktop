@@ -1,19 +1,19 @@
-name: Release Linux tarball
+name: Release (Linux, macOS, Windows)
 
-# Tag-driven release packaging for the desktop client (Phase 9 — release
-# hardening): push a `v*` tag to build the Linux x86_64 release binary and
-# publish it as a GitHub release — a full release for stable tags, a
-# prerelease for suffixed tags like `v0.1.0-rc.1`. Manual dispatch builds
-# and uploads a workflow artifact only, so the pipeline is exercisable
-# without a tag.
+# Tag-driven cross-platform release packaging for the desktop client:
+# push a `v*` tag to build Linux x86_64, macOS arm64 (Apple Silicon), and
+# Windows x86_64 release artifacts, merge them into a unified SHA256SUMS, and
+# publish a GitHub Release — full release for stable tags, prerelease for
+# suffixed tags like `v0.1.0-rc.1`. Manual dispatch builds and uploads
+# workflow artifacts only so the pipeline can be exercised without a tag.
 #
-# Archive layout is a tiny FHS tree (`bin/essencia`,
-# `share/applications/essencia.desktop`,
-# `share/icons/hicolor/scalable/apps/essencia.svg`) plus the license files,
-# so it is extractable straight into a prefix or unpacked for local use:
-#   tar -C /usr/local -xzf essencia-<version>-linux-x86_64.tar.gz
-# Conventions mirror the mobile repo's release.yml (tag version derivation,
-# `dist/` staging, checksum asset, `gh release` idempotent publish).
+# Action pinning notes:
+# - All actions below except `dtolnay/rust-toolchain` are pinned to verified
+#   40-character commit SHAs.
+# - `dtolnay/rust-toolchain` requires any SHA pin to be on its `master` branch
+#   (commits from floating branches like `stable` are garbage-collected); its
+#   `master` SHA was not available locally during authoring, so it stays on
+#   `@stable` until pinned via `git ls-remote`.
 
 on:
   push:
@@ -23,22 +23,36 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # aws-lc compiles from source (no system libcrypto on the runner image);
-  # cmake + nasm are installed below. Same flag as CI and README.md.
+  # aws-lc compiles from source (no runner guarantees a compatible system
+  # libcrypto); cmake + nasm are installed below on Linux and Windows.
   AWS_LC_SYS_USE_SYSTEM: "0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: build + package (linux x86_64) + publish
-    runs-on: ubuntu-latest
+  build:
+    name: build + package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            artifact: essencia-linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+            artifact: essencia-macos-arm64
+          - os: windows-latest
+            target: windows-x86_64
+            artifact: essencia-windows-x86_64
     steps:
-      # A release build of aws-lc + iroh + iced + sqlx fills the runner disk;
-      # same reclaim the mobile repo's release.yml already performs.
+      # Runner disks are small and this release build compiles aws-lc, iroh,
+      # iced, and sqlx from source — same reclaim as ci.yml (Linux only).
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        if: matrix.os == 'ubuntu-latest'
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           preinstalled-runtimes: true
           android: true
@@ -49,7 +63,7 @@ jobs:
           swap-storage: true
 
       - name: Check out desktop repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: essencia-desktop
 
@@ -58,7 +72,7 @@ jobs:
       # `<github.repository_owner>/essencia`; override with
       # `vars.ESSENCIA_MOBILE_REPO` or `secrets.ESSENCIA_MOBILE_TOKEN`.
       - name: Check out sibling essencia-mobile (path deps, ADR-0008)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia', github.repository_owner) }}
           path: essencia-mobile
@@ -66,6 +80,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -77,14 +92,43 @@ jobs:
             cmake \
             nasm
 
+      - name: Install macOS icon build dependency (librsvg)
+        if: matrix.os == 'macos-15'
+        run: brew install librsvg
+
+      # aws-lc-sys needs cmake + NASM to assemble on MSVC; install only what
+      # is missing and publish the Chocolatey install dirs on PATH.
+      - name: Install Windows build dependencies (cmake + nasm for aws-lc-sys)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\CMake\bin'
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\Nasm'
+          }
+
+      - name: Verify the sibling path deps resolved
+        shell: bash
+        working-directory: essencia-desktop
+        run: |
+          test -d ../essencia-mobile/crates/essencia-core
+          test -d ../essencia-mobile/crates/essencia-transport
+
+      # Note: pin to a master-branch commit SHA once resolved via
+      # `git ls-remote https://github.com/dtolnay/rust-toolchain.git refs/heads/master`.
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: essencia-desktop
 
       - name: Derive version from tag
         id: version
+        shell: bash
         run: |
           if [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${{ github.ref_name }}"
@@ -100,8 +144,8 @@ jobs:
         working-directory: essencia-desktop
         run: cargo build --release
 
-      - name: Package Linux tarball + SHA256SUMS
-        id: package
+      - name: Package Linux tarball
+        if: matrix.os == 'ubuntu-latest'
         working-directory: essencia-desktop
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -116,15 +160,9 @@ jobs:
           cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
           cp packaging/linux/essencia.desktop "$STAGE/share/applications/essencia.desktop"
           cp assets/branding/essencia.svg "$STAGE/share/icons/hicolor/scalable/apps/essencia.svg"
-          # License notices also ship as a standalone release asset
-          # (same convention as the mobile release workflow, ADR-0100).
-          cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
           NAME="$STAGE_NAME.tar.gz"
-          # Normalised ownership/timestamps-agnostic tar so the archive is
-          # reproducible and never leaks the runner's user id.
           tar --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' \
             -czf "dist/$NAME" -C dist "$STAGE_NAME"
-          # Fail loudly rather than publish a tarball missing a required file.
           LIST="$(tar -tzf "dist/$NAME")"
           for entry in \
             "$STAGE_NAME/bin/essencia" \
@@ -137,48 +175,142 @@ jobs:
               exit 1
             }
           done
-          (cd dist && sha256sum "$NAME" THIRD_PARTY_NOTICES.md > SHA256SUMS)
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          cat dist/SHA256SUMS
           du -h "dist/$NAME"
 
-      # `path` is relative to the workspace root, so the staging dir written
-      # inside `essencia-desktop` is referenced with its checkout prefix.
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+      - name: Package macOS .app bundle
+        if: matrix.os == 'macos-15'
+        working-directory: essencia-desktop
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          rm -rf dist
+          ./packaging/macos/build-macos-bundle.sh \
+            --version "$VERSION" \
+            --binary target/release/essencia \
+            --out-dir dist
+
+      - name: Package Windows zip
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        working-directory: essencia-desktop
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if (Test-Path -LiteralPath dist) { Remove-Item -LiteralPath dist -Recurse -Force }
+          ./packaging/windows/package-windows.ps1 `
+            -Version $env:VERSION `
+            -Binary target/release/essencia.exe `
+            -OutDir dist
+
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.package.outputs.name }}
-          path: essencia-desktop/dist/*
+          name: ${{ matrix.artifact }}
+          path: |
+            essencia-desktop/dist/*.tar.gz
+            essencia-desktop/dist/*.zip
           if-no-files-found: error
 
-      - name: Publish GitHub prerelease (tag pushes only)
+  publish:
+    name: combine checksums + publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out desktop repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: essencia-desktop
+
+      - name: Derive version from tag
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v0.1.0-dev.${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts into dist/
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: essencia-desktop/dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS
+        working-directory: essencia-desktop
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          LINUX_ARCHIVE="essencia-${VERSION}-linux-x86_64.tar.gz"
+          MACOS_ARCHIVE="essencia-${VERSION}-macos-arm64.tar.gz"
+          WINDOWS_ARCHIVE="essencia-${VERSION}-windows-x86_64.zip"
+          cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
+          for f in "$LINUX_ARCHIVE" "$MACOS_ARCHIVE" "$WINDOWS_ARCHIVE" THIRD_PARTY_NOTICES.md; do
+            test -s "dist/$f" || { echo "Missing release asset dist/$f"; exit 1; }
+          done
+          (cd dist && sha256sum \
+            "$LINUX_ARCHIVE" \
+            "$MACOS_ARCHIVE" \
+            "$WINDOWS_ARCHIVE" \
+            THIRD_PARTY_NOTICES.md > SHA256SUMS)
+          cat dist/SHA256SUMS
+          ls -lh dist/
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: essencia-desktop-release-${{ steps.version.outputs.version }}
+          path: |
+            essencia-desktop/dist/*.tar.gz
+            essencia-desktop/dist/*.zip
+            essencia-desktop/dist/THIRD_PARTY_NOTICES.md
+            essencia-desktop/dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag pushes only)
         if: github.ref_type == 'tag'
         working-directory: essencia-desktop
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
-          NAME: ${{ steps.package.outputs.name }}
         run: |
-          NOTES="Essencia Desktop $VERSION ($TAG), Linux x86_64 (Wayland + X11).
-          Archive contents: bin/essencia, share/applications/essencia.desktop, share/icons/hicolor/scalable/apps/essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md.
-          Install: tar -C /usr/local -xzf $NAME (then launch from the Essencia launcher, or \`bin/essencia\` directly).
-          SHA-256: $(head -1 dist/SHA256SUMS | cut -d' ' -f1)
-          Built by the tag-driven release workflow from $(git rev-parse --short HEAD).
-          Source code (GPL-3.0-or-later): ${{ github.server_url }}/${{ github.repository }}/tree/$TAG
-          Third-party notices: see the THIRD_PARTY_NOTICES.md asset and the copy inside the archive."
-          # Stable tags publish as FULL releases; suffixed tags
-          # (v0.2.0-rc.1) stay prereleases — same rule the mobile
-          # release workflow uses.
+          LINUX_ARCHIVE="essencia-${VERSION}-linux-x86_64.tar.gz"
+          MACOS_ARCHIVE="essencia-${VERSION}-macos-arm64.tar.gz"
+          WINDOWS_ARCHIVE="essencia-${VERSION}-windows-x86_64.zip"
+          COMMIT="$(git rev-parse --short HEAD)"
+          NOTES="Essencia Desktop $VERSION ($TAG) for Linux x86_64, macOS arm64 (Apple Silicon), and Windows x86_64.
+
+          Assets:
+          - $LINUX_ARCHIVE — FHS tarball (bin/essencia, essencia.desktop, essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md). Install: tar -C /usr/local -xzf $LINUX_ARCHIVE
+          - $MACOS_ARCHIVE — ad-hoc signed Essencia.app bundle + LICENSE + THIRD_PARTY_NOTICES.md (macOS 13+, Apple Silicon).
+          - $WINDOWS_ARCHIVE — portable essencia.exe + README-WINDOWS.txt + LICENSE + THIRD_PARTY_NOTICES.md (Windows 10/11 x64).
+          - SHA256SUMS — SHA-256 checksums for all three archives and THIRD_PARTY_NOTICES.md.
+          - THIRD_PARTY_NOTICES.md — standalone third-party license notices.
+
+          Built from $COMMIT.
+          Source code (GPL-3.0-or-later): ${{ github.server_url }}/${{ github.repository }}/tree/$TAG"
           if [[ "$TAG" == *-* ]]; then
             PRE_FLAG="--prerelease"; IS_PRE="true"
           else
             PRE_FLAG=""; IS_PRE="false"
           fi
+          ASSETS=(
+            "dist/$LINUX_ARCHIVE"
+            "dist/$MACOS_ARCHIVE"
+            "dist/$WINDOWS_ARCHIVE"
+            "dist/SHA256SUMS"
+            "dist/THIRD_PARTY_NOTICES.md"
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/$NAME" dist/SHA256SUMS dist/THIRD_PARTY_NOTICES.md --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" --prerelease="$IS_PRE"
           else
-            gh release create "$TAG" "dist/$NAME" dist/SHA256SUMS dist/THIRD_PARTY_NOTICES.md \
-              $PRE_FLAG --title "Essencia Desktop $VERSION (linux-x86_64)" --notes "$NOTES"
+            gh release create "$TAG" "${ASSETS[@]}" \
+              $PRE_FLAG --title "Essencia Desktop $VERSION" --notes "$NOTES"
           fi

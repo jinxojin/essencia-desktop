@@ -38,8 +38,9 @@ use essencia::platform::global_hotkeys::{
 };
 use essencia::platform::ipc::{
     IPC_SOCKET_FILENAME, TriggerCommand, default_ipc_socket_path, resolve_ipc_socket_path,
-    send_trigger,
+    send_trigger, windows_pipe_name,
 };
+use essencia::platform::notifications::notification_command;
 use essencia::platform::screenshot::{
     ScreenshotBackend, backend_command, backend_plan, screenshot_uri_to_path,
 };
@@ -499,6 +500,47 @@ fn ipc_socket_path_contract_on_every_os() {
         default_ipc_socket_path().file_name(),
         Some(std::ffi::OsStr::new(IPC_SOCKET_FILENAME))
     );
+    // Windows derives a deterministic named pipe per socket path so parallel
+    // tests never collide with a live instance.
+    let pipe_a = windows_pipe_name(Path::new("/tmp/essencia-a/essencia.sock"));
+    let pipe_b = windows_pipe_name(Path::new("/tmp/essencia-b/essencia.sock"));
+    assert!(pipe_a.starts_with(r"\\.\pipe\essencia-"), "{pipe_a}");
+    assert_eq!(
+        pipe_a,
+        windows_pipe_name(Path::new("/tmp/essencia-a/essencia.sock"))
+    );
+    assert_ne!(pipe_a, pipe_b);
+}
+
+#[test]
+fn notification_commands_cover_all_three_desktop_oses() {
+    let (lin_prog, lin_args, lin_env) =
+        notification_command("linux", "Title", "Body").expect("linux notification");
+    assert_eq!(lin_prog, "notify-send");
+    assert_eq!(lin_args, ["--app-name", "Essencia", "--", "Title", "Body"]);
+    assert!(lin_env.is_empty());
+
+    let (mac_prog, mac_args, mac_env) =
+        notification_command("macos", "Title", "Body").expect("macos notification");
+    assert_eq!(mac_prog, "osascript");
+    assert!(mac_args.contains(&"--".to_owned()));
+    assert!(mac_args.ends_with(&["Title".to_owned(), "Body".to_owned()]));
+    assert!(mac_env.is_empty());
+
+    let (win_prog, win_args, win_env) =
+        notification_command("windows", "Title", "Body").expect("windows notification");
+    assert_eq!(win_prog, "powershell.exe");
+    assert!(win_args.contains(&"-WindowStyle".to_owned()));
+    assert!(win_args.contains(&"Hidden".to_owned()));
+    assert_eq!(
+        win_env,
+        vec![
+            ("ESSENCIA_NOTIFY_TITLE", "Title".to_owned()),
+            ("ESSENCIA_NOTIFY_BODY", "Body".to_owned()),
+        ]
+    );
+
+    assert!(notification_command("freebsd", "Title", "Body").is_none());
 }
 
 #[test]
@@ -731,13 +773,13 @@ fn screenshot_backend_plan_maps_each_os_to_its_backends() {
         backend_plan("macos", false),
         vec![ScreenshotBackend::Screencapture]
     );
-    // Windows has no supported CLI backend: the adapter surfaces
-    // `UnsupportedPlatform` instead of trying to spawn a tool.
-    assert!(backend_plan("windows", true).is_empty());
-    assert!(backend_plan("freebsd", false).is_empty());
     assert_eq!(
-        backend_plan(std::env::consts::OS, false).is_empty(),
-        std::env::consts::OS == "windows",
+        backend_plan("windows", true),
+        vec![ScreenshotBackend::WindowsGdi]
+    );
+    assert!(backend_plan("freebsd", false).is_empty());
+    assert!(
+        !backend_plan(std::env::consts::OS, false).is_empty(),
         "host screenshot plan mismatch for {}",
         std::env::consts::OS
     );
@@ -746,6 +788,16 @@ fn screenshot_backend_plan_maps_each_os_to_its_backends() {
 #[test]
 fn screenshot_backend_commands_and_uri_parsing_are_pure() {
     let dest = Path::new("capture.png");
+    let (win_prog, win_args) = backend_command(&ScreenshotBackend::WindowsGdi, dest);
+    assert_eq!(win_prog, "powershell.exe");
+    assert!(win_args.contains(&"-WindowStyle".to_owned()));
+    assert!(win_args.contains(&"Hidden".to_owned()));
+    assert!(
+        win_args
+            .iter()
+            .any(|arg| arg.contains("$env:ESSENCIA_SCREENSHOT_DEST"))
+    );
+    assert!(!win_args.iter().any(|arg| arg.contains("capture.png")));
     assert_eq!(
         backend_command(&ScreenshotBackend::Grim, dest),
         ("grim", vec!["capture.png".to_owned()])
