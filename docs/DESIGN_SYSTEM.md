@@ -46,7 +46,7 @@ checkable by grep/inspection alone.
    chip, clickable_chip, ...}` — never raw `iced::widget::button`.
 6. **Section labels.** `section_label` copy is 1–3 plain words
    ("LOCAL AI", "STORAGE"). NO tech jargon ("SQLITE + FTS5" as a label
-   belongs in body copy), NO hardcoded model names ("GEMMA 4 E2B" — the
+   belongs in body copy), NO hardcoded model names ("QWEN 3.5 2B" — the
    model identity comes from runtime config, not label text).
 7. **No dev-only panels in production views.** Load-state previews,
    simulated failures, and showcase fixtures live only in
@@ -235,12 +235,14 @@ never rely on hue alone.
   persisted in the SQLite `hotkey_bindings` settings row. `Ctrl+1–N`
   workspace navigation stays dynamic against the canonical sidebar list
   and is never rebindable; `Esc` stays the universal overlay/rebind cancel;
-  compositor global shortcuts stay external IPC (`--trigger`) and are
-  documented read-only.
-- The clipboard suggestion banner is one shared primitive rendered by
-  For You and Library alike — views never hand-roll their own clipboard
-  chrome, and the Library filter pills scroll horizontally in a dedicated
-  viewport instead of wrapping.
+  compositor global shortcuts use the interactive `GlobalShortcutsCard`
+  (ADR-0007: native `global-hotkey`, XDG portal, and compositor IPC `--trigger`
+  fallback).
+- The clipboard suggestion banner is one shared primitive rendered as a
+  floating bottom-center shell overlay (`clipboard_overlay`) — views never
+  hand-roll their own clipboard chrome or shift layout inline, and the
+  Library filter pills scroll horizontally in a dedicated viewport instead
+  of wrapping.
 - Transient feedback is the single global floating toast (rule 11); Settings
   → Peer Sync reports direct device-to-device state only (pairing code, QR,
   paired devices, sync counts, LAN firewall), never cloud-sync status.

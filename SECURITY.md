@@ -22,7 +22,7 @@ Do **not** include personal captures, vault keys, pairing codes, or keyring cred
 - **Peer Sync:** Essencia encrypts end to end (`X25519` + `ChaCha20-Poly1305`) over `iroh` QUIC with sealed, HLC/dual-stamped event batches. Sync stays LAN-only unless the user explicitly opts into the relay (`Allow relay (VPN & 5G)`).
 - **Vault conflicts:** pairing two workspaces under different vault keys requires an explicit Merge & pair or two-step Erase & pair confirmation; nothing is silently overwritten.
 - **Media & downloads:** synced media blobs are verified against their BLAKE3 content address on arrival. Curated local-AI model downloads are verified against pinned SHA-256 digests with an atomic rename on success.
-- **Local scope:** engines run on `127.0.0.1` only, the IPC socket lives under `$XDG_RUNTIME_DIR`, and there is no cloud sync, no account, and no telemetry.
+- **Local scope:** engines run on `127.0.0.1` only, single-instance IPC uses a Unix socket under `$XDG_RUNTIME_DIR` on Linux (or temp dir on macOS) and a named pipe (`\\.\pipe\essencia-<hash>`) on Windows, and there is no cloud sync, no account, and no telemetry.
 
 ## Out of Scope
 

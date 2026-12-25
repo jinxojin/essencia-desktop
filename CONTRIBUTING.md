@@ -74,7 +74,7 @@ xcode-select --install        # clang toolchain (wgpu/Metal, aws-lc-sys)
 brew install cmake nasm       # cmake for aws-lc-sys/whisper fallback; nasm optional on Apple silicon
 ```
 
-CI runs `macos-14` (Apple silicon) with clang/cmake/pkg-config preinstalled —
+CI runs `macos-15` (Apple silicon) with clang/cmake/pkg-config preinstalled —
 nothing extra there. Use PowerShell-free plain shells; `$HOME/Library/
 Application Support/essencia` is the data dir.
 
@@ -110,7 +110,7 @@ platform (cross-cutting; imported by services only)
 `src/app` is std + `tracing` only; `src/ui` imports only `iced` + `app`
 (UI never touches database/integrations); `essencia_core` is reachable only
 from `services`/`integrations` (plus app's pure `derive` use).
-`tests/boundaries.rs` (21 checks) enforces all of this by source inspection —
+`tests/boundaries.rs` (19 checks) enforces all of this by source inspection —
 a cross-layer import is a defect, and the suite must stay green on every OS.
 
 **Design rules (DESIGN_SYSTEM §0).** `design/TOKENS.toml` is the single
@@ -127,7 +127,7 @@ both-platform value (mobile ADR-0095) — token parity with
 mobile and **never edited**; `0008` is the shared sync schema. Schema
 changes are **additive only**, as new migration files.
 
-**Portability (`tests/platform_compat.rs`, 27 tests).** Every
+**Portability (`tests/platform_compat.rs`, 30 tests).** Every
 `std::os::unix` / `ashpd::` use in `src/` must sit behind a `#[cfg(unix)]` or
 `#[cfg(target_os = "linux")]` gate, and Linux-only crates must stay inside a
 `target.'cfg(target_os = "linux")'.dependencies` section — both are static
@@ -165,16 +165,17 @@ OS you changed on:
   screenshots via grim/Niri/portal/`gnome-screenshot`; clipboard via
   `wl-paste`; keyring over the Secret Service; the peer-sync `pkexec`
   UFW/firewalld rule preview.
-- **macOS:** `.app` bundling under `packaging/macos` (placeholder — Phase 8);
-  Tier-1 native hotkeys; `screencapture` backend; Keychain Services; AI
-  binaries — engine discovery is suffix-aware, but 1-click llama.cpp install
-  still assumes Linux `.tar.gz` (macOS `.zip` assets are a recorded Phase 9
-  follow-up).
-- **Windows:** `packaging/windows` placeholder likewise; Tier-1 native
-  hotkeys; screenshot capture is currently `UnsupportedPlatform` (no CLI
-  backend) — surface it honestly; `llama-server.exe`/`whisper-*.exe`
-  discovery works, but `.zip` extraction and the suffix-aware whisper install
-  are the recorded follow-ups; secrets via Credential Manager.
+- **macOS:** `.app` bundling via `packaging/macos/build-macos-bundle.sh` +
+  `Info.plist.template`; Tier-1 native hotkeys; `screencapture` backend;
+  Unix-socket IPC; `osascript` notifications; Keychain Services; AI binaries —
+  engine discovery is suffix-aware, but 1-click llama.cpp install still
+  assumes Linux `.tar.gz` (macOS `.zip` assets are a recorded follow-up).
+- **Windows:** packaging via `packaging/windows/package-windows.ps1` +
+  `README-WINDOWS.txt`; Tier-1 native hotkeys; GDI screenshot capture
+  (`ScreenshotBackend::WindowsGdi`); named-pipe single-instance IPC; WinRT
+  toast notifications; `llama-server.exe`/`whisper-*.exe` discovery works,
+  but `.zip` extraction and suffix-aware whisper install are the recorded
+  follow-ups; secrets via Credential Manager.
 
 **Licensing & dependencies.** GPL-3.0-or-later only: no proprietary or
 GPL-incompatible dependencies, no secrets or telemetry in code, logs, or

@@ -56,7 +56,7 @@ button(label).style(theme::styles::primary_button(mode))  // impl Fn(&Theme, But
 `motion::HOVER_OPACITY` (0.8), Disabled 0.5 — applied with
 `styles::with_alpha(color, emphasis)` inside the closure, so hover/disabled
 never touch widget opacity. All button styles set `border_radius:
-radius::SMALL` (6); containers `radius::MEDIUM` (8) max, `radius::PILL` for
+radius::SMALL` (6); containers `radius::MEDIUM` (20), `radius::PILL` for
 chips/toggles; `border_width: 1.0` hairline borders in `divider_subtle`.
 Active state = monochrome inversion: primary fills `with_alpha(text_primary,
 emphasis)`, label `background`. Red is reserved: `ComponentState::Error`,
@@ -90,11 +90,11 @@ Decorative headers and empty-state glyphs ONLY; max one per screen
 (`empty_state` glyph); `text_muted`/`divider_strong`/`accent` at ≥3:1; never
 body/controls/data.
 
-## Layer rule — UI != DB/MCP (binding, tests/boundaries.rs)
+## Layer rule — UI stays pure (binding, tests/boundaries.rs)
 `src/ui` imports ONLY `iced` + `app`. UI never touches database/integrations.
 Pattern: UI emits `AppMessage` → `app::update` → `src/services` performs
-DB/MCP work asynchronously → result messages update state → UI re-renders.
-Do not add `sqlx`/`rmcp`/`keyring` types to UI signatures or component props.
+DB/sync/AI work asynchronously → result messages update state → UI re-renders.
+Do not add `sqlx`/`keyring`/`iroh` types to UI signatures or component props.
 
 ## Showcase example
 `examples/design_showcase.rs` is the standalone interactive demo (registering
@@ -117,7 +117,7 @@ color resolves through `theme::parse_hex(tokens_for(mode).*)`.
   `modals.rs`, `sidebar.rs`). Never accumulate unrelated views in a catch-all
   file.
 - **State-bound copy only:** never hardcode status strings like
-  `"LOCAL · MCP OFFLINE"` or `"synthetic voice sample"` inside views; read from
+  `"LOCAL · OFFLINE"` or `"synthetic voice sample"` inside views; read from
   `state.sync_status` or domain models.
 - **Token radii & verified glyphs:** always use `radius::{NONE, SMALL, MEDIUM,
   PILL}` (never raw `0.0` or `999.0`). Bundled `Geist-SemiBold.ttf` does NOT

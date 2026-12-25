@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 license = "GPL-3.0-or-later"
 publish = false
-description = "Essencia — local-first desktop client for Essential Space (Iced 0.14 + SQLite)"
+description = "Essencia — local-first desktop companion for Essencia (Iced 0.14 + SQLite)"
 
 [dependencies]
 arboard = "3"

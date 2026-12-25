@@ -5,8 +5,8 @@
   desktop entry is installed as io.essencia.Essencia.desktop by the
   manifest. The plain `essencia` desktop entry of the release tarball
   (packaging/linux/) intentionally has no metainfo file of its own.
-  Deliberately no screenshots until real app screenshots exist — no fake
-  imagery.
+  Screenshots live in docs/assets/screen-*.png; Flathub <screenshots> URLs
+  can be wired once tagged.
 -->
 <component type="desktop-application">
   <id>io.essencia.Essencia</id>
@@ -25,7 +25,7 @@
       Technology Ltd.
     </p>
     <p>
-      Quick-capture text, voice notes and clipboard history into a local
+      Quick-capture text, voice notes and clipboard quick-capture detection into a local
       SQLite database: everything stays on your device, no accounts and no
       cloud storage are required.
     </p>

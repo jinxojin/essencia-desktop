@@ -8,7 +8,7 @@ Run against every UI change before it is accepted. All items are blocking.
 - [ ] TOML and `mod.rs` changed together when tokens change; theme tests updated
       and passing (`cargo test ui::theme` or full suite).
 - [ ] Sizes only from {36,28,22,18,14,13,11}; spacing only from the 4..64 scale;
-      radius only {0,6,8,9999}; cards never >8px.
+      radius only {0,6,20,9999}; cards use `radius::MEDIUM = 20` (no arbitrary literals).
 
 ## Visual language
 - [ ] Zero shadows, zero glassmorphism, zero gradients anywhere.
@@ -45,11 +45,11 @@ Run against every UI change before it is accepted. All items are blocking.
       suppressed); full keyboard path reaches every control incl. theme toggle.
 - [ ] Pointer targets ≥32px; rows 32–40px; accessible names + tooltips on all
       icon-only controls; real iced semantic widgets.
-- [ ] Window/status text states real condition ("Ready — no provider connected").
-- [ ] Reduced motion: durations collapse to 0 path exists.
+- [ ] Window/status text states real condition (e.g. `"LOCAL · OFFLINE"`).
+- [ ] Reduced motion: durations and springs collapse to instant 0ms snaps.
 
 ## Architecture gates
-- [ ] `src/ui` imports only `iced` + `app` (UI != DB/MCP); `tests/boundaries.rs` green.
+- [ ] `src/ui` imports only `iced` + `app`; `tests/boundaries.rs` green.
 - [ ] Data flow: AppMessage → app::update → services async → state → re-render.
 - [ ] `cargo fmt --check`, `cargo check`,
       `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`

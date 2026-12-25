@@ -1,12 +1,12 @@
-//! Layer 3 — persistence boundary: MCP-ready, source-scoped SQLite + FTS5.
+//! Layer 3 — persistence boundary: source-scoped SQLite + FTS5.
 //!
 //! The [`Database`] wrapper owns an SQLx SQLite connection pool configured for
 //! local-first use (WAL journal, `foreign_keys = ON`, 5-second busy timeout,
 //! `synchronous = NORMAL`) and runs the migrations embedded from
-//! `migrations/` via [`sqlx::migrate!`]. All entity tables carry generic MCP
-//! sync metadata (`source_id`, `remote_id`, `sync_state`, `remote_updated_at`,
-//! `raw_payload_json`) so a future Essential Space MCP source coexists with
-//! the seeded `'local'` source (see ADR-0002).
+//! `migrations/` via [`sqlx::migrate!`]. All entity tables carry generic sync
+//! metadata columns (`source_id`, `remote_id`, `sync_state`, `remote_updated_at`,
+//! `raw_payload_json`) retained for shared schema compatibility with
+//! `essencia-mobile` alongside the seeded `'local'` source (see ADR-0002).
 //!
 //! This layer imports neither `iced`, `ui`, `app`, `services`, nor
 //! `integrations` — the 5-layer boundary tests enforce that.

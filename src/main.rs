@@ -1,7 +1,8 @@
 //! Entry point: parses launch flags (`--dark`, `--view <dest>`,
 //! `--trigger <capture|voice|search|focus>`, `--new-instance`), installs
 //! tracing (env-filter), forwards triggers to an existing single-instance
-//! shell over Unix socket IPC when present, and otherwise runs the Iced shell.
+//! shell over single-instance IPC (Unix socket / Windows named pipe) when
+//! present, and otherwise runs the Iced shell.
 
 use essencia::app::WorkspaceView;
 use essencia::app::ipc_runtime::{TriggerCommand, default_ipc_socket_path, send_trigger};

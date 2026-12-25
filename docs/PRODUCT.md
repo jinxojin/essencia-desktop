@@ -4,8 +4,8 @@
 
 A free, open-source native desktop client (Rust + Iced 0.14) for managing a
 local-first **Essential Space** workspace: quick captures (notes, voice
-memos, screenshots, web links), AI-extracted tasks and events, manual and
-rule-based smart collections, tags, instant search, Today's Schedule, and a
+memos, screenshots, web links), AI-extracted tasks, manual and
+rule-based smart collections, tags, instant search, and a
 1-click Markdown + JSON backup — all without an account, cloud, or network.
 Device-to-device **Peer Sync** with the Essencia Mobile app is strictly
 opt-in and stays on your own LAN unless you explicitly enable the encrypted
@@ -54,18 +54,17 @@ public, documented specifications actually state.
 - **Hardware probe:** total/available RAM plus *live free VRAM*
   (`nvidia-smi` / AMD sysfs) drive a recommendation (preset + GPU offload
   level or CPU/RAM fallback, sequential execution on constrained machines).
-- **Curated presets:** **Lite** (Qwen 3.5 0.8B **Q6_K** + Whisper base,
-  ~904 MB, 4 GB machines — the bench-adopted quant shared with mobile,
-  ADR-0098), **Balanced** (Gemma 4 E2B Q4 + vision + Whisper
-  large-v3-turbo, ~4.1 GB — the default), **Quality** (Gemma 4 E2B Q8 +
-  vision + Whisper turbo Q8, ~5.5 GB, 8 GB+ VRAM), and **Custom** (bring
-  your own model files or URLs).
-- **Prompt v5 + deterministic cleanup:** the capture prompt is mobile's
-  Prompt v5 (ADR-0098 as amended — rules only, no worked examples, plus an
-  abstract positive-voice writing rule), and every title/summary/task title
-  passes through `strip_narrator_prefix` so "User wants to …" narration is
-  removed even when a model emits it. Schema, relevance gate, and due/list
-  hard rules are unchanged from mobile.
+- **Curated presets:** **Lite** (Qwen 3.5 0.8B **Q6_K** + fp16 mmproj +
+  Whisper base, ~904 MB, 4 GB machines — shared with mobile), **Standard**
+  (internal enum `Balanced`: Qwen 3.5 2B **Q4_K_M** + fp16 mmproj + Whisper
+  small Q5_1, ~2.1 GB — default on desktop via `llama.cpp` GPU), **Quality**
+  (Qwen 3.5 4B **Q4_K_M** + fp16 mmproj + Whisper large-v3-turbo Q8,
+  ~4.25 GB, 8 GB+ VRAM), and **Custom** (bring your own model files or URLs).
+- **Prompt v9 + deterministic cleanup:** the capture prompt is the shared
+  Prompt v9 2-stage pipeline (Stage 1 Vision Gate + Stage 2 text extraction
+  with strict JSON schemas and worked examples), and every title/summary/task
+  title passes through `strip_narrator_prefix` so "User wants to …" narration
+  is removed even when a model emits it.
 - **GGUF kind probe:** custom `.gguf` paths are probed from the file header
   and labeled `TEXT` / `VISION` / `UNKNOWN`, so a language model and a vision
   projector can never be silently swapped.
@@ -150,15 +149,16 @@ byte-compatible.
   with a live count badge), a geometric Search icon on top, and a bottom
   `Settings` utility footer; Quick Capture and Search appear as centered
   modal overlays, and the global toast floats above them.
-- **For you** — dynamic open-task count, **Today's Schedule** merging open
-  tasks due today with calendar events, interactive task checklist
-  (overdue dates highlighted in red), and recent captures.
-- **Library + Detail Inspector** — optional `From clipboard` quick-save
-  card, capture kind filter chips with live counts (`All`, `Note`, `Voice`,
-  `Screenshot`, `Web`), a 2-column masonry capture grid, and a right-hand
-  Detail Inspector (uppercase Doto summary, original capture + kind-
-  specific cues, **tag chips** that jump into tag search, extracted links,
-  linked tasks, related captures, collection membership, and delete).
+- **For you** — dynamic open-task count, 6 pinned filter pills (`Overdue`,
+  `Today`, `Tomorrow`, `Future`, `No date`, `Past`), and interactive task
+  checklist (overdue dates highlighted in red).
+- **Library + Detail Inspector** — capture kind filter chips with live counts
+  (`All`, `Note`, `Voice`, `Screenshot`, `Web`), a 2-column masonry capture
+  grid, and a right-hand Detail Inspector (uppercase Doto summary, original
+  capture + kind-specific cues, **tag chips** that jump into tag search,
+  extracted links, linked tasks, related captures, collection membership, and
+  delete). Clipboard suggestions float as a bottom-center shell overlay
+  (`clipboard_overlay`) instead of shifting Library or For You inline.
 - **Tags & Smart Collections** — AI-extracted tags persist as normalized
   `capture_tags` rows (migration 0004); captures that share tags are
   **auto-related** (up to 3 per AI pass); smart collections evaluate rules
@@ -216,7 +216,9 @@ Pure local filesystem I/O — no network.
 - Cloud accounts or telemetry.
 - Claiming or assuming unreleased Nothing cloud endpoints before they are
   published.
-- Grabbing global hotkeys from the compositor (triggers arrive via the IPC
-  CLI instead).
 - Running a hosted sync service: Peer Sync is device-to-device, and the
   optional `essencia-node` mailbox remains an undecided, unbuilt idea.
+
+Global hotkeys use the 3-tier ADR-0007 architecture: native `global-hotkey`
+(Tier 1), XDG GlobalShortcuts portal on Wayland (Tier 2), and compositor IPC
+triggers (`--trigger`) as the fallback (Tier 3).

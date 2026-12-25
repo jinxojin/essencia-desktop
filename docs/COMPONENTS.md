@@ -219,9 +219,10 @@ They replace the old 2x2 container-dot stacks — vector-sharp at every DPI.
 
 ## ClipboardBanner (shared clipboard suggestion)
 
-One shared primitive (`views::clipboard_banner`) rendered by **both** For
-You and Library whenever `state.clipboard_preview` is live (focus-time
-auto-detect, gated by the persisted Appearance toggle). Anatomy:
+One shared primitive (`views::clipboard_banner`) rendered once at the shell
+level as a floating bottom-center overlay (`clipboard_overlay`) whenever
+`state.clipboard_preview` is live (focus-time auto-detect, gated by the
+persisted Appearance toggle), never inline inside For You or Library. Anatomy:
 `CLIPBOARD DETECTED` section label with the source label right-aligned on
 the header row, preview text in MONO capped for display, and
 Capture/Dismiss actions — `Capture to library` is `Secondary` because the
@@ -338,14 +339,16 @@ controls, and custom path fields (src/ui/views/settings.rs).
   their own half, never colliding horizontally.
 - Dropdown: PickList with `pick_list_style` + `pick_list_menu_style`,
   `padding([spacing::SM, spacing::MD])`, `width(Length::Fill)`. Four
-  options (Lite / Balanced / Quality / Custom); the hardware-probed tier
+  options (Lite / Standard / Quality / Custom; internal enum for Standard is
+  `Balanced`); the hardware-probed tier
   gets a lowercase ` (recommended)` suffix, stripped back on selection.
 - Copy: chip labels are plain ("CPU / RAM", "GPU VRAM") — no CLI jargon;
   `-ngl` values appear only in MONO engine/hardware readouts. Preset status
   reads `2 / 3 files · 4074 MB` style. Descriptions are UI_FONT SMALL
   (`CAPTION` stays for MONO lines / section labels).
-- Lite ships **Qwen 3.5 0.8B Q6_K** + Whisper base (ADR-0098 adoption, same
-  upstream record as mobile's catalog v3); Balanced/Quality stay Q4_K_M/Q8.
+- Lite ships **Qwen 3.5 0.8B Q6_K** + Whisper base (shared with mobile);
+  Standard (`Balanced`) ships **Qwen 3.5 2B Q4_K_M** + Whisper small Q5_1;
+  Quality ships **Qwen 3.5 4B Q4_K_M** + Whisper large-v3-turbo Q8.
 - Custom GGUF fields show a kind badge probed from the file header
   (`TEXT` / `VISION` / `UNKNOWN`, `services::probe_gguf_path`) so a
   pasted language model and a pasted vision projector are never confused.

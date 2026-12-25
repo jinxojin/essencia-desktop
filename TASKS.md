@@ -15,7 +15,7 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
 - [x] Design tokens in `design/TOKENS.toml` mirrored in `src/ui/theme`.
 - [x] Phase 1 polish fixes + governance/docs/ADR/LICENSE/CI (Task 1C).
 
-## Phase 2 — Design system — 🔄 in progress
+## Phase 2 — Design system — ✅ done
 - [x] Task 2A — reference/license audit + conflict resolution (Neon decisions:
   dark #000/#0E0E0E/#171717 tiers, role-based typography, radius cap 8px,
   no shadows/glassmorphism/gradients; recorded in THIRD_PARTY_NOTICES.md).
@@ -96,7 +96,7 @@ Sync as the only cross-device path. Removed: `src/integrations/mcp/`,
 offline stubs (`LOCAL · OFFLINE`). Historical detail lives in the git history
 and in ADR-0003 (immutable; left as written).
 
-## Phase 6b — Peer sync, backup parity, prompt v5 — ✅ done (2026-12-12 → 2026-12-16)
+## Phase 6b — Peer sync, backup parity, prompt v9 — ✅ done (2026-12-12 → 2026-12-16)
 Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
 `docs/ARCHITECTURE.md`, ADR-0008/0009.
 
@@ -114,11 +114,11 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
 - [x] Backup parity: ADR-0096 `media/<hash>` sidecar (default on) and
   ADR-0075 import-merge (upsert-by-id, desktop **or** mobile schema, never
   destructive).
-- [x] AI parity: Prompt v5 + `strip_narrator_prefix` (ADR-0098), Lite preset
+- [x] AI parity: Prompt v9 + `strip_narrator_prefix` (ADR-0098), Lite preset
   moved Q4_K_M → Qwen 3.5 0.8B **Q6_K**, and custom-GGUF `TEXT`/`VISION`
   header probe.
 - [x] UI: `radius.medium` 20 (mobile ADR-0095), single global floating toast
-  (pinned errors), Peer Sync panel and 7-tab Settings drill-down.
+  (pinned errors), Peer Sync panel and 6-tab Settings drill-down.
 - [x] Task due reminders (ADR-0010, mobile ADR-0099 parity): opt-in
   `Settings → Appearance` switch, 30-second timer subscribed only while
   enabled, T−30 (+15-minute grace) window, `(task_id, due_at)` session dedup,
@@ -167,7 +167,7 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `button_with_tooltip("View full image")`. Screen-reader/AccessKit and the
   Iced 0.14 button-focus gap documented honestly (no TOKENS.toml changes).
 
-## Phase 8 — Packaging — 🔄 in progress (Linux entry + AppImage/Flatpak manifests shipped 2026-12-16)
+## Phase 8 — Packaging — ✅ done (3-OS matrix shipped; Flatpak/AppImage manifests ready)
 - [x] Linux desktop entry `packaging/linux/essencia.desktop` (freedesktop
   Desktop Entry: `Exec=essencia`, `Icon=essencia`, `StartupWMClass=essencia`,
   `Categories=Office;Utility;`) + monochrome dot-matrix app icon
@@ -185,10 +185,12 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   + AppStream metadata `io.essencia.Essencia.metainfo.xml`
   (GPL-3.0-or-later, OARS-1.1, no fake screenshots); `appstreamcli validate`
   clean.
+- [x] macOS `.app` bundle script (`packaging/macos/build-macos-bundle.sh` +
+  `Info.plist.template`) and Windows zip packager
+  (`packaging/windows/package-windows.ps1` + `README-WINDOWS.txt`) shipped in
+  the 3-OS `release.yml` matrix.
 - [ ] First real AppImage + Flatpak builds in CI, pinned/vendored sources
-  once `essencia-mobile` is published (Flathub policy); Windows + macOS
-  `.exe`/`.app` packaging targets (placeholders only so far — the Phase 9 CI
-  matrix now compiles and tests on those OSes, but produces no artifacts).
+  once `essencia-mobile` is published (Flathub policy).
 
 ## Phase 9 — Release hardening — 🔄 in progress (3-OS CI matrix + Linux release shipped 2026-12-16)
 - [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as
@@ -196,10 +198,10 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   (`vars.ESSENCIA_MOBILE_REPO`, default `<owner>/essencia`, optional
   `secrets.ESSENCIA_MOBILE_TOKEN` for a private sibling), now on a
   `fail-fast: false` **3-OS matrix: `ubuntu-latest`, `windows-latest`,
-  `macos-14`**. `AWS_LC_SYS_USE_SYSTEM=0` on every OS; apt build deps
+  `macos-15`**. `AWS_LC_SYS_USE_SYSTEM=0` on every OS; apt build deps
   (pkg-config, libasound2/libxkbcommon/libwayland/libdbus-dev, cmake, nasm)
   and the free-disk step stay Linux-only, windows-latest installs cmake +
-  nasm via Chocolatey (aws-lc-sys needs NASM under MSVC), macos-14 needs no
+  nasm via Chocolatey (aws-lc-sys needs NASM under MSVC), macos-15 needs no
   extra packages (clang/cmake preinstalled). `cargo fmt --check` has one
   canonical home (Linux: rustfmt output is CRLF-sensitive on Windows), while
   `cargo check --all-features` → `clippy -D warnings` →
@@ -230,7 +232,7 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   produces `.exe` outputs — so the 1-click engine install on Windows/macOS
   needs `.zip` support and a suffix-aware Whisper install step next.
 - [x] Headless cross-platform compatibility suite (`tests/platform_compat.rs`,
-  27 tests) for the `ubuntu-latest` / `windows-latest` / `macos-14` matrix:
+  30 tests) for the `ubuntu-latest` / `windows-latest` / `macos-15` matrix:
   pure cross-OS contracts (engine suffix + shared-library filter, llama.cpp
   install for all three extract layouts, data-dir and legacy-migration
   resolution, IPC socket paths and trigger wire format, desktop-session
@@ -244,12 +246,11 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   display, audio device, network or privileged helper, so it runs unchanged on
   all three CI runners; the Linux host test only ever feeds `apply_lan_firewall`
   a rejected CIDR so `pkexec` is never reached.
-- [x] Tag-driven `release.yml`: builds the Linux x86_64 release binary,
-  packages `essencia-<version>-linux-x86_64.tar.gz` (binary + desktop entry +
-  icon + `LICENSE` + `THIRD_PARTY_NOTICES.md`), verifies the archive contents,
-  emits `SHA256SUMS`, and publishes a GitHub release — full release for stable
-  tags, prerelease for suffixed ones; `workflow_dispatch` uploads an artifact
-  only.
+- [x] Tag-driven `release.yml`: 3-OS release matrix (`ubuntu-latest`,
+  `macos-15`, `windows-latest`) packaging Linux `.tar.gz`, macOS `.app`
+  archive, and Windows `.zip`, emitting `SHA256SUMS`, and publishing a
+  GitHub release — full release for stable tags, prerelease for suffixed
+  ones; `workflow_dispatch` uploads artifacts only.
 - [x] Cross-platform contributor guide `CONTRIBUTING.md` (Linux/macOS/Windows
   setup incl. the sibling `essencia-mobile` path-dep checkout,
   `AWS_LC_SYS_USE_SYSTEM=0`, boundary + platform-compat PR verification

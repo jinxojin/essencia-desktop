@@ -15,7 +15,7 @@ Never invent or assume undocumented Nothing cloud capabilities. Only implement
 integration behavior that is documented in `docs/` or an accepted ADR;
 otherwise record it as unknown and stop.
 
-## 10 always-loaded rules
+## 12 always-loaded rules
 
 1. Rust edition 2024, `rust-version = 1.94` (per ADR-0002). Keep `Cargo.toml` metadata
    (GPL-3.0-or-later, publish = false) intact.
@@ -68,7 +68,7 @@ platform (cross-cutting; imported by services only)
 - `src/app` (L1): state, messages, transitions. std + `tracing` only.
 - `src/ui` (L2): Iced shell; `iced` + `app` only. UI never touches
   database/integrations — UI != DB is the core rule.
-- `src/database` (L3): persistence (SQLite planned, Phase 5). No UI imports.
+- `src/database` (L3): persistence (SQLite + FTS5 via SQLx). No UI imports.
 - `src/integrations` (L4): HTTP/keyring/local-AI/peer transport. No UI imports.
 - `src/services` (L5): coordinates database + integrations. Never imports
   `ui`. `platform` is for services only.

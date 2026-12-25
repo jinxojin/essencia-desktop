@@ -61,7 +61,7 @@ section boundaries / against hover tiers. Full-width in lists, inset 16px in
 sidebar rows. No 2px rules, no colored rules.
 
 ## SurfacePanel / Card
-Bg `surface`, 1px `divider_subtle` hairline, radius 8 (max), padding 16;
+Bg `surface`, 1px `divider_subtle` hairline, radius 20 (`radius::MEDIUM`), padding 16;
 header row caption/small + body. Nested insets = `surface_raised`, not
 shadows. Interactive: hover → surface_raised + pointer; selected → inversion
 of header row only.
@@ -112,8 +112,12 @@ banner reappears on next failure).
 
 ## InlineStatusBadge
 Caption 11 chip, pill, hairline outline, semantic text color + shape glyph
-(✓ / ● / !). Rows and headers, no toast spam. There is NO toast component:
-transient notices are inline badges or the footer status line.
+(shape first, color second). Rows and headers for inline state.
+
+## GlobalToast (`views::toast_overlay`)
+Single shell-level transient toast (`ToastState`) for brief action feedback
+and due-task reminders (see `docs/DESIGN_SYSTEM.md` §0.11). Auto-dismiss never
+hides an unresolved error; persistent errors stay in `ErrorBanner`.
 
 ## Composition rules
 Every interactive component exposes accessible names and logical focus

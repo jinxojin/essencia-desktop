@@ -14,7 +14,7 @@ this file whenever a dependency is added, removed, or re-licensed — adding a
 dependency needs an ADR in `docs/decisions/` first (AGENTS.md rules 6 and 10).
 
 Settings → About shows a short license index; **this file is the source of
-truth**, and a unit test in `src/ui/views/settings.rs` asserts that every
+truth**, and a unit test in `src/ui/views/settings/about.rs` asserts that every
 crate named in that card also appears here.
 
 ## Direct dependencies (`Cargo.toml`)
@@ -58,7 +58,7 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 
 | Crate | Version | SPDX license | MSRV | Notes |
 |---|---|---|---|---|
-| reqwest | 0.13.5 | MIT OR Apache-2.0 | 1.85 | `json`, `form`, `multipart` (ADR-0003) |
+| reqwest | 0.13.5 | MIT OR Apache-2.0 | 1.85 | `json`, `form`, `multipart` (local-AI HTTP / model downloads) |
 | iroh | 1.7.0 | MIT OR Apache-2.0 | 1.91 | peer-sync transport (ADR-0009) |
 | mdns-sd | 0.22.1 | Apache-2.0 OR MIT | 1.71 | LAN discovery |
 | keyring | 4.2.0 | MIT OR Apache-2.0 | 1.88 | Secret Service / OS keyring (integrations layer only) |
@@ -69,8 +69,8 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 |---|---|---|---|---|
 | arboard | 3.7.0 | MIT OR Apache-2.0 | 1.71 | clipboard read/write |
 | cpal | 0.15.3 | Apache-2.0 | 1.70 | microphone capture for local STT |
-| global-hotkey | 0.11.0 | Apache-2.0 OR MIT | 1.77 | X11/Wayland/Windows global shortcuts (ADR-0007) |
-| ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` (ADR-0007 Tier 2) |
+| global-hotkey | 0.11.0 | Apache-2.0 OR MIT | 1.77 | X11/Wayland/macOS/Windows global shortcuts (ADR-0007) |
+| ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` + `screenshot` (ADR-0007 Tier 2) |
 | qrcode | 0.14.1 | MIT OR Apache-2.0 | 1.67 | `svg` only, `default-features = false` — pairing QR |
 | tracing | 0.1.44 | MIT | 1.65 | instrumentation; no telemetry is sent |
 | tracing-subscriber | 0.3.23 | MIT | 1.65 | `env-filter` only |
@@ -91,7 +91,7 @@ Only the license-sensitive ones are listed; anything else resolved is in
 | curve25519-dalek / x25519-dalek / ed25519-dalek | 5.1.0 / 3.0.0 / 3.0.0 | BSD-3-Clause | iroh + sync identities |
 | chacha20poly1305 / postcard / zeroize | 0.11.0 / 1.2.0 / 1.9.2 | Apache-2.0 OR MIT (postcard also MIT OR Apache-2.0) | sealed envelopes, wire format, key hygiene |
 | blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | content hashing via `essencia-core` |
-| zbus / zvariant | 5.19.0 & 6.6.0 / 5.15.1 | MIT | D-Bus: ashpd portals, keyring Secret Service, org notifications (ADR-0010) |
+| zbus / zvariant | 5.19.0 & 6.6.0 / 5.15.1 | MIT | D-Bus: ashpd portals, keyring Secret Service |
 | alsa / coreaudio-rs / x11rb / wayland-client | 0.9.1 / 0.11.3 / 0.13.2 / 0.31.15 | Apache-2.0 OR MIT / MIT OR Apache-2.0 (mixed per crate) | platform backends for cpal/iced/global-hotkey, built only for the target OS |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | second resolved copy, pulled in transitively (direct dep is 0.22.1) |
 
@@ -116,7 +116,7 @@ inspected; `src/ui/theme/fonts.rs` uses the exact embedded family names.
 | vibe-nothing-ui-design | Referenced — concepts only | MIT license + trademark/proprietary-typeface carve-out: we take design concepts only, copy zero code, and ship no Nothing trademarks or proprietary typefaces |
 | nothing-design-skill | Referenced — skill-pattern inspiration | MIT; methodology inspiration only, no code or assets reused |
 | NThing-UI | Visual inspiration only | **No license / all rights reserved.** Zero code or asset reuse; nothing from it is copied, ported, or bundled |
-| `assets/branding`, `assets/icons`, `assets/samples` | `assets/icons/*.svg` are our own geometric SVGs; `assets/samples/*` are local sample media; `assets/branding` is empty | Original work / local fixtures | Our own GPL-3.0-or-later material; no third-party artwork |
+| `assets/branding`, `assets/icons`, `assets/samples` | `assets/icons/*.svg` are our own geometric SVGs; `assets/samples/*` are local sample media; `assets/branding/essencia.svg` is the dot-matrix Pica logo | Original work / local fixtures | Our own GPL-3.0-or-later material; no third-party artwork |
 | Nothing OS / Nothing marks | Referenced in docs as inspiration only | Not affiliated with Nothing; no Nothing code, assets, or trademarks are shipped |
 
 Source-code availability (GPL-3.0 §6 / Apache-2.0 §4): this project's own source

@@ -1,14 +1,14 @@
-//! Essencia — Phase 1 scaffold.
+//! Essencia Desktop — local-first workspace in Iced 0.14 + SQLite.
 //!
 //! Five strict layers:
 //! - [`app`] — pure Rust application core (state, messages, transitions). No Iced,
 //!   no database, no integration imports.
 //! - [`ui`] — Iced 0.14 shell: theme tokens, components, views. Never imports
 //!   [`database`] or [`integrations`].
-//! - [`services`] — business-logic boundary stub.
-//! - [`database`] — persistence boundary stub.
-//! - [`integrations`] — external integration (HTTP, keyring, local AI) boundary stub.
-//! - [`platform`] — OS/wayland/window-system boundary stub.
+//! - [`services`] — business logic coordinating persistence, AI, sync, and OS adapters.
+//! - [`database`] — local-first SQLite + FTS5 persistence layer.
+//! - [`integrations`] — external world (HTTP downloads, OS keyring, local AI, peer transport).
+//! - [`platform`] — OS/window-system adapters (screenshots, audio, clipboard, hardware, IPC).
 
 pub mod app;
 pub mod database;

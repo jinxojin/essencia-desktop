@@ -149,14 +149,15 @@ C additions:
   plus the pure `recommend_hardware` tier mapping (`UltraLowRam` /
   `Constrained` / `TightVram` / `HighSpec`) that yields the suggested
   preset, effective `-ngl`, sequential-execution flag, and reason string.
-- `src/platform/ipc.rs` — single-instance Unix-socket IPC
-  (`$XDG_RUNTIME_DIR/essencia.sock`, data-dir fallback): ack-safe
+- `src/platform/ipc.rs` — single-instance IPC (Unix socket under
+  `$XDG_RUNTIME_DIR/essencia.sock` on Linux / temp dir on macOS with data-dir
+  fallback; named pipe `\\.\pipe\essencia-<hash>` on Windows): ack-safe
   server accept loop, 1 s ACK-timeout client `send_trigger`, and the
   `TriggerCommand` wire tokens (`capture` / `voice` / `search` / `focus`).
 
 ## Enforcement
 
-- `tests/boundaries.rs` (21 checks) asserts boundary types stay inert, pure
+- `tests/boundaries.rs` (19 checks) asserts boundary types stay inert, pure
   app state drives theme selection, every module respects the graph
   (`platform/hardware.rs` / `platform/ipc.rs` never import upper layers,
   `services/ai_supervisor.rs` stays one-way, `integrations/ai/*` take
@@ -171,12 +172,13 @@ C additions:
 - Adding a dependency requires an ADR (see `docs/decisions/`). ADR-0008
   adopted `essencia-core`; ADR-0009 added `essencia-transport`, `iroh`,
   `mdns-sd`, and `qrcode`.
-- ADR numbering: `docs/decisions/0001`–`0009` are desktop-owned. Numeric
-  references to `ADR-0075`, `ADR-0090`, `ADR-0091`, `ADR-0095`, `ADR-0096`,
-  and `ADR-0098` in code/docs point at **mobile** ADRs that this repo adopts
-  by reference (backup import-merge + media sidecar, vault merge/erase,
-  `ESSA2:` payload v2, canonical radius 20, prompt v5), exactly as ADR-0009
-  already coordinates with mobile ADR-0002/0003/0004/0006/0007.
+- ADR numbering: `docs/decisions/0001`–`0010` are desktop-owned
+  (including `0010-desktop-task-due-reminders.md`). Numeric references to
+  `ADR-0075`, `ADR-0090`, `ADR-0091`, `ADR-0095`, `ADR-0096`, and `ADR-0098`
+  in code/docs point at **mobile** ADRs that this repo adopts by reference
+  (backup import-merge + media sidecar, vault merge/erase, `ESSA2:` payload
+  v2, canonical radius 20, Prompt v9 extraction lineage), exactly as
+  ADR-0009 already coordinates with mobile ADR-0002/0003/0004/0006/0007.
 
 ## Backup (export + import-merge)
 

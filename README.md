@@ -13,7 +13,7 @@
 <p>No account. No cloud. No telemetry. Free and open source under GPL-3.0.</p>
 
 <p>
-  <a href="https://github.com/jinxojin/essencia-desktop"><img alt="Repo" src="https://img.shields.io/badge/Linux-Wayland%20%2F%20X11-111111?style=flat-square&labelColor=262626"></a>
+  <a href="https://github.com/jinxojin/essencia-desktop"><img alt="Platforms" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-Desktop-111111?style=flat-square&labelColor=262626"></a>
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&labelColor=262626"></a>
   <a href="#support"><img alt="Bitcoin tip jar" src="https://img.shields.io/badge/Bitcoin-tip%20jar-FFD400?style=flat-square&labelColor=262626"></a>
 </p>
@@ -45,8 +45,8 @@ Three core screens. Every capture stays on your machine.
 
 | Feature | What it does |
 | --- | --- |
-| **Quick Capture** | Screen grabs, voice memos, typed notes, and saved links via `Ctrl+N` (tap) / hold, with clipboard detection and an inline capture bar. |
-| **Essential Key** | A compositor hotkey sends triggers to the single-instance app over a Unix socket: capture, voice, search, focus. |
+| **Quick Capture** | Screen grabs, voice memos, typed notes, and saved links via `Ctrl+N` (tap) / hold, with clipboard detection and a floating clipboard quick-capture card. |
+| **Essential Key** | A compositor hotkey sends triggers to the single-instance app over single-instance IPC (Unix socket on Linux/macOS, named pipe on Windows): capture, voice, search, focus. |
 | **On-device AI** | Extracts titles, summaries, tags, and dated tasks completely offline with managed `llama.cpp` + `whisper.cpp` engines and a deterministic fallback parser. |
 | **Search & Collections** | FTS5 BM25 full-text search across captures and tasks, tags, smart collections, and auto-related captures. |
 | **Encrypted P2P Sync** | Pair with [Essencia Mobile](https://github.com/jinxojin/essencia) or another machine via `ESSA2:` QR codes. Syncs directly over encrypted `iroh` QUIC on your LAN, with no central server. |
@@ -86,16 +86,53 @@ Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface
 
 ## Build from Source
 
-Requirements: Rust 1.94+ (edition 2024) and Linux (Wayland or X11).
+Requirements: Rust **1.94+** (edition 2024), `cmake`, and a sibling `essencia-mobile` checkout for the shared `essencia-core` and `essencia-transport` path dependencies. Set `AWS_LC_SYS_USE_SYSTEM=0` so `aws-lc-sys` compiles from source on every OS.
 
 ```sh
-git clone https://github.com/jinxojin/essencia-desktop
+git clone https://github.com/jinxojin/essencia-desktop.git
+git clone https://github.com/jinxojin/essencia.git essencia-mobile
 cd essencia-desktop
-cargo run                    # default log level: info
+```
+
+### Linux (Wayland or X11)
+
+Install system build dependencies (`pkg-config`, `libasound2-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libdbus-1-dev`, `cmake`, `nasm` on Debian/Ubuntu — Arch and Fedora commands are in [`CONTRIBUTING.md`](CONTRIBUTING.md)):
+
+```sh
+AWS_LC_SYS_USE_SYSTEM=0 cargo run
+AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
+```
+
+### macOS (Apple Silicon, macOS 13+)
+
+Install Xcode Command Line Tools (`xcode-select --install`) and Homebrew `cmake` (`brew install cmake`; optional `librsvg` to rasterize `.icns`):
+
+```sh
+AWS_LC_SYS_USE_SYSTEM=0 cargo run
+AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
+```
+
+Optional `.app` bundle: run `packaging/macos/build-macos-bundle.sh`. Builds are ad-hoc signed; clear Gatekeeper on first launch with right-click → Open or `xattr -cr Essencia.app`.
+
+### Windows (10/11, x86_64)
+
+Install Visual Studio Build Tools (**Desktop development with C++** / MSVC + Windows SDK), plus `cmake` and `nasm` (for example, `choco install cmake nasm`). Then in PowerShell:
+
+```powershell
+$env:AWS_LC_SYS_USE_SYSTEM = "0"
+cargo run
+cargo build --release
+```
+
+Optional portable zip: run `.\packaging\windows\package-windows.ps1`. Builds are unsigned (SmartScreen → **More info** → **Run anyway**).
+
+Launch options:
+
+```sh
 essencia --db <path>         # or: --memory, --dark, --view <view>, --overlay <overlay>
 ```
 
-All five validation gates (`fmt`, `check`, `clippy -D warnings`, `test`, `build --release`) must pass with zero warnings; see `CONTRIBUTING.md` and `AGENTS.md`.
+All five validation gates (`fmt`, `check`, `clippy -D warnings`, `test`, `build --release`) must pass with zero warnings; see `CONTRIBUTING.md`, `AGENTS.md`, and `docs/PLATFORM_SUPPORT.md`.
 
 ---
 
@@ -123,6 +160,7 @@ bc1qzl5k6fcvt8ddu87gcuz34vhrfs0yzym0mnxhqf
 - [`docs/PRODUCT.md`](docs/PRODUCT.md) — product principles and feature inventory
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the strict 5-layer boundary model
 - [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) and [`docs/COMPONENTS.md`](docs/COMPONENTS.md) — visual language
+- [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) — cross-platform capability matrix and macOS/Windows build & verification checklists
 - [`SECURITY.md`](SECURITY.md) — security model and private vulnerability reporting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development and PR checklist
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — open-source licenses and notices

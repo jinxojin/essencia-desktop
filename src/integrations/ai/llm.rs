@@ -4,7 +4,7 @@
 //! `llama-server` endpoint. Captures with an attached readable image run a
 //! Stage 1 vision gate (thinking off + strict JSON schema) whose result is
 //! resolved by a deterministic Rust gate, then a Stage 2 text-only Prompt
-//! v8b extraction pass. Text-only captures skip Stage 1 and lock
+//! v9 extraction pass. Text-only captures skip Stage 1 and lock
 //! `keep_image = false` / `discard_reason = None` in Rust. JSON parsing is
 //! pure ([`parse_llm_json`], [`parse_vision_json`]) so it stays
 //! unit-testable without a running model. No UI, application, service, or
@@ -920,7 +920,7 @@ mod tests {
 
     const SAMPLE: &str = r#"{"title":"Wireframe review","summary":"Notes on the desk blueprint.","tags":["design","studio"],"extracted_tasks":[{"title":"Email the studio","due_text":"tomorrow 14:00"}]}"#;
 
-    const EXPECTED_PROMPT_V8: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
+    const EXPECTED_PROMPT_V9: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
 
 RULES:
 - Language: Write all fields in the SAME language as the input. Never translate.
@@ -969,12 +969,12 @@ RULES:
     const VISION_SAMPLE: &str = r#"{"screen_type":"useful_content","discard_reason":null,"ocr_text":"Buy milk\nEggs\nBread","scene":"A handwritten shopping list on a kitchen table."}"#;
 
     #[test]
-    fn prompt_v8_matches_exact_mobile_text() {
-        assert_eq!(SYSTEM_PROMPT, EXPECTED_PROMPT_V8);
+    fn prompt_v9_matches_exact_mobile_text() {
+        assert_eq!(SYSTEM_PROMPT, EXPECTED_PROMPT_V9);
     }
 
     #[test]
-    fn prompt_v8_has_no_framing_image_gate_or_music_prose() {
+    fn prompt_v9_has_no_framing_image_gate_or_music_prose() {
         for absent in [
             "You are",
             "User ",

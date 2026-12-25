@@ -957,7 +957,7 @@ pub trait CaptureProcessor {
     ) -> impl std::future::Future<Output = CapturePipelineOutput> + Send;
 }
 
-/// Default desktop processor: Whisper ASR + Gemma 4 E2B multimodal
+/// Default desktop processor: Whisper ASR + `llama.cpp` (Qwen 3.5) multimodal
 /// extraction, with the deterministic chrono fallback offline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalAiProcessor {
@@ -1073,7 +1073,7 @@ fn whisper_ocr_hint(ocr_text: &str) -> Option<String> {
 /// Enum-dispatched pipeline selector so callers stay object-safe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturePipeline {
-    /// Local Gemma 4 E2B + Whisper stack (default desktop capture path).
+    /// Local `llama.cpp` (Qwen 3.5) + Whisper stack (default desktop capture path).
     Local(LocalAiProcessor),
 }
 

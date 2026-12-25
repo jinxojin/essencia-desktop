@@ -52,18 +52,18 @@ and `mod.rs` first (both stay in sync; tests assert it).
 - Never use unverified Unicode symbols (`✓`, `✔`, `⌕`, `🔍` are absent from
   bundled `Geist-SemiBold.ttf`); build geometric UI icons/checkboxes from pure
   Iced containers or verified glyphs (`×` is present).
-- No radius >8px on cards/panels (medium=8 is the max; no 16px cards). Controls=6, chips/switches=pill.
+- No radius >20px on cards/panels (`radius::MEDIUM = 20` per `TOKENS.toml` / ADR-0095; the old 8px cap was retired). Controls = `small` (6), chips/switches/pills = `pill` (9999).
 - No status conveyed by color alone — always shape glyph + label first.
-- No toasts. Transient notices are inline badges or the footer status line.
-- No UI → database/integrations imports. UI != DB/MCP is the core layer rule:
-  UI emits `AppMessage` → `app::update` → services do DB/MCP work → state
+- Transient notices use the single **`GlobalToast`** (`ToastState` / `views::toast_overlay`, see `docs/DESIGN_SYSTEM.md` §0.11). Do not add duplicate toast systems or auto-dismiss unresolved errors.
+- No UI → database/integrations imports. UI never touches DB/network/OS directly:
+  UI emits `AppMessage` → `app::update` → services do DB/sync/AI work → state
   updates → UI re-renders. `src/ui` imports only `iced` + `app`.
 - No proprietary Nothing typefaces (NDot/NType/Lettera); OFL-1.1 only:
   Geist, Geist Mono, Doto, Newsreader.
 
 ## Reference index
 1. `references/design-principles.md` — surface tiers, red-as-signal, typography roles, motion, dot-matrix rules.
-2. `references/tokens.md` — exact token tables (colors light/dark, typography, spacing, radius, motion, dot-matrix) matching `design/TOKENS.toml` verbatim.
+2. `references/tokens.md` — exact token tables (colors light/dark/extra_dark, `essential_yellow*`, typography, spacing, radius, spring motion, dot-matrix) matching `design/TOKENS.toml` verbatim.
 3. `references/components.md` — all Phase 3 components + the idle/running/needs_input/done/error state machine.
 4. `references/iced-implementation.md` — concrete Iced 0.14 patterns via `src/ui/theme/mod.rs`; layer-boundary enforcement.
 5. `references/review-checklist.md` — actionable visual + light/dark + accessibility review gate.

@@ -67,7 +67,7 @@ Rule: meaning must never be conveyed by color alone (pair with text/icons).
 | `Esc` | Closes active overlays, including the first press while a modal `text_input` is focused. |
 | `Ctrl/Cmd+K` | Toggle Search + focus its input. |
 | `Ctrl/Cmd+N` | Essential Key: tap = text capture (focus lands on TITLE), hold = voice capture. |
-| `Ctrl/Cmd+B` | Sidebar Dock/Undock. `Ctrl/Cmd+1/2/3`: For you / Library / Collections. `Ctrl/Cmd+,`: Settings. |
+| `Ctrl/Cmd+B` | Sidebar Dock/Undock. `Ctrl/Cmd+1/2/3/4`: For you / Library / Collections / Trash. `Ctrl/Cmd+,`: Settings. |
 | `Ctrl/Cmd+V` | Paste clipboard into the Essencia bar. |
 
 Icon-only controls: every glyph button (`icon_button`, `search_icon_button`,
@@ -94,7 +94,7 @@ image")`. Zero raw unlabeled icon buttons remain in `src/ui/views/`.
 
 - Use iced semantic widgets (buttons as buttons), real text labels (no
   icon-only controls without labels), and meaningful window title/status
-  text ("Ready — no provider connected" states the actual connection state).
+  text (`"LOCAL · OFFLINE"` states the actual connection state).
 
 ## Motion & density
 
