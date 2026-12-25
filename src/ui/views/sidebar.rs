@@ -1,10 +1,8 @@
-//! Left sidebar: calm brand header with the single Dock/Undock layout
-//! control, `[ + Quick capture ] [ Search ]` action row, the three core
-//! Essential Space destinations (`For you`, `Library`, `Collections`) with
-//! `Trash` grouped in the same nav column directly under `Collections`
-//! (in-box count badge when non-empty), and an ultra-minimal bottom utility
-//! footer (`Settings` + local persistence indicator). The `Dark mode` switch
-//! lives solely in Settings → APPEARANCE — never duplicated here.
+//! Left sidebar: calm brand header with the Pica brand mark and the single
+//! Dock/Undock layout control, `[ Quick capture ] [ Search ]` action row,
+//! the three core Essential Space destinations (`For you`, `Library`,
+//! `Collections`) with `Trash` grouped directly under `Collections` (count
+//! badge when non-empty), and a minimal bottom utility footer (`Settings`).
 //!
 //! Layout controls (Round 4N wiring): the header shows exactly ONE Dock/
 //! Undock button in every sidebar mode — filled left pane when Docked,
@@ -13,23 +11,41 @@
 //! sidebar as a scrim-free floating drawer on left-edge cursor hover
 //! (see `crate::ui::sidebar_hover_transition`).
 
-use iced::widget::{Column, Row, Space, column, container, row, text};
+use iced::widget::{
+    Column, Row, Space, column, container, row, svg, svg::Handle as SvgHandle, text,
+};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{AppMessage, AppState, CaptureMessage, SidebarMode, ThemeMode, WorkspaceView};
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, search_icon_button, sidebar_dock_button,
+    ButtonVariant, icon_label_button, search_icon_button_pack, sidebar_dock_button,
 };
 use crate::ui::components::surfaces::{
-    divider_subtle, sidebar_nav_item, sidebar_nav_item_with_badge,
+    divider_subtle, sidebar_nav_pill_item, sidebar_nav_pill_item_with_badge,
 };
+use crate::ui::icons::{PICA_BRAND_SVG, UiIcon};
 use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use super::{SIDEBAR_NAV_VIEWS, view_label, wordmark};
 
-/// Shared height for the `+ Quick capture` button and companion Search icon.
+/// Shared height for the `Quick capture` button and companion Search icon.
 const ACTION_ROW_HEIGHT: f32 = 36.0;
+
+/// Canonical Pica brand mark size inside the sidebar header.
+const BRAND_MARK_SIZE: f32 = 24.0;
+
+/// Maps a workspace destination to its Mobile-parity [`UiIcon`].
+fn nav_icon(view: WorkspaceView) -> UiIcon {
+    match view {
+        WorkspaceView::ForYou => UiIcon::ForYou,
+        WorkspaceView::Library => UiIcon::Library,
+        WorkspaceView::Collections => UiIcon::Collections,
+        WorkspaceView::Trash => UiIcon::Delete,
+        WorkspaceView::Search => UiIcon::Search,
+        WorkspaceView::Settings => UiIcon::Settings,
+    }
+}
 
 /// The single layout control shown in the brand header in every sidebar
 /// mode: the Dock/Undock toggle button (filled pane icon while Docked,
@@ -39,16 +55,6 @@ fn sidebar_header_controls(
     sidebar_mode: SidebarMode,
 ) -> Vec<Element<'static, AppMessage>> {
     vec![sidebar_dock_button(mode, sidebar_mode)]
-}
-
-/// Bottom utility footer copy: a store-backed local space persists straight
-/// to SQLite; otherwise changes stay in the in-memory session.
-fn footer_note(state: &AppState) -> String {
-    if state.store_backed {
-        "changes saved to local SQLite".to_owned()
-    } else {
-        "in-memory local space".to_owned()
-    }
 }
 
 /// Mono count badge beside the `Trash` nav item — `None` when Trash is empty
@@ -81,33 +87,31 @@ fn main_nav_labels() -> Vec<&'static str> {
 /// The sidebar column (root applies the animated width and vertical hairline).
 pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     let mode = state.theme;
-    let tokens = tokens_for(mode);
+    let pack = state.icon_pack;
 
-    let mut header_children: Vec<Element<'static, AppMessage>> = vec![
-        wordmark(mode),
-        container(Space::new()).width(Length::Fill).into(),
-    ];
-    header_children.extend(sidebar_header_controls(mode, state.sidebar_mode));
-    let header = Row::with_children(header_children)
+    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+        .width(BRAND_MARK_SIZE)
+        .height(BRAND_MARK_SIZE);
+    let brand_title = row![brand_mark, wordmark(mode)]
         .spacing(spacing::SM)
         .align_y(Alignment::Center);
 
-    let brand = column![
-        header,
-        text(state.sync_status.mode_label.to_uppercase())
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted)),
-    ]
-    .spacing(spacing::XS);
+    let mut header_children: Vec<Element<'static, AppMessage>> = vec![
+        brand_title.into(),
+        container(Space::new()).width(Length::Fill).into(),
+    ];
+    header_children.extend(sidebar_header_controls(mode, state.sidebar_mode));
+    let brand = Row::with_children(header_children)
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
 
-    // The single Execute fill of the shell, built with the shared
-    // `action_button` geometry (COMPONENTS Button spec) — no hand-rolled
-    // button and no raw padding.
-    let capture_button = action_button(
+    // The single Execute fill of the shell, built with `icon_label_button`.
+    let capture_button = icon_label_button(
         mode,
+        pack,
+        UiIcon::Capture,
+        "Quick capture",
         ButtonVariant::Execute,
-        "+ Quick capture",
         Some(AppMessage::Capture(CaptureMessage::EssentialKeyTapText)),
     )
     .width(Length::Fill)
@@ -115,33 +119,35 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
 
     let action_row = row![
         capture_button,
-        search_icon_button(
+        search_icon_button_pack(
             mode,
+            pack,
             state.search_overlay.search_open || state.view == WorkspaceView::Search
         ),
     ]
     .spacing(spacing::SM)
     .align_y(Alignment::Center);
 
-    // The main destinations group renders straight from the canonical
-    // `SIDEBAR_NAV_VIEWS` list: For you, Library, Collections, then `Trash`
-    // directly under `Collections` — still above the Fill spacer and the
-    // Settings footer. The badge renders INSIDE the nav item box via
-    // `sidebar_nav_item_with_badge` (right-aligned row child).
+    // Main destinations with Mobile-parity filled highlight pill when active
+    // and pack-aware active/inactive icon pairs.
     let nav_children: Vec<Element<'static, AppMessage>> = SIDEBAR_NAV_VIEWS
         .iter()
         .map(|view| {
             let item = if *view == WorkspaceView::Trash {
-                sidebar_nav_item_with_badge(
+                sidebar_nav_pill_item_with_badge(
                     mode,
+                    pack,
+                    nav_icon(*view),
                     view_label(*view),
                     state.view == *view,
                     Some(AppMessage::SelectNav(*view)),
                     trash_count_badge(mode, state.trashed_captures.len()),
                 )
             } else {
-                sidebar_nav_item(
+                sidebar_nav_pill_item(
                     mode,
+                    pack,
+                    nav_icon(*view),
                     view_label(*view),
                     state.view == *view,
                     Some(AppMessage::SelectNav(*view)),
@@ -152,20 +158,15 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
         .collect();
     let nav = Column::with_children(nav_children).spacing(spacing::XS);
 
-    let settings_item = sidebar_nav_item(
+    let settings_item = sidebar_nav_pill_item(
         mode,
+        pack,
+        nav_icon(WorkspaceView::Settings),
         view_label(WorkspaceView::Settings),
         state.view == WorkspaceView::Settings,
         Some(AppMessage::SelectNav(WorkspaceView::Settings)),
     )
     .width(Length::Fill);
-
-    let pending = text(footer_note(state))
-        .font(MONO_FONT)
-        .size(typography::CAPTION)
-        .color(parse_hex(tokens.text_muted));
-
-    let footer = column![settings_item, pending].spacing(spacing::SM);
 
     column![
         brand,
@@ -174,7 +175,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
         nav,
         container(Space::new()).height(Length::Fill),
         divider_subtle(mode),
-        footer,
+        settings_item,
     ]
     .spacing(spacing::MD)
     .height(Length::Fill)
@@ -231,23 +232,21 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_footer_stays_quiet_in_local_store_backed_mode() {
-        // In-memory local mode: the session-only cue stays stable.
-        let memory = boot_with_theme(ThemeMode::Dark);
-        assert_eq!(footer_note(&memory), "in-memory local space");
-        let _element: Element<'static, AppMessage> = sidebar(&memory).into();
-
-        // Store-backed local mode: mutations persist immediately.
-        let mut store = boot_with_theme(ThemeMode::Dark);
-        store.store_backed = true;
-        assert_eq!(footer_note(&store), "changes saved to local SQLite");
-        let task_id = store.tasks[0].id.clone();
-        update(
-            &mut store,
-            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
-        );
-        assert_eq!(footer_note(&store), "changes saved to local SQLite");
-        let _element: Element<'static, AppMessage> = sidebar(&store).into();
+    fn sidebar_constructs_for_both_icon_packs_and_all_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            for pack in [
+                crate::app::IconPack::Classic,
+                crate::app::IconPack::DotMatrix,
+            ] {
+                let mut state = boot_with_theme(mode);
+                state.icon_pack = pack;
+                let _element: Element<'static, AppMessage> = sidebar(&state).into();
+                update(&mut state, AppMessage::SelectNav(WorkspaceView::Library));
+                let _element: Element<'static, AppMessage> = sidebar(&state).into();
+                update(&mut state, AppMessage::SelectNav(WorkspaceView::Settings));
+                let _element: Element<'static, AppMessage> = sidebar(&state).into();
+            }
+        }
     }
 
     #[test]

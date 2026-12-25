@@ -3,14 +3,17 @@
 //! Flat surfaces only: hairline borders, token backgrounds, zero shadows,
 //! zero gradients (design/TOKENS.toml `motion`).
 
-use crate::app::{AppMessage, ThemeMode};
-use crate::ui::components::controls::ButtonVariant;
+use crate::app::{AppMessage, IconPack, ThemeMode};
+use crate::ui::components::controls::{ButtonVariant, COMPACT_CLOSE_SIZE, svg_icon};
+use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{self, no_shadow, status_emphasis};
-use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
+use crate::ui::theme::{highlight_ink, parse_hex, radius, spacing, tokens_for, typography};
 
 use iced::widget::button::Status as ButtonStatus;
-use iced::widget::{Space, button, column, container, mouse_area, opaque, pin, rule, stack, text};
+use iced::widget::{
+    Row, Space, button, column, container, mouse_area, opaque, pin, rule, stack, text,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use std::borrow::Cow;
@@ -175,9 +178,123 @@ pub fn data_row<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Keyboard keycap badge (`ESC`, `⌘K`…): mono caption on a `surface` fill
-/// with a `divider_strong` hairline, radius `SMALL`, no shadow.
-pub fn keycap(mode: ThemeMode, label: &'static str) -> Element<'static, AppMessage> {
+/// Consistent top workspace header: display-weight sentence-case title on the
+/// left, `Fill` spacer, optional trailing controls on the right.
+pub fn page_header<'a, Message: 'a>(
+    mode: ThemeMode,
+    title: impl Into<Cow<'a, str>>,
+    trailing: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let mut header = Row::new()
+        .push(
+            text(title.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::XL)
+                .color(parse_hex(tokens.text_display)),
+        )
+        .push(container(Space::new()).width(Length::Fill))
+        .spacing(spacing::MD)
+        .align_y(Alignment::Center);
+    if let Some(trailing_el) = trailing {
+        header = header.push(trailing_el);
+    }
+    header.width(Length::Fill).into()
+}
+
+/// Consistent section card header: semibold title on the left, optional
+/// trailing control on the right.
+pub fn card_header<'a, Message: 'a>(
+    mode: ThemeMode,
+    title: impl Into<Cow<'a, str>>,
+    trailing: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let mut header = Row::new()
+        .push(
+            text(title.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::MD)
+                .color(parse_hex(tokens.text_primary)),
+        )
+        .push(container(Space::new()).width(Length::Fill))
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
+    if let Some(trailing_el) = trailing {
+        header = header.push(trailing_el);
+    }
+    header.width(Length::Fill).into()
+}
+
+/// Full-width flat card pairing a [`card_header`] (or custom header element)
+/// above its body with consistent `spacing::MD` rhythm.
+pub fn section_card<'a, Message: 'a>(
+    mode: ThemeMode,
+    header: Element<'a, Message>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    surface_panel(mode, column![header, body].spacing(spacing::MD))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Mobile-parity sidebar navigation pill with an active/inactive [`UiIcon`]
+/// pair inside [`styles::sidebar_nav_pill_style`].
+pub fn sidebar_nav_pill_item<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    label: impl Into<Cow<'a, str>>,
+    active: bool,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    sidebar_nav_pill_item_with_badge(mode, pack, icon, label, active, on_press, None)
+}
+
+/// Mobile-parity sidebar navigation pill with an active/inactive [`UiIcon`]
+/// pair and an optional trailing count badge inside the same hit target.
+pub fn sidebar_nav_pill_item_with_badge<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    label: impl Into<Cow<'a, str>>,
+    active: bool,
+    on_press: Option<Message>,
+    badge: Option<Element<'a, Message>>,
+) -> iced::widget::Button<'a, Message> {
+    let tokens = tokens_for(mode);
+    let icon_ink = if active {
+        highlight_ink(mode)
+    } else {
+        parse_hex(tokens.text_secondary)
+    };
+    let mut children: Vec<Element<'a, Message>> = vec![
+        svg_icon(pack, icon, active, 18.0, icon_ink),
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .into(),
+        container(Space::new()).width(Length::Fill).into(),
+    ];
+    if let Some(badge) = badge {
+        children.push(badge);
+    }
+    let item = button(
+        Row::with_children(children)
+            .spacing(spacing::SMD)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SM, spacing::SMD])
+    .style(styles::sidebar_nav_pill_style(mode, active));
+    match on_press {
+        Some(message) => item.on_press(message),
+        None => item,
+    }
+}
+
+/// Generic keyboard keycap badge (`ESC`, `⌘K`…) usable for any `Message` type.
+pub fn keycap_label<'a, Message: 'a>(mode: ThemeMode, label: &'static str) -> Element<'a, Message> {
     let tokens = tokens_for(mode);
     container(
         text(label)
@@ -187,6 +304,55 @@ pub fn keycap(mode: ThemeMode, label: &'static str) -> Element<'static, AppMessa
     )
     .padding([2.0, spacing::SM])
     .style(styles::keycap_style(mode))
+    .into()
+}
+
+/// Keyboard keycap badge (`ESC`, `⌘K`…): mono caption on a `surface` fill
+/// with a `divider_strong` hairline, radius `SMALL`, no shadow.
+pub fn keycap(mode: ThemeMode, label: &'static str) -> Element<'static, AppMessage> {
+    keycap_label(mode, label)
+}
+
+/// Consistent modal header: sentence-case title, `Fill` spacer, `ESC` keycap,
+/// and compact ghost [`UiIcon::Close`] button.
+pub fn modal_header<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    title: impl Into<Cow<'a, str>>,
+    on_close: Message,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let close_btn = button(
+        container(svg_icon(
+            pack,
+            UiIcon::Close,
+            false,
+            14.0,
+            parse_hex(tokens.text_secondary),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(COMPACT_CLOSE_SIZE)
+    .height(COMPACT_CLOSE_SIZE)
+    .padding(0)
+    .style(styles::ghost_button(mode))
+    .on_press(on_close);
+    Row::with_children(vec![
+        text(title.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::LG)
+            .color(parse_hex(tokens.text_display))
+            .into(),
+        container(Space::new()).width(Length::Fill).into(),
+        keycap_label(mode, "ESC"),
+        close_btn.into(),
+    ])
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
     .into()
 }
 
@@ -742,6 +908,41 @@ mod tests {
             let drawer_style = styles::overlay_drawer_style(mode)(&theme);
             assert_eq!(drawer_style.shadow, no_shadow());
             assert_eq!(drawer_style.border.width, 1.0);
+        }
+    }
+
+    #[test]
+    fn headers_section_card_modal_header_and_nav_pills_construct() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            for pack in [IconPack::Classic, IconPack::DotMatrix] {
+                let _page: Element<'static, AppMessage> = page_header(mode, "Library", None);
+                let _card_h: Element<'static, AppMessage> = card_header(mode, "Models", None);
+                let _section: Element<'static, AppMessage> = section_card(
+                    mode,
+                    card_header(mode, "Appearance", None),
+                    text("body").into(),
+                );
+                let _modal_h: Element<'static, AppMessage> =
+                    modal_header(mode, pack, "Quick capture", AppMessage::CloseOverlay);
+                let _nav_on: iced::widget::Button<'static, AppMessage> = sidebar_nav_pill_item(
+                    mode,
+                    pack,
+                    UiIcon::ForYou,
+                    "For you",
+                    true,
+                    Some(AppMessage::ToggleTheme),
+                );
+                let _nav_off: iced::widget::Button<'static, AppMessage> =
+                    sidebar_nav_pill_item_with_badge(
+                        mode,
+                        pack,
+                        UiIcon::Delete,
+                        "Trash",
+                        false,
+                        Some(AppMessage::ToggleTheme),
+                        Some(text("2").into()),
+                    );
+            }
         }
     }
 }

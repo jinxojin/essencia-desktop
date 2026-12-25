@@ -5,17 +5,19 @@
 //! [`ComponentState::Error`], and [`error_banner`] — everywhere else the
 //! palette stays monochrome (docs/DESIGN_SYSTEM.md).
 
-use crate::app::ThemeMode;
-use crate::ui::theme::fonts::{DISPLAY_FONT, EDITORIAL_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::app::{IconPack, ThemeMode, ToastTone};
+use crate::ui::icons::{PicaPose, UiIcon, mascot_bytes};
+use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{
-    ai_badge_style, ai_dot_style, confirmation_banner_style, no_shadow, segment_cell_style,
+    ai_badge_style, ai_dot_style, confirmation_banner_style, ghost_button, mascot_container_style,
+    no_shadow, segment_cell_style, toast_container_style,
 };
 use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, button, column, container, row, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Pixels, Theme};
 
-use super::controls::{ButtonVariant, action_button};
+use super::controls::{ButtonVariant, COMPACT_CLOSE_SIZE, action_button, svg_icon};
 use super::state::{ComponentState, state_badge};
 
 use std::borrow::Cow;
@@ -122,7 +124,7 @@ pub fn metric_display<'a, Message: Clone + 'a>(
     let tokens = tokens_for(mode);
     let mut stack = column![
         text(value)
-            .font(DISPLAY_FONT)
+            .font(crate::ui::theme::fonts::DISPLAY_FONT)
             .size(METRIC_SIZE)
             .color(parse_hex(tokens.text_display))
     ]
@@ -138,11 +140,71 @@ pub fn metric_display<'a, Message: Clone + 'a>(
     stack.into()
 }
 
-/// Calm empty placeholder: geometric glyph, title, editorial hint line —
-/// centered in a full-width container with balanced token padding (vertical
-/// `spacing::LG`, horizontal `spacing::MD`) so empty sections read as
-/// intentional whitespace in every view (For You, Library, Collections,
-/// Trash, Search).
+/// Canonical width of the Pica dot-matrix mascot frame.
+pub const PICA_MASCOT_WIDTH: f32 = 130.0;
+
+/// Canonical height of the Pica dot-matrix mascot frame.
+pub const PICA_MASCOT_HEIGHT: f32 = 120.0;
+
+/// Multi-color Pica dot-matrix mascot rendered at `130×120` with `color: None`
+/// so all four palette colors in the SVG stay intact.
+pub fn pica_mascot<'a, Message: 'a>(
+    mode: ThemeMode,
+    pose: PicaPose,
+    frame: u8,
+) -> Element<'a, Message> {
+    let bytes = mascot_bytes(pose, frame, mode == ThemeMode::Light);
+    container(
+        svg(SvgHandle::from_memory(bytes))
+            .width(PICA_MASCOT_WIDTH)
+            .height(PICA_MASCOT_HEIGHT),
+    )
+    .width(PICA_MASCOT_WIDTH)
+    .height(PICA_MASCOT_HEIGHT)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(mascot_container_style(mode))
+    .into()
+}
+
+/// Empty state featuring the animated `130×120` Pica mascot, centered Geist
+/// title, centered Geist secondary hint, and an optional CTA button.
+pub fn empty_state_with_mascot<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pose: PicaPose,
+    frame: u8,
+    title: impl Into<Cow<'a, str>>,
+    hint: impl Into<Cow<'a, str>>,
+    cta: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let mut stack = column![
+        pica_mascot(mode, pose, frame),
+        text(title.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .align_x(Alignment::Center),
+        text(hint.into())
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .align_x(Alignment::Center),
+    ]
+    .spacing(spacing::MD)
+    .align_x(Alignment::Center);
+    if let Some(cta_el) = cta {
+        stack = stack.push(cta_el);
+    }
+    container(stack)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding([spacing::XL, spacing::MD])
+        .into()
+}
+
+/// Calm empty placeholder: centered Geist title and secondary hint with
+/// balanced token padding (no raw fallback glyphs or italic serif copy).
 pub fn empty_state<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     title: &'a str,
@@ -151,43 +213,40 @@ pub fn empty_state<'a, Message: Clone + 'a>(
     let tokens = tokens_for(mode);
     container(
         column![
-            text(ComponentState::NeedsInput.shape_glyph())
-                .font(UI_FONT)
-                .size(typography::LG)
-                .color(parse_hex(tokens.text_muted)),
             text(title)
                 .font(UI_FONT_SEMIBOLD)
-                .size(typography::MD)
-                .color(parse_hex(tokens.text_secondary)),
-            text(hint)
-                .font(EDITORIAL_FONT)
                 .size(typography::BODY)
-                .color(parse_hex(tokens.text_muted)),
+                .color(parse_hex(tokens.text_primary))
+                .align_x(Alignment::Center),
+            text(hint)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .align_x(Alignment::Center),
         ]
         .spacing(spacing::SM)
-        .align_x(iced::Alignment::Center),
+        .align_x(Alignment::Center),
     )
     .width(Length::Fill)
-    .align_x(iced::Alignment::Center)
+    .align_x(Alignment::Center)
     .padding([spacing::LG, spacing::MD])
     .into()
 }
 
-/// Busy placeholder: the `Running` glyph and an uppercase LOADING label.
+/// Calm loading indicator: minimal accent dot + bar with a clean label.
 pub fn loading_state<'a, Message: Clone + 'a>(mode: ThemeMode) -> Element<'a, Message> {
     let tokens = tokens_for(mode);
+    let bar_color = parse_hex(tokens.divider_strong);
     row![
-        text(ComponentState::Running.shape_glyph())
-            .font(UI_FONT)
-            .size(typography::MD)
-            .color(ComponentState::Running.indicator_color(mode)),
-        text("LOADING")
+        container(Space::new().width(AI_DOT_SIZE).height(AI_DOT_SIZE)).style(ai_dot_style(mode)),
+        container(Space::new().width(24.0).height(3.0)).style(segment_cell_style(bar_color)),
+        text("Loading…")
             .font(UI_FONT_SEMIBOLD)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_secondary)),
     ]
     .spacing(spacing::SM)
-    .align_y(iced::Alignment::Center)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -322,6 +381,137 @@ pub fn confirmation_banner<'a, Message: Clone + 'a>(
     .padding([spacing::SMD, spacing::MD])
     .style(confirmation_banner_style(mode))
     .into()
+}
+
+/// Full-width red banner with leading icon, optional action button, and
+/// optional dismiss icon button.
+pub fn error_banner_with_actions<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    message: impl Into<Cow<'a, str>>,
+    action: Option<(&'a str, Message)>,
+    on_dismiss: Option<Message>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.accent_ink);
+    let mut r = row![
+        svg_icon(pack, UiIcon::Exposure, false, 16.0, ink),
+        text(message.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    if let Some((label, msg)) = action {
+        r = r.push(
+            button(
+                text(label)
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::CAPTION)
+                    .color(ink),
+            )
+            .padding([spacing::XS, spacing::SM])
+            .style(ghost_button(mode))
+            .on_press(msg),
+        );
+    }
+    if let Some(dismiss_msg) = on_dismiss {
+        r = r.push(
+            button(
+                container(svg_icon(pack, UiIcon::Close, false, 14.0, ink))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(COMPACT_CLOSE_SIZE)
+            .height(COMPACT_CLOSE_SIZE)
+            .padding(0)
+            .style(ghost_button(mode))
+            .on_press(dismiss_msg),
+        );
+    }
+    container(r)
+        .width(Length::Fill)
+        .padding([spacing::SMD, spacing::MD])
+        .style(error_banner_style(mode))
+        .into()
+}
+
+/// Width of the floating toast card (multiple of 4, on the spacing grid).
+pub const TOAST_WIDTH: f32 = 360.0;
+
+/// Layer-2 toast card matching Mobile's `AppToastHost`: tone-colored border
+/// via [`toast_container_style`], leading [`UiIcon`] (`About` / `Check` /
+/// `Exposure` / `Close`), optional action button `(label, msg)`, and a compact
+/// `UiIcon::Close` dismiss button.
+pub fn toast_card<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    tone: ToastTone,
+    message: impl Into<Cow<'a, str>>,
+    action: Option<(&'a str, Message)>,
+    on_dismiss: Message,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let (icon, signal_ink) = match tone {
+        ToastTone::Info => (UiIcon::About, parse_hex(tokens.text_secondary)),
+        ToastTone::Success => (UiIcon::Check, parse_hex(tokens.success)),
+        ToastTone::Warning => (UiIcon::Exposure, parse_hex(tokens.warning)),
+        ToastTone::Error => (UiIcon::Close, parse_hex(tokens.error)),
+    };
+    let mut header = row![
+        svg_icon(pack, icon, false, 16.0, signal_ink),
+        text(message.into())
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+
+    if let Some((label, msg)) = action {
+        header = header.push(
+            button(
+                text(label)
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_primary)),
+            )
+            .padding([spacing::XS, spacing::SM])
+            .style(ghost_button(mode))
+            .on_press(msg),
+        );
+    }
+
+    header = header.push(
+        button(
+            container(svg_icon(
+                pack,
+                UiIcon::Close,
+                false,
+                14.0,
+                parse_hex(tokens.text_secondary),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .width(COMPACT_CLOSE_SIZE)
+        .height(COMPACT_CLOSE_SIZE)
+        .padding(0)
+        .style(ghost_button(mode))
+        .on_press(on_dismiss),
+    );
+
+    container(header)
+        .width(Length::Fixed(TOAST_WIDTH))
+        .padding([spacing::SMD, spacing::MD])
+        .style(toast_container_style(mode, tone))
+        .into()
 }
 
 /// Indicator-dot footprint inside [`ai_processing_badge`].
@@ -539,5 +729,55 @@ mod tests {
                 parse_hex(tokens.background)
             );
         }
+    }
+
+    #[test]
+    fn mascot_toast_and_error_banner_actions_construct_in_all_modes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            for frame in 0..3 {
+                let _mascot: Element<'static, AppMessage> =
+                    pica_mascot(mode, PicaPose::ForYou, frame);
+                let _empty: Element<'static, AppMessage> = empty_state_with_mascot(
+                    mode,
+                    PicaPose::Library,
+                    frame,
+                    "No captures",
+                    "Save something to see it here.",
+                    None,
+                );
+            }
+            for tone in [
+                ToastTone::Info,
+                ToastTone::Success,
+                ToastTone::Warning,
+                ToastTone::Error,
+            ] {
+                let _toast: Element<'static, AppMessage> = toast_card(
+                    mode,
+                    IconPack::Classic,
+                    tone,
+                    "Saved.",
+                    Some(("Undo", AppMessage::DismissToast)),
+                    AppMessage::DismissToast,
+                );
+                let _toast_plain: Element<'static, AppMessage> = toast_card(
+                    mode,
+                    IconPack::DotMatrix,
+                    tone,
+                    "Done.",
+                    None,
+                    AppMessage::DismissToast,
+                );
+            }
+            let _banner: Element<'static, AppMessage> = error_banner_with_actions(
+                mode,
+                IconPack::Classic,
+                "Disk full",
+                Some(("Retry", AppMessage::DismissToast)),
+                Some(AppMessage::DismissToast),
+            );
+        }
+        assert_eq!(PICA_MASCOT_WIDTH, 130.0);
+        assert_eq!(PICA_MASCOT_HEIGHT, 120.0);
     }
 }

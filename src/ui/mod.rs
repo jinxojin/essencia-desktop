@@ -17,8 +17,8 @@ use crate::app::ipc_runtime::{
 use crate::app::{
     self, APP_TITLE, AiMessage, AiRuntime, AppEffect, AppMessage, AppState, CaptureMessage,
     GlobalHotkeyBackend, GlobalHotkeyBindings, HotkeyCombo, HotkeyEffect, HotkeyMessage, IpcServer,
-    PeerSyncMessage, QuickCaptureField, SidebarMode, StoreOpenTarget, StoreRuntime, ThemeMode,
-    TriggerCommand, VoiceCaptureMode, WorkspaceView, default_ipc_socket_path,
+    PeerSyncMessage, QuickCaptureField, SettingsTab, SidebarMode, StoreOpenTarget, StoreRuntime,
+    ThemeMode, TriggerCommand, VoiceCaptureMode, WorkspaceView, default_ipc_socket_path,
     trigger_to_app_message,
 };
 use crate::ui::keyboard::{keyboard_event_to_message, sidebar_nav_shortcut};
@@ -73,6 +73,8 @@ pub struct LaunchOptions {
     pub query: String,
     /// Capture id selected on boot (`None` = no Detail Inspector open).
     pub selected_capture: Option<String>,
+    /// Optional Settings sub-tab opened on boot (`--settings-tab`).
+    pub settings_tab: Option<SettingsTab>,
     /// Disable spring animation on boot (`--no-motion` → reduced motion).
     pub no_motion: bool,
     /// Custom SQLite database path (`--db <path>`; `None` = OS default).
@@ -97,6 +99,7 @@ impl Default for LaunchOptions {
             overlay: LaunchOverlay::None,
             query: String::new(),
             selected_capture: None,
+            settings_tab: None,
             no_motion: false,
             db_path: None,
             memory: false,
@@ -137,6 +140,15 @@ impl LaunchOptions {
                     Some(value) => options.selected_capture = Some(value),
                     None => eprintln!("essencia: --select expects a capture id"),
                 },
+                "--settings-tab" => {
+                    match args.next().as_deref().and_then(Self::parse_settings_tab) {
+                        Some(tab) => options.settings_tab = Some(tab),
+                        None => eprintln!(
+                            "essencia: --settings-tab expects \
+                             appearance|local-ai|hotkeys|storage|peer-sync|about"
+                        ),
+                    }
+                }
                 "--no-motion" => options.no_motion = true,
                 "--db" => match args.next().filter(|value| !value.trim().is_empty()) {
                     Some(value) => options.db_path = Some(value),
@@ -177,6 +189,19 @@ impl LaunchOptions {
         }
     }
 
+    /// Parse a single `--settings-tab` value; `None` for unknown values.
+    pub fn parse_settings_tab(value: &str) -> Option<SettingsTab> {
+        match value {
+            "appearance" => Some(SettingsTab::Appearance),
+            "local-ai" => Some(SettingsTab::LocalAi),
+            "hotkeys" => Some(SettingsTab::Hotkeys),
+            "storage" => Some(SettingsTab::Storage),
+            "peer-sync" => Some(SettingsTab::PeerSync),
+            "about" => Some(SettingsTab::About),
+            _ => None,
+        }
+    }
+
     /// Resolve the [`StoreOpenTarget`] paired with these options:
     /// `--memory` wins over `--db`; neither flag opens the OS default file.
     pub fn store_target(&self) -> StoreOpenTarget {
@@ -199,6 +224,10 @@ impl LaunchOptions {
         let mut state = app::boot_with_theme(theme);
         state.view = self.view;
         state.reduced_motion = self.no_motion;
+        if let Some(tab) = self.settings_tab {
+            state.view = WorkspaceView::Settings;
+            state.settings_tab = Some(tab);
+        }
         match self.overlay {
             LaunchOverlay::None => {}
             LaunchOverlay::QuickCapture => state.quick_capture_open = true,
@@ -443,6 +472,15 @@ pub struct ShellState {
     /// trigger (`None` = no overlay). Closing it — on modal dismissal or a
     /// close request — clears this field without quitting the daemon.
     pub overlay_window: Option<WindowId>,
+    /// Active 3-frame Pica mascot animation frame (`0..=2`). Reset to `0` on
+    /// view switches and forced to `0` under `reduced_motion`.
+    pub mascot_frame: u8,
+    /// Window focus flag controlling periodic mascot animation ticks
+    /// (defaults to `true` so initial focused launches animate cleanly).
+    pub window_focused: bool,
+    /// Capture id requested via `--select <id>` waiting for the async
+    /// `WorkspaceLoaded` snapshot before selecting.
+    pending_select_id: Option<String>,
 }
 
 impl ShellState {
@@ -465,6 +503,9 @@ impl ShellState {
             main_window: None,
             main_window_focused: false,
             overlay_window: None,
+            mascot_frame: 0,
+            window_focused: true,
+            pending_select_id: None,
         }
     }
 
@@ -473,8 +514,41 @@ impl ShellState {
     pub fn with_live_runtimes(app: AppState, options: &LaunchOptions) -> Self {
         let mut shell = Self::new(app);
         shell.cli = options.clone();
+        shell.pending_select_id = options.selected_capture.clone();
         shell.store = Some(StoreRuntime::new(options.store_target()));
         shell
+    }
+
+    /// True while a Pica mascot empty state may be visible on screen, so the
+    /// periodic mascot timer runs only when needed.
+    pub fn mascot_visible(&self) -> bool {
+        if self.app.search_overlay.search_open {
+            let q = self.app.search_overlay.search_query.trim();
+            if q.is_empty()
+                || (app::search_captures(&self.app, q).is_empty()
+                    && app::search_tasks(&self.app, q).is_empty())
+            {
+                return true;
+            }
+        }
+        match self.app.view {
+            WorkspaceView::ForYou => self.app.captures.is_empty() && self.app.tasks.is_empty(),
+            WorkspaceView::Library => {
+                self.app.captures.is_empty() || app::library_filtered_captures(&self.app).is_empty()
+            }
+            WorkspaceView::Collections => self.app.collections.is_empty(),
+            WorkspaceView::Trash => self.app.trashed_captures.is_empty(),
+            WorkspaceView::Search => {
+                let q = self.app.search_overlay.search_query.trim();
+                q.is_empty()
+                    || (app::search_captures(&self.app, q).is_empty()
+                        && app::search_tasks(&self.app, q).is_empty())
+            }
+            WorkspaceView::Settings => {
+                self.app.settings_tab == Some(SettingsTab::PeerSync)
+                    && self.app.peer_sync.paired_devices.is_empty()
+            }
+        }
     }
 }
 
@@ -524,6 +598,9 @@ pub enum UiMessage {
     /// with the originating [`iced::window::Id`] so a floating overlay
     /// losing focus never aborts a capture the MAIN window holds.
     WindowEvent(WindowId, WindowEventKind),
+    /// Periodic tick advancing the 3-frame Pica mascot animation when
+    /// `!reduced_motion && window_focused && mascot_visible()`.
+    MascotTick,
 }
 
 /// Hold duration (ms) after which an Essential Key press promotes from tap
@@ -907,8 +984,18 @@ fn root_mapped(shell: &ShellState, window: WindowId) -> Element<'_, UiMessage> {
     if shell.overlay_window == Some(window) {
         return views::overlay_window_view(&shell.app, &shell.motion).map(UiMessage::App);
     }
-    views::root_main_window(&shell.app, &shell.motion, shell.overlay_window.is_some())
-        .map(UiMessage::App)
+    let mascot_frame = if shell.app.reduced_motion {
+        0
+    } else {
+        shell.mascot_frame
+    };
+    views::root_main_window_with_mascot(
+        &shell.app,
+        &shell.motion,
+        shell.overlay_window.is_some(),
+        mascot_frame,
+    )
+    .map(UiMessage::App)
 }
 
 /// Runs the Iced 0.14 multi-window [`iced::daemon`]: no window exists until
@@ -1001,6 +1088,12 @@ fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     }
     if should_request_frames(shell) {
         subscriptions.push(iced::window::frames().map(UiMessage::Frame));
+    }
+    if !shell.app.reduced_motion && shell.window_focused && shell.mascot_visible() {
+        subscriptions.push(
+            iced::time::every(Duration::from_millis(motion::MASCOT_FRAME_MS))
+                .map(|_| UiMessage::MascotTick),
+        );
     }
     // Task due reminders (ADR-0010): one `TaskReminderTick` every
     // `TASK_REMINDER_TICK_SECONDS` while the opt-in toggle is on — a
@@ -1154,9 +1247,12 @@ fn share_clipboard_text(state: &AppState, message: &AppMessage) -> Option<String
 /// block (deferred), mirroring the Essential Key hold timer, so building
 /// the task in headless unit tests never needs a live reactor.
 fn toast_expire_task(id: u64) -> Task<AppMessage> {
+    const {
+        assert!(motion::TOAST_AUTO_HIDE_MS == crate::app::INFO_TOAST_TTL_MS);
+    }
     Task::perform(
         async move {
-            tokio::time::sleep(Duration::from_millis(crate::app::INFO_TOAST_TTL_MS)).await;
+            tokio::time::sleep(Duration::from_millis(motion::TOAST_AUTO_HIDE_MS)).await;
             AppMessage::ToastExpire(id)
         },
         |message| message,
@@ -1389,6 +1485,14 @@ fn abort_capture_hold(shell: &mut ShellState) -> Task<UiMessage> {
 pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Noop => Task::none(),
+        UiMessage::MascotTick => {
+            if !shell.app.reduced_motion && shell.window_focused && shell.mascot_visible() {
+                shell.mascot_frame = (shell.mascot_frame + 1) % 3;
+            } else {
+                shell.mascot_frame = 0;
+            }
+            Task::none()
+        }
         UiMessage::IpcTrigger(cmd) => {
             // A global desktop hotkey fired from an external `--trigger`
             // process. While the MAIN window is unfocused the user works in
@@ -1490,6 +1594,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             WindowEventKind::Focused => {
                 if shell.main_window == Some(id) {
                     shell.main_window_focused = true;
+                    shell.window_focused = true;
                     // The focus-time clipboard auto-probe fires only when the
                     // MAIN window gains focus (never the floating popup), and
                     // stays gated by the persisted toggle.
@@ -1508,6 +1613,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             WindowEventKind::Unfocused => {
                 if shell.main_window == Some(id) {
                     shell.main_window_focused = false;
+                    shell.window_focused = false;
                 }
                 // The Essential Key hold aborts only when the window HOLDING
                 // the capture (the popup while one is open, else the main
@@ -1601,8 +1707,13 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // a Spotlight hit hands keyboard focus back to the main window
             // once the floating popup closes.
             let search_hit_activated = matches!(message, AppMessage::OpenSearchResult(_));
+            let view_before = shell.app.view;
             let (ui_task, effects) = update_app(&mut shell.app, message);
-            if workspace_loaded_ok && (shell.cli.dark || shell.cli.no_motion) {
+            if shell.app.view != view_before || shell.app.reduced_motion {
+                shell.mascot_frame = 0;
+            }
+            let mut deferred_tasks: Vec<Task<UiMessage>> = Vec::new();
+            if workspace_loaded_ok {
                 // Session-only CLI overrides beat the persisted preferences
                 // loaded from the store, without touching what is saved.
                 if shell.cli.dark {
@@ -1610,6 +1721,32 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 }
                 if shell.cli.no_motion {
                     shell.app.reduced_motion = true;
+                    shell.mascot_frame = 0;
+                }
+                if let Some(tab) = shell.cli.settings_tab {
+                    shell.app.view = WorkspaceView::Settings;
+                    shell.app.settings_tab = Some(tab);
+                    if tab == SettingsTab::LocalAi
+                        && shell.app.managed_ai.managed_ai_status.is_none()
+                    {
+                        deferred_tasks.push(dispatch_app(
+                            shell,
+                            AppMessage::Ai(AiMessage::AiRefreshManagedStatus),
+                        ));
+                    }
+                }
+                if let Some(id) = shell.pending_select_id.take()
+                    && shell
+                        .app
+                        .captures
+                        .iter()
+                        .chain(shell.app.trashed_captures.iter())
+                        .any(|c| c.id == id)
+                {
+                    deferred_tasks.push(dispatch_app(
+                        shell,
+                        AppMessage::Capture(CaptureMessage::SelectCapture(id)),
+                    ));
                 }
             }
             // Resync after any override; reduced motion snaps so the boot
@@ -1618,7 +1755,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // Layer-2 execution of Hotkey-family effects (Slice 3, ADR-0007):
             // the portal dialog runs against the live runtime, and the Niri
             // Apply maps its outcome back into app-core feedback.
-            let mut tasks: Vec<Task<UiMessage>> = Vec::new();
+            let mut tasks: Vec<Task<UiMessage>> = deferred_tasks;
             // Overlay lifecycle: once BOTH modal dialogs are closed (Esc,
             // Close, Submit, voice stop-and-process, or an activated Search
             // hit), the standalone card the popup renders is gone, so the
@@ -3517,5 +3654,92 @@ mod tests {
         assert!(!overlay_should_close(&shell.app));
         shell.app.search_overlay.search_open = false;
         assert!(overlay_should_close(&shell.app));
+    }
+
+    #[test]
+    fn settings_tab_flag_parses_all_tabs_and_selects_settings_view() {
+        let cases = [
+            ("appearance", SettingsTab::Appearance),
+            ("local-ai", SettingsTab::LocalAi),
+            ("hotkeys", SettingsTab::Hotkeys),
+            ("storage", SettingsTab::Storage),
+            ("peer-sync", SettingsTab::PeerSync),
+            ("about", SettingsTab::About),
+        ];
+        for (flag, expected) in cases {
+            let options = LaunchOptions::parse(args(&["--settings-tab", flag]));
+            assert_eq!(options.settings_tab, Some(expected));
+            let state = options.boot();
+            assert_eq!(state.view, WorkspaceView::Settings);
+            assert_eq!(state.settings_tab, Some(expected));
+        }
+        let invalid = LaunchOptions::parse(args(&["--settings-tab", "bogus"]));
+        assert_eq!(invalid.settings_tab, None);
+    }
+
+    #[test]
+    fn mascot_tick_advances_only_when_visible_focused_and_motion_enabled() {
+        let mut app = LaunchOptions::default().boot();
+        app.view = WorkspaceView::Trash;
+        app.trashed_captures.clear();
+        let mut shell = ShellState::new(app);
+        assert!(shell.window_focused);
+        assert!(shell.mascot_visible());
+
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 1);
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 2);
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 0);
+
+        // View change resets mascot frame to 0.
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 1);
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SelectNav(WorkspaceView::Library)),
+        );
+        assert_eq!(shell.mascot_frame, 0);
+
+        // Reduced motion forces frame 0.
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::SelectNav(WorkspaceView::Trash)),
+        );
+        shell.app.reduced_motion = true;
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 0);
+
+        // Unfocused window pauses mascot tick and resets frame.
+        shell.app.reduced_motion = false;
+        let main = WindowId::unique();
+        shell.main_window = Some(main);
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::WindowEvent(main, WindowEventKind::Unfocused),
+        );
+        assert!(!shell.window_focused);
+        let _ = update_shell(&mut shell, UiMessage::MascotTick);
+        assert_eq!(shell.mascot_frame, 0);
+    }
+
+    #[test]
+    fn pending_select_id_applies_after_workspace_loaded() {
+        let mut capture = app::boot().captures[0].clone();
+        capture.id = "cap-loaded-1".to_owned();
+        let options = LaunchOptions::parse(args(&["--select", "cap-loaded-1"]));
+        let mut shell = ShellState::with_live_runtimes(options.boot(), &options);
+        let mut loaded = sample_store_data(ThemeMode::Light, SidebarMode::Docked, false);
+        loaded.captures.push(capture);
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::WorkspaceLoaded(Ok(loaded))),
+        );
+        assert_eq!(
+            shell.app.selected_capture.as_deref(),
+            Some("cap-loaded-1"),
+            "pending --select id must apply once WorkspaceLoaded arrives"
+        );
     }
 }

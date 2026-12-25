@@ -23,16 +23,20 @@ use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
     AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ClipboardPreview, ContextMenuState,
-    ContextMenuTarget, PeerSyncMessage, PendingPairRequest, SidebarMode, ToastState, ToastTone,
+    ContextMenuTarget, IconPack, PeerSyncMessage, PendingPairRequest, SidebarMode, ToastState,
     ViewLoadState, WorkspaceView,
 };
-use crate::ui::components::controls::{ButtonVariant, action_button};
-use crate::ui::components::feedback::{copyable_error_banner, empty_state, loading_state};
+use crate::ui::components::controls::{ButtonVariant, action_button, svg_icon};
+pub use crate::ui::components::feedback::TOAST_WIDTH;
+use crate::ui::components::feedback::{
+    copyable_error_banner, empty_state, loading_state, toast_card,
+};
 use crate::ui::components::surfaces::{card_button_with_processing, surface_raised_panel};
 pub use crate::ui::components::{
     ModalAnchor, card_button, checkbox_glyph, divider_subtle, list_row_button, modal_overlay,
 };
 use crate::ui::components::{modal_overlay_animated, sidebar_overlay_drawer};
+use crate::ui::icons::UiIcon;
 use crate::ui::motion::{AI_PROCESSING_STATUS, MotionState};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
@@ -152,6 +156,17 @@ pub fn root_main_window<'a>(
     state: &'a AppState,
     motion: &MotionState,
     suppress_modal_overlay: bool,
+) -> Element<'a, AppMessage> {
+    root_main_window_with_mascot(state, motion, suppress_modal_overlay, 0)
+}
+
+/// Root for the MAIN application window carrying the active Pica mascot
+/// animation frame (0..=2; forced to 0 when `reduced_motion` is enabled).
+pub fn root_main_window_with_mascot<'a>(
+    state: &'a AppState,
+    motion: &MotionState,
+    suppress_modal_overlay: bool,
+    _mascot_frame: u8,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
 
@@ -340,26 +355,18 @@ pub fn root_main_window<'a>(
     top
 }
 
-/// Quiet banner for simulated load states (error state is the loud one).
+/// Quiet banner for view load states (error state is the loud one).
 fn view_load_banner<'a>(
     mode: ThemeMode,
     load: &'a ViewLoadState,
 ) -> Option<Element<'a, AppMessage>> {
     match load {
         ViewLoadState::Ready => None,
-        ViewLoadState::Loading => Some(
-            meta_row(
-                mode,
-                "LOADING",
-                "Building this view from local sample data…".to_owned(),
-            )
-            .push(loading_state(mode))
-            .into(),
-        ),
+        ViewLoadState::Loading => Some(loading_state(mode)),
         ViewLoadState::Empty => Some(empty_state(
             mode,
             "Nothing here yet",
-            "Actions would populate this view locally.",
+            "Items you capture will appear here.",
         )),
         ViewLoadState::Error(message) => Some(copyable_error_banner(
             mode,
@@ -810,26 +817,32 @@ pub fn context_menu_target_visible(state: &AppState, target: &ContextMenuTarget)
     }
 }
 
-/// One flat menu row: semibold `BODY` label on the shared
+/// One flat menu row with a leading pack-aware [`UiIcon`] on the shared
 /// [`list_row_button`] chrome; `None` renders it inert.
 fn context_menu_item(
     mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
     label: &'static str,
     on_press: Option<AppMessage>,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let content: Element<'static, AppMessage> = text(label)
-        .font(UI_FONT_SEMIBOLD)
-        .size(typography::BODY)
-        .color(parse_hex(tokens.text_primary))
-        .into();
+    let content = owned_row(vec![
+        svg_icon(pack, icon, false, 16.0, parse_hex(tokens.text_secondary)),
+        text(label)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .into(),
+    ]);
     list_row_button(mode, false, content, on_press)
 }
 
-/// One Share-submenu row: same chrome, indented by one grid step so the
-/// submenu reads nested under the `Share` toggle without new style helpers.
+/// One Share-submenu row: indented by one grid step with a leading [`UiIcon`].
 fn context_menu_subitem(
     mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
     label: &'static str,
     on_press: Option<AppMessage>,
 ) -> Element<'static, AppMessage> {
@@ -839,6 +852,7 @@ fn context_menu_subitem(
         false,
         owned_row(vec![
             container(Space::new()).width(spacing::MD).into(),
+            svg_icon(pack, icon, false, 14.0, parse_hex(tokens.text_secondary)),
             text(label)
                 .font(UI_FONT)
                 .size(typography::BODY)
@@ -863,11 +877,14 @@ pub fn context_menu_overlay<'a>(
     menu: &ContextMenuState,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
+    let pack = state.icon_pack;
     let mut items: Vec<Element<'static, AppMessage>> = Vec::new();
     match &menu.target {
         ContextMenuTarget::Capture(id) => {
             items.push(context_menu_item(
                 mode,
+                pack,
+                UiIcon::Edit,
                 "Edit",
                 Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
                     id.clone(),
@@ -876,12 +893,16 @@ pub fn context_menu_overlay<'a>(
             items.push(divider_subtle(mode).into());
             items.push(context_menu_item(
                 mode,
+                pack,
+                UiIcon::ShareUpload,
                 "Share",
                 Some(AppMessage::ToggleContextShareSubmenu),
             ));
             if menu.share_expanded {
                 items.push(context_menu_subitem(
                     mode,
+                    pack,
+                    UiIcon::Copy,
                     "Copy as Plaintext",
                     Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                         capture_id: id.clone(),
@@ -890,6 +911,8 @@ pub fn context_menu_overlay<'a>(
                 ));
                 items.push(context_menu_subitem(
                     mode,
+                    pack,
+                    UiIcon::ShareMarkdown,
                     "Copy as Markdown",
                     Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
                         capture_id: id.clone(),
@@ -900,6 +923,8 @@ pub fn context_menu_overlay<'a>(
             items.push(divider_subtle(mode).into());
             items.push(context_menu_item(
                 mode,
+                pack,
+                UiIcon::Delete,
                 "Move to Trash",
                 Some(AppMessage::Capture(CaptureMessage::TrashCapture(
                     id.clone(),
@@ -909,12 +934,16 @@ pub fn context_menu_overlay<'a>(
         ContextMenuTarget::Collection(id) => {
             items.push(context_menu_item(
                 mode,
+                pack,
+                UiIcon::ShareUpload,
                 "Share",
                 Some(AppMessage::ToggleContextShareSubmenu),
             ));
             if menu.share_expanded {
                 items.push(context_menu_subitem(
                     mode,
+                    pack,
+                    UiIcon::Copy,
                     "Copy as Plaintext",
                     Some(AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                         collection_id: id.clone(),
@@ -923,6 +952,8 @@ pub fn context_menu_overlay<'a>(
                 ));
                 items.push(context_menu_subitem(
                     mode,
+                    pack,
+                    UiIcon::ShareMarkdown,
                     "Copy as Markdown",
                     Some(AppMessage::Capture(CaptureMessage::CopyCollectionAs {
                         collection_id: id.clone(),
@@ -939,6 +970,8 @@ pub fn context_menu_overlay<'a>(
                 items.push(divider_subtle(mode).into());
                 items.push(context_menu_item(
                     mode,
+                    pack,
+                    UiIcon::Delete,
                     "Delete collection",
                     Some(AppMessage::Capture(CaptureMessage::DeleteCollection(
                         id.clone(),
@@ -969,77 +1002,17 @@ pub fn context_menu_overlay<'a>(
     .into()
 }
 
-/// Width of the floating toast card (multiple of 4, on the spacing grid).
-pub const TOAST_WIDTH: f32 = 360.0;
-
-/// The global floating toast layer (§0): the single toast card pinned to
-/// the window's bottom-right corner above every tab, mirroring Mobile's
-/// `AppToastHost` — tone header, message, then Copy / Dismiss actions.
-/// Red is signal-only: the ERROR header glyph + label carry
-/// `accent_text`, the card itself stays the raised surface with a strong
-/// hairline, `medium` radius, and no shadow. Copy puts the full message
-/// on the clipboard (errors are always copyable); Dismiss is the explicit
-/// close — the only exit for a pinned error toast. Buttons ride
-/// `Secondary`/`Ghost` (never `Execute`: the sidebar keeps the screen's
-/// single yellow fill, §0.1).
+/// The global floating toast layer (§0): delegates to Layer-2
+/// [`toast_card`] pinned bottom-right above every tab.
 pub fn toast_overlay<'a>(state: &'a AppState, toast: &ToastState) -> Element<'a, AppMessage> {
-    let mode = state.theme;
-    let tokens = tokens_for(mode);
-    let is_error = matches!(toast.tone, ToastTone::Error);
-    let signal = if is_error {
-        parse_hex(tokens.accent_text)
-    } else {
-        parse_hex(tokens.text_muted)
-    };
-    let glyph = if is_error {
-        crate::ui::components::state::ComponentState::Error.shape_glyph()
-    } else {
-        crate::ui::components::state::ComponentState::Done.shape_glyph()
-    };
-    let card = surface_raised_panel(
-        mode,
-        column![
-            Row::with_children(vec![
-                text(glyph)
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(signal)
-                    .into(),
-                text(if is_error { "ERROR" } else { "NOTICE" })
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::CAPTION)
-                    .color(signal)
-                    .into(),
-            ])
-            .spacing(spacing::SM)
-            .align_y(Alignment::Center),
-            text(toast.text.clone())
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    "Copy",
-                    Some(AppMessage::CopyToClipboard(toast.text.clone())),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Dismiss",
-                    Some(AppMessage::DismissToast),
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD),
-        ]
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fixed(TOAST_WIDTH));
+    let card = toast_card(
+        state.theme,
+        state.icon_pack,
+        toast.tone,
+        toast.text.clone(),
+        Some(("Copy", AppMessage::CopyToClipboard(toast.text.clone()))),
+        AppMessage::DismissToast,
+    );
     container(card)
         .width(Length::Fill)
         .height(Length::Fill)

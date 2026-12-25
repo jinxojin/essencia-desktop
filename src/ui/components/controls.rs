@@ -5,8 +5,9 @@
 //! no shadows. Primary/selected/active controls invert to monochrome; the
 //! red `error` token appears only on destructive controls.
 
-use crate::app::{AppMessage, SidebarMode, ThemeMode};
-use crate::ui::theme::fonts::{MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::app::{AppMessage, IconPack, SidebarMode, ThemeMode};
+use crate::ui::icons::{UiIcon, icon_bytes};
+use crate::ui::theme::fonts::{MONO_FONT, MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{
     self, chip_style, input_style, selected_chip_style, surface_raised_panel,
 };
@@ -18,7 +19,8 @@ use iced::widget::button::Status as ButtonStatus;
 use iced::widget::toggler::Status as TogglerStatus;
 use iced::widget::tooltip::Position;
 use iced::widget::{
-    Column, Row, Space, button, container, mouse_area, stack, text, text_input, toggler, tooltip,
+    Column, Row, Space, button, column, container, mouse_area, row, stack, text, text_input,
+    toggler, tooltip,
 };
 use iced::widget::{svg, svg::Handle as SvgHandle};
 use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
@@ -79,6 +81,184 @@ pub fn action_button<'a, Message: Clone + 'a>(
     match on_press {
         Some(message) => button.on_press(message),
         None => button,
+    }
+}
+
+/// Renders an embedded icon from [`crate::ui::icons`] tinted to `color`.
+pub fn svg_icon<'a, Message: 'a>(
+    pack: IconPack,
+    icon: UiIcon,
+    selected: bool,
+    size: f32,
+    color: Color,
+) -> Element<'a, Message> {
+    svg(SvgHandle::from_memory(icon_bytes(pack, icon, selected)))
+        .width(size)
+        .height(size)
+        .style(styles::svg_icon_style(color))
+        .into()
+}
+
+/// Resolves the resting icon ink matching a [`ButtonVariant`]'s label color.
+pub(crate) fn variant_icon_ink(mode: ThemeMode, variant: ButtonVariant) -> Color {
+    let tokens = tokens_for(mode);
+    match variant {
+        ButtonVariant::Primary => parse_hex(tokens.background),
+        ButtonVariant::Execute => parse_hex(tokens.essential_yellow_ink),
+        ButtonVariant::Destructive => parse_hex(tokens.accent_ink),
+        ButtonVariant::Secondary | ButtonVariant::Ghost => parse_hex(tokens.text_primary),
+    }
+}
+
+/// A compact square button hosting a pack-aware [`UiIcon`] SVG. `Secondary`
+/// and `Ghost` variants shift the icon ink on hover via
+/// [`styles::svg_icon_style_interactive`]; `on_press: None` disables the
+/// button and halves the icon alpha.
+pub fn svg_icon_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    selected: bool,
+    size: f32,
+    variant: ButtonVariant,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let disabled = on_press.is_none();
+    let alpha = if disabled { 0.5 } else { 1.0 };
+    let scale = |c: Color| Color {
+        a: c.a * alpha,
+        ..c
+    };
+    let icon_el: Element<'a, Message> = match variant {
+        ButtonVariant::Secondary | ButtonVariant::Ghost => {
+            let idle = scale(parse_hex(if selected {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            }));
+            let hover = scale(parse_hex(tokens.text_primary));
+            svg(SvgHandle::from_memory(icon_bytes(pack, icon, selected)))
+                .width(size)
+                .height(size)
+                .style(styles::svg_icon_style_interactive(idle, hover))
+                .into()
+        }
+        _ => svg_icon(
+            pack,
+            icon,
+            selected,
+            size,
+            scale(variant_icon_ink(mode, variant)),
+        ),
+    };
+    let box_size = (size + 12.0).max(ICON_BUTTON_SIZE);
+    let btn = iced::widget::button(
+        container(icon_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(box_size)
+    .height(box_size)
+    .padding(0)
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => btn.on_press(message).into(),
+        None => btn.into(),
+    }
+}
+
+/// A token-styled button pairing a leading pack-aware [`UiIcon`] SVG with a
+/// centered label; `on_press: None` renders it disabled at half alpha.
+pub fn icon_label_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    label: impl Into<Cow<'a, str>>,
+    variant: ButtonVariant,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    let base_ink = variant_icon_ink(mode, variant);
+    let ink = if on_press.is_none() {
+        Color {
+            a: base_ink.a * 0.5,
+            ..base_ink
+        }
+    } else {
+        base_ink
+    };
+    let content = row![
+        svg_icon(pack, icon, false, 16.0, ink),
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .align_x(Alignment::Center),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    let btn = iced::widget::button(
+        container(content)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding([spacing::SM, spacing::MD])
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => btn.on_press(message),
+        None => btn,
+    }
+}
+
+/// Inner `surface_inset` rounded-12px model selector box matching Mobile
+/// Settings: bold title, mono caption subtitle, optional pill badge, and a
+/// trailing `UiIcon::ChevronRight`. `on_press: None` renders it inert.
+pub fn model_selector_box<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    title: impl Into<Cow<'a, str>>,
+    subtitle: impl Into<Cow<'a, str>>,
+    badge: Option<&'a str>,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let labels = column![
+        text(title.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary)),
+        text(subtitle.into())
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_secondary)),
+    ]
+    .spacing(2.0)
+    .width(Length::Fill);
+
+    let mut content = Row::new()
+        .push(labels)
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
+    if let Some(badge_label) = badge {
+        content = content.push(chip(mode, badge_label, false));
+    }
+    content = content.push(svg_icon(
+        pack,
+        UiIcon::ChevronRight,
+        false,
+        16.0,
+        parse_hex(tokens.text_muted),
+    ));
+
+    let btn = button(content)
+        .width(Length::Fill)
+        .padding([spacing::SMD, spacing::MD])
+        .style(styles::model_selector_box_style(mode));
+    match on_press {
+        Some(message) => btn.on_press(message).into(),
+        None => btn.into(),
     }
 }
 
@@ -239,27 +419,20 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
 /// metric this shell uses elsewhere.
 pub const EXPAND_COLLAPSE_SIZE: f32 = 32.0;
 
-/// Pure-Iced plus/minus disclosure glyph for collapsible cards: a flat
-/// `text_secondary` bar, crossed by a vertical bar only while `expanded` is
-/// false (`+` = closed, `−` = open). Built from standard containers — no font
-/// glyph (the bundled fonts carry no chevron character) and no rotation, so
-/// Light, Dark, and ExtraDark render it identically.
-pub fn expand_collapse_glyph<'a, Message: 'a>(
+/// Pack-aware disclosure chevron for collapsible cards: `ChevronDown` when
+/// `expanded` is true, `ChevronRight` when collapsed.
+pub fn expand_collapse_glyph_pack<'a, Message: 'a>(
     mode: ThemeMode,
+    pack: IconPack,
     expanded: bool,
 ) -> Element<'a, Message> {
     let ink = parse_hex(tokens_for(mode).text_secondary);
-    let bar = |width: f32, height: f32| -> Element<'a, Message> {
-        container(Space::new().width(width).height(height))
-            .style(styles::segment_cell_style(ink))
-            .into()
-    };
-    let glyph: Element<'a, Message> = if expanded {
-        stack![bar(12.0, 1.5)].into()
+    let icon = if expanded {
+        UiIcon::ChevronDown
     } else {
-        stack![bar(12.0, 1.5), bar(1.5, 12.0)].into()
+        UiIcon::ChevronRight
     };
-    container(glyph)
+    container(svg_icon(pack, icon, false, 16.0, ink))
         .width(EXPAND_COLLAPSE_SIZE)
         .height(EXPAND_COLLAPSE_SIZE)
         .align_x(Alignment::Center)
@@ -267,18 +440,26 @@ pub fn expand_collapse_glyph<'a, Message: 'a>(
         .into()
 }
 
-/// Ghost disclosure button for a collapsible card header, with the standard
-/// bottom tooltip naming the action (`Show engine configuration` /
-/// `Hide engine configuration`): an icon-only control needs its label where
-/// hover and a screen reader can both reach it.
-pub fn expand_collapse_button<'a, Message: Clone + 'a>(
+/// Disclosure chevron for collapsible cards (`IconPack::Classic` default
+/// wrapper around [`expand_collapse_glyph_pack`]).
+pub fn expand_collapse_glyph<'a, Message: 'a>(
     mode: ThemeMode,
+    expanded: bool,
+) -> Element<'a, Message> {
+    expand_collapse_glyph_pack(mode, IconPack::Classic, expanded)
+}
+
+/// Pack-aware ghost disclosure button for a collapsible card header, with the
+/// standard bottom tooltip naming the action.
+pub fn expand_collapse_button_pack<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
     expanded: bool,
     tooltip_label: &'a str,
     on_press: Message,
 ) -> Element<'a, Message> {
     let button = button(
-        container(expand_collapse_glyph(mode, expanded))
+        container(expand_collapse_glyph_pack(mode, pack, expanded))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -290,6 +471,17 @@ pub fn expand_collapse_button<'a, Message: Clone + 'a>(
     .style(styles::ghost_button(mode))
     .on_press(on_press);
     button_with_tooltip(mode, button.into(), tooltip_label)
+}
+
+/// Ghost disclosure button for a collapsible card header (`IconPack::Classic`
+/// default wrapper around [`expand_collapse_button_pack`]).
+pub fn expand_collapse_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    expanded: bool,
+    tooltip_label: &'a str,
+    on_press: Message,
+) -> Element<'a, Message> {
+    expand_collapse_button_pack(mode, IconPack::Classic, expanded, tooltip_label, on_press)
 }
 
 /// Auxiliary text rendered under a labeled input.
@@ -468,39 +660,28 @@ pub const COMPACT_CLOSE_SIZE: f32 = 28.0;
 /// inside [`search_icon_button`].
 pub const SEARCH_ICON_BOX_SIZE: f32 = 16.0;
 
-/// Bundled crisp monochrome 24x24 stroke glyphs, embedded at compile time
-/// via `include_bytes!` — zero runtime file I/O, shipped inside the binary.
-/// [`styles::svg_icon_style`] re-tints them to any requested ink, so one
-/// asset serves Light, Dark, and ExtraDark identically.
-const SEARCH_SVG: &[u8] = include_bytes!("../../../assets/icons/search.svg");
-const PENCIL_SVG: &[u8] = include_bytes!("../../../assets/icons/pencil.svg");
-const TRASH_SVG: &[u8] = include_bytes!("../../../assets/icons/trash.svg");
-
-/// Crisp magnifying-glass icon: the bundled 24x24 stroke SVG (circle lens +
-/// 45-degree handle) rendered inside [`SEARCH_ICON_BOX_SIZE`] and tinted to
-/// `ink` via [`styles::svg_icon_style`] — vector-sharp at every DPI,
-/// replacing the old 2x2px container-dot stack.
-pub fn search_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    svg(SvgHandle::from_memory(SEARCH_SVG))
-        .width(SEARCH_ICON_BOX_SIZE)
-        .height(SEARCH_ICON_BOX_SIZE)
-        .style(styles::svg_icon_style(ink))
-        .into()
+/// Pack-aware magnifying-glass icon rendered inside [`SEARCH_ICON_BOX_SIZE`].
+pub fn search_icon_pack<'a, Message: 'a>(
+    pack: IconPack,
+    selected: bool,
+    ink: Color,
+) -> Element<'a, Message> {
+    svg_icon(pack, UiIcon::Search, selected, SEARCH_ICON_BOX_SIZE, ink)
 }
 
-/// Pure-Iced 16x16 geometric checkbox: unchecked is a transparent box with a
-/// 1.5px `text_muted` hairline; checked fills with `surface_raised` and shows
-/// a centered 8x8 inner square in `text_muted`. No font glyph is used — the
-/// bundled font carries no checkmark character. This is the settled-form
-/// delegation of [`checkbox_glyph_animated`] at progress `1.0` / `0.0`.
+/// Magnifying-glass icon (`IconPack::Classic` wrapper around
+/// [`search_icon_pack`]).
+pub fn search_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
+    search_icon_pack(IconPack::Classic, false, ink)
+}
+
+/// Pure-Iced 16x16 checkbox with an animated [`UiIcon::Check`] SVG mark.
 pub fn checkbox_glyph(mode: ThemeMode, checked: bool) -> Element<'static, AppMessage> {
     checkbox_glyph_animated(mode, if checked { 1.0 } else { 0.0 })
 }
 
-/// A chip pill that is itself the press target: the button chrome is fully
-/// transparent so the visual pill lives in the inner container
-/// ([`chip_appearance`]) and the whole pill stays clickable with zero extra
-/// padding.
+/// A clickable pill button styled with [`styles::pill_button_style`] — real
+/// hover/pressed feedback and `highlight_fill` / `highlight_ink` when selected.
 pub fn clickable_chip<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     label: impl Into<Cow<'a, str>>,
@@ -508,18 +689,13 @@ pub fn clickable_chip<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     button(
-        container(
-            text(label.into())
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .align_x(Alignment::Center),
-        )
-        .align_x(Alignment::Center)
-        .padding([spacing::XS, spacing::SM])
-        .style(chip_appearance(mode, selected)),
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .align_x(Alignment::Center),
     )
-    .padding(0)
-    .style(styles::transparent_button_style())
+    .padding([spacing::XS, spacing::MD])
+    .style(styles::pill_button_style(mode, selected))
     .on_press(on_press)
     .into()
 }
@@ -530,11 +706,8 @@ pub fn clickable_chip<'a, Message: Clone + 'a>(
 pub const PILL_COUNT_SCALE: f32 = 0.7;
 
 /// Compact clickable filter pill with a raised count after the label —
-/// `Overdue 2`, the `2` smaller and superscript-aligned rather than
-/// parenthesized (mobile official Tasks pill style, 2026-12-14). The whole
-/// pill is the press target and the fill/inversion stays
-/// [`chip_appearance`]; ink always comes from the container's text color, so
-/// a selected pill inverts to monochrome exactly like [`clickable_chip`].
+/// styled with [`styles::pill_button_style`] for real hover/pressed states
+/// and `highlight_fill` / `highlight_ink` when selected.
 pub fn clickable_pill_with_count<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     label: impl Into<Cow<'a, str>>,
@@ -543,43 +716,42 @@ pub fn clickable_pill_with_count<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     button(
-        container(
-            Row::with_children(vec![
-                text(label.into())
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .into(),
-                // Superscript: the smaller count rides the row's top edge,
-                // which is the label's cap line.
-                text(count.to_string())
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL * PILL_COUNT_SCALE)
-                    .into(),
-            ])
-            .align_y(Alignment::Start)
-            .spacing(spacing::XS),
-        )
-        .align_x(Alignment::Center)
-        .padding([spacing::XS, spacing::MD])
-        .style(chip_appearance(mode, selected)),
+        Row::with_children(vec![
+            text(label.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .into(),
+            // Superscript: the smaller count rides the row's top edge,
+            // which is the label's cap line.
+            text(count.to_string())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL * PILL_COUNT_SCALE)
+                .into(),
+        ])
+        .align_y(Alignment::Start)
+        .spacing(spacing::XS),
     )
-    .padding(0)
-    .style(styles::transparent_button_style())
+    .padding([spacing::XS, spacing::MD])
+    .style(styles::pill_button_style(mode, selected))
     .on_press(on_press)
     .into()
 }
 
-/// Companion Search icon button beside `+ Quick capture`: a 36x36 square
-/// hosting [`search_icon`], outlined when idle and raised-filled while the
-/// search modal is open, with a hover `Search` tooltip beneath it.
-pub fn search_icon_button(mode: ThemeMode, active: bool) -> Element<'static, AppMessage> {
+/// Pack-aware companion Search icon button beside `Quick capture`: a 36x36
+/// square hosting [`search_icon_pack`], outlined when idle and raised-filled
+/// while the search modal is open, with a hover `Search` tooltip beneath it.
+pub fn search_icon_button_pack(
+    mode: ThemeMode,
+    pack: IconPack,
+    active: bool,
+) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     let ink = parse_hex(if active {
         tokens.text_primary
     } else {
         tokens.text_secondary
     });
-    let icon_box = container(search_icon(ink))
+    let icon_box = container(search_icon_pack(pack, active, ink))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
@@ -600,19 +772,25 @@ pub fn search_icon_button(mode: ThemeMode, active: bool) -> Element<'static, App
     tooltip(btn, tip, Position::Bottom).into()
 }
 
-/// Compact ghost `×` icon button hugging the `ESC` keycap: a tight 28x28
-/// square with the `×` glyph (U+00D7, never emoji) centered on both axes and
-/// a hover `Close` tooltip beneath it.
-fn compact_close_button(mode: ThemeMode) -> Element<'static, AppMessage> {
+/// Companion Search icon button (`IconPack::Classic` wrapper around
+/// [`search_icon_button_pack`]).
+pub fn search_icon_button(mode: ThemeMode, active: bool) -> Element<'static, AppMessage> {
+    search_icon_button_pack(mode, IconPack::Classic, active)
+}
+
+/// Pack-aware compact ghost close icon button hugging the `ESC` keycap: a
+/// tight 28x28 square hosting [`UiIcon::Close`] with a hover `Close` tooltip.
+pub fn compact_close_icon_button(mode: ThemeMode, pack: IconPack) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let glyph = container(
-        text("×")
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::MD)
-            .color(parse_hex(tokens.text_secondary))
-            .align_x(Alignment::Center),
-    )
+    let glyph = container(svg_icon(
+        pack,
+        UiIcon::Close,
+        false,
+        14.0,
+        parse_hex(tokens.text_secondary),
+    ))
     .width(Length::Fill)
+    .height(Length::Fill)
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
     let btn = button(glyph)
@@ -627,12 +805,26 @@ fn compact_close_button(mode: ThemeMode) -> Element<'static, AppMessage> {
     tooltip(btn, tip, Position::Bottom).into()
 }
 
-/// Modal header dismissal group: `ESC` keycap + compact ghost `×` icon
-/// sitting tightly together with an `XS` gap.
+/// Compact ghost close icon button (`IconPack::Classic` wrapper).
+#[allow(dead_code)]
+fn compact_close_button(mode: ThemeMode) -> Element<'static, AppMessage> {
+    compact_close_icon_button(mode, IconPack::Classic)
+}
+
+/// Pack-aware modal header dismissal group: `ESC` keycap + compact ghost
+/// [`UiIcon::Close`] icon sitting tightly together with an `XS` gap.
+pub fn modal_close_control_pack(mode: ThemeMode, pack: IconPack) -> Row<'static, AppMessage> {
+    Row::with_children(vec![
+        keycap(mode, "ESC"),
+        compact_close_icon_button(mode, pack),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::XS)
+}
+
+/// Modal header dismissal group (`IconPack::Classic` wrapper).
 pub fn modal_close_control(mode: ThemeMode) -> Row<'static, AppMessage> {
-    Row::with_children(vec![keycap(mode, "ESC"), compact_close_button(mode)])
-        .align_y(Alignment::Center)
-        .spacing(spacing::XS)
+    modal_close_control_pack(mode, IconPack::Classic)
 }
 
 /// Fixed square footprint for the sidebar/pin icon buttons — matches the
@@ -795,80 +987,87 @@ pub fn sidebar_dock_button(
 /// [`trash_icon_button`] — the same 16px box as [`sidebar_panel_icon`].
 pub const NEUTRAL_GLYPH_BOX_SIZE: f32 = SIDEBAR_ICON_SIZE;
 
-/// Crisp pencil icon: the bundled 24x24 stroke SVG (sharp tip at the lower
-/// left, 45-degree shaft, ferrule line, rounded joins) rendered inside
-/// [`NEUTRAL_GLYPH_BOX_SIZE`] and tinted to `ink` via
-/// [`styles::svg_icon_style`] — replacing the old dot-matrix shaft stack.
+/// Pack-aware pencil icon rendered inside [`NEUTRAL_GLYPH_BOX_SIZE`].
+pub fn edit_icon_pack<'a, Message: 'a>(pack: IconPack, ink: Color) -> Element<'a, Message> {
+    svg_icon(pack, UiIcon::Edit, false, NEUTRAL_GLYPH_BOX_SIZE, ink)
+}
+
+/// Pack-aware trash-bin icon rendered inside [`NEUTRAL_GLYPH_BOX_SIZE`].
+pub fn trash_icon_pack<'a, Message: 'a>(pack: IconPack, ink: Color) -> Element<'a, Message> {
+    svg_icon(pack, UiIcon::Delete, false, NEUTRAL_GLYPH_BOX_SIZE, ink)
+}
+
+/// Pencil icon (`IconPack::Classic` wrapper around [`edit_icon_pack`]).
 pub fn edit_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    svg(SvgHandle::from_memory(PENCIL_SVG))
-        .width(NEUTRAL_GLYPH_BOX_SIZE)
-        .height(NEUTRAL_GLYPH_BOX_SIZE)
-        .style(styles::svg_icon_style(ink))
-        .into()
+    edit_icon_pack(IconPack::Classic, ink)
 }
 
-/// Crisp trash-bin icon: the bundled 24x24 stroke SVG (lid bar, lid knob,
-/// slightly tapered bin outline, two inner ribs) rendered inside
-/// [`NEUTRAL_GLYPH_BOX_SIZE`] and tinted to `ink` via
-/// [`styles::svg_icon_style`] — replacing the old bar/body container stack.
+/// Trash-bin icon (`IconPack::Classic` wrapper around [`trash_icon_pack`]).
 pub fn trash_icon<'a, Message: 'a>(ink: Color) -> Element<'a, Message> {
-    svg(SvgHandle::from_memory(TRASH_SVG))
-        .width(NEUTRAL_GLYPH_BOX_SIZE)
-        .height(NEUTRAL_GLYPH_BOX_SIZE)
-        .style(styles::svg_icon_style(ink))
-        .into()
+    trash_icon_pack(IconPack::Classic, ink)
 }
 
-/// Neutral Ghost pencil button (inspector `Edit`): 36x36 square hosting
-/// [`edit_icon`] in `text_secondary` ink — never the red `Destructive` fill —
-/// with a hover `Edit capture` tooltip beneath it.
-pub fn edit_icon_button(
+/// Pack-aware neutral Ghost pencil button (inspector `Edit`).
+pub fn edit_icon_button_pack(
     mode: ThemeMode,
+    pack: IconPack,
     on_press: Option<AppMessage>,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     sidebar_ghost_button(
         mode,
-        edit_icon(parse_hex(tokens.text_secondary)),
+        edit_icon_pack(pack, parse_hex(tokens.text_secondary)),
         "Edit capture",
         on_press,
     )
 }
 
-/// Neutral Ghost trash button (inspector soft delete): 36x36 square hosting
-/// [`trash_icon`] in `text_secondary` ink — `Move to Trash` is a reversible
-/// action, so it is deliberately never red — with a hover `Move to Trash`
-/// tooltip beneath it.
-pub fn trash_icon_button(
+/// Neutral Ghost pencil button (`IconPack::Classic` wrapper).
+pub fn edit_icon_button(
     mode: ThemeMode,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    edit_icon_button_pack(mode, IconPack::Classic, on_press)
+}
+
+/// Pack-aware neutral Ghost trash button (inspector soft delete).
+pub fn trash_icon_button_pack(
+    mode: ThemeMode,
+    pack: IconPack,
     on_press: Option<AppMessage>,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     sidebar_ghost_button(
         mode,
-        trash_icon(parse_hex(tokens.text_secondary)),
+        trash_icon_pack(pack, parse_hex(tokens.text_secondary)),
         "Move to Trash",
         on_press,
     )
 }
 
-/// Spring-progress-aware geometric checkbox: the `surface_raised` fill and
-/// the inner ink square fade in proportionally to clamped progress while the
-/// inner square grows from zero size. Overshoot above `1.0` stays clamped for
-/// alpha and undershoot below `0.0` collapses to the empty unchecked box, so
-/// no negative layout length or out-of-range alpha can occur.
-/// `progress = 0.0/1.0` reproduces [`checkbox_glyph`] exactly.
-pub fn checkbox_glyph_animated(mode: ThemeMode, progress: f32) -> Element<'static, AppMessage> {
-    let inner_size = 8.0 * styles::progress_non_negative(progress);
-    let inner: Element<'static, AppMessage> = if inner_size > 0.0 {
-        container(Space::new())
-            .width(inner_size)
-            .height(inner_size)
-            .style(styles::checkbox_inner_animated_style(
-                mode,
-                styles::progress_clamped(progress),
-            ))
-            .into()
+/// Neutral Ghost trash button (`IconPack::Classic` wrapper).
+pub fn trash_icon_button(
+    mode: ThemeMode,
+    on_press: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    trash_icon_button_pack(mode, IconPack::Classic, on_press)
+}
+
+/// Pack-aware spring-progress checkbox rendering [`UiIcon::Check`] SVG tinted
+/// proportionally to clamped `progress`.
+pub fn checkbox_glyph_animated_pack(
+    mode: ThemeMode,
+    pack: IconPack,
+    progress: f32,
+) -> Element<'static, AppMessage> {
+    let p = styles::progress_clamped(progress);
+    let inner: Element<'static, AppMessage> = if p > 0.0 {
+        let base_ink = parse_hex(tokens_for(mode).text_primary);
+        let ink = Color {
+            a: base_ink.a * p,
+            ..base_ink
+        };
+        svg_icon(pack, UiIcon::Check, false, 12.0, ink)
     } else {
         Space::new().into()
     };
@@ -879,6 +1078,12 @@ pub fn checkbox_glyph_animated(mode: ThemeMode, progress: f32) -> Element<'stati
         .align_y(Alignment::Center)
         .style(styles::checkbox_box_animated_style(mode, progress))
         .into()
+}
+
+/// Spring-progress checkbox (`IconPack::Classic` wrapper around
+/// [`checkbox_glyph_animated_pack`]).
+pub fn checkbox_glyph_animated(mode: ThemeMode, progress: f32) -> Element<'static, AppMessage> {
+    checkbox_glyph_animated_pack(mode, IconPack::Classic, progress)
 }
 
 /// The monochrome spring-sliding pill toggle: a token-styled track whose fill
@@ -993,23 +1198,33 @@ mod tests {
         // Icon boxes keep the 16px grid footprint.
         assert_eq!(SEARCH_ICON_BOX_SIZE, 16.0);
         assert_eq!(NEUTRAL_GLYPH_BOX_SIZE, 16.0);
-        // `include_bytes!` embedding: handles are content-hashed, stable per
-        // asset, and distinct across the three glyphs.
-        let search = SvgHandle::from_memory(SEARCH_SVG);
-        let pencil = SvgHandle::from_memory(PENCIL_SVG);
-        let trash = SvgHandle::from_memory(TRASH_SVG);
-        assert_eq!(
-            search,
-            SvgHandle::from_memory(SEARCH_SVG),
-            "handle ids are content-stable"
-        );
-        assert_ne!(search.id(), pencil.id());
-        assert_ne!(pencil.id(), trash.id());
-        assert_ne!(search.id(), trash.id());
-        for mode in MODES {
-            let ink = parse_hex(tokens_for(mode).text_secondary);
-            let _icon: Element<'static, AppMessage> = search_icon(ink);
-            let _button: Element<'static, AppMessage> = search_icon_button(mode, false);
+        for pack in [IconPack::Classic, IconPack::DotMatrix] {
+            let search = SvgHandle::from_memory(icon_bytes(pack, UiIcon::Search, false));
+            let edit = SvgHandle::from_memory(icon_bytes(pack, UiIcon::Edit, false));
+            let trash = SvgHandle::from_memory(icon_bytes(pack, UiIcon::Delete, false));
+            assert_eq!(
+                search,
+                SvgHandle::from_memory(icon_bytes(pack, UiIcon::Search, false)),
+                "handle ids are content-stable"
+            );
+            assert_ne!(search.id(), edit.id());
+            assert_ne!(edit.id(), trash.id());
+            assert_ne!(search.id(), trash.id());
+            for mode in MODES {
+                let ink = parse_hex(tokens_for(mode).text_secondary);
+                let _icon: Element<'static, AppMessage> = search_icon_pack(pack, false, ink);
+                let _button: Element<'static, AppMessage> =
+                    search_icon_button_pack(mode, pack, false);
+                let _close: Element<'static, AppMessage> = compact_close_icon_button(mode, pack);
+                let _selector: Element<'static, AppMessage> = model_selector_box(
+                    mode,
+                    pack,
+                    "Qwen 3",
+                    "4.2 GB · Q4_K_M",
+                    Some("Recommended"),
+                    Some(AppMessage::ToggleTheme),
+                );
+            }
         }
     }
 
