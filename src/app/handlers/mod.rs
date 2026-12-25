@@ -52,6 +52,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 on: state.extra_dark_preferred,
             });
         }
+        AppMessage::SetIconPack(pack) => {
+            state.icon_pack = pack;
+            debug!(icon_pack = pack.as_str(), "icon pack changed");
+            effects.push(AppEffect::StoreSaveIconPack { pack });
+        }
         AppMessage::SelectNav(view) => {
             state.view = view;
             clear_pending_confirmations(state);
@@ -348,6 +353,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.clipboard_preview = data.clipboard_preview;
                 state.theme = data.theme;
                 state.extra_dark_preferred = data.extra_dark_preferred;
+                state.icon_pack = data.icon_pack;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
                 state.clipboard_suggest_enabled = data.clipboard_suggest_enabled;

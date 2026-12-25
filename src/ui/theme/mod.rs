@@ -263,6 +263,65 @@ pub fn theme_for(mode: ThemeMode) -> Theme {
     Theme::custom(name, palette_for(mode))
 }
 
+/// Mobile-parity active highlight fill (never red): Essential Yellow in
+/// Light, crisp near-white inversion in Dark/Extra Dark.
+pub fn highlight_fill(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Light => parse_hex("#F5C400"),
+        ThemeMode::Dark | ThemeMode::ExtraDark => parse_hex("#EDEDED"),
+    }
+}
+
+/// Mobile-parity ink painted on top of [`highlight_fill`].
+pub fn highlight_ink(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Light | ThemeMode::Dark => parse_hex("#111111"),
+        ThemeMode::ExtraDark => parse_hex("#000000"),
+    }
+}
+
+/// Mobile-parity stronger neutral border/glyph grey for crisp separation
+/// without jumping to full primary ink.
+pub fn grey_strong(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Light => parse_hex("#999999"),
+        ThemeMode::Dark => parse_hex("#555555"),
+        ThemeMode::ExtraDark => parse_hex("#4D4D4D"),
+    }
+}
+
+/// Card/panel hairline derived without modifying `design/TOKENS.toml`:
+/// uses `divider_subtle` in Light/Dark and promotes to `divider_strong`
+/// (`#333333`) in Extra Dark so card outlines stay legible on OLED black.
+pub fn card_border(mode: ThemeMode) -> Color {
+    let tokens = tokens_for(mode);
+    match mode {
+        ThemeMode::Light | ThemeMode::Dark => parse_hex(tokens.divider_subtle),
+        ThemeMode::ExtraDark => parse_hex(tokens.divider_strong),
+    }
+}
+
+/// Elevated surface helper for modals/floating panels sitting on the page
+/// background. Fixes Light's inverted `surface_raised` (`#EAEAEA` < `#F2F2F2`
+/// bg) by returning `#FFFFFF` in Light while keeping `surface_raised` in
+/// Dark (`#242424`) and Extra Dark (`#171717`).
+pub fn surface_elevated(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Light => parse_hex("#FFFFFF"),
+        ThemeMode::Dark | ThemeMode::ExtraDark => parse_hex(tokens_for(mode).surface_raised),
+    }
+}
+
+/// Subtle inset surface helper for inner selector boxes sitting inside a
+/// `surface` card: `#F6F6F6` on Light `#FFFFFF` cards (instead of the darker
+/// `#EAEAEA` `surface_raised`), matching `surface_raised` on Dark/Extra Dark.
+pub fn surface_inset(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Light => parse_hex("#F6F6F6"),
+        ThemeMode::Dark | ThemeMode::ExtraDark => parse_hex(tokens_for(mode).surface_raised),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +892,32 @@ mod tests {
             contrast_ratio(LIGHT_TOKENS.text_muted, LIGHT_TOKENS.background) < 3.1,
             "recorded: Light muted/bg measured ≈3.00:1 — zero margin"
         );
+    }
+
+    #[test]
+    fn mobile_parity_derived_helpers_match_expected_colors() {
+        assert_eq!(highlight_fill(ThemeMode::Light), color(0xF5C400));
+        assert_eq!(highlight_fill(ThemeMode::Dark), color(0xEDEDED));
+        assert_eq!(highlight_fill(ThemeMode::ExtraDark), color(0xEDEDED));
+
+        assert_eq!(highlight_ink(ThemeMode::Light), color(0x111111));
+        assert_eq!(highlight_ink(ThemeMode::Dark), color(0x111111));
+        assert_eq!(highlight_ink(ThemeMode::ExtraDark), color(0x000000));
+
+        assert_eq!(grey_strong(ThemeMode::Light), color(0x999999));
+        assert_eq!(grey_strong(ThemeMode::Dark), color(0x555555));
+        assert_eq!(grey_strong(ThemeMode::ExtraDark), color(0x4D4D4D));
+
+        assert_eq!(card_border(ThemeMode::Light), color(0xE2E2E2));
+        assert_eq!(card_border(ThemeMode::Dark), color(0x2A2A2A));
+        assert_eq!(card_border(ThemeMode::ExtraDark), color(0x333333));
+
+        assert_eq!(surface_elevated(ThemeMode::Light), color(0xFFFFFF));
+        assert_eq!(surface_elevated(ThemeMode::Dark), color(0x242424));
+        assert_eq!(surface_elevated(ThemeMode::ExtraDark), color(0x171717));
+
+        assert_eq!(surface_inset(ThemeMode::Light), color(0xF6F6F6));
+        assert_eq!(surface_inset(ThemeMode::Dark), color(0x242424));
+        assert_eq!(surface_inset(ThemeMode::ExtraDark), color(0x171717));
     }
 }

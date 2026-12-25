@@ -597,6 +597,13 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save extra dark",
             ),
+            AppEffect::StoreSaveIconPack { pack } => quiet(
+                store
+                    .save_icon_pack(pack.as_str())
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save icon pack",
+            ),
             AppEffect::StoreSaveSidebarMode { mode } => quiet(
                 store
                     .save_sidebar_mode(mode.label())
@@ -844,8 +851,8 @@ fn quiet(result: Result<(), String>, action: &str) -> Option<AppMessage> {
 mod tests {
     use super::*;
     use crate::app::{
-        AppMessage, Capture, CaptureKind, CaptureMessage, GlobalHotkeyBindings, LocalWorkspaceData,
-        SidebarMode, StoreOpenTarget, ThemeMode,
+        AppMessage, Capture, CaptureKind, CaptureMessage, GlobalHotkeyBindings, IconPack,
+        LocalWorkspaceData, SidebarMode, StoreOpenTarget, ThemeMode,
     };
 
     fn sample_capture(id: &str, title: &str) -> Capture {
@@ -1072,9 +1079,19 @@ mod tests {
                 .await,
             None
         );
+        assert_eq!(
+            runtime
+                .clone()
+                .execute(AppEffect::StoreSaveIconPack {
+                    pack: IconPack::DotMatrix
+                })
+                .await,
+            None
+        );
         let data = loaded(runtime.clone().boot_load().await);
         assert_eq!(data.theme, ThemeMode::Dark);
         assert!(data.extra_dark_preferred);
+        assert_eq!(data.icon_pack, IconPack::DotMatrix);
         assert_eq!(data.sidebar_mode, SidebarMode::Hidden);
         assert!(data.reduced_motion);
         // The extra_dark label survives the theme round trip too.

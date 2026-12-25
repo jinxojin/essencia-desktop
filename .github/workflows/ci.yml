@@ -129,6 +129,13 @@ jobs:
         working-directory: essencia-desktop
         run: cargo fmt --check
 
+      - name: Verify generated icon and mascot SVGs
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: essencia-desktop
+        run: |
+          python3 scripts/gen_icons.py --check
+          python3 scripts/gen_mascots.py --check
+
       - name: Check (all features)
         working-directory: essencia-desktop
         run: cargo check --all-features

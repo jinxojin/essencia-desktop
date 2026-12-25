@@ -4,6 +4,7 @@
 //! `crate::database`, `crate::integrations`, or `crate::services`.
 
 pub mod components;
+pub mod icons;
 pub mod keyboard;
 pub mod motion;
 pub mod theme;
@@ -2784,6 +2785,7 @@ mod tests {
             }),
             theme,
             extra_dark_preferred: theme == ThemeMode::ExtraDark,
+            icon_pack: crate::app::IconPack::Classic,
             sidebar_mode,
             reduced_motion,
             clipboard_suggest_enabled: true,

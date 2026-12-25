@@ -657,6 +657,7 @@ fn sample_local_data() -> LocalWorkspaceData {
         }),
         theme: ThemeMode::Dark,
         extra_dark_preferred: false,
+        icon_pack: IconPack::Classic,
         sidebar_mode: SidebarMode::Hidden,
         reduced_motion: true,
         clipboard_suggest_enabled: true,

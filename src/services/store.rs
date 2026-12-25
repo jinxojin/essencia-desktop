@@ -68,6 +68,8 @@ pub const SETTING_SIDEBAR_MODE: &str = "sidebar_mode";
 pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
 /// Settings key for the nested Extra Dark (OLED) preference.
 pub const SETTING_EXTRA_DARK: &str = "extra_dark";
+/// Settings key for the persisted icon pack label (`"classic"` / `"dot_matrix"`).
+pub const SETTING_ICON_PACK: &str = "icon_pack";
 /// Settings key for the clipboard auto-detect suggestion toggle.
 pub const SETTING_CLIPBOARD_SUGGEST: &str = "clipboard_suggest_enabled";
 /// Settings key for the opt-in task due reminders toggle (`"1"` / `"0"`;
@@ -117,6 +119,8 @@ pub const SETTING_AI_CUSTOM_WHISPER_MODEL: &str = "ai_custom_whisper_model";
 
 /// Default theme label when no setting exists.
 pub const DEFAULT_THEME: &str = "light";
+/// Default icon pack label when no setting exists.
+pub const DEFAULT_ICON_PACK: &str = "classic";
 /// Default sidebar layout label when no setting exists.
 pub const DEFAULT_SIDEBAR_MODE: &str = "docked";
 /// Sidebar layout label for a fully collapsed sidebar.
@@ -231,6 +235,10 @@ pub struct WorkspacePreferences {
     pub theme: String,
     /// Nested Extra Dark (OLED) preference (`true` = OLED tier selected).
     pub extra_dark: bool,
+    /// Icon pack label (`"classic"` or `"dot_matrix"`).
+    /// Snapshots written before this field existed deserialize as `"classic"`.
+    #[serde(default = "icon_pack_default")]
+    pub icon_pack: String,
     /// Sidebar layout label; `"overlay"` is collapsed to `"hidden"`.
     pub sidebar_mode: String,
     /// `true` when motion reduction is on.
@@ -293,6 +301,12 @@ fn clipboard_suggest_enabled_default() -> bool {
     true
 }
 
+/// Icon pack defaults to Classic for preference payloads written before the
+/// field existed.
+fn icon_pack_default() -> String {
+    DEFAULT_ICON_PACK.to_owned()
+}
+
 impl Default for WorkspacePreferences {
     fn default() -> Self {
         let ai = AiConfig::default();
@@ -300,6 +314,7 @@ impl Default for WorkspacePreferences {
         Self {
             theme: DEFAULT_THEME.to_owned(),
             extra_dark: false,
+            icon_pack: DEFAULT_ICON_PACK.to_owned(),
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
             clipboard_suggest_enabled: true,
@@ -2581,6 +2596,11 @@ impl SpaceStore {
             .await
     }
 
+    /// Persist the icon pack label (`"classic"` / `"dot_matrix"`).
+    pub async fn save_icon_pack(&self, pack: &str) -> Result<(), DbError> {
+        self.db.set_setting(SETTING_ICON_PACK, pack).await
+    }
+
     /// Persist the clipboard auto-detect suggestion toggle.
     pub async fn save_clipboard_suggest(&self, on: bool) -> Result<(), DbError> {
         self.db
@@ -2695,6 +2715,9 @@ impl SpaceStore {
                 .map(str::to_owned)
                 .unwrap_or(defaults.theme),
             extra_dark: value(SETTING_EXTRA_DARK) == Some("1"),
+            icon_pack: value(SETTING_ICON_PACK)
+                .map(str::to_owned)
+                .unwrap_or(defaults.icon_pack),
             sidebar_mode: value(SETTING_SIDEBAR_MODE)
                 .map(str::to_owned)
                 .unwrap_or(defaults.sidebar_mode),
@@ -3470,6 +3493,45 @@ mod tests {
         assert_eq!(prefs.sidebar_mode, SIDEBAR_MODE_HIDDEN);
         assert!(prefs.reduced_motion);
         assert_eq!(reopened.load_workspace().await.unwrap().captures.len(), 28);
+        reopened.close().await;
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn icon_pack_defaults_classic_persists_and_survives_reopen() {
+        let path = unique_temp_db_path("icon-pack");
+        let store = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_preferences().await.unwrap().icon_pack,
+            DEFAULT_ICON_PACK
+        );
+        store.save_icon_pack("dot_matrix").await.unwrap();
+        assert_eq!(
+            store.load_preferences().await.unwrap().icon_pack,
+            "dot_matrix"
+        );
+        store.close().await;
+
+        let reopened = SpaceStore::open(StoreOpenMode::File(path.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.load_preferences().await.unwrap().icon_pack,
+            "dot_matrix"
+        );
+        reopened.save_icon_pack("classic").await.unwrap();
+        assert_eq!(
+            reopened.load_preferences().await.unwrap().icon_pack,
+            "classic"
+        );
+        // Legacy preference snapshots without `icon_pack` deserialize to Classic.
+        let prefs_json = serde_json::to_string(&WorkspacePreferences::default()).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&prefs_json).unwrap();
+        raw.as_object_mut().unwrap().remove("icon_pack");
+        let decoded: WorkspacePreferences = serde_json::from_value(raw).unwrap();
+        assert_eq!(decoded.icon_pack, DEFAULT_ICON_PACK);
         reopened.close().await;
         cleanup_db_files(&path);
     }

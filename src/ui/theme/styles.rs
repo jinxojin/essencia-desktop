@@ -20,18 +20,41 @@ use iced::widget::text_input::Status as InputStatus;
 use iced::widget::{button, container, rule, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
-use crate::app::ThemeMode;
+use crate::app::{ThemeMode, ToastTone};
 
 use super::fonts::{DISPLAY_FONT, EDITORIAL_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use super::{motion, parse_hex, radius, tokens_for};
+use super::{
+    card_border, grey_strong, highlight_fill, highlight_ink, motion, parse_hex, radius,
+    surface_elevated, surface_inset, tokens_for,
+};
+
+/// Mobile-parity radius for inner selector boxes and floating toasts sitting
+/// inside `radius::MEDIUM` (20px) cards without altering `radius::SMALL` (6px).
+pub(crate) const INNER_CARD_RADIUS: f32 = 12.0;
+
+/// Pressed-state alpha emphasis — visibly distinct from `motion::HOVER_OPACITY` (0.8).
+pub(crate) const PRESSED_EMPHASIS: f32 = 0.68;
 
 /// Status emphasis per the control rule: full for active, hover fades to
-/// 0.8 (`motion`), disabled renders at 0.5 alpha with no hover emphasis.
+/// 0.8 (`motion`), press deepens to 0.68, disabled renders at 0.5 alpha
+/// with no hover emphasis.
 pub(crate) fn status_emphasis(status: ButtonStatus) -> f32 {
     match status {
         ButtonStatus::Active => 1.0,
-        ButtonStatus::Hovered | ButtonStatus::Pressed => motion::HOVER_OPACITY,
+        ButtonStatus::Hovered => motion::HOVER_OPACITY,
+        ButtonStatus::Pressed => PRESSED_EMPHASIS,
         ButtonStatus::Disabled => 0.5,
+    }
+}
+
+/// Modal scrim color and target alpha matching Mobile parity: pure black at
+/// 0.48 on Light (keeps yellow from turning muddy olive), 0.68 on Dark, and
+/// 0.78 on Extra Dark OLED.
+fn scrim_base_and_alpha(mode: ThemeMode) -> (Color, f32) {
+    match mode {
+        ThemeMode::Light => (Color::BLACK, 0.48),
+        ThemeMode::Dark => (Color::BLACK, 0.68),
+        ThemeMode::ExtraDark => (Color::BLACK, 0.78),
     }
 }
 
@@ -83,14 +106,16 @@ fn flat_container(
     }
 }
 
-/// Base panel: `surface` background, subtle hairline, `medium` radius.
+/// Base panel: `surface` background, `card_border` hairline (`#333333` on
+/// Extra Dark), `medium` radius.
 pub fn surface_panel(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
+    let border = card_border(mode);
     move |_| {
         flat_container(
             Some(parse_hex(tokens.text_primary)),
             Some(parse_hex(tokens.surface)),
-            parse_hex(tokens.divider_subtle),
+            border,
             1.0,
             radius::MEDIUM,
         )
@@ -133,8 +158,8 @@ pub fn confirmation_banner_style(
 
 /// Primary button: monochrome inversion — fill `text_primary`, label
 /// `background`, `text_primary` hairline. Never red: `accent` is a signal
-/// color only (docs/COMPONENTS.md). Hover fades to 0.8; disabled renders at
-/// 0.5 alpha with no hover emphasis.
+/// color only (docs/COMPONENTS.md). Hover fades to 0.8; press deepens the
+/// fill toward `background`; disabled renders at 0.5 alpha with no hover.
 pub fn primary_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
@@ -142,11 +167,18 @@ pub fn primary_button(
     let base = parse_hex(tokens.text_primary);
     let label = parse_hex(tokens.background);
     move |_, status| {
-        let emphasis = status_emphasis(status);
-        let fill = with_alpha(base, emphasis);
+        let (fill, text_color) = match status {
+            ButtonStatus::Active => (base, label),
+            ButtonStatus::Hovered => (
+                with_alpha(base, motion::HOVER_OPACITY),
+                with_alpha(label, motion::HOVER_OPACITY),
+            ),
+            ButtonStatus::Pressed => (mix_colors(base, label, 0.16), label),
+            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+        };
         button::Style {
             background: Some(Background::Color(fill)),
-            text_color: with_alpha(label, emphasis),
+            text_color,
             border: Border {
                 color: fill,
                 width: 1.0,
@@ -159,16 +191,21 @@ pub fn primary_button(
 }
 
 /// Secondary button: outlined control on the current surface tier.
+/// Hover reveals `surface_raised`; press shifts deeper toward
+/// `divider_strong` and tightens the hairline to `grey_strong`.
 pub fn secondary_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
     let tokens = tokens_for(mode);
+    let raised = parse_hex(tokens.surface_raised);
+    let strong = parse_hex(tokens.divider_strong);
+    let pressed_bg = mix_colors(raised, strong, 0.55);
+    let pressed_border = grey_strong(mode);
     move |_, status| {
         let background = match status {
             ButtonStatus::Active | ButtonStatus::Disabled => None,
-            ButtonStatus::Hovered | ButtonStatus::Pressed => {
-                Some(Background::Color(parse_hex(tokens.surface_raised)))
-            }
+            ButtonStatus::Hovered => Some(Background::Color(raised)),
+            ButtonStatus::Pressed => Some(Background::Color(pressed_bg)),
         };
         let disabled_factor = if matches!(status, ButtonStatus::Disabled) {
             0.5
@@ -176,7 +213,11 @@ pub fn secondary_button(
             1.0
         };
         let mut border = token_border(tokens.divider_strong, 1.0, radius::SMALL);
-        border.color = with_alpha(border.color, disabled_factor);
+        if matches!(status, ButtonStatus::Pressed) {
+            border.color = pressed_border;
+        } else {
+            border.color = with_alpha(border.color, disabled_factor);
+        }
         button::Style {
             background,
             text_color: with_alpha(parse_hex(tokens.text_primary), disabled_factor),
@@ -187,26 +228,30 @@ pub fn secondary_button(
     }
 }
 
-/// Ghost button: borderless text-only control; hover reveals `surface_raised`.
+/// Ghost button: borderless text-only control; hover reveals `surface_raised`,
+/// press shifts deeper toward `divider_strong` and promotes ink to
+/// `text_primary`.
 pub fn ghost_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
     let tokens = tokens_for(mode);
+    let raised = parse_hex(tokens.surface_raised);
+    let strong = parse_hex(tokens.divider_strong);
+    let pressed_bg = mix_colors(raised, strong, 0.55);
+    let primary_ink = parse_hex(tokens.text_primary);
     move |_, status| {
-        let background = match status {
-            ButtonStatus::Active | ButtonStatus::Disabled => None,
-            ButtonStatus::Hovered | ButtonStatus::Pressed => {
-                Some(Background::Color(parse_hex(tokens.surface_raised)))
-            }
-        };
-        let disabled_factor = if matches!(status, ButtonStatus::Disabled) {
-            0.5
-        } else {
-            1.0
+        let (background, text_color) = match status {
+            ButtonStatus::Active => (None, parse_hex(tokens.text_secondary)),
+            ButtonStatus::Disabled => (None, with_alpha(parse_hex(tokens.text_secondary), 0.5)),
+            ButtonStatus::Hovered => (
+                Some(Background::Color(raised)),
+                parse_hex(tokens.text_secondary),
+            ),
+            ButtonStatus::Pressed => (Some(Background::Color(pressed_bg)), primary_ink),
         };
         button::Style {
             background,
-            text_color: with_alpha(parse_hex(tokens.text_secondary), disabled_factor),
+            text_color,
             border: token_border(tokens.divider_subtle, 0.0, radius::SMALL),
             shadow: no_shadow(),
             snap: false,
@@ -215,21 +260,22 @@ pub fn ghost_button(
 }
 
 /// Quiet button: the understated tertiary action — borderless, no fill while
-/// idle, `text_muted` ink (dimmed through the shared emphasis curve), and a
-/// faint `surface_raised` wash only on hover/press. Reserved for auxiliary
-/// controls like the Spotlight `Clear` so they never compete with Ghost or
-/// Secondary actions. Radius `SMALL`, no shadow.
+/// idle, `text_muted` ink (dimmed through the shared emphasis curve), a faint
+/// `surface_raised` wash on hover, and a deeper `divider_strong` shift on
+/// press. Reserved for auxiliary controls like the Spotlight `Clear` so they
+/// never compete with Ghost or Secondary actions. Radius `SMALL`, no shadow.
 pub fn quiet_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
     let tokens = tokens_for(mode);
     let ink = parse_hex(tokens.text_muted);
+    let raised = parse_hex(tokens.surface_raised);
+    let pressed_bg = mix_colors(raised, parse_hex(tokens.divider_strong), 0.55);
     move |_, status| {
         let background = match status {
             ButtonStatus::Active | ButtonStatus::Disabled => None,
-            ButtonStatus::Hovered | ButtonStatus::Pressed => {
-                Some(Background::Color(parse_hex(tokens.surface_raised)))
-            }
+            ButtonStatus::Hovered => Some(Background::Color(raised)),
+            ButtonStatus::Pressed => Some(Background::Color(pressed_bg)),
         };
         button::Style {
             background,
@@ -243,19 +289,28 @@ pub fn quiet_button(
 
 /// Destructive button: the `error` signal fill with `accent_ink` text.
 /// Reserved for confirmations with consequences, never decoration.
-/// Disabled renders at 0.5 alpha, per the shared control rule.
+/// Hover fades to 0.8; press darkens the fill; disabled renders at 0.5 alpha.
 pub fn destructive_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
     let tokens = tokens_for(mode);
+    let base = parse_hex(tokens.error);
+    let label = parse_hex(tokens.accent_ink);
     move |_, status| {
-        let emphasis = status_emphasis(status);
-        let base = with_alpha(parse_hex(tokens.error), emphasis);
+        let (fill, text_color) = match status {
+            ButtonStatus::Active => (base, label),
+            ButtonStatus::Hovered => (
+                with_alpha(base, motion::HOVER_OPACITY),
+                with_alpha(label, motion::HOVER_OPACITY),
+            ),
+            ButtonStatus::Pressed => (mix_colors(base, Color::BLACK, 0.18), label),
+            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+        };
         button::Style {
-            background: Some(Background::Color(base)),
-            text_color: with_alpha(parse_hex(tokens.accent_ink), emphasis),
+            background: Some(Background::Color(fill)),
+            text_color,
             border: Border {
-                color: base,
+                color: fill,
                 width: 1.0,
                 radius: radius::SMALL.into(),
             },
@@ -267,8 +322,9 @@ pub fn destructive_button(
 
 /// Execute button: the Essential Yellow action fill with `essential_yellow_ink`
 /// (#111111) text and a matching 1px border at the same emphasized fill color.
-/// Hover emphasis 0.8, disabled 0.5 alpha, radius `SMALL`, zero shadow — the
-/// shared control rule applied to the single accent fill in the palette.
+/// Hover emphasis 0.8, press deepens toward `essential_yellow_ink`, disabled
+/// 0.5 alpha, radius `SMALL`, zero shadow — the shared control rule applied
+/// to the single accent fill in the palette.
 pub fn execute_button(
     mode: ThemeMode,
 ) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
@@ -276,11 +332,18 @@ pub fn execute_button(
     let base = parse_hex(tokens.essential_yellow);
     let label = parse_hex(tokens.essential_yellow_ink);
     move |_, status| {
-        let emphasis = status_emphasis(status);
-        let fill = with_alpha(base, emphasis);
+        let (fill, text_color) = match status {
+            ButtonStatus::Active => (base, label),
+            ButtonStatus::Hovered => (
+                with_alpha(base, motion::HOVER_OPACITY),
+                with_alpha(label, motion::HOVER_OPACITY),
+            ),
+            ButtonStatus::Pressed => (mix_colors(base, label, 0.14), label),
+            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+        };
         button::Style {
             background: Some(Background::Color(fill)),
-            text_color: with_alpha(label, emphasis),
+            text_color,
             border: Border {
                 color: fill,
                 width: 1.0,
@@ -399,18 +462,216 @@ pub fn audio_seek_style(
     }
 }
 
-/// Chip / pill: `surface_raised` fill, subtle hairline, full-round radius.
+/// Chip / pill: `surface_raised` fill, `card_border` hairline, full-round radius.
 pub fn chip_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
+    let border = card_border(mode);
     move |_| {
         flat_container(
             Some(parse_hex(tokens.text_secondary)),
             Some(parse_hex(tokens.surface_raised)),
-            parse_hex(tokens.divider_subtle),
+            border,
             1.0,
             radius::PILL,
         )
     }
+}
+
+/// Hover-capable filter pill / chip button (Mobile parity): uses
+/// [`highlight_fill`] / [`highlight_ink`] when selected, and crisp
+/// [`card_border`] + hover tint when unselected.
+pub fn pill_button_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let sel_fill = highlight_fill(mode);
+    let sel_ink = highlight_ink(mode);
+    let idle_fill = parse_hex(tokens.surface);
+    let hover_fill = surface_inset(mode);
+    let pressed_fill = mix_colors(hover_fill, parse_hex(tokens.divider_strong), 0.35);
+    let idle_border = card_border(mode);
+    let strong_border = parse_hex(tokens.divider_strong);
+    let idle_ink = parse_hex(tokens.text_secondary);
+    let active_ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        if selected {
+            let (fill, text_color) = match status {
+                ButtonStatus::Active => (sel_fill, sel_ink),
+                ButtonStatus::Hovered => (
+                    with_alpha(sel_fill, motion::HOVER_OPACITY),
+                    with_alpha(sel_ink, motion::HOVER_OPACITY),
+                ),
+                ButtonStatus::Pressed => (mix_colors(sel_fill, sel_ink, 0.12), sel_ink),
+                ButtonStatus::Disabled => (with_alpha(sel_fill, 0.5), with_alpha(sel_ink, 0.5)),
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color,
+                border: Border {
+                    color: fill,
+                    width: 1.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        } else {
+            let (fill, border_color, text_color) = match status {
+                ButtonStatus::Active => (idle_fill, idle_border, idle_ink),
+                ButtonStatus::Hovered => (hover_fill, strong_border, active_ink),
+                ButtonStatus::Pressed => (pressed_fill, grey_strong(mode), active_ink),
+                ButtonStatus::Disabled => (
+                    with_alpha(idle_fill, 0.5),
+                    with_alpha(idle_border, 0.5),
+                    with_alpha(idle_ink, 0.5),
+                ),
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color,
+                border: Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        }
+    }
+}
+
+/// Sidebar navigation pill: filled [`highlight_fill`] / [`highlight_ink`]
+/// when active, clean borderless hover tint when inactive (no heavy outline
+/// box). Radius `PILL`, zero shadow.
+pub fn sidebar_nav_pill_style(
+    mode: ThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let sel_fill = highlight_fill(mode);
+    let sel_ink = highlight_ink(mode);
+    let hover_fill = surface_inset(mode);
+    let pressed_fill = mix_colors(hover_fill, parse_hex(tokens.divider_strong), 0.45);
+    let idle_ink = parse_hex(tokens.text_secondary);
+    let primary_ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        if active {
+            let (fill, text_color) = match status {
+                ButtonStatus::Active => (sel_fill, sel_ink),
+                ButtonStatus::Hovered => (with_alpha(sel_fill, motion::HOVER_OPACITY), sel_ink),
+                ButtonStatus::Pressed => (mix_colors(sel_fill, sel_ink, 0.12), sel_ink),
+                ButtonStatus::Disabled => (with_alpha(sel_fill, 0.5), with_alpha(sel_ink, 0.5)),
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        } else {
+            let (background, text_color) = match status {
+                ButtonStatus::Active => (None, idle_ink),
+                ButtonStatus::Hovered => (Some(Background::Color(hover_fill)), primary_ink),
+                ButtonStatus::Pressed => (Some(Background::Color(pressed_fill)), primary_ink),
+                ButtonStatus::Disabled => (None, with_alpha(idle_ink, 0.5)),
+            };
+            button::Style {
+                background,
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        }
+    }
+}
+
+/// Inner model-selector card sitting inside a `surface` panel: subtle
+/// [`surface_inset`] fill, `12px` inner-card radius, crisp [`card_border`],
+/// hover lift to `divider_strong`, pressed deeper tint.
+pub fn model_selector_box_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let base_fill = surface_inset(mode);
+    let strong = parse_hex(tokens.divider_strong);
+    let hover_fill = mix_colors(base_fill, strong, 0.18);
+    let pressed_fill = mix_colors(base_fill, strong, 0.42);
+    let idle_border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        let (fill, border_color, text_color) = match status {
+            ButtonStatus::Active => (base_fill, idle_border, ink),
+            ButtonStatus::Hovered => (hover_fill, strong, ink),
+            ButtonStatus::Pressed => (pressed_fill, grey_strong(mode), ink),
+            ButtonStatus::Disabled => (
+                with_alpha(base_fill, 0.5),
+                with_alpha(idle_border, 0.5),
+                with_alpha(ink, 0.5),
+            ),
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: INNER_CARD_RADIUS.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Floating toast container styled by [`ToastTone`]: [`surface_elevated`]
+/// fill, semantic hairline (`card_border` for Info, `success`/`warning`/
+/// `error` tokens for status tones), `12px` radius, zero shadow.
+pub fn toast_container_style(
+    mode: ThemeMode,
+    tone: ToastTone,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_elevated(mode);
+    let border = match tone {
+        ToastTone::Info => card_border(mode),
+        ToastTone::Success => parse_hex(tokens.success),
+        ToastTone::Warning => parse_hex(tokens.warning),
+        ToastTone::Error => parse_hex(tokens.error),
+    };
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, INNER_CARD_RADIUS)
+}
+
+/// Red signal live-recording pill strip (deliberately distinct from
+/// [`ai_badge_style`]'s Essential Yellow processing badge). Solid `accent`
+/// fill with `accent_ink` guarantees WCAG AA body contrast across all modes.
+pub fn recording_pill_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = parse_hex(tokens.accent);
+    let ink = parse_hex(tokens.accent_ink);
+    move |_| flat_container(Some(ink), Some(bg), bg, 1.0, radius::PILL)
+}
+
+/// Clean transparent container wrapping Pica mascot SVGs (no fill, border,
+/// radius, or shadow).
+pub fn mascot_container_style(
+    _mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| flat_container(None, None, Color::TRANSPARENT, 0.0, radius::NONE)
 }
 
 /// Segmented-meter cell: flat `color` fill, flush same-color border at zero
@@ -506,18 +767,16 @@ pub fn shell_panel_style(
     move |_| flat_container(Some(ink), Some(bg), divider, 0.0, radius::NONE)
 }
 
-/// The modal dialog card itself (not the backdrop): `surface` on light,
-/// `surface_raised` on dark, a `text_muted` hairline, radius `MEDIUM`.
+/// The modal dialog card itself (not the backdrop): [`surface_elevated`]
+/// fill (`#FFFFFF` Light, `#242424` Dark, `#171717` Extra Dark) and a
+/// [`card_border`] hairline (visible `#333333` on Extra Dark), radius
+/// `MEDIUM`.
 pub fn modal_card_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    let card_bg = parse_hex(if mode == ThemeMode::Light {
-        tokens.surface
-    } else {
-        tokens.surface_raised
-    });
-    let border = parse_hex(tokens.text_muted);
+    let card_bg = surface_elevated(mode);
+    let border = card_border(mode);
     move |_| {
         flat_container(
             Some(parse_hex(tokens.text_primary)),
@@ -529,18 +788,15 @@ pub fn modal_card_style(
     }
 }
 
-/// The scrim behind a centered modal. Light mode dims with `text_display` at
-/// 0.36 alpha; dark mode dims with `background` at 0.72 alpha so the shell
-/// stays legible beneath the card.
+/// The scrim behind a centered modal: pure black at `0.48` alpha on Light
+/// (keeps Essential Yellow clean instead of muddy olive), `0.68` on Dark,
+/// and `0.78` on Extra Dark OLED.
 pub fn modal_scrim_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    let scrim = if mode == ThemeMode::Light {
-        with_alpha(parse_hex(tokens.text_display), 0.36)
-    } else {
-        with_alpha(parse_hex(tokens.background), 0.72)
-    };
+    let (base, alpha) = scrim_base_and_alpha(mode);
+    let scrim = with_alpha(base, alpha);
     move |_| {
         flat_container(
             Some(parse_hex(tokens.text_primary)),
@@ -598,6 +854,20 @@ pub fn transparent_button_style()
 /// button chrome, never by the glyph.
 pub fn svg_icon_style(ink: Color) -> impl Fn(&Theme, SvgStatus) -> svg::Style + Copy + 'static {
     move |_, _| svg::Style { color: Some(ink) }
+}
+
+/// Interactive monochrome SVG tint that shifts from `idle_ink` to `hover_ink`
+/// when hovered (using `svg::Status::Hovered`).
+pub fn svg_icon_style_interactive(
+    idle_ink: Color,
+    hover_ink: Color,
+) -> impl Fn(&Theme, SvgStatus) -> svg::Style + Copy + 'static {
+    move |_, status| svg::Style {
+        color: Some(match status {
+            SvgStatus::Hovered => hover_ink,
+            SvgStatus::Idle => idle_ink,
+        }),
+    }
 }
 
 /// The sidebar Search action button: idle it sits on `surface` with a
@@ -721,8 +991,8 @@ pub fn processing_card_button_style(
 }
 
 /// Token button style for capture cards: `surface` fill (raised tier when
-/// selected), `divider_subtle` hairline (brightening to `divider_strong` on
-/// hover and when selected), radius `MEDIUM`, no shadow.
+/// selected), [`card_border`] hairline (`#333333` on Extra Dark, brightening
+/// to `divider_strong` on hover and when selected), radius `MEDIUM`, no shadow.
 pub fn card_button_style(
     mode: ThemeMode,
     selected: bool,
@@ -733,7 +1003,7 @@ pub fn card_button_style(
     } else {
         tokens.surface
     });
-    let idle_border = parse_hex(tokens.divider_subtle);
+    let idle_border = card_border(mode);
     let strong_border = parse_hex(tokens.divider_strong);
     let ink = parse_hex(tokens.text_primary);
     move |_, status| {
@@ -742,7 +1012,12 @@ pub fn card_button_style(
             background: Some(Background::Color(with_alpha(fill, emphasis))),
             text_color: ink,
             border: Border {
-                color: if selected || matches!(status, iced::widget::button::Status::Hovered) {
+                color: if selected
+                    || matches!(
+                        status,
+                        iced::widget::button::Status::Hovered
+                            | iced::widget::button::Status::Pressed
+                    ) {
                     strong_border
                 } else {
                     idle_border
@@ -863,11 +1138,7 @@ pub fn modal_scrim_alpha_style(
     progress: f32,
 ) -> impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static {
     let tokens = tokens_for(mode);
-    let (base, base_alpha) = if mode == ThemeMode::Light {
-        (parse_hex(tokens.text_display), 0.36)
-    } else {
-        (parse_hex(tokens.background), 0.72)
-    };
+    let (base, base_alpha) = scrim_base_and_alpha(mode);
     let alpha = base_alpha * progress_clamped(progress);
     move |_| {
         flat_container(
@@ -1400,14 +1671,13 @@ mod tests {
 
     #[test]
     fn modal_scrim_and_card_follow_the_two_mode_contract() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
             let theme = theme_for(mode);
-            let tokens = tokens_for(mode);
             let scrim = modal_scrim_style(mode)(&theme);
             assert_eq!(scrim.shadow, no_shadow());
             assert_eq!(scrim.border.radius, radius::NONE.into());
             let card = modal_card_style(mode)(&theme);
-            assert_eq!(card.border.color, hex(tokens.text_muted));
+            assert_eq!(card.border.color, card_border(mode));
             assert_eq!(card.border.width, 1.0);
             assert_eq!(card.border.radius, radius::MEDIUM.into());
             assert_eq!(card.shadow, no_shadow());
@@ -1415,26 +1685,29 @@ mod tests {
         let light = theme_for(ThemeMode::Light);
         assert_eq!(
             modal_scrim_style(ThemeMode::Light)(&light).background,
-            Some(Background::Color(with_alpha(
-                hex(LIGHT_TOKENS.text_display),
-                0.36
-            )))
+            Some(Background::Color(with_alpha(Color::BLACK, 0.48)))
         );
         assert_eq!(
             modal_card_style(ThemeMode::Light)(&light).background,
-            Some(Background::Color(hex(LIGHT_TOKENS.surface)))
+            Some(Background::Color(hex("#FFFFFF")))
         );
         let dark = theme_for(ThemeMode::Dark);
         assert_eq!(
             modal_scrim_style(ThemeMode::Dark)(&dark).background,
-            Some(Background::Color(with_alpha(
-                hex(DARK_TOKENS.background),
-                0.72
-            )))
+            Some(Background::Color(with_alpha(Color::BLACK, 0.68)))
         );
         assert_eq!(
             modal_card_style(ThemeMode::Dark)(&dark).background,
             Some(Background::Color(hex(DARK_TOKENS.surface_raised)))
+        );
+        let extra = theme_for(ThemeMode::ExtraDark);
+        assert_eq!(
+            modal_scrim_style(ThemeMode::ExtraDark)(&extra).background,
+            Some(Background::Color(with_alpha(Color::BLACK, 0.78)))
+        );
+        assert_eq!(
+            modal_card_style(ThemeMode::ExtraDark)(&extra).border.color,
+            hex("#333333")
         );
     }
 
@@ -1631,15 +1904,13 @@ mod tests {
 
     #[test]
     fn animated_scrim_scales_alpha_and_clamps_overshoot() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for (mode, base_alpha) in [
+            (ThemeMode::Light, 0.48),
+            (ThemeMode::Dark, 0.68),
+            (ThemeMode::ExtraDark, 0.78),
+        ] {
             let theme = theme_for(mode);
-            let tokens = tokens_for(mode);
-            let base = if mode == ThemeMode::Light {
-                hex(tokens.text_display)
-            } else {
-                hex(tokens.background)
-            };
-            let base_alpha = if mode == ThemeMode::Light { 0.36 } else { 0.72 };
+            let base = Color::BLACK;
 
             let at_zero = modal_scrim_alpha_style(mode, 0.0)(&theme);
             let Background::Color(zero) = at_zero.background.unwrap() else {
@@ -1989,6 +2260,141 @@ mod tests {
             let hovered = svg_icon_style(ink)(&theme, SvgStatus::Hovered);
             assert_eq!(idle.color, Some(ink), "idle must tint with the ink");
             assert_eq!(hovered.color, Some(ink), "hover keeps the same ink");
+        }
+    }
+
+    #[test]
+    fn pressed_status_is_distinct_across_all_button_variants() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let checks = [
+                (
+                    "primary",
+                    primary_button(mode)(&theme, ButtonStatus::Hovered),
+                    primary_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+                (
+                    "secondary",
+                    secondary_button(mode)(&theme, ButtonStatus::Hovered),
+                    secondary_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+                (
+                    "ghost",
+                    ghost_button(mode)(&theme, ButtonStatus::Hovered),
+                    ghost_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+                (
+                    "quiet",
+                    quiet_button(mode)(&theme, ButtonStatus::Hovered),
+                    quiet_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+                (
+                    "destructive",
+                    destructive_button(mode)(&theme, ButtonStatus::Hovered),
+                    destructive_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+                (
+                    "execute",
+                    execute_button(mode)(&theme, ButtonStatus::Hovered),
+                    execute_button(mode)(&theme, ButtonStatus::Pressed),
+                ),
+            ];
+            for (name, hovered, pressed) in checks {
+                assert_ne!(
+                    hovered.background, pressed.background,
+                    "{mode:?} {name} Pressed fill must differ from Hovered"
+                );
+                assert_eq!(pressed.shadow, no_shadow());
+            }
+        }
+    }
+
+    #[test]
+    fn new_wave_styles_are_token_derived_and_shadowless() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = theme_for(mode);
+            let tokens = tokens_for(mode);
+
+            let pill_on = pill_button_style(mode, true)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                pill_on.background,
+                Some(Background::Color(highlight_fill(mode)))
+            );
+            assert_eq!(pill_on.text_color, highlight_ink(mode));
+            assert_eq!(pill_on.shadow, no_shadow());
+            let pill_off = pill_button_style(mode, false)(&theme, ButtonStatus::Active);
+            let pill_off_hover = pill_button_style(mode, false)(&theme, ButtonStatus::Hovered);
+            assert_eq!(pill_off.border.color, card_border(mode));
+            assert_ne!(pill_off.background, pill_off_hover.background);
+
+            let nav_on = sidebar_nav_pill_style(mode, true)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                nav_on.background,
+                Some(Background::Color(highlight_fill(mode)))
+            );
+            assert_eq!(nav_on.text_color, highlight_ink(mode));
+            assert_eq!(nav_on.border.width, 0.0);
+            let nav_off = sidebar_nav_pill_style(mode, false)(&theme, ButtonStatus::Active);
+            let nav_off_hover = sidebar_nav_pill_style(mode, false)(&theme, ButtonStatus::Hovered);
+            assert_eq!(nav_off.background, None);
+            assert!(nav_off_hover.background.is_some());
+            assert_eq!(nav_off.border.width, 0.0);
+
+            let selector = model_selector_box_style(mode)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                selector.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(selector.border.color, card_border(mode));
+            assert_eq!(selector.border.radius, 12.0.into());
+            assert_eq!(selector.shadow, no_shadow());
+
+            let toast_info = toast_container_style(mode, ToastTone::Info)(&theme);
+            assert_eq!(
+                toast_info.background,
+                Some(Background::Color(surface_elevated(mode)))
+            );
+            assert_eq!(toast_info.border.color, card_border(mode));
+            assert_eq!(
+                toast_container_style(mode, ToastTone::Success)(&theme)
+                    .border
+                    .color,
+                hex(tokens.success)
+            );
+            assert_eq!(
+                toast_container_style(mode, ToastTone::Warning)(&theme)
+                    .border
+                    .color,
+                hex(tokens.warning)
+            );
+            assert_eq!(
+                toast_container_style(mode, ToastTone::Error)(&theme)
+                    .border
+                    .color,
+                hex(tokens.error)
+            );
+
+            let rec = recording_pill_style(mode)(&theme);
+            assert_eq!(rec.background, Some(Background::Color(hex(tokens.accent))));
+            assert_eq!(rec.text_color, Some(hex(tokens.accent_ink)));
+            assert_eq!(rec.border.radius, radius::PILL.into());
+            assert_ne!(rec.background, ai_badge_style(mode)(&theme).background);
+
+            let mascot = mascot_container_style(mode)(&theme);
+            assert_eq!(mascot.background, None);
+            assert_eq!(mascot.border.width, 0.0);
+            assert_eq!(mascot.shadow, no_shadow());
+
+            let idle_ink = hex(tokens.text_secondary);
+            let hover_ink = hex(tokens.text_primary);
+            assert_eq!(
+                svg_icon_style_interactive(idle_ink, hover_ink)(&theme, SvgStatus::Idle).color,
+                Some(idle_ink)
+            );
+            assert_eq!(
+                svg_icon_style_interactive(idle_ink, hover_ink)(&theme, SvgStatus::Hovered).color,
+                Some(hover_ink)
+            );
         }
     }
 }

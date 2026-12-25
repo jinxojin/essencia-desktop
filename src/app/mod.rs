@@ -34,7 +34,7 @@ pub use domain::{
     BackupExportOutcome, BackupImportOutcome, Capture, CaptureKind, ClipboardAttach,
     ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink, GgufKindData,
     GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
-    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, ImageLightboxState,
+    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, IconPack, ImageLightboxState,
     LanFirewallInfoData, LanFirewallKindData, LocalSearchHits, LocalWorkspaceData,
     ManagedAiConfigData, ManagedAiStatusData, NavDestination, PairedDeviceSummary,
     PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome,
@@ -622,6 +622,8 @@ pub enum AppMessage {
     /// Extra Dark while a dark tier is active, and only moves the persisted
     /// preference while Light mode is active.
     ToggleExtraDark,
+    /// Switch the bundled UI icon pack (`Classic` / `DotMatrix`).
+    SetIconPack(IconPack),
     /// Switch the top-level navigation view.
     SelectNav(WorkspaceView),
     /// Switch the active sub-menu tab inside Settings (`None` = sub-menu index).
@@ -1101,6 +1103,11 @@ pub enum AppEffect {
         /// `true` when the OLED tier is preferred under Dark mode.
         on: bool,
     },
+    /// Persist the selected UI icon pack.
+    StoreSaveIconPack {
+        /// Selected icon pack.
+        pack: IconPack,
+    },
     /// Persist the sidebar dock/hidden preference (Overlay hover peeks
     /// are never persisted).
     StoreSaveSidebarMode {
@@ -1203,6 +1210,7 @@ impl AppEffect {
             | Self::StoreSearch { .. }
             | Self::StoreSaveTheme { .. }
             | Self::StoreSaveExtraDark { .. }
+            | Self::StoreSaveIconPack { .. }
             | Self::StoreSaveSidebarMode { .. }
             | Self::StoreSaveReducedMotion { .. }
             | Self::StoreSaveTaskReminders { .. }
@@ -1441,6 +1449,8 @@ pub struct AppState {
     /// Nested Extra Dark (OLED) preference, persisted in SQLite; it selects
     /// the dark tier and only takes visible effect while a dark tier is on.
     pub extra_dark_preferred: bool,
+    /// Selected bundled icon pack (`Classic` by default), persisted in SQLite.
+    pub icon_pack: IconPack,
     /// Honest status line shown in the shell.
     pub status: String,
     /// Currently selected navigation view.
@@ -1638,6 +1648,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
     AppState {
         theme,
         extra_dark_preferred: theme == ThemeMode::ExtraDark,
+        icon_pack: IconPack::default(),
         status: INITIAL_STATUS.to_owned(),
         view: WorkspaceView::ForYou,
         settings_tab: None,

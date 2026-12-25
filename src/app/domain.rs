@@ -87,6 +87,45 @@ impl SettingsTab {
     }
 }
 
+/// Bundled icon pack style selectable in Appearance settings.
+///
+/// Mirrors Mobile's `EssenciaIconPack` (`Classic` vector strokes vs
+/// `DotMatrix` 11×11 dot-matrix glyphs). Persisted as `"classic"` /
+/// `"dot_matrix"` in the existing SQLite `settings` KV table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconPack {
+    #[default]
+    Classic,
+    DotMatrix,
+}
+
+impl IconPack {
+    /// Persisted settings key value (`"classic"` / `"dot_matrix"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::DotMatrix => "dot_matrix",
+        }
+    }
+
+    /// Parse a persisted settings value (unknown values fall back to
+    /// [`IconPack::Classic`]).
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "dot_matrix" => Self::DotMatrix,
+            _ => Self::Classic,
+        }
+    }
+
+    /// Human-readable UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::DotMatrix => "Dot Matrix",
+        }
+    }
+}
+
 /// The kind of a capture in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
@@ -615,6 +654,10 @@ pub enum ToastTone {
     /// Transient confirmation ("Backup exported…", "Copied…"): the shell
     /// expires it after [`INFO_TOAST_TTL_MS`]; Dismiss hides it sooner.
     Info,
+    /// Positive completion confirmation (green signal border).
+    Success,
+    /// Caution / non-fatal alert (amber signal border).
+    Warning,
     /// Failure the user must acknowledge: **pinned** until explicitly
     /// dismissed — never auto-expired, never cleared by Esc tiers.
     Error,
@@ -1338,6 +1381,8 @@ pub struct LocalWorkspaceData {
     pub theme: ThemeMode,
     /// Persisted nested Extra Dark (OLED) preference.
     pub extra_dark_preferred: bool,
+    /// Persisted icon pack selection (Classic or Dot Matrix).
+    pub icon_pack: IconPack,
     /// Persisted sidebar layout (never `Overlay` — hover peeks are not stored).
     pub sidebar_mode: SidebarMode,
     /// Persisted reduced-motion preference.
@@ -1380,6 +1425,7 @@ impl LocalWorkspaceData {
             clipboard_preview: data.clipboard.map(ClipboardPreview::from),
             theme: ThemeMode::from_label(&data.preferences.theme),
             extra_dark_preferred: data.preferences.extra_dark,
+            icon_pack: IconPack::parse(&data.preferences.icon_pack),
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
             clipboard_suggest_enabled: data.preferences.clipboard_suggest_enabled,

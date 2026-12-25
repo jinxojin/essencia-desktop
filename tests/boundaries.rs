@@ -289,6 +289,7 @@ fn services_and_integrations_layers_stay_one_way() {
 fn ui_layer_touches_only_app_and_iced() {
     for rel in [
         "src/ui/mod.rs",
+        "src/ui/icons.rs",
         "src/ui/keyboard.rs",
         "src/ui/views/mod.rs",
         "src/ui/views/sidebar.rs",

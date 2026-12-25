@@ -26,6 +26,21 @@ pub use crate::ui::theme::motion::springs;
 /// layer boundary — Layer 2 must not import `crate::services`).
 pub const AI_PROCESSING_STATUS: &str = "processing";
 
+/// Duration of one frame of the 3-frame Pica mascot animation (ms).
+pub const MASCOT_FRAME_MS: u64 = 900;
+
+/// Mobile-parity task check completion beat duration (ms).
+pub const CHECK_BEAT_MS: u64 = 180;
+
+/// Mobile-parity EaseOut curve duration paired with [`CHECK_BEAT_MS`] (ms).
+pub const CHECK_EASE_OUT_MS: u64 = 160;
+
+/// Default auto-dismiss delay for transient info toasts (ms).
+pub const TOAST_AUTO_HIDE_MS: u64 = 3000;
+
+/// Tactile press scale factor matching Mobile controls.
+pub const PRESS_SCALE: f32 = 0.97;
+
 /// True exactly while the shell must keep the frame stream alive beyond
 /// spring animation: a live voice recording (so `AiRuntime::live_voice_telemetry`
 /// polls RMS/elapsed per frame), an active inline voice memo playback (so
@@ -382,7 +397,9 @@ impl MotionState {
     }
 
     /// Completion-check progress for a task (`0.0` for an unknown id),
-    /// clamped into `[0.0, 1.0]` for checkmark draw-in rendering.
+    /// clamped into `[0.0, 1.0]` for checkmark draw-in rendering. Driven by
+    /// the snappy spring aligned with Mobile's [`CHECK_BEAT_MS`] (180 ms)
+    /// beat / [`CHECK_EASE_OUT_MS`] (160 ms) EaseOut curve.
     pub fn task_check_progress(&self, task_id: &str) -> f32 {
         self.task_checks
             .get(task_id)
@@ -968,5 +985,14 @@ mod tests {
         assert_eq!(springs::SNAPPY, SNAPPY);
         assert_eq!(springs::DRAWER, DRAWER);
         assert_eq!(springs::MODAL, MODAL);
+    }
+
+    #[test]
+    fn mobile_parity_timing_and_press_constants_match_spec() {
+        assert_eq!(MASCOT_FRAME_MS, 900);
+        assert_eq!(CHECK_BEAT_MS, 180);
+        assert_eq!(CHECK_EASE_OUT_MS, 160);
+        assert_eq!(TOAST_AUTO_HIDE_MS, 3000);
+        assert!((PRESS_SCALE - 0.97).abs() < 1e-6);
     }
 }

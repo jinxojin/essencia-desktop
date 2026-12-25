@@ -30,6 +30,38 @@ fn theme_labels_round_trip_and_is_dark_covers_both_tiers() {
 }
 
 #[test]
+fn icon_pack_parses_persists_and_defaults_to_classic() {
+    assert_eq!(IconPack::default(), IconPack::Classic);
+    assert_eq!(IconPack::Classic.as_str(), "classic");
+    assert_eq!(IconPack::DotMatrix.as_str(), "dot_matrix");
+    assert_eq!(IconPack::Classic.label(), "Classic");
+    assert_eq!(IconPack::DotMatrix.label(), "Dot Matrix");
+    assert_eq!(IconPack::parse("classic"), IconPack::Classic);
+    assert_eq!(IconPack::parse("dot_matrix"), IconPack::DotMatrix);
+    assert_eq!(IconPack::parse("unknown"), IconPack::Classic);
+
+    let mut state = boot();
+    assert_eq!(state.icon_pack, IconPack::Classic);
+    let effects = update_with_effects(&mut state, AppMessage::SetIconPack(IconPack::DotMatrix));
+    assert_eq!(state.icon_pack, IconPack::DotMatrix);
+    assert_eq!(
+        effects,
+        vec![AppEffect::StoreSaveIconPack {
+            pack: IconPack::DotMatrix
+        }]
+    );
+
+    let mut loaded = sample_local_data();
+    loaded.icon_pack = IconPack::DotMatrix;
+    let mut fresh = boot();
+    update(
+        &mut fresh,
+        AppMessage::WorkspaceLoaded(Ok(Box::new(loaded))),
+    );
+    assert_eq!(fresh.icon_pack, IconPack::DotMatrix);
+}
+
+#[test]
 fn extra_dark_tier_switches_under_dark_and_persists_both() {
     let mut state = boot();
     update(&mut state, AppMessage::ToggleTheme);
