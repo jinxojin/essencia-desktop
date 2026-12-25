@@ -174,7 +174,10 @@ pub fn primary_button(
                 with_alpha(label, motion::HOVER_OPACITY),
             ),
             ButtonStatus::Pressed => (mix_colors(base, label, 0.16), label),
-            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+            ButtonStatus::Disabled => (
+                parse_hex(tokens.surface_raised),
+                parse_hex(tokens.text_muted),
+            ),
         };
         button::Style {
             background: Some(Background::Color(fill)),
@@ -304,7 +307,10 @@ pub fn destructive_button(
                 with_alpha(label, motion::HOVER_OPACITY),
             ),
             ButtonStatus::Pressed => (mix_colors(base, Color::BLACK, 0.18), label),
-            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+            ButtonStatus::Disabled => (
+                parse_hex(tokens.surface_raised),
+                parse_hex(tokens.text_muted),
+            ),
         };
         button::Style {
             background: Some(Background::Color(fill)),
@@ -339,7 +345,10 @@ pub fn execute_button(
                 with_alpha(label, motion::HOVER_OPACITY),
             ),
             ButtonStatus::Pressed => (mix_colors(base, label, 0.14), label),
-            ButtonStatus::Disabled => (with_alpha(base, 0.5), with_alpha(label, 0.5)),
+            ButtonStatus::Disabled => (
+                parse_hex(tokens.surface_raised),
+                parse_hex(tokens.text_muted),
+            ),
         };
         button::Style {
             background: Some(Background::Color(fill)),
@@ -1600,25 +1609,20 @@ mod tests {
     }
 
     #[test]
-    fn disabled_fill_buttons_render_at_half_opacity_without_hover() {
+    fn disabled_fill_buttons_use_neutral_muted_tokens() {
         let light = theme_for(ThemeMode::Light);
-        let disabled = primary_button(ThemeMode::Light)(&light, ButtonStatus::Disabled);
-        let Background::Color(bg) = disabled.background.unwrap() else {
-            panic!("disabled primary style must have a solid background");
-        };
-        assert!((bg.a - 0.5).abs() < 1e-6);
-        assert!((disabled.text_color.a - 0.5).abs() < 1e-6);
-        assert!((disabled.border.color.a - 0.5).abs() < 1e-6);
-        // Same rgb as the active base, only dimmed — no hover emphasis.
-        assert_eq!(Color { a: 1.0, ..bg }, hex("#1C1C1C"));
-
-        let destructive_disabled =
-            destructive_button(ThemeMode::Light)(&light, ButtonStatus::Disabled);
-        assert!((destructive_disabled.text_color.a - 0.5).abs() < 1e-6);
-        let Background::Color(destructive_bg) = destructive_disabled.background.unwrap() else {
-            panic!("disabled destructive style must have a solid background");
-        };
-        assert!((destructive_bg.a - 0.5).abs() < 1e-6);
+        let tokens = tokens_for(ThemeMode::Light);
+        for disabled in [
+            primary_button(ThemeMode::Light)(&light, ButtonStatus::Disabled),
+            destructive_button(ThemeMode::Light)(&light, ButtonStatus::Disabled),
+        ] {
+            let Background::Color(bg) = disabled.background.unwrap() else {
+                panic!("disabled fill style must have a solid background");
+            };
+            assert_eq!(bg, hex(tokens.surface_raised));
+            assert_eq!(disabled.text_color, hex(tokens.text_muted));
+            assert_eq!(disabled.border.color, bg);
+        }
     }
 
     #[test]
@@ -2026,7 +2030,8 @@ mod tests {
             let Background::Color(disabled_fill) = disabled.background.unwrap() else {
                 unreachable!()
             };
-            assert!((disabled_fill.a - 0.5).abs() < 1e-6);
+            assert_eq!(disabled_fill, hex(tokens.surface_raised));
+            assert_eq!(disabled.text_color, hex(tokens.text_muted));
             assert_eq!(disabled.shadow, no_shadow());
         }
     }

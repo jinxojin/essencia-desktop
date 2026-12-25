@@ -742,24 +742,36 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .spacing(spacing::SM)
             .wrap(),
         divider_subtle(mode),
-        toggle_switch(
-            mode,
-            "Keep AI engine always on",
-            managed.keep_warm,
-            move |on| {
+        Row::with_children(vec![
+            column![
+                text("Keep AI engine always on")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::BODY)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+                text(
+                    "Never unload the models while Essencia is open. Off = unload after 120s idle."
+                )
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .into(),
+            toggle_switch(mode, "", managed.keep_warm, move |on| {
                 AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
                     ManagedAiConfigData {
                         keep_warm: on,
                         ..warm_config.clone()
                     },
                 )))
-            },
-        ),
-        text("Never unload the models while Essencia is open. Off = unload after 120s idle.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
+            })
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD)
+        .width(Length::Fill),
         divider_subtle(mode),
         card_title(mode, "Compute target"),
         Row::with_children(
@@ -789,23 +801,35 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         card = card.push(card_description(mode, LITE_REASONING_READOUT));
     } else {
         let reasoning_config = managed.clone();
-        card = card.push(toggle_switch(
-            mode,
-            "Reasoning",
-            managed.reasoning,
-            move |on| {
-                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                    ManagedAiConfigData {
-                        reasoning: on,
-                        ..reasoning_config.clone()
-                    },
-                )))
-            },
-        ));
-        card = card.push(card_description(
-            mode,
-            "Low-effort thinking before JSON output. Off by default on desktop.",
-        ));
+        card = card.push(
+            Row::with_children(vec![
+                column![
+                    text("Reasoning")
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                    card_description(
+                        mode,
+                        "Low-effort thinking before JSON output. Off by default on desktop.",
+                    ),
+                ]
+                .width(Length::Fill)
+                .into(),
+                toggle_switch(mode, "", managed.reasoning, move |on| {
+                    AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                        ManagedAiConfigData {
+                            reasoning: on,
+                            ..reasoning_config.clone()
+                        },
+                    )))
+                })
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .width(Length::Fill),
+        );
     }
 
     surface_panel(mode, card).width(Length::Fill).into()
@@ -1086,7 +1110,7 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     actions.push(
         action_button(
             mode,
-            ButtonVariant::Ghost,
+            ButtonVariant::Secondary,
             "Refresh",
             Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
         )

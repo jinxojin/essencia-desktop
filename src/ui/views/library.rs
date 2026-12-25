@@ -4,8 +4,7 @@
 //! never leaves an empty vertical gap beside a short one, matching the mobile
 //! app's independent vertical alignment.
 
-use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
-use iced::widget::{Column, Row, Space, column, container, image, scrollable, text};
+use iced::widget::{Column, Row, Space, column, container, image, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use crate::app::{
@@ -55,7 +54,7 @@ fn kind_icon(kind: CaptureKind) -> UiIcon {
         CaptureKind::Voice => UiIcon::Microphone,
         CaptureKind::Screenshot => UiIcon::ShareImage,
         CaptureKind::Web => UiIcon::Api,
-        CaptureKind::Note => UiIcon::About,
+        CaptureKind::Note => UiIcon::Edit,
     }
 }
 
@@ -172,7 +171,7 @@ pub(super) fn enriched_capture_card(
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_secondary)),
     );
-    card = card.push(meta.width(Length::Fill));
+    card = card.push(meta.width(Length::Fill).wrap());
 
     let title_text = if capture.title.trim().is_empty() {
         "(untitled)".to_owned()
@@ -288,15 +287,11 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
         .collect::<Vec<Element<AppMessage>>>(),
     )
     .align_y(Alignment::Center)
-    .spacing(spacing::SM);
-    let pills_row = container(pills).padding(Padding::ZERO.bottom(spacing::SM));
-    let pinned_pills: Element<'static, AppMessage> = scrollable(pills_row)
-        .direction(ScrollDirection::Horizontal(
-            Scrollbar::new().width(3).scroller_width(3).spacing(0),
-        ))
+    .spacing(spacing::SM)
+    .wrap();
+    let pinned_pills: Element<'static, AppMessage> = container(pills)
+        .padding(Padding::ZERO.bottom(spacing::SM))
         .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(styles::scrollable_style(mode))
         .into();
 
     let pinned_header = container(

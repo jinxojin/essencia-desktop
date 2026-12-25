@@ -12,7 +12,7 @@ use crate::ui::components::feedback::{
     compact_copy_button, confirmation_banner, copyable_error_banner,
 };
 use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 use crate::ui::views::meta_pair;
 use iced::widget::{Column, Row, column, container, text};
@@ -111,21 +111,30 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         backup_body.push(busy_line(mode, "Importing…"));
     }
     backup_body.push(
-        toggle_switch(
-            mode,
-            "Include images and voice",
-            state.backup.backup_include_media,
-            |on| AppMessage::Backup(BackupMessage::BackupIncludeMediaToggled(on)),
-        )
-        .into(),
-    );
-    backup_body.push(
-        text("Copies images and voice under media/.")
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
+        Row::with_children(vec![
+            column![
+                text("Include images and voice")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::BODY)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+                text("Copies images and voice under media/.")
+                    .font(UI_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            ]
             .width(Length::Fill)
             .into(),
+            toggle_switch(mode, "", state.backup.backup_include_media, |on| {
+                AppMessage::Backup(BackupMessage::BackupIncludeMediaToggled(on))
+            })
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD)
+        .width(Length::Fill)
+        .into(),
     );
     backup_body.push(
         action_button(

@@ -98,14 +98,16 @@ pub fn collections_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_
                     .spacing(2.0)
                     .width(Length::Fill);
                     if collection.smart {
+                        let raw_rule = collection.rule.as_deref().unwrap_or("auto");
+                        let nice_rule = raw_rule
+                            .strip_prefix("tag:")
+                            .map(|tag| format!("#{tag}"))
+                            .unwrap_or_else(|| raw_rule.to_owned());
                         label_col = label_col.push(
-                            text(format!(
-                                "Smart · rule '{}' · read-only",
-                                collection.rule.as_deref().unwrap_or("auto")
-                            ))
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted)),
+                            text(format!("Smart · {nice_rule}"))
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted)),
                         );
                     }
                     let row = list_row_button(

@@ -17,7 +17,7 @@ use crate::ui::components::surfaces::{
 };
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
 use iced::widget::{Column, Row, column, container, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length};
@@ -106,13 +106,28 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         .into(),
     );
     device_body.push(
-        meta_pair(
-            mode,
-            "Node ID".to_owned(),
-            peer.node_id
-                .clone()
-                .unwrap_or_else(|| "not loaded yet".to_owned()),
-        )
+        Row::with_children(vec![
+            text("Node ID")
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fixed(110.0))
+                .into(),
+            text(
+                peer.node_id
+                    .clone()
+                    .unwrap_or_else(|| "not loaded yet".to_owned()),
+            )
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_primary))
+            .wrapping(iced::widget::text::Wrapping::Glyph)
+            .width(Length::Fill)
+            .into(),
+        ])
+        .align_y(Alignment::Start)
+        .spacing(spacing::SM)
+        .width(Length::Fill)
         .into(),
     );
 
@@ -138,12 +153,19 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                 .into(),
         );
     } else {
-        let code_text: Element<'a, AppMessage> = text(peer.pairing_code.clone())
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_primary))
-            .width(Length::Fill)
-            .into();
+        let code_text: Element<'a, AppMessage> = container(
+            text(peer.pairing_code.clone())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_primary))
+                .wrapping(iced::widget::text::Wrapping::Glyph)
+                .width(Length::Fill),
+        )
+        .padding(spacing::SM)
+        .width(Length::Fill)
+        .clip(true)
+        .style(styles::surface_raised_panel(mode))
+        .into();
         if peer.pairing_qr_svg.is_empty() {
             device_body.push(code_text);
         } else {
@@ -169,6 +191,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                 ])
                 .align_y(Alignment::Start)
                 .spacing(spacing::MD)
+                .width(Length::Fill)
                 .into(),
             );
         }

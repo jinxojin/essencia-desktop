@@ -97,12 +97,19 @@ never learns how data was fetched.
 ## Validation (all must pass, 0 errors/warnings)
 
 ```sh
+python3 scripts/gen_icons.py --check
+python3 scripts/gen_mascots.py --check
 cargo fmt --check
 AWS_LC_SYS_USE_SYSTEM=0 cargo check
 AWS_LC_SYS_USE_SYSTEM=0 cargo clippy --all-targets --all-features -- -D warnings
 AWS_LC_SYS_USE_SYSTEM=0 cargo test
 AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 ```
+
+UI assets & launch helpers:
+- Icon packs (`Classic` default, `Dot Matrix` 11×11 toggle in `Settings > Appearance`, persisted as `icon_pack` in the `settings` KV table) live in `assets/icons/{classic,dot}/` and are generated/checked by `scripts/gen_icons.py` (`src/ui/icons.rs`).
+- Animated 3-frame Pica dot-matrix mascots (`assets/mascots/`, dark + `_light` variants, `900 ms` hard-cut frame step, static frame `0` on `reduced_motion`) are generated/checked by `scripts/gen_mascots.py`.
+- Launch flags include `--view <for-you|library|collections|search|settings>`, `--settings-tab <appearance|local-ai|hotkeys|storage|peer-sync|about>`, `--overlay <quick-capture|search>`, `--query <text>`, and `--select <capture-id>` (applied after `WorkspaceLoaded`).
 
 Run from the repo root. Do not run `git init`/`add`/`commit` unless the
 task explicitly authorizes it.

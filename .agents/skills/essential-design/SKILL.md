@@ -16,10 +16,9 @@ widgets + design tokens.
 - Review UI diffs for visual or accessibility compliance.
 
 ## Source of truth
-`design/TOKENS.toml` ⇄ `src/ui/theme/mod.rs` (mirror). Canonical prose:
+`design/TOKENS.toml` ⇄ `src/ui/theme/mod.rs` (mirror; canonical hex values stay byte-synced for Mobile's `gen_tokens.py --check`, while derived helpers `highlight_fill`, `highlight_ink`, `grey_strong`, `card_border`, `surface_elevated`, and `surface_inset` live in `src/ui/theme/mod.rs`). Canonical prose:
 `docs/DESIGN_SYSTEM.md`, `docs/COMPONENTS.md`, `docs/ACCESSIBILITY.md`.
-Never hard-code a hex/px value not present in the tokens; add it to the TOML
-and `mod.rs` first (both stay in sync; tests assert it).
+Icons & mascots live in `assets/icons/{classic,dot}/` (70 SVGs via `scripts/gen_icons.py --check`) and `assets/mascots/` (36 3-frame Pica SVGs incl. `_light` via `scripts/gen_mascots.py --check`), exposed through `src/ui/icons.rs`.
 
 ## Per-screen visual budgets (hard)
 - Max 2 font families per screen (3 only when a Doto display metric ≥28px is used).
@@ -36,8 +35,8 @@ and `mod.rs` first (both stay in sync; tests assert it).
   destructive actions, errors, running-status emphasis.
 - No red for active/selected controls — active primary buttons use monochrome
   inversion (fill `text_primary`, label `background`/`accent_ink`), while active
-  sidebar navigation uses the calmer `surface_raised` fill + `1px` `text_muted`
-  border + `text_primary` ink (`surfaces::nav_item_appearance`).
+  sidebar navigation uses the filled pill (`sidebar_nav_pill_style` with
+  `highlight_fill` / `highlight_ink`) and active/inactive `UiIcon` pairs.
 - No inline `Style { ... }` closures inside `src/ui/views/`. All widget styles
   belong in `src/ui/theme/styles.rs`, and all reusable UI primitives (checkbox,
   list row, card button, keycap, geometric icons, modal overlay) belong in
@@ -49,9 +48,10 @@ and `mod.rs` first (both stay in sync; tests assert it).
   `AppState` (`state.sync_status.mode_label`, `state.sync_status.note`, etc.).
 - No raw numeric radius or spacing literals (`999.0`, `0.0`, etc.); always use
   `radius::{NONE, SMALL, MEDIUM, PILL}` and `spacing::*` tokens.
-- Never use unverified Unicode symbols (`✓`, `✔`, `⌕`, `🔍` are absent from
-  bundled `Geist-SemiBold.ttf`); build geometric UI icons/checkboxes from pure
-  Iced containers or verified glyphs (`×` is present).
+- Never use unverified Unicode symbols (`✓`, `✔`, `⌕`, `🔍`, `×`, `◇`, `◐`) as UI
+  icons; use `UiIcon` / `svg_icon` / `svg_icon_button` (pack-aware `Classic` +
+  `Dot Matrix`) and `pica_mascot` (`PicaPose`, `900 ms` hard-cut frame step, static
+  frame `0` when `reduced_motion`).
 - No radius >20px on cards/panels (`radius::MEDIUM = 20` per `TOKENS.toml` / ADR-0095; the old 8px cap was retired). Controls = `small` (6), chips/switches/pills = `pill` (9999).
 - No status conveyed by color alone — always shape glyph + label first.
 - Transient notices use the single **`GlobalToast`** (`ToastState` / `views::toast_overlay`, see `docs/DESIGN_SYSTEM.md` §0.11). Do not add duplicate toast systems or auto-dismiss unresolved errors.

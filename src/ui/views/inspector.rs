@@ -414,9 +414,9 @@ pub fn inspector_with_motion<'a>(
             let preview = container(
                 image(handle)
                     .width(Length::Fill)
-                    .height(Length::Fixed(220.0))
                     .content_fit(ContentFit::Contain),
             )
+            .clip(true)
             .style(styles::media_frame_style(mode));
             original_body = original_body.push(button_with_tooltip(
                 mode,
@@ -579,7 +579,7 @@ pub fn inspector_with_motion<'a>(
                             top: 0.0,
                             right: 0.0,
                             bottom: 0.0,
-                            left: spacing::MD,
+                            left: 34.0,
                         })
                         .into(),
                     ])

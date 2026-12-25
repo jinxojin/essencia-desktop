@@ -31,10 +31,10 @@ use super::{capture_card, kind_title, list_row_button, scroll_body, section_labe
 /// Maps a capture kind to its pack-aware [`UiIcon`] glyph for search results.
 fn capture_kind_icon(kind: CaptureKind) -> UiIcon {
     match kind {
-        CaptureKind::Note => UiIcon::ForYou,
+        CaptureKind::Note => UiIcon::Edit,
         CaptureKind::Voice => UiIcon::Microphone,
         CaptureKind::Screenshot => UiIcon::ShareImage,
-        CaptureKind::Web => UiIcon::Search,
+        CaptureKind::Web => UiIcon::Api,
     }
 }
 

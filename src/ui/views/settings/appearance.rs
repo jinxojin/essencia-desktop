@@ -15,7 +15,7 @@ use crate::ui::theme::{
 use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
-use super::{card_description, card_title};
+use super::card_description;
 
 /// Labelled spring-animated pill row (used by Reduce motion).
 fn animated_switch_row<'a>(
@@ -168,21 +168,56 @@ pub(super) fn appearance_section<'a>(
     })
     .collect();
 
-    let clipboard_switch: Element<'_, AppMessage> = toggle_switch(
-        mode,
-        "Clipboard auto-detect",
-        state.clipboard_suggest_enabled,
-        |on| AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on)),
-    )
+    let clipboard_switch: Element<'_, AppMessage> = Row::with_children(vec![
+        column![
+            text("Clipboard auto-detect")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+            text("Suggests Quick Capture for copied notes.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .into(),
+        toggle_switch(mode, "", state.clipboard_suggest_enabled, |on| {
+            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on))
+        })
+        .into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD)
     .width(Length::Fill)
     .into();
 
-    let reminders_switch: Element<'_, AppMessage> = toggle_switch(
-        mode,
-        "Task due reminders",
-        state.task_reminders_enabled,
-        AppMessage::SetTaskRemindersEnabled,
-    )
+    let reminders_switch: Element<'_, AppMessage> = Row::with_children(vec![
+        column![
+            text("Task due reminders")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+            text("Notifies you when tasks are due.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .into(),
+        toggle_switch(
+            mode,
+            "",
+            state.task_reminders_enabled,
+            AppMessage::SetTaskRemindersEnabled,
+        )
+        .into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD)
     .width(Length::Fill)
     .into();
 
@@ -224,7 +259,7 @@ pub(super) fn appearance_section<'a>(
     let behavior_card = surface_panel(
         mode,
         column![
-            card_title(mode, "Behavior"),
+            card_header(mode, "Behavior", None),
             card_description(mode, "Motion, clipboard, and reminders."),
             divider_subtle(mode),
             animated_switch_row(
@@ -237,10 +272,8 @@ pub(super) fn appearance_section<'a>(
             card_description(mode, "Turns off slide, spring, and press animations."),
             divider_subtle(mode),
             clipboard_switch,
-            card_description(mode, "Suggests Quick Capture for copied notes."),
             divider_subtle(mode),
             reminders_switch,
-            card_description(mode, "Notifies you when tasks are due."),
         ]
         .spacing(spacing::SM),
     )
