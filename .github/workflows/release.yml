@@ -286,8 +286,16 @@ jobs:
           COMMIT="$(git rev-parse --short HEAD)"
           NOTES="Essencia Desktop $VERSION ($TAG) for Linux x86_64, macOS arm64 (Apple Silicon), and Windows x86_64.
 
+          Platform Status:
+          - Linux x86_64: primary tested build.
+          - macOS arm64 & Windows x86_64: **CI-built, untested on real hardware — hardware testers welcome!**
+            - macOS first launch (ad-hoc signed, not notarized): right-click -> Open or run \`xattr -cr Essencia.app\`.
+            - Windows first launch (unsigned): SmartScreen -> **More info** -> **Run anyway**.
+            - 10-minute verification checklists: ${{ github.server_url }}/${{ github.repository }}/blob/$TAG/docs/PLATFORM_SUPPORT.md
+            - Report results or issues: ${{ github.server_url }}/${{ github.repository }}/issues
+
           Assets:
-          - $LINUX_ARCHIVE — FHS tarball (bin/essencia, essencia.desktop, essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md). Install: tar -C /usr/local -xzf $LINUX_ARCHIVE
+          - $LINUX_ARCHIVE — FHS tarball (bin/essencia, essencia.desktop, essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md). Install: tar -C /usr/local --strip-components=1 -xzf $LINUX_ARCHIVE
           - $MACOS_ARCHIVE — ad-hoc signed Essencia.app bundle + LICENSE + THIRD_PARTY_NOTICES.md (macOS 13+, Apple Silicon).
           - $WINDOWS_ARCHIVE — portable essencia.exe + README-WINDOWS.txt + LICENSE + THIRD_PARTY_NOTICES.md (Windows 10/11 x64).
           - SHA256SUMS — SHA-256 checksums for all three archives and THIRD_PARTY_NOTICES.md.

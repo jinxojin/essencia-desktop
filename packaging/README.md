@@ -7,6 +7,7 @@ dependency: the scripts wrap external OS tools (`appimagetool`,
 
 ```
 packaging/
+├── aur/       AUR -bin PKGBUILD, .SRCINFO, and update-pkgbuild.sh (Arch / CachyOS)
 ├── linux/     freedesktop desktop entry (shipped by the Linux tarball)
 ├── appimage/  AppImage build script (classic AppDir + appimagetool)
 ├── flatpak/   Flatpak manifest + AppStream metainfo
@@ -26,13 +27,35 @@ prereleases. Manual `workflow_dispatch` runs build and upload artifacts only.
 ## Linux tarball
 
 ```sh
-tar -C /usr/local -xzf essencia-0.1.0-linux-x86_64.tar.gz   # then run `essencia`
+tar -C /usr/local --strip-components=1 -xzf essencia-0.1.0-linux-x86_64.tar.gz   # then run `essencia`
 ```
 
 Contains a minimal FHS tree (`bin/essencia`,
 `share/applications/essencia.desktop`,
 `share/icons/hicolor/scalable/apps/essencia.svg`) plus `LICENSE` and
 `THIRD_PARTY_NOTICES.md`.
+
+## Arch Linux / AUR (`essencia-desktop-bin`)
+
+`packaging/aur/` ships a `-bin` PKGBUILD that installs directly from the
+published `essencia-<version>-linux-x86_64.tar.gz` GitHub Release asset. The
+in-tree `PKGBUILD` intentionally carries `sha256sums=('SKIP')` as a
+placeholder — **never push `SKIP` to the AUR**.
+
+After a GitHub Release publishes its unified `SHA256SUMS`:
+
+```sh
+# 1. Update pkgver, pkgrel, sha256sums, and regenerate .SRCINFO
+packaging/aur/update-pkgbuild.sh --version 0.1.0 --checksums-file SHA256SUMS
+
+# 2. Verify locally (optional) and copy into your AUR clone
+cp packaging/aur/PKGBUILD packaging/aur/.SRCINFO /path/to/aur-essencia-desktop-bin/
+cd /path/to/aur-essencia-desktop-bin
+makepkg --printsrcinfo > .SRCINFO
+git add PKGBUILD .SRCINFO
+git commit -m "Update to 0.1.0"
+git push
+```
 
 ## macOS `.app` bundle
 
@@ -105,7 +128,14 @@ flatpak run io.essencia.Essencia
   session bus for Secret Service keyring + `notify-send` reminders.
 - AppStream metadata lives in `io.essencia.Essencia.metainfo.xml`
   (`GPL-3.0-or-later`, OARS-1.1 all-none; deliberately no screenshots yet).
-- **Not built end-to-end yet:** the `essencia-mobile` sibling repo
-  (ADR-0008 path dependency) is unpublished, so its source tracks `main`
-  and cargo deps are fetched online — both must be pinned/vendored before a
+- **Not built end-to-end yet:** `essencia-mobile` is now published at
+  `jinxojin/essencia`, but its source still tracks `main` and cargo deps are
+  fetched online — pin the commit and add offline cargo vendoring before a
   Flathub submission. See the manifest header for the exact checklist.
+
+## Post-verification channels
+
+Homebrew Cask (macOS) and Winget (Windows) manifests are planned once the
+10-minute hardware verification checklists in
+[`docs/PLATFORM_SUPPORT.md`](../docs/PLATFORM_SUPPORT.md) pass on real
+devices.

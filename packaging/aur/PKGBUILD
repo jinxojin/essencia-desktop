@@ -1,0 +1,37 @@
+# Maintainer: Essencia Contributors <https://github.com/jinxojin/essencia-desktop>
+pkgname=essencia-desktop-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first notes, tasks, and capture workspace with on-device AI and encrypted P2P sync"
+arch=('x86_64')
+url="https://github.com/jinxojin/essencia-desktop"
+license=('GPL-3.0-or-later')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+optdepends=(
+  'wayland: Wayland display server support'
+  'libxkbcommon: keyboard layout handling for Wayland and X11'
+  'vulkan-icd-loader: Vulkan GPU rendering backend via wgpu'
+  'libnotify: desktop notifications via notify-send'
+  'xdg-desktop-portal: Wayland global shortcuts and screenshot portal'
+  'grim: native Wayland screenshot capture'
+  'gnome-keyring: Secret Service keyring for peer-sync identity storage'
+)
+provides=('essencia')
+conflicts=('essencia' 'essencia-desktop' 'essencia-desktop-git')
+options=('!strip' '!debug')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/essencia-${pkgver}-linux-x86_64.tar.gz")
+# IMPORTANT: Placeholder checksum only. NEVER push 'SKIP' to the AUR.
+# Before publishing to AUR, run:
+#   packaging/aur/update-pkgbuild.sh --version "${pkgver}" --checksums-file SHA256SUMS
+# against the published GitHub Release SHA256SUMS file.
+sha256sums=('SKIP')
+
+package() {
+  local src="${srcdir}/essencia-${pkgver}-linux-x86_64"
+
+  install -Dm755 "${src}/bin/essencia" "${pkgdir}/usr/bin/essencia"
+  install -Dm644 "${src}/share/applications/essencia.desktop" "${pkgdir}/usr/share/applications/essencia.desktop"
+  install -Dm644 "${src}/share/icons/hicolor/scalable/apps/essencia.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/essencia.svg"
+  install -Dm644 "${src}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${src}/THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+}

@@ -17,7 +17,15 @@ and publishes archives for all three platforms with a unified `SHA256SUMS`.
 | **OS notifications** (`src/platform/notifications.rs`) | In-app toast + best-effort `notify-send` | In-app toast + best-effort `osascript` `display notification` | In-app toast + best-effort WinRT toast via hidden PowerShell (`CREATE_NO_WINDOW`) |
 | **Global hotkeys** (`src/platform/global_hotkeys.rs`) | 3-tier: X11 native (`global-hotkey`) · Wayland XDG portal (`ashpd`) · compositor IPC snippet (incl. opt-in Niri KDL apply) | Tier 1 native (`global-hotkey`, main-thread init); `Cmd` folding & rebind normalization | Tier 1 native (`global-hotkey`, main-thread init) |
 | **Secrets / keyring** (`src/integrations/peer_sync.rs`) | Secret Service API (`keyring 4.2`: GNOME Keyring / KWallet) | Keychain Services (`keyring 4.2`) | Windows Credential Manager (`keyring 4.2`) |
-| **Release packaging** (`.github/workflows/release.yml`) | `essencia-<ver>-linux-x86_64.tar.gz` (plus `packaging/appimage/` & `packaging/flatpak/` recipes) | `essencia-<ver>-macos-arm64.tar.gz` (ad-hoc signed `Essencia.app`, `essencia.icns`) | `essencia-<ver>-windows-x86_64.zip` (portable `essencia.exe` + `README-WINDOWS.txt`) |
+| **Release packaging** (`.github/workflows/release.yml`) | `essencia-<ver>-linux-x86_64.tar.gz` (plus `packaging/aur/`, `packaging/appimage/` & `packaging/flatpak/` recipes) | `essencia-<ver>-macos-arm64.tar.gz` (ad-hoc signed `Essencia.app`, `essencia.icns`) | `essencia-<ver>-windows-x86_64.zip` (portable `essencia.exe` + `README-WINDOWS.txt`) |
+
+## Distribution Channels
+
+| Platform | Primary (available now) | Status | Follow-up channels |
+| --- | --- | --- | --- |
+| **Linux (x86_64)** | GitHub Releases (`essencia-<ver>-linux-x86_64.tar.gz`), AUR `essencia-desktop-bin` (`packaging/aur/`) | Tested, primary | Flathub (`packaging/flatpak/`) and AppImage (`packaging/appimage/`) |
+| **macOS (arm64, 13+)** | GitHub Releases (`essencia-<ver>-macos-arm64.tar.gz`) | CI-built, hardware testers welcome | Homebrew Cask (post-hardware verification) |
+| **Windows (x86_64, 10/11)** | GitHub Releases (`essencia-<ver>-windows-x86_64.zip`) | CI-built, hardware testers welcome | Winget (post-hardware verification) |
 
 ## Platform Details
 

@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/jinxojin/essencia-desktop/releases"><img alt="Linux Packaged" src="https://img.shields.io/badge/Linux-Packaged-111111?style=flat-square&labelColor=262626"></a>
-  <a href="docs/PLATFORM_SUPPORT.md"><img alt="macOS and Windows Untested" src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows-Untested%20(help%20wanted)-111111?style=flat-square&labelColor=262626"></a>
+  <a href="docs/PLATFORM_SUPPORT.md"><img alt="macOS and Windows CI-built (testers welcome)" src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows-CI--built%20(testers%20welcome)-111111?style=flat-square&labelColor=262626"></a>
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&labelColor=262626"></a>
   <a href="#support"><img alt="Bitcoin tip jar" src="https://img.shields.io/badge/Bitcoin-tip%20jar-FFD400?style=flat-square&labelColor=262626"></a>
 </p>
@@ -33,7 +33,7 @@
 > Independent open-source app inspired by Nothing OS. Nothing Technology Ltd does not endorse, sponsor, or build Essencia.
 
 > [!IMPORTANT]
-> **Linux is the only tested and packaged platform today.** macOS and Windows builds compile in CI, but they are **untested on real hardware** and need maintainers to verify and contribute fixes. Until then, releases only package Linux builds. See [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+> **Linux x86_64 is the primary tested platform today.** macOS arm64 (`macos-arm64.tar.gz`) and Windows x86_64 (`windows-x86_64.zip`) are **CI-built in GitHub Releases — untested on real hardware, hardware testers welcome**. See [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) for the 10-minute verification checklists.
 
 ## Screenshots
 
@@ -42,6 +42,18 @@ Three core screens. Every capture stays on your machine.
 | For You | Library | Quick Capture |
 | :---: | :---: | :---: |
 | <img src="docs/assets/screen-for-you.png" width="33%" alt="For You overview with pending tasks and quick capture"> | <img src="docs/assets/screen-library.png" width="33%" alt="Library grid with notes, voice memos, screenshots, and links"> | <img src="docs/assets/screen-quick-capture.png" width="33%" alt="Quick Capture modal over the For You task overview"> |
+
+## Download & Install
+
+Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin/essencia-desktop/releases) alongside a unified `SHA256SUMS`.
+
+- **Linux (x86_64, primary tested):** download `essencia-<ver>-linux-x86_64.tar.gz` and install with:
+  ```sh
+  tar -C /usr/local --strip-components=1 -xzf essencia-<ver>-linux-x86_64.tar.gz
+  ```
+  - **Arch Linux / CachyOS (AUR recipe):** `essencia-desktop-bin` in [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD).
+  - **Follow-up recipes:** AppImage ([`packaging/appimage/`](packaging/appimage/)) and Flatpak ([`packaging/flatpak/`](packaging/flatpak/)).
+- **macOS (Apple Silicon) & Windows (x86_64):** download `essencia-<ver>-macos-arm64.tar.gz` or `essencia-<ver>-windows-x86_64.zip`. **CI-built, hardware testers welcome** — both are untested on real hardware and unsigned/ad-hoc signed; see [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) for first-launch instructions and 10-minute verification checklists. Homebrew Cask and Winget are planned after hardware verification.
 
 ---
 
@@ -91,7 +103,7 @@ Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface
 ## Build from Source
 
 > [!IMPORTANT]
-> Only Linux builds are tested and packaged for release right now. macOS and Windows build paths compile in CI, but need maintainers with real hardware to test, verify permissions/installers, and contribute fixes — see [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+> Linux x86_64 is the primary tested platform. macOS arm64 (`macos-arm64.tar.gz`) and Windows x86_64 (`windows-x86_64.zip`) are **CI-built in GitHub Releases — untested on real hardware, hardware testers welcome**. Help verify permissions, installers, and edge cases using [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
 
 Requirements: Rust **1.94+** (edition 2024), `cmake`, and a sibling `essencia-mobile` checkout for the shared `essencia-core` and `essencia-transport` path dependencies. Set `AWS_LC_SYS_USE_SYSTEM=0` so `aws-lc-sys` compiles from source on every OS.
 
