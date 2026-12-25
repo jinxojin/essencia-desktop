@@ -19,6 +19,16 @@ pub enum ClipboardPayload {
     Text(String),
 }
 
+/// What a non-destructive live clipboard probe detected without writing to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardProbePayload {
+    Text(String),
+    Image {
+        fingerprint: String,
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
 /// Errors surfaced by clipboard access.
 #[derive(Debug)]
 pub enum ClipboardError {
@@ -55,6 +65,81 @@ pub fn wl_paste_text_args() -> Vec<&'static str> {
 /// `true` when `bytes` start with the 8-byte PNG signature.
 pub fn png_signature_ok(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+}
+
+/// Read big-endian PNG `(width, height)` from bytes `16..24` when `bytes`
+/// starts with a valid PNG signature and has at least 24 bytes. Rejects `0`
+/// width or height.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !png_signature_ok(bytes) || bytes.len() < 24 {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// `true` when raw clipboard bytes look binary (PNG signature or interior NUL).
+pub fn is_binary_clipboard_bytes(bytes: &[u8]) -> bool {
+    png_signature_ok(bytes) || bytes.contains(&0)
+}
+
+/// Short lowercase SHA-256 hex prefix (sha2 0.11 output arrays do not
+/// implement `LowerHex`).
+fn sha256_hex_prefix(chunks: &[&[u8]], hex_len: usize) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(hex_len);
+    for byte in digest.iter().take(hex_len.div_ceil(2)) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex.truncate(hex_len);
+    hex
+}
+
+const IMAGE_FINGERPRINT_HEX_LEN: usize = 16;
+
+fn format_png_image_payload(bytes: &[u8]) -> ClipboardProbePayload {
+    let dimensions = png_dimensions(bytes);
+    let prefix = sha256_hex_prefix(&[bytes], IMAGE_FINGERPRINT_HEX_LEN);
+    let fingerprint = match dimensions {
+        Some((w, h)) => format!("image:{w}x{h}:{prefix}"),
+        None => format!("image:wayland:{prefix}"),
+    };
+    ClipboardProbePayload::Image {
+        fingerprint,
+        dimensions,
+    }
+}
+
+fn format_rgba_image_payload(width: usize, height: usize, bytes: &[u8]) -> ClipboardProbePayload {
+    let w = width as u32;
+    let h = height as u32;
+    let w_bytes = w.to_le_bytes();
+    let h_bytes = h.to_le_bytes();
+    let prefix = sha256_hex_prefix(&[&w_bytes, &h_bytes, bytes], IMAGE_FINGERPRINT_HEX_LEN);
+    ClipboardProbePayload::Image {
+        fingerprint: format!("image:{w}x{h}:{prefix}"),
+        dimensions: Some((w, h)),
+    }
+}
+
+/// Decode raw clipboard bytes into normalized text, rejecting empty payloads,
+/// PNG signatures, and NUL bytes.
+pub fn normalize_clipboard_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || is_binary_clipboard_bytes(bytes) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    normalize_clipboard_text(&text)
 }
 
 /// Read the system clipboard: prefer a Wayland image, then text, then an
@@ -100,10 +185,13 @@ pub async fn read_clipboard(
 pub const CLIPBOARD_PROBE_CHAR_CAP: usize = 4_096;
 
 /// Trim clipboard text and cap it to [`CLIPBOARD_PROBE_CHAR_CAP`] chars so
-/// a huge buffer never flows into UI state. `None` for text that is empty
-/// or whitespace-only after trimming; the cap is char-based, so multibyte
-/// text is never split mid-codepoint.
+/// a huge buffer never flows into UI state. `None` for text that is empty,
+/// whitespace-only after trimming, or contains a NUL byte; the cap is
+/// char-based, so multibyte text is never split mid-codepoint.
 pub fn normalize_clipboard_text(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        return None;
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -111,49 +199,114 @@ pub fn normalize_clipboard_text(text: &str) -> Option<String> {
     Some(trimmed.chars().take(CLIPBOARD_PROBE_CHAR_CAP).collect())
 }
 
-/// Text-only live clipboard probe: Wayland `wl-paste` text first, then
-/// arboard. Unlike [`read_clipboard`] this never touches images and never
-/// writes to disk; empty/whitespace content maps to
-/// [`ClipboardError::NoContent`] so callers can stay quiet.
-pub async fn probe_clipboard_text() -> Result<String, ClipboardError> {
+/// Live clipboard probe that detects both text and image fingerprints
+/// without writing any image bytes to disk.
+///
+/// On Linux Wayland (`WAYLAND_DISPLAY` set), queries `wl-paste --list-types`
+/// first so offered images are fingerprinted safely and binary/NUL bytes are
+/// never decoded as text. Falls back to `arboard` (`get_text()` then
+/// `get_image()`).
+pub async fn probe_clipboard() -> Result<ClipboardProbePayload, ClipboardError> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Some(text) = wayland_text_probe().await
-        && let Some(normalized) = normalize_clipboard_text(&text)
-    {
-        return Ok(normalized);
+    let wayland_available = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    #[cfg(target_os = "linux")]
+    if wayland_available && let Some(payload) = wayland_probe().await {
+        return Ok(payload);
     }
 
     match arboard::Clipboard::new() {
-        Ok(mut clipboard) => match clipboard.get_text() {
-            Ok(text) => normalize_clipboard_text(&text).ok_or(ClipboardError::NoContent),
-            Err(_) => Err(ClipboardError::NoContent),
-        },
-        Err(err) => {
-            // arboard cannot open (e.g. a headless session): retry Wayland.
-            #[cfg(target_os = "linux")]
-            if std::env::var_os("WAYLAND_DISPLAY").is_some()
-                && let Some(text) = wayland_text_probe().await
+        Ok(mut clipboard) => {
+            if let Ok(text) = clipboard.get_text()
                 && let Some(normalized) = normalize_clipboard_text(&text)
             {
-                return Ok(normalized);
+                return Ok(ClipboardProbePayload::Text(normalized));
             }
-            Err(ClipboardError::Platform(err.to_string()))
+            if let Ok(image) = clipboard.get_image() {
+                return Ok(format_rgba_image_payload(
+                    image.width,
+                    image.height,
+                    &image.bytes,
+                ));
+            }
+            Err(ClipboardError::NoContent)
         }
+        Err(err) => Err(ClipboardError::Platform(err.to_string())),
+    }
+}
+
+/// Text-only live clipboard probe: thin wrapper over [`probe_clipboard`]
+/// returning `Err(ClipboardError::NoContent)` when the clipboard holds an
+/// image or is empty.
+pub async fn probe_clipboard_text() -> Result<String, ClipboardError> {
+    match probe_clipboard().await {
+        Ok(ClipboardProbePayload::Text(text)) => Ok(text),
+        Ok(ClipboardProbePayload::Image { .. }) => Err(ClipboardError::NoContent),
+        Err(err) => Err(err),
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn wayland_text_probe() -> Option<String> {
-    let output = tokio::process::Command::new("wl-paste")
-        .args(wl_paste_text_args())
+fn wayland_offers_image(list_types_stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(list_types_stdout);
+    let mut has_png = false;
+    let mut has_any_image = false;
+    let mut has_plain_text = false;
+    for raw in text.lines() {
+        let mime = raw.trim().to_ascii_lowercase();
+        if mime == "image/png" {
+            has_png = true;
+            has_any_image = true;
+        } else if mime.starts_with("image/") {
+            has_any_image = true;
+        } else if mime == "text/plain" || mime.starts_with("text/plain;") {
+            has_plain_text = true;
+        }
+    }
+    has_png || (has_any_image && !has_plain_text)
+}
+
+#[cfg(target_os = "linux")]
+async fn wayland_probe() -> Option<ClipboardProbePayload> {
+    let offers_image = match tokio::process::Command::new("wl-paste")
+        .arg("--list-types")
         .output()
         .await
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
+    {
+        Ok(output) if output.status.success() => wayland_offers_image(&output.stdout),
+        _ => false,
+    };
+
+    if offers_image {
+        let output = tokio::process::Command::new("wl-paste")
+            .args(wl_paste_image_args())
+            .output()
+            .await
+            .ok()?;
+        if output.status.success() && png_signature_ok(&output.stdout) {
+            return Some(format_png_image_payload(&output.stdout));
+        }
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+
+    for mime in ["text/plain;charset=utf-8", "text/plain"] {
+        let Ok(output) = tokio::process::Command::new("wl-paste")
+            .args(["--no-newline", "--type", mime])
+            .output()
+            .await
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        if is_binary_clipboard_bytes(&output.stdout) {
+            return None;
+        }
+        if let Some(normalized) = normalize_clipboard_bytes(&output.stdout) {
+            return Some(ClipboardProbePayload::Text(normalized));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -279,8 +432,10 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLIPBOARD_PROBE_CHAR_CAP, adler32, crc32, encode_png_rgba, normalize_clipboard_text,
-        png_signature_ok, wl_paste_image_args, wl_paste_text_args,
+        CLIPBOARD_PROBE_CHAR_CAP, ClipboardProbePayload, adler32, crc32, encode_png_rgba,
+        format_png_image_payload, format_rgba_image_payload, is_binary_clipboard_bytes,
+        normalize_clipboard_bytes, normalize_clipboard_text, png_dimensions, png_signature_ok,
+        wl_paste_image_args, wl_paste_text_args,
     };
 
     #[test]
@@ -390,5 +545,95 @@ mod tests {
     fn encode_rejects_degenerate_inputs() {
         assert!(encode_png_rgba(0, 1, &[0, 0, 0, 0]).is_none());
         assert!(encode_png_rgba(1, 1, &[0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn png_dimensions_parses_valid_ihdr_and_rejects_short_or_zero() {
+        let rgba = vec![0u8; 3 * 2 * 4];
+        let png = encode_png_rgba(3, 2, &rgba).expect("encode 3x2 png");
+        assert_eq!(png_dimensions(&png), Some((3, 2)));
+
+        assert_eq!(png_dimensions(&png[..23]), None);
+        assert_eq!(png_dimensions(b"GIF89a01234567890123456789"), None);
+
+        let mut zero_w = png.clone();
+        zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(png_dimensions(&zero_w), None);
+
+        let mut zero_h = png;
+        zero_h[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(png_dimensions(&zero_h), None);
+    }
+
+    #[test]
+    fn binary_and_nul_clipboard_inputs_are_rejected() {
+        let png = encode_png_rgba(1, 1, &[255, 0, 0, 255]).expect("encode 1x1 png");
+        assert!(is_binary_clipboard_bytes(&png));
+        assert_eq!(normalize_clipboard_bytes(&png), None);
+
+        assert!(is_binary_clipboard_bytes(b"hello\0world"));
+        assert_eq!(normalize_clipboard_bytes(b"hello\0world"), None);
+        assert_eq!(normalize_clipboard_text("hello\0world"), None);
+
+        assert!(!is_binary_clipboard_bytes(b"plain text"));
+        assert_eq!(
+            normalize_clipboard_bytes(b"  plain text \n"),
+            Some("plain text".to_owned())
+        );
+    }
+
+    #[test]
+    fn clipboard_probe_payload_formats_image_fingerprints() {
+        let png = encode_png_rgba(2, 3, &[0u8; 2 * 3 * 4]).expect("encode 2x3 png");
+        let payload = format_png_image_payload(&png);
+        match payload {
+            ClipboardProbePayload::Image {
+                fingerprint,
+                dimensions,
+            } => {
+                assert_eq!(dimensions, Some((2, 3)));
+                assert!(
+                    fingerprint.starts_with("image:2x3:"),
+                    "unexpected fingerprint: {fingerprint}"
+                );
+                let suffix = fingerprint.strip_prefix("image:2x3:").unwrap();
+                assert_eq!(suffix.len(), 16);
+                assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+            ClipboardProbePayload::Text(_) => panic!("expected image payload"),
+        }
+
+        // Truncated PNG (signature only, no IHDR dimensions) uses wayland fallback prefix.
+        let truncated = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01];
+        match format_png_image_payload(&truncated) {
+            ClipboardProbePayload::Image {
+                fingerprint,
+                dimensions,
+            } => {
+                assert_eq!(dimensions, None);
+                assert!(
+                    fingerprint.starts_with("image:wayland:"),
+                    "unexpected fingerprint: {fingerprint}"
+                );
+            }
+            ClipboardProbePayload::Text(_) => panic!("expected image payload"),
+        }
+
+        // RGBA fallback fingerprint changes with dimensions and pixels.
+        let a = format_rgba_image_payload(2, 2, &[1u8; 16]);
+        let b = format_rgba_image_payload(2, 2, &[2u8; 16]);
+        let c = format_rgba_image_payload(4, 1, &[1u8; 16]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        if let ClipboardProbePayload::Image {
+            fingerprint,
+            dimensions,
+        } = a
+        {
+            assert_eq!(dimensions, Some((2, 2)));
+            assert!(fingerprint.starts_with("image:2x2:"));
+        } else {
+            panic!("expected image payload");
+        }
     }
 }

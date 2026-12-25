@@ -45,6 +45,26 @@ pub(super) fn update(state: &mut AppState, message: BackupMessage) -> Vec<AppEff
         BackupMessage::BackupImportPathChanged(path) => {
             state.backup.backup_import_path = path;
         }
+        BackupMessage::BrowseBackupFileRequested => {
+            if state.backup.browsing_import_file || state.backup.import_in_progress {
+                debug!("backup file picker or import already active; ignoring duplicate request");
+                return effects;
+            }
+            state.backup.browsing_import_file = true;
+            effects.push(AppEffect::Backup(BackupEffect::PickBackupFile));
+        }
+        BackupMessage::BrowseBackupFileFinished(result) => {
+            state.backup.browsing_import_file = false;
+            match result {
+                Ok(Some(path)) => {
+                    state.backup.backup_import_path = path;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    show_error_toast(state, format!("File picker unavailable: {err}"));
+                }
+            }
+        }
         BackupMessage::ImportBackupRequested => {
             // Single-flight and path-gated: an empty draft never fires.
             if state.backup.import_in_progress {

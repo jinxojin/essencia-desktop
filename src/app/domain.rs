@@ -78,10 +78,10 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::LocalAi => "Local AI",
+            Self::LocalAi => "Local Models",
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
-            Self::PeerSync => "Peer Sync",
+            Self::PeerSync => "Sync",
             Self::About => "About",
         }
     }
@@ -363,13 +363,42 @@ impl From<CollectionRecord> for Collection {
     }
 }
 
-/// Preview of the current (synthetic) clipboard content.
+/// Kind of preview carried by the floating clipboard suggestion banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardPreviewKind {
+    /// Plain text snippet.
+    #[default]
+    Text,
+    /// Copied image detected on the OS clipboard.
+    Image,
+}
+
+/// App-domain mirror of the service-layer clipboard probe payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardProbeData {
+    /// Plain clipboard text (already trimmed and capped).
+    Text(String),
+    /// Copied image detected on the clipboard with a dedup fingerprint and
+    /// optional pixel dimensions `(width, height)`.
+    Image {
+        /// Stable content fingerprint used for banner deduplication.
+        fingerprint: String,
+        /// Image pixel dimensions `(width, height)` when available.
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
+/// Preview of the current clipboard content (text snippet or image label).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardPreview {
-    /// Placeholder clipboard text.
+    /// Clipboard preview text (snippet text or `"Copied image · W×H"`).
     pub text: String,
     /// Source label such as `"Clipboard · sample"`.
     pub source_label: String,
+    /// Whether this preview represents copied text or a copied image.
+    pub kind: ClipboardPreviewKind,
+    /// Content fingerprint used to deduplicate image clipboard previews.
+    pub fingerprint: Option<String>,
 }
 
 impl From<ClipboardRecord> for ClipboardPreview {
@@ -377,6 +406,8 @@ impl From<ClipboardRecord> for ClipboardPreview {
         ClipboardPreview {
             text: record.text,
             source_label: record.source_label,
+            kind: ClipboardPreviewKind::Text,
+            fingerprint: None,
         }
     }
 }

@@ -1,24 +1,20 @@
 //! Settings → Storage tab, mirroring Mobile's `SettingsStoragePage.kt` card
 //! rhythm: an "On this device" card (database location + honest `AppState`
-//! counts + persistence error), a "Backup" card (export/import with status
-//! chips and media switch), and a "Workspace" danger card behind an inline
-//! `confirmation_banner`. Zero `std::fs` calls inside the view layer.
+//! counts + persistence error) and a "Backup" card (export/import with status
+//! chips, media switch, and native OS file picker). Zero `std::fs` calls
+//! inside the view layer.
 
 use crate::app::{AppMessage, AppState, BackupMessage};
-use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, toggle_switch,
-};
-use crate::ui::components::feedback::{
-    compact_copy_button, confirmation_banner, copyable_error_banner,
-};
-use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
+use crate::ui::components::controls::{ButtonVariant, action_button, chip, toggle_switch};
+use crate::ui::components::feedback::{compact_copy_button, copyable_error_banner};
+use crate::ui::components::surfaces::{card_header, divider_subtle};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use crate::ui::views::meta_pair;
-use iced::widget::{Column, Row, column, container, text};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use crate::ui::views::{meta_pair, section_label};
+use iced::widget::{Column, Row, column, text, text_input};
 use iced::{Alignment, Element, Length};
 
-use super::{busy_line, card_description, card_title};
+use super::{busy_line, card_description, settings_card};
 
 pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
@@ -37,7 +33,6 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     // Card 1 — On this device: honest metrics from AppState only (no std::fs).
     let mut device_body: Vec<Element<'a, AppMessage>> = vec![
         card_header(mode, "On this device", None),
-        card_description(mode, "Stored locally on this machine. No cloud sync."),
         divider_subtle(mode).into(),
         meta_pair(mode, "Mode".to_owned(), storage_mode.to_owned()).into(),
         meta_pair(mode, "Database".to_owned(), location).into(),
@@ -73,11 +68,10 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             .into(),
         );
     }
-    let device_card = surface_panel(
+    let device_card = settings_card(
         mode,
         Column::with_children(device_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
+    );
 
     // Card 2 — Backup: clear status chip in header, media toggle, tidy
     // Export and Import sections.
@@ -100,7 +94,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         card_header(mode, "Backup", backup_status_chip),
         card_description(
             mode,
-            "Export or import a timestamped backup.json. Imports merge without deleting local data.",
+            "Export or import backup.json. Imports merge with local data.",
         ),
         divider_subtle(mode).into(),
     ];
@@ -118,7 +112,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
                     .size(typography::BODY)
                     .color(parse_hex(tokens.text_primary))
                     .width(Length::Fill),
-                text("Copies images and voice under media/.")
+                text("Bundle media/ sidecar.")
                     .font(UI_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_muted))
@@ -189,20 +183,47 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         None => {}
     }
     backup_body.push(divider_subtle(mode).into());
+    let browse_disabled = state.backup.browsing_import_file
+        || state.backup.import_in_progress
+        || state.backup.export_in_progress;
+    let browse_label = if state.backup.browsing_import_file {
+        "Opening…"
+    } else {
+        "Browse…"
+    };
     backup_body.push(
-        container(labeled_input_advanced(
-            mode,
-            "Backup folder or backup.json path",
-            "/home/user/exports/essencia-backup-20261212-093000",
-            state.backup.backup_import_path.as_str(),
-            |path| AppMessage::Backup(BackupMessage::BackupImportPathChanged(path)),
-            InputExtras {
-                hint: None,
-                mono: true,
-                id: None,
-                on_submit: None,
-            },
-        ))
+        column![
+            section_label(mode, "BACKUP FOLDER OR BACKUP.JSON PATH"),
+            Row::with_children(vec![
+                text_input(
+                    "/home/user/exports/essencia-backup",
+                    state.backup.backup_import_path.as_str(),
+                )
+                .on_input(|path| AppMessage::Backup(BackupMessage::BackupImportPathChanged(path)))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .padding(spacing::SMD)
+                .style(styles::input_style(mode))
+                .width(Length::Fill)
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    browse_label,
+                    if browse_disabled {
+                        None
+                    } else {
+                        Some(AppMessage::Backup(BackupMessage::BrowseBackupFileRequested))
+                    },
+                )
+                .height(Length::Fixed(40.0))
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .width(Length::Fill),
+        ]
+        .spacing(spacing::XS)
         .width(Length::Fill)
         .into(),
     );
@@ -248,46 +269,12 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         }
         None => {}
     }
-    let backup_card = surface_panel(
+    let backup_card = settings_card(
         mode,
         Column::with_children(backup_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
+    );
 
-    // Card 3 — Workspace (danger card): clear the local workspace behind an
-    // inline two-step confirmation banner.
-    let mut workspace_body: Vec<Element<'a, AppMessage>> = vec![
-        card_title(mode, "Workspace"),
-        card_description(mode, "Remove all local captures, tasks, and collections."),
-        divider_subtle(mode).into(),
-    ];
-    if state.confirming_clear_workspace {
-        workspace_body.push(confirmation_banner(
-            mode,
-            "Clear the local workspace?",
-            "This permanently deletes every local capture, task, event, and collection on this device. It cannot be undone.",
-            "Clear workspace",
-            AppMessage::ConfirmClearWorkspace,
-            AppMessage::CancelClearWorkspace,
-        ));
-    } else {
-        workspace_body.push(
-            action_button(
-                mode,
-                ButtonVariant::Destructive,
-                "Clear workspace",
-                Some(AppMessage::RequestClearWorkspace),
-            )
-            .into(),
-        );
-    }
-    let workspace_card = surface_panel(
-        mode,
-        Column::with_children(workspace_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
-
-    column![device_card, backup_card, workspace_card]
+    column![device_card, backup_card]
         .spacing(spacing::MD)
         .into()
 }
@@ -320,26 +307,37 @@ mod tests {
     }
 
     #[test]
-    fn settings_clear_workspace_requires_confirmation_and_cancel_is_inert() {
-        let mut state = boot_with_theme(ThemeMode::Light);
-        assert!(!state.captures.is_empty());
-        update(&mut state, AppMessage::RequestClearWorkspace);
-        assert!(state.confirming_clear_workspace);
-        let _ = settings(&state);
-        update(&mut state, AppMessage::CancelClearWorkspace);
-        assert!(!state.confirming_clear_workspace);
-        assert!(!state.captures.is_empty());
-        assert!(!state.tasks.is_empty());
-        assert!(!state.collections.is_empty());
+    fn settings_storage_browse_backup_file_sets_flag_and_builds_in_all_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let mut state = boot_with_theme(mode);
+            update(
+                &mut state,
+                AppMessage::SelectSettingsTab(Some(SettingsTab::Storage)),
+            );
+            assert!(!state.backup.browsing_import_file);
+            let _ = settings(&state);
 
-        update(&mut state, AppMessage::RequestClearWorkspace);
-        update(&mut state, AppMessage::ConfirmClearWorkspace);
-        assert!(!state.confirming_clear_workspace);
-        assert!(state.captures.is_empty());
-        assert!(state.tasks.is_empty());
-        assert!(state.collections.is_empty());
-        assert!(state.selected_capture.is_none());
-        let _ = settings(&state);
+            let fx = update_with_effects(
+                &mut state,
+                AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+            );
+            assert!(state.backup.browsing_import_file);
+            assert!(!fx.is_empty());
+            let _ = settings(&state);
+
+            update(
+                &mut state,
+                AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(Ok(Some(
+                    "/home/user/exports/backup.json".to_owned(),
+                )))),
+            );
+            assert!(!state.backup.browsing_import_file);
+            assert_eq!(
+                state.backup.backup_import_path,
+                "/home/user/exports/backup.json"
+            );
+            let _ = settings(&state);
+        }
     }
 
     #[test]

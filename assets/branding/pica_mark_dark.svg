@@ -1,0 +1,65 @@
+<!--
+  Essencia transparent Pica dot-matrix mark (dark surfaces) — derived from
+  assets/branding/essencia.svg with the #0B0B0C background rectangle removed.
+  Plumage #68686E, eye/wing/belly #F5F5F7, capture dot #D71921.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Essencia">
+  <!-- Gray plumage, beak, legs, feet, and tail -->
+  <g fill="#68686E">
+    <!-- Row 0 -->
+    <circle cx="256.00" cy="52.00" r="9.5"/> <circle cx="280.00" cy="52.00" r="9.5"/> <circle cx="304.00" cy="52.00" r="9.5"/>
+    <!-- Row 1 -->
+    <circle cx="232.00" cy="76.00" r="9.5"/> <circle cx="256.00" cy="76.00" r="9.5"/> <circle cx="304.00" cy="76.00" r="9.5"/> <circle cx="328.00" cy="76.00" r="9.5"/>
+    <!-- Row 2 -->
+    <circle cx="208.00" cy="100.00" r="9.5"/> <circle cx="232.00" cy="100.00" r="9.5"/> <circle cx="256.00" cy="100.00" r="9.5"/> <circle cx="280.00" cy="100.00" r="9.5"/> <circle cx="304.00" cy="100.00" r="9.5"/> <circle cx="328.00" cy="100.00" r="9.5"/> <circle cx="352.00" cy="100.00" r="9.5"/>
+    <!-- Row 3 -->
+    <circle cx="256.00" cy="124.00" r="9.5"/> <circle cx="280.00" cy="124.00" r="9.5"/> <circle cx="304.00" cy="124.00" r="9.5"/> <circle cx="328.00" cy="124.00" r="9.5"/> <circle cx="352.00" cy="124.00" r="9.5"/>
+    <!-- Row 4 -->
+    <circle cx="256.00" cy="148.00" r="9.5"/> <circle cx="280.00" cy="148.00" r="9.5"/> <circle cx="304.00" cy="148.00" r="9.5"/> <circle cx="328.00" cy="148.00" r="9.5"/> <circle cx="352.00" cy="148.00" r="9.5"/> <circle cx="376.00" cy="148.00" r="9.5"/>
+    <!-- Row 5 -->
+    <circle cx="280.00" cy="172.00" r="9.5"/> <circle cx="304.00" cy="172.00" r="9.5"/> <circle cx="328.00" cy="172.00" r="9.5"/> <circle cx="352.00" cy="172.00" r="9.5"/> <circle cx="376.00" cy="172.00" r="9.5"/>
+    <!-- Row 6 -->
+    <circle cx="256.00" cy="196.00" r="9.5"/> <circle cx="280.00" cy="196.00" r="9.5"/> <circle cx="304.00" cy="196.00" r="9.5"/> <circle cx="328.00" cy="196.00" r="9.5"/> <circle cx="352.00" cy="196.00" r="9.5"/> <circle cx="376.00" cy="196.00" r="9.5"/>
+    <!-- Row 7 -->
+    <circle cx="232.00" cy="220.00" r="9.5"/> <circle cx="256.00" cy="220.00" r="9.5"/> <circle cx="280.00" cy="220.00" r="9.5"/> <circle cx="328.00" cy="220.00" r="9.5"/> <circle cx="352.00" cy="220.00" r="9.5"/>
+    <!-- Row 8 -->
+    <circle cx="136.00" cy="244.00" r="9.5"/> <circle cx="160.00" cy="244.00" r="9.5"/> <circle cx="208.00" cy="244.00" r="9.5"/> <circle cx="232.00" cy="244.00" r="9.5"/>
+    <!-- Row 9 -->
+    <circle cx="136.00" cy="268.00" r="9.5"/> <circle cx="160.00" cy="268.00" r="9.5"/> <circle cx="184.00" cy="268.00" r="9.5"/> <circle cx="208.00" cy="268.00" r="9.5"/>
+    <!-- Row 10 -->
+    <circle cx="112.00" cy="292.00" r="9.5"/> <circle cx="136.00" cy="292.00" r="9.5"/> <circle cx="160.00" cy="292.00" r="9.5"/> <circle cx="184.00" cy="292.00" r="9.5"/>
+    <!-- Row 11 -->
+    <circle cx="112.00" cy="316.00" r="9.5"/> <circle cx="136.00" cy="316.00" r="9.5"/> <circle cx="160.00" cy="316.00" r="9.5"/>
+    <!-- Row 12 -->
+    <circle cx="88.00" cy="340.00" r="9.5"/> <circle cx="112.00" cy="340.00" r="9.5"/> <circle cx="208.00" cy="340.00" r="9.5"/> <circle cx="280.00" cy="340.00" r="9.5"/>
+    <!-- Row 13 -->
+    <circle cx="64.00" cy="364.00" r="9.5"/> <circle cx="88.00" cy="364.00" r="9.5"/> <circle cx="208.00" cy="364.00" r="9.5"/> <circle cx="280.00" cy="364.00" r="9.5"/>
+    <!-- Row 14 -->
+    <circle cx="40.00" cy="388.00" r="9.5"/> <circle cx="64.00" cy="388.00" r="9.5"/> <circle cx="232.00" cy="388.00" r="9.5"/> <circle cx="304.00" cy="388.00" r="9.5"/>
+    <!-- Row 15 -->
+    <circle cx="208.00" cy="412.00" r="9.5"/> <circle cx="232.00" cy="412.00" r="9.5"/> <circle cx="256.00" cy="412.00" r="9.5"/> <circle cx="280.00" cy="412.00" r="9.5"/> <circle cx="304.00" cy="412.00" r="9.5"/> <circle cx="328.00" cy="412.00" r="9.5"/> <circle cx="352.00" cy="412.00" r="9.5"/>
+  </g>
+
+  <!-- White eye, wing patch, and belly -->
+  <g fill="#F5F5F7">
+    <!-- Row 1 -->
+    <circle cx="280.00" cy="76.00" r="9.5"/>
+    <!-- Row 5 -->
+    <circle cx="208.00" cy="172.00" r="9.5"/> <circle cx="232.00" cy="172.00" r="9.5"/> <circle cx="256.00" cy="172.00" r="9.5"/>
+    <!-- Row 6 -->
+    <circle cx="184.00" cy="196.00" r="9.5"/> <circle cx="208.00" cy="196.00" r="9.5"/> <circle cx="232.00" cy="196.00" r="9.5"/>
+    <!-- Row 7 -->
+    <circle cx="160.00" cy="220.00" r="9.5"/> <circle cx="184.00" cy="220.00" r="9.5"/> <circle cx="208.00" cy="220.00" r="9.5"/> <circle cx="304.00" cy="220.00" r="9.5"/> <circle cx="376.00" cy="220.00" r="9.5"/>
+    <!-- Row 8 -->
+    <circle cx="184.00" cy="244.00" r="9.5"/> <circle cx="256.00" cy="244.00" r="9.5"/> <circle cx="280.00" cy="244.00" r="9.5"/> <circle cx="304.00" cy="244.00" r="9.5"/> <circle cx="328.00" cy="244.00" r="9.5"/> <circle cx="352.00" cy="244.00" r="9.5"/> <circle cx="376.00" cy="244.00" r="9.5"/>
+    <!-- Row 9 -->
+    <circle cx="232.00" cy="268.00" r="9.5"/> <circle cx="256.00" cy="268.00" r="9.5"/> <circle cx="280.00" cy="268.00" r="9.5"/> <circle cx="304.00" cy="268.00" r="9.5"/> <circle cx="328.00" cy="268.00" r="9.5"/> <circle cx="352.00" cy="268.00" r="9.5"/>
+    <!-- Row 10 -->
+    <circle cx="208.00" cy="292.00" r="9.5"/> <circle cx="232.00" cy="292.00" r="9.5"/> <circle cx="256.00" cy="292.00" r="9.5"/> <circle cx="280.00" cy="292.00" r="9.5"/> <circle cx="304.00" cy="292.00" r="9.5"/> <circle cx="328.00" cy="292.00" r="9.5"/>
+    <!-- Row 11 -->
+    <circle cx="184.00" cy="316.00" r="9.5"/> <circle cx="208.00" cy="316.00" r="9.5"/> <circle cx="232.00" cy="316.00" r="9.5"/> <circle cx="256.00" cy="316.00" r="9.5"/> <circle cx="280.00" cy="316.00" r="9.5"/> <circle cx="304.00" cy="316.00" r="9.5"/>
+  </g>
+
+  <!-- Red capture dot -->
+  <circle cx="184.00" cy="100.00" r="9.5" fill="#D71921"/>
+</svg>

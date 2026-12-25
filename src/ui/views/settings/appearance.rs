@@ -6,7 +6,7 @@ use crate::app::{AppMessage, AppState, CaptureMessage, IconPack, ThemeMode};
 use crate::ui::components::controls::{
     animated_toggle_switch, animated_toggle_switch_inert, toggle_switch,
 };
-use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
+use crate::ui::components::surfaces::{card_header, divider_subtle};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{
@@ -15,7 +15,7 @@ use crate::ui::theme::{
 use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
-use super::card_description;
+use super::settings_card;
 
 /// Labelled spring-animated pill row (used by Reduce motion).
 fn animated_switch_row<'a>(
@@ -121,7 +121,7 @@ pub(super) fn appearance_section<'a>(
                 .size(typography::BODY)
                 .color(extra_label_color)
                 .width(Length::Fill),
-            text("Pure black for OLED displays.")
+            text("Pure black on OLED.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(extra_desc_color)
@@ -175,7 +175,7 @@ pub(super) fn appearance_section<'a>(
                 .size(typography::BODY)
                 .color(parse_hex(tokens.text_primary))
                 .width(Length::Fill),
-            text("Suggests Quick Capture for copied notes.")
+            text("Suggest capture for copied text or images.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -194,20 +194,12 @@ pub(super) fn appearance_section<'a>(
     .into();
 
     let reminders_switch: Element<'_, AppMessage> = Row::with_children(vec![
-        column![
-            text("Task due reminders")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-            text("Notifies you when tasks are due.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .into(),
+        text("Task due reminders")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
         toggle_switch(
             mode,
             "",
@@ -222,11 +214,10 @@ pub(super) fn appearance_section<'a>(
     .into();
 
     // Card 1 — Theme (Mobile SettingsAppearancePage.kt).
-    let theme_card = surface_panel(
+    let theme_card = settings_card(
         mode,
         column![
             card_header(mode, "Theme", None),
-            card_description(mode, "Light or Dark theme."),
             Row::with_children(theme_pills)
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
@@ -235,32 +226,26 @@ pub(super) fn appearance_section<'a>(
             extra_dark_row,
         ]
         .spacing(spacing::SM),
-    )
-    .padding(spacing::MD)
-    .width(Length::Fill);
+    );
 
     // Card 2 — Icon style (Mobile SettingsAppearancePage.kt:95-112).
-    let icon_style_card = surface_panel(
+    let icon_style_card = settings_card(
         mode,
         column![
             card_header(mode, "Icon style", None),
-            card_description(mode, "Classic or Dot Matrix glyphs across the app."),
             Row::with_children(icon_pills)
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
                 .width(Length::Fill),
         ]
         .spacing(spacing::SM),
-    )
-    .padding(spacing::MD)
-    .width(Length::Fill);
+    );
 
     // Card 3 — Behavior (Desktop-only controls grouped concisely).
-    let behavior_card = surface_panel(
+    let behavior_card = settings_card(
         mode,
         column![
             card_header(mode, "Behavior", None),
-            card_description(mode, "Motion, clipboard, and reminders."),
             divider_subtle(mode),
             animated_switch_row(
                 mode,
@@ -269,16 +254,13 @@ pub(super) fn appearance_section<'a>(
                 motion.reduced_motion_toggle.clamped(),
                 |_| AppMessage::ToggleReducedMotion,
             ),
-            card_description(mode, "Turns off slide, spring, and press animations."),
             divider_subtle(mode),
             clipboard_switch,
             divider_subtle(mode),
             reminders_switch,
         ]
         .spacing(spacing::SM),
-    )
-    .padding(spacing::MD)
-    .width(Length::Fill);
+    );
 
     column![theme_card, icon_style_card, behavior_card].spacing(spacing::MD)
 }

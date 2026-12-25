@@ -1,9 +1,9 @@
-//! Settings → Peer Sync tab split into 4 focused Mobile-matched
-//! `surface_panel` cards: (1) This device, (2) Pair a device, (3) Paired
+//! Settings → Sync tab split into 4 focused Mobile-matched
+//! `settings_card` cards: (1) This device, (2) Pair a device, (3) Paired
 //! devices (with animated Pica mascot empty state), and (4) Connection
 //! (LAN listener, Linux UFW firewall helper, and media sync switches).
 
-use crate::app::{AppMessage, AppState, PeerSyncMessage};
+use crate::app::{AppMessage, AppState, PeerSyncMessage, ThemeMode};
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, icon_label_button, labeled_input_advanced, svg_icon,
     toggle_switch,
@@ -12,9 +12,7 @@ use crate::ui::components::feedback::{
     ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
     empty_state_with_mascot,
 };
-use crate::ui::components::surfaces::{
-    card_header, divider_subtle, surface_panel, surface_raised_panel,
-};
+use crate::ui::components::surfaces::{card_header, divider_subtle, surface_raised_panel};
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
@@ -22,9 +20,46 @@ use crate::ui::views::meta_pair;
 use iced::widget::{Column, Row, column, container, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length};
 
-use super::{busy_line, card_description, card_title};
+use super::{busy_line, card_description, card_title, settings_card};
 
 const QR_SIZE: f32 = 200.0;
+
+/// Label/description left column paired with a right-aligned toggle switch.
+fn sync_toggle_row<'a>(
+    mode: ThemeMode,
+    title: &'static str,
+    description: Option<&'static str>,
+    checked: bool,
+    on_toggle: impl Fn(bool) -> AppMessage + 'a,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut label_col: Vec<Element<'a, AppMessage>> = vec![
+        text(title)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(desc) = description {
+        label_col.push(
+            text(desc)
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    Row::with_children(vec![
+        Column::with_children(label_col).width(Length::Fill).into(),
+        toggle_switch(mode, "", checked, on_toggle).into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD)
+    .width(Length::Fill)
+    .into()
+}
 
 /// Settled-form wrapper defaulting `mascot_frame` to `0`.
 #[allow(dead_code)]
@@ -32,7 +67,7 @@ pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessa
     peer_sync_section_with_mascot(state, 0)
 }
 
-/// Settings → Peer Sync with animated Pica mascot frame for the empty paired
+/// Settings → Sync with animated Pica mascot frame for the empty paired
 /// devices state.
 pub(super) fn peer_sync_section_with_mascot<'a>(
     state: &'a AppState,
@@ -48,7 +83,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         card_header(mode, "This device", None),
         card_description(
             mode,
-            "Device-to-device sync · pairing codes carry the vault key — share only with trusted devices.",
+            "Pairing codes carry your vault key. Share only with trusted devices.",
         ),
     ];
 
@@ -225,20 +260,16 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         );
     }
 
-    let this_device_card = surface_panel(
+    let this_device_card = settings_card(
         mode,
         Column::with_children(device_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
+    );
 
     // Card 2 — Pair a device: ESSA2 code input + Pair button + vault conflict flow.
     let conflict_open = peer.vault_conflict.is_some();
     let mut pair_body: Vec<Element<'a, AppMessage>> = vec![
         card_header(mode, "Pair a device", None),
-        card_description(
-            mode,
-            "Paste the ESSA2 pairing code from your other device to join its encrypted vault.",
-        ),
+        card_description(mode, "Paste a pairing code from another device."),
         container(labeled_input_advanced(
             mode,
             "Pairing code",
@@ -380,8 +411,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     }
 
     let pair_device_card =
-        surface_panel(mode, Column::with_children(pair_body).spacing(spacing::SM))
-            .width(Length::Fill);
+        settings_card(mode, Column::with_children(pair_body).spacing(spacing::SM));
 
     // Card 3 — Paired devices: rows with UiIcon::Sync, Unpair confirm, or
     // animated Pica mascot empty state when none are paired.
@@ -556,44 +586,31 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
             .width(Length::Fill)
             .into(),
     );
-    let paired_card = surface_panel(
+    let paired_card = settings_card(
         mode,
         Column::with_children(paired_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
+    );
 
     // Card 4 — Connection: LAN listener, Linux UFW firewall helper, and media
     // sync preferences.
     let mut connection_body: Vec<Element<'a, AppMessage>> = vec![
         card_header(mode, "Connection", None),
-        toggle_switch(mode, "Listen on LAN", peer.lan_listening, |_on| {
-            AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested)
-        })
-        .into(),
-        text("Listens on LAN while paired and open · syncs seconds after changes · off pauses.")
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill)
-            .into(),
+        sync_toggle_row(
+            mode,
+            "Listen on LAN",
+            Some("Syncs automatically on LAN while open."),
+            peer.lan_listening,
+            |_on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
+        ),
     ];
     if peer.lan_listen_pending {
         connection_body.push(busy_line(mode, "Updating the LAN listener…"));
-    } else if peer.lan_listening {
-        connection_body.push(
-            text("Listening on this network · turn off to pause.")
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
     }
 
     connection_body.push(divider_subtle(mode).into());
     connection_body.push(card_title(mode, "LAN firewall (Linux)"));
     connection_body.push(
-        text("Allow UDP from your own LAN subnet only · system authorization prompt — nothing changes until you press Allow.")
+        text("Allow LAN UDP traffic through your system firewall.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -712,56 +729,34 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
 
     connection_body.push(divider_subtle(mode).into());
     connection_body.push(card_title(mode, "Media sync"));
-    connection_body.push(card_description(
+    connection_body.push(sync_toggle_row(
         mode,
-        "Shared with paired devices · off skips that media next sync.",
-    ));
-    connection_body.push(
-        toggle_switch(mode, "Sync pictures", peer.sync_images, |on| {
-            AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on))
-        })
-        .into(),
-    );
-    connection_body.push(card_description(
-        mode,
-        "Off keeps pictures local until back on.",
+        "Sync pictures",
+        None,
+        peer.sync_images,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on)),
     ));
     connection_body.push(divider_subtle(mode).into());
-    connection_body.push(
-        toggle_switch(mode, "Sync voice memos", peer.sync_audio, |on| {
-            AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on))
-        })
-        .into(),
-    );
-    connection_body.push(card_description(
+    connection_body.push(sync_toggle_row(
         mode,
-        "Off keeps recordings local until back on.",
+        "Sync voice memos",
+        None,
+        peer.sync_audio,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on)),
     ));
     connection_body.push(divider_subtle(mode).into());
-    connection_body.push(
-        toggle_switch(mode, "Allow relay (VPN & 5G)", peer.allow_relay, |on| {
-            AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(on))
-        })
-        .into(),
-    );
-    connection_body.push(card_description(
+    connection_body.push(sync_toggle_row(
         mode,
-        "Reach peers over VPN or mobile data · off by default · encrypted, paired devices only.",
+        "Allow relay (VPN & 5G)",
+        Some("Encrypted relay for VPN or mobile data."),
+        peer.allow_relay,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(on)),
     ));
-    connection_body.push(
-        text("Restarts the listener immediately.")
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .width(Length::Fill)
-            .into(),
-    );
 
-    let connection_card = surface_panel(
+    let connection_card = settings_card(
         mode,
         Column::with_children(connection_body).spacing(spacing::SM),
-    )
-    .width(Length::Fill);
+    );
 
     column![
         this_device_card,

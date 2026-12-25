@@ -193,10 +193,10 @@ impl LaunchOptions {
     pub fn parse_settings_tab(value: &str) -> Option<SettingsTab> {
         match value {
             "appearance" => Some(SettingsTab::Appearance),
-            "local-ai" => Some(SettingsTab::LocalAi),
+            "local-ai" | "local-models" => Some(SettingsTab::LocalAi),
             "hotkeys" => Some(SettingsTab::Hotkeys),
             "storage" => Some(SettingsTab::Storage),
-            "peer-sync" => Some(SettingsTab::PeerSync),
+            "peer-sync" | "sync" => Some(SettingsTab::PeerSync),
             "about" => Some(SettingsTab::About),
             _ => None,
         }
@@ -2920,6 +2920,8 @@ mod tests {
             clipboard_preview: Some(ClipboardPreview {
                 text: "copied snippet".to_owned(),
                 source_label: "Clipboard · store".to_owned(),
+                kind: crate::app::ClipboardPreviewKind::Text,
+                fingerprint: None,
             }),
             theme,
             extra_dark_preferred: theme == ThemeMode::ExtraDark,
@@ -3662,9 +3664,11 @@ mod tests {
         let cases = [
             ("appearance", SettingsTab::Appearance),
             ("local-ai", SettingsTab::LocalAi),
+            ("local-models", SettingsTab::LocalAi),
             ("hotkeys", SettingsTab::Hotkeys),
             ("storage", SettingsTab::Storage),
             ("peer-sync", SettingsTab::PeerSync),
+            ("sync", SettingsTab::PeerSync),
             ("about", SettingsTab::About),
         ];
         for (flag, expected) in cases {

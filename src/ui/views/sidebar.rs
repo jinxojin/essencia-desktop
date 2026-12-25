@@ -23,7 +23,7 @@ use crate::ui::components::controls::{
 use crate::ui::components::surfaces::{
     divider_subtle, sidebar_nav_pill_item, sidebar_nav_pill_item_with_badge,
 };
-use crate::ui::icons::{PICA_BRAND_SVG, UiIcon};
+use crate::ui::icons::{UiIcon, pica_brand_bytes};
 use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
@@ -89,7 +89,7 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
 
-    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+    let brand_mark = svg(SvgHandle::from_memory(pica_brand_bytes(mode)))
         .width(BRAND_MARK_SIZE)
         .height(BRAND_MARK_SIZE);
     let brand_title = row![brand_mark, wordmark(mode)]

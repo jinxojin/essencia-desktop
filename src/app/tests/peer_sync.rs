@@ -31,7 +31,8 @@ fn peer_sync_tab_sits_between_storage_and_about() {
     assert_eq!(SettingsTab::ALL[3], SettingsTab::Storage);
     assert_eq!(SettingsTab::ALL[4], SettingsTab::PeerSync);
     assert_eq!(SettingsTab::ALL[5], SettingsTab::About);
-    assert_eq!(SettingsTab::PeerSync.label(), "Peer Sync");
+    assert_eq!(SettingsTab::LocalAi.label(), "Local Models");
+    assert_eq!(SettingsTab::PeerSync.label(), "Sync");
 }
 
 #[test]

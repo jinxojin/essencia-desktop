@@ -654,6 +654,8 @@ fn sample_local_data() -> LocalWorkspaceData {
         clipboard_preview: Some(ClipboardPreview {
             text: "disk clipboard".to_owned(),
             source_label: "Clipboard · disk".to_owned(),
+            kind: ClipboardPreviewKind::Text,
+            fingerprint: None,
         }),
         theme: ThemeMode::Dark,
         extra_dark_preferred: false,

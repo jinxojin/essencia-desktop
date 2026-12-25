@@ -4,15 +4,21 @@
 
 use crate::app::{self, AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget};
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, button_with_tooltip, labeled_input, svg_icon_button,
+    ButtonVariant, action_button, button_with_tooltip, svg_icon_button,
 };
 use crate::ui::components::feedback::{confirmation_banner, empty_state_with_mascot};
 use crate::ui::components::surfaces::{divider_subtle, page_header, surface_panel};
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use iced::widget::{Column, Row, column, container, mouse_area, text};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use iced::widget::{Column, Row, column, container, mouse_area, text, text_input};
 use iced::{Alignment, Element, Length};
+
+/// Fixed row height shared by the new-collection input and Create button.
+const CREATE_ROW_HEIGHT: f32 = 40.0;
+/// Vertical padding matching `CREATE_ROW_HEIGHT` for `typography::BODY`
+/// (`14.0 * 1.3 + 2 * 10.9 = 40.0`) so text input and button align flush.
+const CREATE_CONTROL_PAD_Y: f32 = 10.9;
 
 use super::library::{capture_height_proxy, enriched_capture_card, masonry_columns};
 use super::{
@@ -49,40 +55,55 @@ pub fn collections_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_
     let create_msg = (!state.collection_draft.trim().is_empty())
         .then_some(AppMessage::Capture(CaptureMessage::SubmitCollectionDraft));
 
-    let controls = Row::with_children(vec![
-        container(labeled_input(
-            mode,
-            "NEW COLLECTION",
-            "Collection name",
-            &state.collection_draft,
-            |draft| AppMessage::Capture(CaptureMessage::CollectionDraftChanged(draft)),
-            None,
-            false,
-        ))
-        .width(Length::Fill)
-        .into(),
-        action_button(mode, ButtonVariant::Primary, "Create", create_msg).into(),
-    ])
-    .align_y(Alignment::End)
-    .spacing(spacing::MD);
+    let mut name_input = text_input("Collection name", &state.collection_draft)
+        .on_input(|draft| AppMessage::Capture(CaptureMessage::CollectionDraftChanged(draft)))
+        .font(UI_FONT)
+        .size(typography::BODY)
+        .padding([CREATE_CONTROL_PAD_Y, spacing::SMD])
+        .style(styles::input_style(mode))
+        .width(Length::Fill);
+    if let Some(msg) = create_msg.clone() {
+        name_input = name_input.on_submit(msg);
+    }
 
-    let mut list_children: Vec<Element<AppMessage>> = vec![section_label(mode, "COLLECTIONS")];
-    if state.collections.is_empty() {
-        list_children.push(empty_state_with_mascot(
-            mode,
-            PicaPose::Library,
-            mascot_frame,
-            "No collections yet",
-            "Name one above to group related captures into a theme.",
-            None,
-        ));
-    } else {
-        list_children.extend(
-            state
-                .collections
-                .iter()
-                .enumerate()
-                .map(|(index, collection)| {
+    let controls = column![
+        section_label(mode, "NEW COLLECTION"),
+        Row::with_children(vec![
+            container(name_input)
+                .height(Length::Fixed(CREATE_ROW_HEIGHT))
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+            action_button(mode, ButtonVariant::Primary, "Create", create_msg)
+                .padding([CREATE_CONTROL_PAD_Y, spacing::MLG])
+                .height(Length::Fixed(CREATE_ROW_HEIGHT))
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM),
+    ]
+    .spacing(spacing::XS);
+
+    let body: Element<'_, AppMessage> =
+        if state.collections.is_empty() {
+            surface_panel(
+                mode,
+                empty_state_with_mascot(
+                    mode,
+                    PicaPose::Library,
+                    mascot_frame,
+                    "No collections yet",
+                    "Name one above to group related captures into a theme.",
+                    None,
+                ),
+            )
+            .width(Length::Fill)
+            .into()
+        } else {
+            let mut list_children: Vec<Element<AppMessage>> =
+                vec![section_label(mode, "COLLECTIONS")];
+            list_children.extend(state.collections.iter().enumerate().map(
+                |(index, collection)| {
                     let selected =
                         state.selected_collection.as_deref() == Some(collection.id.as_str());
                     // Smart membership is evaluated live from the rule, so the
@@ -172,114 +193,116 @@ pub fn collections_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_
                     } else {
                         row
                     }
-                }),
-        );
-    }
-    let list_pane = surface_panel(
-        mode,
-        Column::with_children(list_children).spacing(spacing::XS),
-    )
-    .width(Length::FillPortion(2));
-
-    let members_pane: Element<'static, AppMessage> = match &state.selected_collection {
-        Some(id) => {
-            let members = app::captures_in_collection(state, id);
-            let smart = state
-                .collections
-                .iter()
-                .find(|c| &c.id == id)
-                .is_some_and(|c| c.smart);
-            let mut column_children: Vec<Element<'static, AppMessage>> =
-                vec![section_label(mode, "IN THIS COLLECTION")];
-            if smart {
-                column_children.push(
-                    text("Rule-driven membership · read-only — no manual toggles.")
-                        .font(UI_FONT)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                );
-            }
-            if members.is_empty() {
-                column_children.push(empty_state_with_mascot(
-                    mode,
-                    PicaPose::Library,
-                    mascot_frame,
-                    "Empty collection",
-                    if smart {
-                        "Captures matching the rule appear here automatically."
-                    } else {
-                        "Toggle membership from a capture's inspector."
-                    },
-                    None,
-                ));
-            } else {
-                let (left_cards, right_cards) =
-                    masonry_columns(&members, |capture| capture_height_proxy(capture));
-                let column_of = |cards: Vec<&Capture>| -> Column<'static, AppMessage> {
-                    Column::with_children(
-                        cards
-                            .iter()
-                            .map(|capture| {
-                                container(enriched_capture_card(
-                                    mode,
-                                    icon_pack,
-                                    capture,
-                                    state.selected_capture.as_deref() == Some(capture.id.as_str()),
-                                ))
-                                .width(Length::Fill)
-                                .into()
-                            })
-                            .collect::<Vec<Element<'static, AppMessage>>>(),
-                    )
-                    .spacing(spacing::SM)
-                    .width(Length::Fill)
-                };
-                column_children.push(
-                    Row::with_children(vec![
-                        column_of(left_cards).into(),
-                        column_of(right_cards).into(),
-                    ])
-                    .spacing(spacing::SM)
-                    .align_y(Alignment::Start)
-                    .width(Length::Fill)
-                    .into(),
-                );
-            }
-            surface_panel(
+                },
+            ));
+            let list_pane = surface_panel(
                 mode,
-                Column::with_children(column_children).spacing(spacing::SM),
+                Column::with_children(list_children).spacing(spacing::XS),
             )
-            .width(Length::FillPortion(3))
-            .into()
-        }
-        None => surface_panel(
-            mode,
-            column![
-                section_label(mode, "IN THIS COLLECTION"),
-                empty_state_with_mascot(
-                    mode,
-                    PicaPose::Library,
-                    mascot_frame,
-                    "Select a collection",
-                    "Choose a collection on the left to browse its captures.",
-                    None,
-                ),
-            ]
-            .spacing(spacing::SM),
-        )
-        .width(Length::FillPortion(3))
-        .into(),
-    };
+            .width(Length::FillPortion(2));
 
-    let panes = Row::with_children(vec![list_pane.into(), members_pane])
-        .spacing(spacing::MD)
-        .align_y(Alignment::Start)
-        .width(Length::Fill);
+            let members_pane: Element<'static, AppMessage> = match &state.selected_collection {
+                Some(id) => {
+                    let members = app::captures_in_collection(state, id);
+                    let smart = state
+                        .collections
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .is_some_and(|c| c.smart);
+                    let mut column_children: Vec<Element<'static, AppMessage>> =
+                        vec![section_label(mode, "IN THIS COLLECTION")];
+                    if smart {
+                        column_children.push(
+                            text("Rule-driven membership · read-only — no manual toggles.")
+                                .font(UI_FONT)
+                                .size(typography::SMALL)
+                                .color(parse_hex(tokens.text_muted))
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
+                    if members.is_empty() {
+                        column_children.push(empty_state_with_mascot(
+                            mode,
+                            PicaPose::Library,
+                            mascot_frame,
+                            "Empty collection",
+                            if smart {
+                                "Captures matching the rule appear here automatically."
+                            } else {
+                                "Toggle membership from a capture's inspector."
+                            },
+                            None,
+                        ));
+                    } else {
+                        let (left_cards, right_cards) =
+                            masonry_columns(&members, |capture| capture_height_proxy(capture));
+                        let column_of = |cards: Vec<&Capture>| -> Column<'static, AppMessage> {
+                            Column::with_children(
+                                cards
+                                    .iter()
+                                    .map(|capture| {
+                                        container(enriched_capture_card(
+                                            mode,
+                                            icon_pack,
+                                            capture,
+                                            state.selected_capture.as_deref()
+                                                == Some(capture.id.as_str()),
+                                        ))
+                                        .width(Length::Fill)
+                                        .into()
+                                    })
+                                    .collect::<Vec<Element<'static, AppMessage>>>(),
+                            )
+                            .spacing(spacing::SM)
+                            .width(Length::Fill)
+                        };
+                        column_children.push(
+                            Row::with_children(vec![
+                                column_of(left_cards).into(),
+                                column_of(right_cards).into(),
+                            ])
+                            .spacing(spacing::SM)
+                            .align_y(Alignment::Start)
+                            .width(Length::Fill)
+                            .into(),
+                        );
+                    }
+                    surface_panel(
+                        mode,
+                        Column::with_children(column_children).spacing(spacing::SM),
+                    )
+                    .width(Length::FillPortion(3))
+                    .into()
+                }
+                None => surface_panel(
+                    mode,
+                    column![
+                        section_label(mode, "IN THIS COLLECTION"),
+                        empty_state_with_mascot(
+                            mode,
+                            PicaPose::Library,
+                            mascot_frame,
+                            "Select a collection",
+                            "Choose a collection on the left to browse its captures.",
+                            None,
+                        ),
+                    ]
+                    .spacing(spacing::SM),
+                )
+                .width(Length::FillPortion(3))
+                .into(),
+            };
+
+            Row::with_children(vec![list_pane.into(), members_pane])
+                .spacing(spacing::MD)
+                .align_y(Alignment::Start)
+                .width(Length::Fill)
+                .into()
+        };
 
     scroll_body_with_max_width(
-        column![page_header(mode, "Collections", None), controls, panes].spacing(spacing::MD),
+        column![page_header(mode, "Collections", None), controls, body].spacing(spacing::MD),
         LIBRARY_MAX_WIDTH,
     )
 }

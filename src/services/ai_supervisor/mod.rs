@@ -408,7 +408,7 @@ pub fn resolve_whisper_cli_model(preset: ModelPreset, models_dir: &Path) -> Opti
 /// `custom_whisper_model` yields `Ok(None)` so Custom text-only and
 /// vision presets run without speech-to-text and STT startup is
 /// skipped, while a configured path must exist on disk — a missing
-/// file returns an actionable error pointing at Settings -> Local AI.
+/// file returns an actionable error pointing at Settings -> Local Models.
 pub fn resolve_custom_whisper_path(cfg: &ManagedAiConfig) -> Result<Option<PathBuf>, String> {
     let raw_model = cfg.custom_whisper_model.as_deref().unwrap_or("").trim();
     if raw_model.is_empty() {
@@ -417,7 +417,7 @@ pub fn resolve_custom_whisper_path(cfg: &ManagedAiConfig) -> Result<Option<PathB
     let model = PathBuf::from(raw_model);
     if !model.is_file() {
         return Err(format!(
-            "Custom STT model not found on disk: {} - fix or clear the path in Settings -> Local AI",
+            "Custom STT model not found on disk: {} - fix or clear the path in Settings -> Local Models",
             model.display()
         ));
     }
@@ -445,21 +445,21 @@ pub fn resolve_whisper_cli_model_for(
 /// the vision projector is optional — a blank `custom_mmproj_model`
 /// yields `None` so text-only GGUFs launch without `--mmproj` while a
 /// configured projector yields `Some(path)` for vision GGUFs. Missing or
-/// blank paths return actionable errors pointing at Settings -> Local AI.
+/// blank paths return actionable errors pointing at Settings -> Local Models.
 pub fn resolve_custom_llm_paths(
     cfg: &ManagedAiConfig,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let raw_model = cfg.custom_llm_model.as_deref().unwrap_or("").trim();
     if raw_model.is_empty() {
         return Err(
-            "Custom preset needs an LLM model path - pick a .gguf file in Settings -> Local AI"
+            "Custom preset needs an LLM model path - pick a .gguf file in Settings -> Local Models"
                 .to_owned(),
         );
     }
     let model = PathBuf::from(raw_model);
     if !model.is_file() {
         return Err(format!(
-            "Custom LLM model not found on disk: {} - fix the path in Settings -> Local AI",
+            "Custom LLM model not found on disk: {} - fix the path in Settings -> Local Models",
             model.display()
         ));
     }
@@ -470,7 +470,7 @@ pub fn resolve_custom_llm_paths(
         let mmproj = PathBuf::from(raw_mmproj);
         if !mmproj.is_file() {
             return Err(format!(
-                "Custom vision projector not found on disk: {} - fix or clear the path in Settings -> Local AI",
+                "Custom vision projector not found on disk: {} - fix or clear the path in Settings -> Local Models",
                 mmproj.display()
             ));
         }
@@ -2075,7 +2075,7 @@ mod tests {
         let err = resolve_custom_whisper_path(&absent).expect_err("absent .bin must not resolve");
         assert!(err.contains("Custom STT model not found on disk"), "{err}");
         assert!(err.contains(&missing.display().to_string()), "{err}");
-        assert!(err.contains("Settings -> Local AI"), "{err}");
+        assert!(err.contains("Settings -> Local Models"), "{err}");
 
         let present = ManagedAiConfig {
             custom_whisper_model: Some(model.display().to_string()),

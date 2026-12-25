@@ -386,6 +386,96 @@ fn backup_import_request_gates_on_path_and_single_flight() {
 }
 
 #[test]
+fn backup_file_picker_routes_to_media_and_handles_all_outcomes() {
+    let pick_effect = AppEffect::Backup(BackupEffect::PickBackupFile);
+    assert!(pick_effect.is_media());
+    assert!(!pick_effect.is_store());
+    assert!(
+        AppEffect::Backup(BackupEffect::StoreImportBackup {
+            path: "/data/backup".to_owned()
+        })
+        .is_store()
+    );
+    assert!(
+        !AppEffect::Backup(BackupEffect::StoreExportBackup {
+            exports_root: None,
+            include_media: true
+        })
+        .is_media()
+    );
+
+    let mut state = boot();
+    assert!(!state.backup.browsing_import_file);
+
+    // First request sets browsing_import_file and emits PickBackupFile.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+    );
+    assert!(state.backup.browsing_import_file);
+    assert_eq!(fx, vec![AppEffect::Backup(BackupEffect::PickBackupFile)]);
+
+    // Duplicate while picker is open is ignored.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+    );
+    assert!(fx.is_empty());
+
+    // Ok(Some(path)) populates backup_import_path and clears the flag.
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(Ok(Some(
+            "/backups/2026/backup.json".to_owned(),
+        )))),
+    );
+    assert!(!state.backup.browsing_import_file);
+    assert_eq!(state.backup.backup_import_path, "/backups/2026/backup.json");
+
+    // Picker is blocked while an import is in progress.
+    state.backup.import_in_progress = true;
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+    );
+    assert!(fx.is_empty());
+    assert!(!state.backup.browsing_import_file);
+    state.backup.import_in_progress = false;
+
+    // Ok(None) clears flag and keeps the previous path untouched.
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(Ok(None))),
+    );
+    assert!(!state.backup.browsing_import_file);
+    assert_eq!(state.backup.backup_import_path, "/backups/2026/backup.json");
+
+    // Err(reason) clears flag and surfaces an error toast.
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(Err(
+            "portal closed".to_owned(),
+        ))),
+    );
+    assert!(!state.backup.browsing_import_file);
+    assert_eq!(state.toast.as_ref().map(|t| t.tone), Some(ToastTone::Error));
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("File picker unavailable"))
+    );
+}
+
+#[test]
 fn hotkey_rebind_saves_valid_combos_and_persists_them() {
     let mut state = boot();
     let fx = update_with_effects(

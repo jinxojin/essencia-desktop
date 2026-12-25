@@ -32,16 +32,16 @@ pub use ai_runtime::AiRuntime;
 pub use domain::{
     AiConfigData, AiCustomPathField, AiExtractedTask, AiHealthData, AiProcessedCapture,
     BackupExportOutcome, BackupImportOutcome, Capture, CaptureKind, ClipboardAttach,
-    ClipboardPreview, Collection, ContextMenuState, ContextMenuTarget, ExtractedLink, GgufKindData,
-    GlobalHotkeyAction, GlobalHotkeyBackend, GlobalHotkeyBindings, GlobalHotkeyStatus,
-    HotkeyAction, HotkeyBindings, HotkeyCombo, INFO_TOAST_TTL_MS, IconPack, ImageLightboxState,
-    LanFirewallInfoData, LanFirewallKindData, LocalSearchHits, LocalWorkspaceData,
-    ManagedAiConfigData, ManagedAiStatusData, NavDestination, PairedDeviceSummary,
-    PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState, PeerSyncSyncOutcome,
-    PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip,
-    SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus, ToastState,
-    ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities,
-    WorkspaceView,
+    ClipboardPreview, ClipboardPreviewKind, ClipboardProbeData, Collection, ContextMenuState,
+    ContextMenuTarget, ExtractedLink, GgufKindData, GlobalHotkeyAction, GlobalHotkeyBackend,
+    GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
+    INFO_TOAST_TTL_MS, IconPack, ImageLightboxState, LanFirewallInfoData, LanFirewallKindData,
+    LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, NavDestination,
+    PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState,
+    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft,
+    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
+    ToastState, ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
@@ -307,14 +307,19 @@ pub enum CaptureMessage {
     /// suggest. No-op (no effect emitted) while `clipboard_suggest_enabled`
     /// is off; the probe itself runs in the media runtime.
     ClipboardProbeRequested,
-    /// Live clipboard text reply: a reply with a stale `seq` is dropped, and
-    /// text that was already captured or dismissed stays deduplicated until
-    /// the clipboard content actually changes.
+    /// Live clipboard reply: a reply with a stale `seq` is dropped, and
+    /// text or image fingerprints already captured or dismissed stay
+    /// deduplicated until the clipboard content actually changes.
     ClipboardProbeReady {
         /// Probe sequence id this reply answers.
         seq: u64,
-        /// Probe result (`Ok(text)` is already trimmed and capped).
-        result: Result<String, String>,
+        /// Probe result (`Text` snippet or `Image` metadata).
+        result: Result<ClipboardProbeData, String>,
+    },
+    /// Result of `CaptureClipboardImage` triggered from the image clipboard banner.
+    ClipboardImageCaptured {
+        /// Saved PNG path in the media directory, or failure reason.
+        result: Result<ClipboardAttach, String>,
     },
     /// Turn clipboard auto-detect on/off; persisted via SQLite settings.
     /// Turning it off immediately clears any active suggestion banner.
@@ -419,10 +424,13 @@ pub enum AiMessage {
     AiStartManagedRequested,
     /// Tear down every managed engine now.
     AiStopManagedRequested,
-    /// Expand or collapse the Settings → Local AI "Engine configuration"
+    /// Expand or collapse the Settings → Local Models "Engine configuration"
     /// advanced card (Mobile `SettingsLocalAiPage.kt` parity: collapsed by
     /// default). Pure view state — no effect, nothing is persisted.
     ToggleAiAdvancedExpanded,
+    /// Expand or collapse one independent section inside Settings → Local Models.
+    /// Pure view state — no sibling change, no effect, nothing is persisted.
+    ToggleLocalAiSection(LocalAiSection),
     /// User typed into one custom-AI path field: buffer the raw text as-is
     /// (spaces included) in the session-only draft map. View-only — never
     /// persists, never probes disk, emits no effects per keystroke.
@@ -611,6 +619,10 @@ pub enum BackupMessage {
     ExportBackupFinished(Result<BackupExportOutcome, String>),
     /// Edit the backup import path draft (backup folder or `backup.json`).
     BackupImportPathChanged(String),
+    /// Open the native OS file picker to select a backup folder or `backup.json`.
+    BrowseBackupFileRequested,
+    /// Native OS file picker finished for backup import.
+    BrowseBackupFileFinished(Result<Option<String>, String>),
     /// Import-merge the drafted backup path (ADR-0075): merges by id
     /// without wiping existing data, ingesting any `media/` sidecar.
     ImportBackupRequested,
@@ -857,13 +869,16 @@ pub enum CaptureEffect {
         /// File stem for a clipboard image PNG.
         stem: String,
     },
-    /// Probe the live OS clipboard for text only (executed by [`AiRuntime`],
-    /// never writing to disk). The reply arrives as
-    /// [`AppMessage::ClipboardProbeReady`] carrying the same `seq`.
+    /// Probe the live OS clipboard for text or image metadata (executed by
+    /// [`AiRuntime`], never writing to disk). The reply arrives as
+    /// [`CaptureMessage::ClipboardProbeReady`] carrying the same `seq`.
     ProbeClipboard {
         /// Probe sequence id echoed back in the reply.
         seq: u64,
     },
+    /// Read the copied image from the OS clipboard into the media directory
+    /// and save it as a `CaptureKind::Screenshot` capture.
+    CaptureClipboardImage,
     /// Start the microphone recorder writing `<media dir>/{stem}.wav` on
     /// stop.
     MediaStartVoice {
@@ -1085,6 +1100,9 @@ pub enum BackupEffect {
         /// Backup folder path, or a direct `backup.json` path.
         path: String,
     },
+    /// Open the native OS file picker for choosing a backup import file
+    /// (executed by [`AiRuntime::execute_media`]).
+    PickBackupFile,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1159,12 +1177,17 @@ impl AppEffect {
     /// `true` when the effect belongs to [`StoreRuntime`] (local SQLite).
     pub fn is_store(&self) -> bool {
         match self {
-            Self::PeerSync(_) | Self::Backup(_) => true,
+            Self::PeerSync(_)
+            | Self::Backup(
+                BackupEffect::StoreExportBackup { .. } | BackupEffect::StoreImportBackup { .. },
+            ) => true,
             Self::NotifyTaskDue { .. }
+            | Self::Backup(BackupEffect::PickBackupFile)
             | Self::Capture(
                 CaptureEffect::MediaCaptureScreen { .. }
                 | CaptureEffect::MediaPasteClipboard { .. }
                 | CaptureEffect::ProbeClipboard { .. }
+                | CaptureEffect::CaptureClipboardImage
                 | CaptureEffect::MediaStartVoice { .. }
                 | CaptureEffect::MediaStopVoice { .. }
                 | CaptureEffect::MediaAudioPlay { .. }
@@ -1227,18 +1250,20 @@ impl AppEffect {
     pub fn is_media(&self) -> bool {
         matches!(
             self,
-            Self::Capture(
-                CaptureEffect::MediaCaptureScreen { .. }
-                    | CaptureEffect::MediaPasteClipboard { .. }
-                    | CaptureEffect::ProbeClipboard { .. }
-                    | CaptureEffect::MediaStartVoice { .. }
-                    | CaptureEffect::MediaStopVoice { .. }
-                    | CaptureEffect::MediaAudioPlay { .. }
-                    | CaptureEffect::MediaAudioPause
-                    | CaptureEffect::MediaAudioResume
-                    | CaptureEffect::MediaAudioSeek { .. }
-                    | CaptureEffect::MediaAudioStop
-            )
+            Self::Backup(BackupEffect::PickBackupFile)
+                | Self::Capture(
+                    CaptureEffect::MediaCaptureScreen { .. }
+                        | CaptureEffect::MediaPasteClipboard { .. }
+                        | CaptureEffect::ProbeClipboard { .. }
+                        | CaptureEffect::CaptureClipboardImage
+                        | CaptureEffect::MediaStartVoice { .. }
+                        | CaptureEffect::MediaStopVoice { .. }
+                        | CaptureEffect::MediaAudioPlay { .. }
+                        | CaptureEffect::MediaAudioPause
+                        | CaptureEffect::MediaAudioResume
+                        | CaptureEffect::MediaAudioSeek { .. }
+                        | CaptureEffect::MediaAudioStop
+                )
         )
     }
 
@@ -1350,6 +1375,8 @@ pub struct BackupState {
     pub backup_import_path: String,
     /// `true` while a backup import-merge is in flight.
     pub import_in_progress: bool,
+    /// `true` while the native OS file picker for backup import is open.
+    pub browsing_import_file: bool,
     /// Last import-merge outcome: honest applied counts, or the failure
     /// reason (`None` until the first import is attempted).
     pub last_import_result: Option<Result<BackupImportOutcome, String>>,
@@ -1363,6 +1390,7 @@ impl Default for BackupState {
             backup_include_media: true,
             backup_import_path: String::new(),
             import_in_progress: false,
+            browsing_import_file: false,
             last_import_result: None,
         }
     }
@@ -1384,6 +1412,19 @@ pub struct HotkeyRebindState {
     pub global_hotkey_rebind_feedback: Option<String>,
 }
 
+/// Independent collapsible sections inside Settings → Local Models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAiSection {
+    /// Text model preset picker dropdown.
+    TextPicker,
+    /// Speech model picker dropdown.
+    SpeechPicker,
+    /// Engine configuration / diagnostics details card.
+    DiagnosticsDetails,
+    /// Manage downloaded model files section.
+    ManageFiles,
+}
+
 /// Local and managed AI configuration, probe, and download state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ManagedAiState {
@@ -1401,11 +1442,15 @@ pub struct ManagedAiState {
     pub ai_download_active: Option<(String, f32)>,
     /// Recoverable managed-AI operation error banner, if any.
     pub ai_managed_error: Option<String>,
-    /// `true` while the Settings → Local AI "Engine configuration" advanced
-    /// card is open. Collapsed by default (Mobile `SettingsLocalAiPage.kt`):
-    /// the runtime switches and model packs lead the tab, engine tuning stays
-    /// one tap away.
+    /// `true` while the Settings → Local Models "Engine configuration" /
+    /// diagnostics details card is open. Collapsed by default.
     pub ai_advanced_expanded: bool,
+    /// `true` while the text model preset picker dropdown is expanded.
+    pub text_picker_expanded: bool,
+    /// `true` while the speech model picker dropdown is expanded.
+    pub speech_picker_expanded: bool,
+    /// `true` while the manage downloaded model files section is expanded.
+    pub manage_files_expanded: bool,
     /// Raw (untrimmed) text typed into a custom-AI path field while the user
     /// is mid-edit (`field -> draft`, `AiCustomPathField`). Session-only:
     /// never persisted, never disk-probed. Applying a draft trims it into

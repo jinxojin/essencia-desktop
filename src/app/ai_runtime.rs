@@ -17,15 +17,20 @@ use tokio::sync::Mutex;
 
 use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
-    CaptureProcessor, LocalAiProcessor, ManagedAiConfig, VoiceRecorderHandle, capture_screen_file,
-    check_ai_health, open_voice_player, probe_clipboard_text, read_clipboard_media,
+    CaptureProcessor, ClipboardProbePayload, LocalAiProcessor, ManagedAiConfig,
+    VoiceRecorderHandle, capture_screen_file, check_ai_health, open_voice_player, pick_backup_file,
+    probe_clipboard, read_clipboard_media,
 };
 use tracing::debug;
 
 use super::domain::{
-    AiHealthData, AiProcessedCapture, ClipboardAttach, ManagedAiStatusData, RecordedVoiceClip,
+    AiHealthData, AiProcessedCapture, ClipboardAttach, ClipboardProbeData, ManagedAiStatusData,
+    RecordedVoiceClip,
 };
-use super::{AiEffect, AiMessage, AppEffect, AppMessage, CaptureEffect, CaptureMessage};
+use super::{
+    AiEffect, AiMessage, AppEffect, AppMessage, BackupEffect, BackupMessage, CaptureEffect,
+    CaptureMessage,
+};
 
 /// Opaque async handle bridging Media/AI [`AppEffect`]s to the service-layer
 /// capture facade and Local AI pipeline. The active [`VoiceRecorderHandle`]
@@ -102,11 +107,19 @@ impl AiRuntime {
     }
 
     /// Execute one media [`CaptureEffect`] effect (screen capture, clipboard
-    /// paste, voice start/stop) and map to an [`AppMessage`]. Foreign-family
-    /// effects return `None`.
+    /// paste/probe/image capture, voice start/stop, audio playback) or native
+    /// backup file picker [`BackupEffect::PickBackupFile`], and map to an
+    /// [`AppMessage`]. Foreign-family effects return `None`.
     pub async fn execute_media(self, effect: AppEffect) -> Option<AppMessage> {
-        let AppEffect::Capture(effect) = effect else {
-            return None;
+        let effect = match effect {
+            AppEffect::Capture(effect) => effect,
+            AppEffect::Backup(BackupEffect::PickBackupFile) => {
+                let result = pick_backup_file().await;
+                return Some(AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(
+                    result,
+                )));
+            }
+            _ => return None,
         };
         match effect {
             CaptureEffect::MediaCaptureScreen { seq, stem } => Some(AppMessage::Capture(
@@ -131,10 +144,36 @@ impl AiRuntime {
                 ))
             }
             CaptureEffect::ProbeClipboard { seq } => {
+                let result = probe_clipboard().await.map(|payload| match payload {
+                    ClipboardProbePayload::Text(text) => ClipboardProbeData::Text(text),
+                    ClipboardProbePayload::Image {
+                        fingerprint,
+                        dimensions,
+                    } => ClipboardProbeData::Image {
+                        fingerprint,
+                        dimensions,
+                    },
+                });
                 Some(AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
                     seq,
-                    result: probe_clipboard_text().await,
+                    result,
                 }))
+            }
+            CaptureEffect::CaptureClipboardImage => {
+                let stem = format!("clipboard-{}", uuid::Uuid::now_v7());
+                let result = read_clipboard_media(&stem)
+                    .await
+                    .map(|payload| match payload {
+                        crate::services::ClipboardMediaPayload::Image(path) => {
+                            ClipboardAttach::Image(path)
+                        }
+                        crate::services::ClipboardMediaPayload::Text(text) => {
+                            ClipboardAttach::Text(text)
+                        }
+                    });
+                Some(AppMessage::Capture(
+                    CaptureMessage::ClipboardImageCaptured { result },
+                ))
             }
             CaptureEffect::MediaStartVoice { stem } => {
                 let mut slot = self.recorder.lock().await;

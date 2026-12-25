@@ -4,15 +4,15 @@
 use crate::app::{AppMessage, AppState, ViewLoadState};
 use crate::ui::components::controls::{ButtonVariant, icon_label_button};
 use crate::ui::components::feedback::{compact_copy_button, copyable_error_banner};
-use crate::ui::components::surfaces::{card_header, divider_subtle, surface_panel};
-use crate::ui::icons::{PICA_BRAND_SVG, UiIcon};
+use crate::ui::components::surfaces::{card_header, divider_subtle};
+use crate::ui::icons::{UiIcon, pica_brand_bytes};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
 use iced::widget::{Column, Row, button, column, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length};
 
-use super::{card_description, card_title};
+use super::{card_description, card_title, settings_card};
 
 const SOURCE_CODE_URL: &str = "https://github.com/jinxojin/essencia-desktop";
 const BITCOIN_ADDRESS: &str = "bc1qzl5k6fcvt8ddu87gcuz34vhrfs0yzym0mnxhqf";
@@ -61,7 +61,7 @@ fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let tokens = tokens_for(mode);
 
-    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+    let brand_mark = svg(SvgHandle::from_memory(pica_brand_bytes(mode)))
         .width(48.0)
         .height(48.0);
 
@@ -126,9 +126,7 @@ fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         ));
     }
 
-    surface_panel(mode, Column::with_children(body).spacing(spacing::SM))
-        .width(Length::Fill)
-        .into()
+    settings_card(mode, Column::with_children(body).spacing(spacing::SM)).into()
 }
 
 fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
@@ -158,7 +156,7 @@ fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     )
     .width(Length::Fill);
 
-    surface_panel(
+    settings_card(
         mode,
         column![
             card_header(mode, "Support Essencia", None),
@@ -177,7 +175,6 @@ fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         ]
         .spacing(spacing::SM),
     )
-    .width(Length::Fill)
     .into()
 }
 
@@ -188,7 +185,7 @@ fn licenses_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .iter()
         .map(|(names, spdx)| meta_pair(mode, (*names).to_owned(), (*spdx).to_owned()).into())
         .collect();
-    surface_panel(
+    settings_card(
         mode,
         column![
             card_title(mode, "Open-source licenses"),
@@ -210,7 +207,6 @@ fn licenses_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         )
         .spacing(spacing::SM),
     )
-    .width(Length::Fill)
     .into()
 }
 

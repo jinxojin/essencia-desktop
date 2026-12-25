@@ -9,12 +9,13 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::platform::{self, audio, clipboard, screenshot};
+use crate::platform::{self, audio, clipboard, file_picker, screenshot};
 
 // The inline Detail Inspector voice memo player is surfaced through this
 // facade (never through `crate::platform` directly) so the application
 // layer keeps its strict one-way import rule.
 pub use crate::platform::audio::{AudioPlaybackTelemetry, AudioPlayerHandle};
+pub use crate::platform::clipboard::ClipboardProbePayload;
 
 /// Clipboard content normalised for the app layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +128,14 @@ pub async fn read_clipboard_media(stem: &str) -> Result<ClipboardMediaPayload, S
     }
 }
 
+/// Probe the live clipboard for text or an image fingerprint without writing
+/// any image bytes to disk.
+pub async fn probe_clipboard() -> Result<ClipboardProbePayload, String> {
+    clipboard::probe_clipboard()
+        .await
+        .map_err(|err| err.to_string())
+}
+
 /// Probe the live clipboard for text only: no image handling and no disk
 /// writes. The adapter trims and caps the text; an empty clipboard (or no
 /// backend) comes back as an `Err` string so callers can stay quiet.
@@ -134,4 +143,12 @@ pub async fn probe_clipboard_text() -> Result<String, String> {
     clipboard::probe_clipboard_text()
         .await
         .map_err(|err| err.to_string())
+}
+
+/// Open the native OS file picker to select an Essencia `backup.json` file.
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub async fn pick_backup_file() -> Result<Option<String>, String> {
+    file_picker::pick_backup_file()
+        .await
+        .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
 }

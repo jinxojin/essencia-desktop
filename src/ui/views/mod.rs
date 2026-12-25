@@ -22,9 +22,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{
-    AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ClipboardPreview, ContextMenuState,
-    ContextMenuTarget, IconPack, PeerSyncMessage, PendingPairRequest, SidebarMode, ToastState,
-    ViewLoadState, WorkspaceView,
+    AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ClipboardPreview,
+    ClipboardPreviewKind, ContextMenuState, ContextMenuTarget, IconPack, PeerSyncMessage,
+    PendingPairRequest, SidebarMode, ToastState, ViewLoadState, WorkspaceView,
 };
 use crate::ui::components::controls::{ButtonVariant, action_button, svg_icon};
 pub use crate::ui::components::feedback::TOAST_WIDTH;
@@ -230,10 +230,13 @@ pub fn root_main_window_with_mascot<'a>(
         .width(Length::Fill)
         .height(Length::Fill);
     let workspace_slot: Element<'_, AppMessage> = if let Some(preview) = &state.clipboard_preview {
-        container(stack![workspace_pane, clipboard_overlay(mode, preview)])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        container(stack![
+            workspace_pane,
+            clipboard_overlay_with_pack(mode, state.icon_pack, preview)
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     } else {
         workspace_pane.into()
     };
@@ -600,97 +603,170 @@ pub const CLIPBOARD_PREVIEW_DISPLAY_CHARS: usize = 240;
 /// Maximum width of the floating bottom-center clipboard overlay card.
 pub const CLIPBOARD_OVERLAY_MAX_WIDTH: f32 = 520.0;
 
-/// Truncate clipboard preview text for banner display, appending an ASCII
+/// Collapse CR/LF and consecutive whitespace runs into single spaces and
+/// truncate clipboard preview text for banner display, appending an ASCII
 /// ellipsis marker once the char budget is exceeded. Char-based so multibyte
 /// text is never split mid-codepoint; pure so tests can pin the behavior.
 pub fn clipboard_preview_display(text: &str) -> String {
-    if text.chars().count() <= CLIPBOARD_PREVIEW_DISPLAY_CHARS {
-        return text.to_owned();
+    let mut collapsed = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut pending_space = false;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count == CLIPBOARD_PREVIEW_DISPLAY_CHARS {
+                truncated = true;
+                break;
+            }
+            collapsed.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == CLIPBOARD_PREVIEW_DISPLAY_CHARS {
+            truncated = true;
+            break;
+        }
+        collapsed.push(ch);
+        count += 1;
     }
-    let mut shown: String = text.chars().take(CLIPBOARD_PREVIEW_DISPLAY_CHARS).collect();
-    shown.push_str("...");
-    shown
+    if truncated {
+        collapsed.push_str("...");
+    }
+    collapsed
 }
 
 /// Shared CLIPBOARD DETECTED suggestion banner (floated above the active
-/// workspace via [`clipboard_overlay`]): source label on the header row,
-/// preview text capped for display, and Capture/Dismiss actions.
-/// `Capture to library` uses `Secondary` — the sidebar "+ Quick capture" is
-/// the shell's single `Execute` fill (DESIGN_SYSTEM §0.1), so the banner
-/// never adds a second yellow on screen.
+/// workspace via [`clipboard_overlay`]): defaults to [`IconPack::Classic`]
+/// for callers without an active pack.
 pub fn clipboard_banner(
     mode: ThemeMode,
     preview: &ClipboardPreview,
 ) -> Element<'static, AppMessage> {
+    clipboard_banner_with_pack(mode, IconPack::Classic, preview)
+}
+
+/// Pack-aware CLIPBOARD DETECTED suggestion banner matching Mobile's
+/// `ScaffoldBanners.kt`: single quiet header label, wrapped/clipped text or
+/// image preview row, and a full-width 3:2 `Capture & Process` (Execute) /
+/// `Close` (Ghost) action pair.
+pub fn clipboard_banner_with_pack(
+    mode: ThemeMode,
+    pack: IconPack,
+    preview: &ClipboardPreview,
+) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let clipboard_header: Element<'static, AppMessage> = owned_row(vec![
-        // The source label rides right-aligned on the header row so it
-        // never wraps into fragments beside the buttons.
-        section_label(mode, "CLIPBOARD DETECTED"),
-        container(text("")).width(Length::Fill).into(),
-        text(preview.source_label.clone())
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .into(),
+    let preview_body: Element<'static, AppMessage> = match preview.kind {
+        ClipboardPreviewKind::Image => container(
+            Row::with_children(vec![
+                svg_icon(
+                    pack,
+                    UiIcon::ShareImage,
+                    false,
+                    16.0,
+                    parse_hex(tokens.text_secondary),
+                ),
+                text(preview.text.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .into(),
+        ClipboardPreviewKind::Text => container(
+            text(clipboard_preview_display(&preview.text))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .into(),
+    };
+    let actions = Row::with_children(vec![
+        action_button(
+            mode,
+            ButtonVariant::Execute,
+            "Capture & Process",
+            Some(AppMessage::Capture(CaptureMessage::CaptureClipboard)),
+        )
+        .width(Length::FillPortion(3))
+        .into(),
+        action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Close",
+            Some(AppMessage::Capture(CaptureMessage::DismissClipboardBanner)),
+        )
+        .width(Length::FillPortion(2))
+        .into(),
     ])
-    .into();
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD);
     surface_raised_panel(
         mode,
         column![
-            clipboard_header,
-            container(
-                text(clipboard_preview_display(&preview.text))
-                    .font(MONO_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill),
-            ),
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    "Capture to library",
-                    Some(AppMessage::Capture(CaptureMessage::CaptureClipboard)),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Dismiss",
-                    Some(AppMessage::Capture(CaptureMessage::DismissClipboardBanner)),
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD),
+            section_label(mode, "CLIPBOARD DETECTED"),
+            preview_body,
+            actions,
         ]
         .spacing(spacing::SM),
     )
     .width(Length::Fill)
+    .clip(true)
     .into()
 }
 
 /// Floating bottom-center overlay wrapping [`clipboard_banner`] inside a
-/// pass-through container matching [`toast_overlay`], keeping the banner
-/// clickable above the scroll area without shifting page content or
-/// colliding with the bottom-right toast.
+/// pass-through container matching [`toast_overlay`], defaulting to
+/// [`IconPack::Classic`].
 pub fn clipboard_overlay(
     mode: ThemeMode,
     preview: &ClipboardPreview,
 ) -> Element<'static, AppMessage> {
-    container(container(clipboard_banner(mode, preview)).max_width(CLIPBOARD_OVERLAY_MAX_WIDTH))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::End)
-        .padding(Padding {
-            top: 0.0,
-            right: spacing::LG,
-            bottom: spacing::LG,
-            left: spacing::LG,
-        })
-        .into()
+    clipboard_overlay_with_pack(mode, IconPack::Classic, preview)
+}
+
+/// Pack-aware floating bottom-center overlay wrapping
+/// [`clipboard_banner_with_pack`] inside a pass-through container matching
+/// [`toast_overlay`], keeping the banner clickable above the scroll area
+/// without shifting page content or colliding with the bottom-right toast.
+pub fn clipboard_overlay_with_pack(
+    mode: ThemeMode,
+    pack: IconPack,
+    preview: &ClipboardPreview,
+) -> Element<'static, AppMessage> {
+    container(
+        container(clipboard_banner_with_pack(mode, pack, preview))
+            .max_width(CLIPBOARD_OVERLAY_MAX_WIDTH),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::End)
+    .padding(Padding {
+        top: 0.0,
+        right: spacing::LG,
+        bottom: spacing::LG,
+        left: spacing::LG,
+    })
+    .into()
 }
 
 /// Global pair-request banner for a vault-authenticated inbound
@@ -1061,27 +1137,72 @@ mod tests {
     #[test]
     fn clipboard_preview_display_caps_at_char_budget() {
         assert_eq!(clipboard_preview_display("short snippet"), "short snippet");
+        assert_eq!(
+            clipboard_preview_display("line 1\r\n\n  line 2\t\tline 3"),
+            "line 1 line 2 line 3",
+            "newlines and whitespace runs collapse into single spaces"
+        );
+        assert_eq!(
+            clipboard_preview_display("  padded snippet  \n"),
+            "padded snippet"
+        );
+        assert_eq!(clipboard_preview_display("   \r\n\t "), "");
         let exact = "a".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS);
         assert_eq!(
             clipboard_preview_display(&exact),
             exact,
             "at budget renders intact"
         );
+        let trailing_ws = format!("{exact}   \n  ");
+        assert_eq!(
+            clipboard_preview_display(&trailing_ws),
+            exact,
+            "trailing whitespace after budget does not trigger truncation"
+        );
         let over = "字".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS + 7);
         let shown = clipboard_preview_display(&over);
         assert_eq!(shown.chars().count(), CLIPBOARD_PREVIEW_DISPLAY_CHARS + 3);
         assert!(shown.ends_with("..."), "over-budget text marks truncation");
         assert!(shown.starts_with(&"字".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS)));
+        let over_multiline = format!(
+            "{}\n{}",
+            "x".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS),
+            "tail"
+        );
+        let shown_multiline = clipboard_preview_display(&over_multiline);
+        assert_eq!(
+            shown_multiline,
+            format!("{}...", "x".repeat(CLIPBOARD_PREVIEW_DISPLAY_CHARS)),
+            "newline at exact budget marks truncation without trailing space"
+        );
     }
 
     #[test]
     fn shared_clipboard_banner_constructs_in_both_themes() {
-        let preview = ClipboardPreview {
-            text: "copied snippet".to_owned(),
+        let text_preview = ClipboardPreview {
+            text: "copied snippet\nsecond line".to_owned(),
             source_label: "Clipboard".to_owned(),
+            kind: ClipboardPreviewKind::Text,
+            fingerprint: None,
+        };
+        let image_preview = ClipboardPreview {
+            text: "Copied image · 1920×1080".to_owned(),
+            source_label: "Clipboard".to_owned(),
+            kind: ClipboardPreviewKind::Image,
+            fingerprint: Some("img-fp".to_owned()),
         };
         for mode in MODES {
-            let _element: Element<'static, AppMessage> = clipboard_banner(mode, &preview);
+            let _text_default: Element<'static, AppMessage> = clipboard_banner(mode, &text_preview);
+            let _overlay_default: Element<'static, AppMessage> =
+                clipboard_overlay(mode, &text_preview);
+            for pack in [IconPack::Classic, IconPack::DotMatrix] {
+                let _text_el: Element<'static, AppMessage> =
+                    clipboard_banner_with_pack(mode, pack, &text_preview);
+                let _img_el: Element<'static, AppMessage> =
+                    clipboard_banner_with_pack(mode, pack, &image_preview);
+                let _img_overlay: Element<'static, AppMessage> =
+                    clipboard_overlay_with_pack(mode, pack, &image_preview);
+            }
         }
     }
 
@@ -1114,7 +1235,9 @@ mod tests {
                 &mut state,
                 AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
                     seq: 1,
-                    result: Ok("fresh copy".to_owned()),
+                    result: Ok(crate::app::ClipboardProbeData::Text(
+                        "fresh copy".to_owned(),
+                    )),
                 }),
             );
             assert_eq!(

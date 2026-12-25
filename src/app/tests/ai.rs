@@ -725,6 +725,85 @@ fn ai_advanced_card_toggle_starts_collapsed_and_is_view_only() {
 }
 
 #[test]
+fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picker() {
+    let mut state = boot();
+    assert!(!state.managed_ai.text_picker_expanded);
+    assert!(!state.managed_ai.speech_picker_expanded);
+    assert!(!state.managed_ai.ai_advanced_expanded);
+    assert!(!state.managed_ai.manage_files_expanded);
+
+    // Toggling each section flips only itself and emits no effects.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+    );
+    assert!(fx.is_empty());
+    assert!(state.managed_ai.text_picker_expanded);
+    assert!(!state.managed_ai.speech_picker_expanded);
+    assert!(!state.managed_ai.ai_advanced_expanded);
+    assert!(!state.managed_ai.manage_files_expanded);
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::SpeechPicker,
+        )),
+    );
+    assert!(fx.is_empty());
+    assert!(state.managed_ai.text_picker_expanded);
+    assert!(state.managed_ai.speech_picker_expanded);
+    assert!(!state.managed_ai.ai_advanced_expanded);
+    assert!(!state.managed_ai.manage_files_expanded);
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::DiagnosticsDetails,
+        )),
+    );
+    assert!(fx.is_empty());
+    assert!(state.managed_ai.text_picker_expanded);
+    assert!(state.managed_ai.speech_picker_expanded);
+    assert!(state.managed_ai.ai_advanced_expanded);
+    assert!(!state.managed_ai.manage_files_expanded);
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+    );
+    assert!(fx.is_empty());
+    assert!(state.managed_ai.text_picker_expanded);
+    assert!(state.managed_ai.speech_picker_expanded);
+    assert!(state.managed_ai.ai_advanced_expanded);
+    assert!(state.managed_ai.manage_files_expanded);
+
+    // Updating managed config without changing preset keeps text picker open.
+    let mut same_preset = state.managed_ai.config.clone();
+    same_preset.keep_warm = !same_preset.keep_warm;
+    update(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(same_preset))),
+    );
+    assert!(state.managed_ai.text_picker_expanded);
+
+    // Changing preset collapses only text_picker_expanded.
+    let mut next_preset = state.managed_ai.config.clone();
+    next_preset.preset = if next_preset.preset == ModelPreset::Custom {
+        ModelPreset::Balanced
+    } else {
+        ModelPreset::Custom
+    };
+    update(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next_preset))),
+    );
+    assert!(!state.managed_ai.text_picker_expanded);
+    assert!(state.managed_ai.speech_picker_expanded);
+    assert!(state.managed_ai.ai_advanced_expanded);
+    assert!(state.managed_ai.manage_files_expanded);
+}
+
+#[test]
 fn managed_start_stop_and_delete_emit_ai_effects() {
     let mut state = boot();
     let fx = update_with_effects(

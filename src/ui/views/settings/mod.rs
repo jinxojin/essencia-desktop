@@ -15,19 +15,31 @@ mod local_ai;
 mod peer_sync;
 mod storage;
 
-use crate::app::{AppMessage, AppState, SettingsTab, ThemeMode};
+use crate::app::{
+    AiRuntimeMode, AppMessage, AppState, GlobalHotkeyBackend, SettingsTab, ThemeMode,
+};
 use crate::ui::components::controls::svg_icon;
 use crate::ui::components::surfaces::{
     divider_subtle, list_row_button, page_header, surface_panel,
 };
 use crate::ui::icons::UiIcon;
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{Column, Row, button, column, text};
 use iced::{Alignment, Element, Length};
 
-use super::scroll_body;
+use super::{scroll_body, section_label};
+
+/// Compact Settings card matching Mobile's `surface_panel` rhythm.
+pub(super) fn settings_card<'a>(
+    mode: ThemeMode,
+    content: impl Into<Element<'a, AppMessage>>,
+) -> iced::widget::Container<'a, AppMessage> {
+    surface_panel(mode, content)
+        .padding(spacing::MD)
+        .width(Length::Fill)
+}
 
 /// Detail-card section title (Mobile's `SettingsCardTitle`,
 /// `SettingsParts.kt`): sentence-case, body SemiBold on `text_primary`. Every
@@ -73,6 +85,122 @@ fn tab_icon(tab: SettingsTab) -> UiIcon {
     }
 }
 
+fn tab_subtitle(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::Appearance => "Theme & icons",
+        SettingsTab::LocalAi => "Models & engine",
+        SettingsTab::Hotkeys => "Capture & shortcuts",
+        SettingsTab::Storage => "Usage & backup",
+        SettingsTab::PeerSync => "Pairing & devices",
+        SettingsTab::About => "Version & support",
+    }
+}
+
+fn tab_trailing_value(state: &AppState, tab: SettingsTab) -> String {
+    match tab {
+        SettingsTab::Appearance => match state.theme {
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::ExtraDark => "Extra dark",
+        }
+        .to_owned(),
+        SettingsTab::LocalAi => match state.managed_ai.config.mode {
+            AiRuntimeMode::External => "External",
+            AiRuntimeMode::Managed => state.managed_ai.config.preset.label(),
+        }
+        .to_owned(),
+        SettingsTab::Hotkeys => match state.global_hotkey_status.backend {
+            GlobalHotkeyBackend::Native => "Native",
+            GlobalHotkeyBackend::WaylandPortal => "Portal",
+            GlobalHotkeyBackend::CompositorConfig => "Config",
+            GlobalHotkeyBackend::Inactive => "Off",
+        }
+        .to_owned(),
+        SettingsTab::Storage => {
+            let count = state.captures.len();
+            if count == 1 {
+                "1 capture".to_owned()
+            } else {
+                format!("{count} captures")
+            }
+        }
+        SettingsTab::PeerSync => {
+            let paired = state.peer_sync.paired_devices.len();
+            if paired == 0 {
+                "Not paired".to_owned()
+            } else {
+                format!("{paired} paired")
+            }
+        }
+        SettingsTab::About => format!("v{}", state.app_version),
+    }
+}
+
+fn settings_group<'a>(
+    state: &'a AppState,
+    heading: &'static str,
+    tabs: &[SettingsTab],
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let pack = state.icon_pack;
+    let tokens = tokens_for(mode);
+    let mut rows: Vec<Element<'a, AppMessage>> = Vec::new();
+    for (idx, &tab) in tabs.iter().enumerate() {
+        if idx > 0 {
+            rows.push(divider_subtle(mode).into());
+        }
+        let row_body = Row::with_children(vec![
+            svg_icon(
+                pack,
+                tab_icon(tab),
+                false,
+                20.0,
+                parse_hex(tokens.text_secondary),
+            ),
+            column![
+                text(tab.label())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::BODY)
+                    .color(parse_hex(tokens.text_display)),
+                text(tab_subtitle(tab))
+                    .font(UI_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted)),
+            ]
+            .spacing(spacing::XS)
+            .width(Length::Fill)
+            .into(),
+            text(tab_trailing_value(state, tab))
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .into(),
+            svg_icon(
+                pack,
+                UiIcon::ChevronRight,
+                false,
+                16.0,
+                parse_hex(tokens.text_muted),
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::MD);
+        rows.push(list_row_button(
+            mode,
+            false,
+            row_body,
+            Some(AppMessage::SelectSettingsTab(Some(tab))),
+        ));
+    }
+    column![
+        section_label(mode, heading),
+        settings_card(mode, Column::with_children(rows).spacing(spacing::SM)),
+    ]
+    .spacing(spacing::SM)
+    .width(Length::Fill)
+    .into()
+}
+
 /// Settings: appearance, local AI, storage, peer sync, and about note.
 /// Settled-form delegation of [`settings_with_motion`].
 pub fn settings(state: &AppState) -> Element<'_, AppMessage> {
@@ -101,67 +229,28 @@ pub fn settings_with_motion_and_mascot<'a>(
 
     match state.settings_tab {
         None => {
-            let mut rows: Vec<Element<'a, AppMessage>> = Vec::new();
-            for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
-                if idx > 0 {
-                    rows.push(divider_subtle(mode).into());
-                }
-                let subtitle = match tab {
-                    SettingsTab::Appearance => {
-                        "Theme, icon style, Extra dark (OLED), motion, and reminders"
-                    }
-                    SettingsTab::LocalAi => "Models, speech recognition, engine, and files",
-                    SettingsTab::Hotkeys => "Quick Capture tap/hold and workspace shortcuts",
-                    SettingsTab::Storage => "Database, media, and backups",
-                    SettingsTab::PeerSync => {
-                        "Pair this device with ESSA pairing codes and manage paired devices"
-                    }
-                    SettingsTab::About => {
-                        "Essencia version info, support, and open-source licenses"
-                    }
-                };
-                let row_body = Row::with_children(vec![
-                    svg_icon(
-                        pack,
-                        tab_icon(tab),
-                        false,
-                        20.0,
-                        parse_hex(tokens.text_secondary),
-                    ),
-                    column![
-                        text(tab.label())
-                            .font(UI_FONT_SEMIBOLD)
-                            .size(typography::BODY)
-                            .color(parse_hex(tokens.text_display)),
-                        text(subtitle)
-                            .font(UI_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted)),
-                    ]
-                    .spacing(spacing::XS)
-                    .width(Length::Fill)
-                    .into(),
-                    svg_icon(
-                        pack,
-                        UiIcon::ChevronRight,
-                        false,
-                        16.0,
-                        parse_hex(tokens.text_muted),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::MD);
-                rows.push(list_row_button(
-                    mode,
-                    false,
-                    row_body,
-                    Some(AppMessage::SelectSettingsTab(Some(tab))),
-                ));
-            }
+            let preferences = settings_group(
+                state,
+                "PREFERENCES",
+                &[
+                    SettingsTab::Appearance,
+                    SettingsTab::LocalAi,
+                    SettingsTab::Hotkeys,
+                ],
+            );
+            let device_and_data = settings_group(
+                state,
+                "DEVICE & DATA",
+                &[
+                    SettingsTab::Storage,
+                    SettingsTab::PeerSync,
+                    SettingsTab::About,
+                ],
+            );
             let content = column![
                 page_header(mode, "Settings", None),
-                surface_panel(mode, Column::with_children(rows).spacing(spacing::SM))
-                    .width(Length::Fill),
+                preferences,
+                device_and_data,
             ]
             .spacing(spacing::MD)
             .width(Length::Fill);

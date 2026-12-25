@@ -227,7 +227,7 @@ pub fn model_selector_box<'a, Message: Clone + 'a>(
     let labels = column![
         text(title.into())
             .font(UI_FONT_SEMIBOLD)
-            .size(typography::BODY)
+            .size(typography::SMALL)
             .color(parse_hex(tokens.text_primary)),
         text(subtitle.into())
             .font(MONO_FONT)
@@ -254,7 +254,7 @@ pub fn model_selector_box<'a, Message: Clone + 'a>(
 
     let btn = button(content)
         .width(Length::Fill)
-        .padding([spacing::SMD, spacing::MD])
+        .padding([spacing::SM, spacing::SMD])
         .style(styles::model_selector_box_style(mode));
     match on_press {
         Some(message) => btn.on_press(message).into(),

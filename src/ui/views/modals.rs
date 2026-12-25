@@ -14,7 +14,7 @@ use crate::ui::components::controls::{
 };
 use crate::ui::components::feedback::empty_state_with_mascot;
 use crate::ui::components::surfaces::{card_header, divider_subtle, section_card};
-use crate::ui::icons::{PICA_BRAND_SVG, PicaPose, UiIcon};
+use crate::ui::icons::{PicaPose, UiIcon, pica_brand_bytes};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
@@ -304,7 +304,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     let tokens = tokens_for(mode);
     let voice_mode = state.quick_capture.voice_mode;
 
-    let brand_mark = svg(SvgHandle::from_memory(PICA_BRAND_SVG))
+    let brand_mark = svg(SvgHandle::from_memory(pica_brand_bytes(mode)))
         .width(20.0)
         .height(20.0);
     let header = Row::with_children(vec![

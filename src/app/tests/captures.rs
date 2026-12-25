@@ -575,12 +575,14 @@ fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
             seq: 1,
-            result: Ok("  copied snippet \n".to_owned()),
+            result: Ok(ClipboardProbeData::Text("  copied snippet \n".to_owned())),
         }),
     );
     let preview = state.clipboard_preview.clone().expect("live banner");
     assert_eq!(preview.text, "copied snippet");
     assert_eq!(preview.source_label, "Clipboard");
+    assert_eq!(preview.kind, ClipboardPreviewKind::Text);
+    assert_eq!(preview.fingerprint, None);
 
     // Dismissed text stays gone while the clipboard content is unchanged.
     update(
@@ -596,7 +598,7 @@ fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
             seq: 2,
-            result: Ok("copied snippet".to_owned()),
+            result: Ok(ClipboardProbeData::Text("copied snippet".to_owned())),
         }),
     );
     assert!(state.clipboard_preview.is_none(), "dismissed text dedups");
@@ -610,7 +612,7 @@ fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
             seq: 3,
-            result: Ok("new snippet".to_owned()),
+            result: Ok(ClipboardProbeData::Text("new snippet".to_owned())),
         }),
     );
     assert_eq!(
@@ -632,10 +634,126 @@ fn live_clipboard_probe_flow_shows_banner_and_dedups_handled_text() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
             seq: 4,
-            result: Ok("new snippet".to_owned()),
+            result: Ok(ClipboardProbeData::Text("new snippet".to_owned())),
         }),
     );
     assert!(state.clipboard_preview.is_none(), "captured text dedups");
+}
+
+#[test]
+fn image_clipboard_probe_dedups_by_fingerprint_and_captures_screenshot() {
+    let mut state = boot();
+    state.clipboard_preview = None;
+    let initial_count = state.captures.len();
+
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
+            seq: 1,
+            result: Ok(ClipboardProbeData::Image {
+                fingerprint: "img-fp-1".to_owned(),
+                dimensions: Some((800, 600)),
+            }),
+        }),
+    );
+    let preview = state.clipboard_preview.clone().expect("image banner");
+    assert_eq!(preview.text, "Copied image · 800×600");
+    assert_eq!(preview.source_label, "Clipboard");
+    assert_eq!(preview.kind, ClipboardPreviewKind::Image);
+    assert_eq!(preview.fingerprint.as_deref(), Some("img-fp-1"));
+
+    // Dismissing stores the fingerprint so identical images stay deduplicated.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
+    );
+    assert_eq!(state.clipboard_handled_text.as_deref(), Some("img-fp-1"));
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
+            seq: 2,
+            result: Ok(ClipboardProbeData::Image {
+                fingerprint: "img-fp-1".to_owned(),
+                dimensions: Some((800, 600)),
+            }),
+        }),
+    );
+    assert!(state.clipboard_preview.is_none(), "dismissed image dedups");
+
+    // A new fingerprint without dimensions uses the fallback label.
+    let _ = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
+            seq: 3,
+            result: Ok(ClipboardProbeData::Image {
+                fingerprint: "img-fp-2".to_owned(),
+                dimensions: None,
+            }),
+        }),
+    );
+    assert_eq!(
+        state.clipboard_preview.as_ref().expect("image banner").text,
+        "Copied image"
+    );
+
+    // Capturing an image preview emits CaptureClipboardImage (media, not store).
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CaptureClipboard),
+    );
+    assert_eq!(state.clipboard_handled_text.as_deref(), Some("img-fp-2"));
+    assert_eq!(
+        fx,
+        vec![AppEffect::Capture(CaptureEffect::CaptureClipboardImage)]
+    );
+    assert!(fx[0].is_media());
+    assert!(!fx[0].is_store());
+    assert_eq!(state.captures.len(), initial_count);
+
+    // Reply creates a Screenshot capture with image_asset, saves it, and runs AI.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardImageCaptured {
+            result: Ok(ClipboardAttach::Image("/media/clip.png".to_owned())),
+        }),
+    );
+    assert_eq!(state.captures.len(), initial_count + 1);
+    let saved = state.captures.last().expect("screenshot capture");
+    assert_eq!(saved.kind, CaptureKind::Screenshot);
+    assert_eq!(saved.image_asset.as_deref(), Some("/media/clip.png"));
+    assert_eq!(saved.ai_status, AI_STATUS_PROCESSING);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { capture })
+            if capture.id == saved.id && capture.image_asset.as_deref() == Some("/media/clip.png")
+    )));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiProcessCapture { capture_id, image_path, .. })
+            if capture_id == &saved.id && image_path.as_deref() == Some("/media/clip.png")
+    )));
+
+    // Errors surface via error toast without adding a capture.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClipboardImageCaptured {
+            result: Err("clipboard empty".to_owned()),
+        }),
+    );
+    assert_eq!(state.captures.len(), initial_count + 1);
+    assert_eq!(state.toast.as_ref().map(|t| t.tone), Some(ToastTone::Error));
 }
 
 #[test]
@@ -647,7 +765,7 @@ fn stale_and_failed_clipboard_probe_replies_are_dropped() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
             seq: 4,
-            result: Ok("stale".to_owned()),
+            result: Ok(ClipboardProbeData::Text("stale".to_owned())),
         }),
     );
     assert!(state.clipboard_preview.is_none(), "stale seq dropped");

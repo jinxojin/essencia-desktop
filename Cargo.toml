@@ -35,9 +35,9 @@ uuid = { version = "1", features = ["v4", "v7"] }
 
 # ADR-0007: Wayland portal global shortcuts (Tier 2). Pure-Rust zbus + tokio,
 # no GTK; only the portal interfaces we actually use are compiled
-# (`global_shortcuts`, plus `screenshot` for the XDG screenshot backend).
+# (`global_shortcuts`, `screenshot`, and `file_chooser`).
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts", "screenshot"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts", "screenshot", "file_chooser"] }
 
 # Keep third-party GUI/rendering/image/text-shaping crates optimized in dev
 # builds for smooth 120fps animations while keeping essencia's own

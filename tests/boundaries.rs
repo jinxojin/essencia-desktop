@@ -180,6 +180,7 @@ fn platform_layer_never_imports_upper_layers() {
         "src/platform/screenshot.rs",
         "src/platform/audio.rs",
         "src/platform/clipboard.rs",
+        "src/platform/file_picker.rs",
         "src/platform/hardware.rs",
         "src/platform/global_hotkeys.rs",
         "src/platform/notifications.rs",
@@ -435,6 +436,8 @@ fn end_to_end_essential_space_flow() {
     state.clipboard_preview = Some(ClipboardPreview {
         text: "Generic clipboard snippet".to_owned(),
         source_label: "Clipboard · test".to_owned(),
+        kind: essencia::app::ClipboardPreviewKind::Text,
+        fingerprint: None,
     });
     update(
         &mut state,

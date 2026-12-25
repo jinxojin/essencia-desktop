@@ -9,9 +9,7 @@ use crate::app::{
 };
 use crate::ui::components::controls::{ButtonVariant, action_button, svg_icon};
 use crate::ui::components::feedback::compact_copy_button;
-use crate::ui::components::surfaces::{
-    divider_subtle, keycap, surface_panel, surface_raised_panel,
-};
+use crate::ui::components::surfaces::{divider_subtle, keycap, surface_raised_panel};
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
@@ -19,7 +17,33 @@ use crate::ui::views::{SIDEBAR_NAV_VIEWS, meta_pair, view_label};
 use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
-use super::card_title;
+use super::{card_title, settings_card};
+
+/// Title column for a shortcut row; omits the caption entirely when `detail` is `None`.
+fn shortcut_label_col<'a>(
+    mode: ThemeMode,
+    title: &'static str,
+    detail: Option<&'static str>,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let heading = text(title)
+        .font(UI_FONT_SEMIBOLD)
+        .size(typography::BODY)
+        .color(parse_hex(tokens.text_primary));
+    match detail {
+        Some(copy) => column![
+            heading,
+            text(copy)
+                .font(UI_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted)),
+        ]
+        .spacing(spacing::XS)
+        .width(Length::Fill)
+        .into(),
+        None => heading.width(Length::Fill).into(),
+    }
+}
 
 /// Wide right-aligned keycap column so `"CTRL+1 / 2 / 3 / 4 / 5 / ,"` never clips.
 const HOTKEY_KEYCAP_WIDTH: f32 = 228.0;
@@ -94,28 +118,16 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     let tokens = tokens_for(mode);
     let pack = state.icon_pack;
 
-    let customisable: [(HotkeyAction, &'static str); 6] = [
+    let customisable: [(HotkeyAction, Option<&'static str>); 6] = [
         (
             HotkeyAction::EssentialKey,
-            "Tap for text capture, or hold to record voice and screen.",
+            Some("Tap for text, hold for voice & screen."),
         ),
-        (
-            HotkeyAction::LongVoice,
-            "Toggles hands-free recording for meetings and lectures.",
-        ),
-        (
-            HotkeyAction::PasteIntoCapture,
-            "Attaches clipboard screenshot or text inside the open capture bar.",
-        ),
-        (
-            HotkeyAction::Search,
-            "Opens instant full-text search across captures and tasks.",
-        ),
-        (
-            HotkeyAction::ToggleSidebar,
-            "Switches between docked rail and hover-revealed floating drawer.",
-        ),
-        (HotkeyAction::Settings, "Opens the Settings workspace."),
+        (HotkeyAction::LongVoice, Some("Hands-free recording.")),
+        (HotkeyAction::PasteIntoCapture, None),
+        (HotkeyAction::Search, None),
+        (HotkeyAction::ToggleSidebar, None),
+        (HotkeyAction::Settings, None),
     ];
 
     let shortcuts_header = Row::with_children(vec![
@@ -133,7 +145,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         shortcuts_header.into(),
-        text("Click a keycap and press a Ctrl/Cmd or Alt combo. Esc cancels.")
+        text("Click a shortcut to rebind. Esc cancels.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -153,19 +165,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         };
         body.push(
             Row::with_children(vec![
-                column![
-                    text(action.label())
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::BODY)
-                        .color(parse_hex(tokens.text_primary)),
-                    text(detail)
-                        .font(UI_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted)),
-                ]
-                .spacing(spacing::XS)
-                .width(Length::Fill)
-                .into(),
+                shortcut_label_col(mode, action.label(), detail),
                 hotkey_keycap_button(
                     mode,
                     keycap_label,
@@ -190,56 +190,29 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     }
     body.push(divider_subtle(mode).into());
     body.push(
-        Row::with_children(vec![
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Reset to defaults",
-                Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
-            )
-            .into(),
-            text("Restores bundled defaults.")
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::MD)
+        action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Reset to defaults",
+            Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
+        )
         .into(),
     );
 
     // Fixed, non-rebindable reference rows in the same right-aligned slot.
-    let fixed_rows: [(&'static str, &'static str, &'static str); 2] = [
+    let fixed_rows: [(&'static str, &'static str, Option<&'static str>); 2] = [
         (
             nav_shortcut_keycap(),
             "Workspace Navigation",
-            nav_shortcut_detail(),
+            Some(nav_shortcut_detail()),
         ),
-        (
-            "ESC",
-            "Dismiss Overlay",
-            "Closes active modal, floating sidebar drawer, or detail inspector.",
-        ),
+        ("ESC", "Dismiss Overlay", None),
     ];
     for (shortcut, title, detail) in fixed_rows.into_iter() {
         body.push(divider_subtle(mode).into());
         body.push(
             Row::with_children(vec![
-                column![
-                    text(title)
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::BODY)
-                        .color(parse_hex(tokens.text_primary)),
-                    text(detail)
-                        .font(UI_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted)),
-                ]
-                .spacing(spacing::XS)
-                .width(Length::Fill)
-                .into(),
+                shortcut_label_col(mode, title, detail),
                 container(keycap(mode, shortcut))
                     .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
                     .align_x(Alignment::End)
@@ -253,19 +226,10 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 
     // GLOBAL SHORTCUTS card (ADR-0007 slice 3).
     let status = state.global_hotkey_status.clone();
-    let global_rows: [(GlobalHotkeyAction, &'static str); 3] = [
-        (
-            GlobalHotkeyAction::Capture,
-            "Capture screen and note from any window.",
-        ),
-        (
-            GlobalHotkeyAction::Voice,
-            "Toggle hands-free voice recording from any window.",
-        ),
-        (
-            GlobalHotkeyAction::Search,
-            "Open Spotlight search from any window.",
-        ),
+    let global_rows: [GlobalHotkeyAction; 3] = [
+        GlobalHotkeyAction::Capture,
+        GlobalHotkeyAction::Voice,
+        GlobalHotkeyAction::Search,
     ];
     let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Global shortcuts"),
@@ -293,7 +257,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         .spacing(spacing::MD)
         .into(),
     ];
-    for (idx, (action, detail)) in global_rows.into_iter().enumerate() {
+    for (idx, action) in global_rows.into_iter().enumerate() {
         if idx > 0 {
             ipc_body.push(divider_subtle(mode).into());
         }
@@ -305,19 +269,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         };
         ipc_body.push(
             Row::with_children(vec![
-                column![
-                    text(action.label())
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::BODY)
-                        .color(parse_hex(tokens.text_primary)),
-                    text(detail)
-                        .font(UI_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted)),
-                ]
-                .spacing(spacing::XS)
-                .width(Length::Fill)
-                .into(),
+                shortcut_label_col(mode, action.label(), None),
                 hotkey_keycap_button(
                     mode,
                     keycap_label,
@@ -344,23 +296,12 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     }
     ipc_body.push(divider_subtle(mode).into());
     ipc_body.push(
-        Row::with_children(vec![
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Reset to defaults",
-                Some(AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings)),
-            )
-            .into(),
-            text("Restores Super+Alt+E / R / K.")
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::MD)
+        action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Reset to defaults",
+            Some(AppMessage::Hotkey(HotkeyMessage::ResetGlobalHotkeyBindings)),
+        )
         .into(),
     );
     ipc_body.push(divider_subtle(mode).into());
@@ -374,23 +315,12 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                 .into(),
         ),
         GlobalHotkeyBackend::WaylandPortal => ipc_body.push(
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    "Configure Global Shortcuts",
-                    Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
-                )
-                .into(),
-                text("Opens your desktop GlobalShortcuts dialog.")
-                    .font(UI_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Configure Global Shortcuts",
+                Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
+            )
             .into(),
         ),
         GlobalHotkeyBackend::CompositorConfig => {
@@ -455,7 +385,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                             Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
                         )
                         .into(),
-                        text("Updates the managed Niri block and keeps a .bak backup.")
+                        text("Updates managed block (.bak saved).")
                             .font(UI_FONT)
                             .size(typography::CAPTION)
                             .color(parse_hex(tokens.text_muted))
@@ -478,10 +408,8 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         ),
     }
 
-    let in_app_card =
-        surface_panel(mode, Column::with_children(body).spacing(spacing::SM)).width(Length::Fill);
-    let ipc_card = surface_panel(mode, Column::with_children(ipc_body).spacing(spacing::SM))
-        .width(Length::Fill);
+    let in_app_card = settings_card(mode, Column::with_children(body).spacing(spacing::SM));
+    let ipc_card = settings_card(mode, Column::with_children(ipc_body).spacing(spacing::SM));
 
     column![in_app_card, ipc_card]
         .spacing(spacing::MD)

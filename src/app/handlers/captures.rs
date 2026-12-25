@@ -134,7 +134,17 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             let Some(preview) = state.clipboard_preview.take() else {
                 return effects;
             };
-            state.clipboard_handled_text = Some(preview.text.clone());
+            state.clipboard_handled_text = Some(
+                preview
+                    .fingerprint
+                    .clone()
+                    .unwrap_or_else(|| preview.text.clone()),
+            );
+            if preview.kind == ClipboardPreviewKind::Image {
+                effects.push(AppEffect::Capture(CaptureEffect::CaptureClipboardImage));
+                debug!("clipboard image capture requested");
+                return effects;
+            }
             let now = now_local();
             let id = new_local_id();
             let capture = Capture {
@@ -283,8 +293,10 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
         }
         CaptureMessage::DismissClipboardBanner => {
-            state.clipboard_handled_text =
-                state.clipboard_preview.take().map(|preview| preview.text);
+            state.clipboard_handled_text = state
+                .clipboard_preview
+                .take()
+                .map(|preview| preview.fingerprint.unwrap_or(preview.text));
         }
         CaptureMessage::ClipboardProbeRequested => {
             if !state.clipboard_suggest_enabled {
@@ -299,20 +311,92 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if seq != state.clipboard_probe_seq {
                 return effects;
             }
-            let Ok(text) = result else {
+            let Ok(payload) = result else {
                 return effects;
             };
-            // Defensive trim: the platform probe already trims, but core
-            // state must never show whitespace-only suggestions.
-            let text = text.trim().to_owned();
-            if text.is_empty() || Some(&text) == state.clipboard_handled_text.as_ref() {
-                return effects;
+            match payload {
+                ClipboardProbeData::Text(text) => {
+                    // Defensive trim: the platform probe already trims, but core
+                    // state must never show whitespace-only suggestions.
+                    let text = text.trim().to_owned();
+                    if text.is_empty() || Some(&text) == state.clipboard_handled_text.as_ref() {
+                        return effects;
+                    }
+                    state.clipboard_preview = Some(ClipboardPreview {
+                        text,
+                        source_label: "Clipboard".to_owned(),
+                        kind: ClipboardPreviewKind::Text,
+                        fingerprint: None,
+                    });
+                }
+                ClipboardProbeData::Image {
+                    fingerprint,
+                    dimensions,
+                } => {
+                    if fingerprint.is_empty()
+                        || Some(&fingerprint) == state.clipboard_handled_text.as_ref()
+                    {
+                        return effects;
+                    }
+                    let text = dimensions
+                        .map(|(w, h)| format!("Copied image · {w}×{h}"))
+                        .unwrap_or_else(|| "Copied image".to_owned());
+                    state.clipboard_preview = Some(ClipboardPreview {
+                        text,
+                        source_label: "Clipboard".to_owned(),
+                        kind: ClipboardPreviewKind::Image,
+                        fingerprint: Some(fingerprint),
+                    });
+                }
             }
-            state.clipboard_preview = Some(ClipboardPreview {
-                text,
-                source_label: "Clipboard".to_owned(),
-            });
         }
+        CaptureMessage::ClipboardImageCaptured { result } => match result {
+            Ok(ClipboardAttach::Image(path)) => {
+                let now = now_local();
+                let id = new_local_id();
+                let title = "Clipboard image".to_owned();
+                let capture = Capture {
+                    id: id.clone(),
+                    kind: CaptureKind::Screenshot,
+                    title: title.clone(),
+                    summary: title,
+                    body: String::new(),
+                    audio_duration: None,
+                    image_caption: None,
+                    image_asset: Some(path.clone()),
+                    audio_path: None,
+                    transcript: None,
+                    ai_status: AI_STATUS_PROCESSING.to_owned(),
+                    ai_discarded_image: false,
+                    tags: Vec::new(),
+                    links: Vec::new(),
+                    collection_ids: Vec::new(),
+                    related_ids: Vec::new(),
+                    created_label: format_created_label(now, now),
+                    created_at: Some(format_local_iso(now)),
+                    deleted_at: None,
+                };
+                state.captures.push(capture.clone());
+                effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                    capture: Box::new(capture),
+                }));
+                effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
+                    capture_id: id,
+                    text: String::new(),
+                    image_path: Some(path),
+                    audio_path: None,
+                    config: Box::new(state.managed_ai.ai_config.clone()),
+                    managed: Box::new(state.managed_ai.config.clone()),
+                }));
+                debug!("clipboard image captured and queued for AI");
+            }
+            Ok(ClipboardAttach::Text(_)) => {
+                show_error_toast(state, "Clipboard no longer contains an image".to_owned());
+            }
+            Err(err) => {
+                show_error_toast(state, format!("Clipboard image capture failed: {err}"));
+            }
+        },
         CaptureMessage::SetClipboardSuggestEnabled(on) => {
             state.clipboard_suggest_enabled = on;
             if !on {

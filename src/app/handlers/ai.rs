@@ -87,6 +87,9 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             });
         }
         AiMessage::AiManagedConfigChanged(config) => {
+            if config.preset != state.managed_ai.config.preset {
+                state.managed_ai.text_picker_expanded = false;
+            }
             state.managed_ai.config = *config;
             // Freshly persisted values supersede any half-typed draft text.
             state.managed_ai.ai_path_drafts.clear();
@@ -190,6 +193,26 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             // View-only disclosure: flipping it must never touch the managed
             // configuration or dispatch an effect.
             state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
+        }
+        AiMessage::ToggleLocalAiSection(section) => {
+            // View-only disclosure: flipping one section must never affect
+            // sibling sections, the managed configuration, or dispatch an effect.
+            match section {
+                LocalAiSection::TextPicker => {
+                    state.managed_ai.text_picker_expanded = !state.managed_ai.text_picker_expanded;
+                }
+                LocalAiSection::SpeechPicker => {
+                    state.managed_ai.speech_picker_expanded =
+                        !state.managed_ai.speech_picker_expanded;
+                }
+                LocalAiSection::DiagnosticsDetails => {
+                    state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
+                }
+                LocalAiSection::ManageFiles => {
+                    state.managed_ai.manage_files_expanded =
+                        !state.managed_ai.manage_files_expanded;
+                }
+            }
         }
     }
     effects

@@ -19,6 +19,7 @@ widgets + design tokens.
 `design/TOKENS.toml` ⇄ `src/ui/theme/mod.rs` (mirror; canonical hex values stay byte-synced for Mobile's `gen_tokens.py --check`, while derived helpers `highlight_fill`, `highlight_ink`, `grey_strong`, `card_border`, `surface_elevated`, and `surface_inset` live in `src/ui/theme/mod.rs`). Canonical prose:
 `docs/DESIGN_SYSTEM.md`, `docs/COMPONENTS.md`, `docs/ACCESSIBILITY.md`.
 Icons & mascots live in `assets/icons/{classic,dot}/` (70 SVGs via `scripts/gen_icons.py --check`) and `assets/mascots/` (36 3-frame Pica SVGs incl. `_light` via `scripts/gen_mascots.py --check`), exposed through `src/ui/icons.rs`.
+In-app Pica brand marks use the transparent `assets/branding/pica_mark_{light,dark}.svg` variants via `pica_brand_bytes(ThemeMode)` (keep opaque `assets/branding/essencia.svg` exclusively for launcher icon parity with Mobile).
 
 ## Per-screen visual budgets (hard)
 - Max 2 font families per screen (3 only when a Doto display metric ≥28px is used).

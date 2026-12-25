@@ -8,6 +8,20 @@ use crate::app::IconPack;
 /// Canonical Pica brand SVG (cross-repo parity with `essencia-mobile`).
 pub const PICA_BRAND_SVG: &[u8] = include_bytes!("../../assets/branding/essencia.svg");
 
+/// Transparent Pica dot-matrix mark for dark and extra-dark surfaces.
+pub const PICA_MARK_DARK_SVG: &[u8] = include_bytes!("../../assets/branding/pica_mark_dark.svg");
+
+/// Transparent Pica dot-matrix mark for light surfaces.
+pub const PICA_MARK_LIGHT_SVG: &[u8] = include_bytes!("../../assets/branding/pica_mark_light.svg");
+
+/// Returns the theme-matched transparent Pica dot-matrix mark bytes.
+pub fn pica_brand_bytes(mode: crate::app::ThemeMode) -> &'static [u8] {
+    match mode {
+        crate::app::ThemeMode::Light => PICA_MARK_LIGHT_SVG,
+        crate::app::ThemeMode::Dark | crate::app::ThemeMode::ExtraDark => PICA_MARK_DARK_SVG,
+    }
+}
+
 /// Logical UI icons bundled in both `Classic` and `DotMatrix` packs.
 ///
 /// The four dock navigation variants (`ForYou`, `Library`, `Search`,
@@ -373,5 +387,33 @@ mod tests {
             }
         }
         assert_svg(PICA_BRAND_SVG, "PICA_BRAND_SVG");
+    }
+
+    #[test]
+    fn transparent_brand_marks_match_theme_modes() {
+        use crate::app::ThemeMode;
+
+        assert_svg(PICA_BRAND_SVG, "PICA_BRAND_SVG");
+        assert_svg(PICA_MARK_DARK_SVG, "PICA_MARK_DARK_SVG");
+        assert_svg(PICA_MARK_LIGHT_SVG, "PICA_MARK_LIGHT_SVG");
+
+        let dark = std::str::from_utf8(PICA_MARK_DARK_SVG).expect("dark mark UTF-8");
+        let light = std::str::from_utf8(PICA_MARK_LIGHT_SVG).expect("light mark UTF-8");
+
+        assert!(!dark.contains("<rect"), "dark mark must not contain <rect");
+        assert!(
+            !light.contains("<rect"),
+            "light mark must not contain <rect"
+        );
+        assert!(dark.contains("#F5F5F7"), "dark mark must contain #F5F5F7");
+        assert!(light.contains("#111111"), "light mark must contain #111111");
+        assert!(dark.contains("#68686E"), "dark mark keeps plumage color");
+        assert!(light.contains("#68686E"), "light mark keeps plumage color");
+        assert!(dark.contains("#D71921"), "dark mark keeps capture dot");
+        assert!(light.contains("#D71921"), "light mark keeps capture dot");
+
+        assert_eq!(pica_brand_bytes(ThemeMode::Light), PICA_MARK_LIGHT_SVG);
+        assert_eq!(pica_brand_bytes(ThemeMode::Dark), PICA_MARK_DARK_SVG);
+        assert_eq!(pica_brand_bytes(ThemeMode::ExtraDark), PICA_MARK_DARK_SVG);
     }
 }
