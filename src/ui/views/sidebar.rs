@@ -11,9 +11,7 @@
 //! sidebar as a scrim-free floating drawer on left-edge cursor hover
 //! (see `crate::ui::sidebar_hover_transition`).
 
-use iced::widget::{
-    Column, Row, Space, column, container, row, svg, svg::Handle as SvgHandle, text,
-};
+use iced::widget::{Column, Row, Space, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{AppMessage, AppState, CaptureMessage, SidebarMode, ThemeMode, WorkspaceView};
@@ -23,7 +21,7 @@ use crate::ui::components::controls::{
 use crate::ui::components::surfaces::{
     divider_subtle, sidebar_nav_pill_item, sidebar_nav_pill_item_with_badge,
 };
-use crate::ui::icons::{UiIcon, pica_brand_bytes};
+use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
@@ -31,9 +29,6 @@ use super::{SIDEBAR_NAV_VIEWS, view_label, wordmark};
 
 /// Shared height for the `Quick capture` button and companion Search icon.
 const ACTION_ROW_HEIGHT: f32 = 36.0;
-
-/// Canonical Pica brand mark size inside the sidebar header.
-const BRAND_MARK_SIZE: f32 = 24.0;
 
 /// Maps a workspace destination to its Mobile-parity [`UiIcon`].
 fn nav_icon(view: WorkspaceView) -> UiIcon {
@@ -89,15 +84,8 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
 
-    let brand_mark = svg(SvgHandle::from_memory(pica_brand_bytes(mode)))
-        .width(BRAND_MARK_SIZE)
-        .height(BRAND_MARK_SIZE);
-    let brand_title = row![brand_mark, wordmark(mode)]
-        .spacing(spacing::SM)
-        .align_y(Alignment::Center);
-
     let mut header_children: Vec<Element<'static, AppMessage>> = vec![
-        brand_title.into(),
+        wordmark(mode),
         container(Space::new()).width(Length::Fill).into(),
     ];
     header_children.extend(sidebar_header_controls(mode, state.sidebar_mode));

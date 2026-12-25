@@ -17,15 +17,16 @@ use tokio::sync::Mutex;
 
 use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
-    CaptureProcessor, ClipboardProbePayload, LocalAiProcessor, ManagedAiConfig,
-    VoiceRecorderHandle, capture_screen_file, check_ai_health, open_voice_player, pick_backup_file,
-    probe_clipboard, read_clipboard_media,
+    CaptureProcessor, ClipboardProbePayload, CustomPathFilter, LocalAiProcessor, ManagedAiConfig,
+    VoiceRecorderHandle, capture_screen_file, check_ai_health, open_external_url,
+    open_voice_player, pick_backup_file, pick_custom_path_file, probe_clipboard,
+    read_clipboard_media,
 };
 use tracing::debug;
 
 use super::domain::{
-    AiHealthData, AiProcessedCapture, ClipboardAttach, ClipboardProbeData, ManagedAiStatusData,
-    RecordedVoiceClip,
+    AiCustomPathField, AiHealthData, AiProcessedCapture, ClipboardAttach, ClipboardProbeData,
+    ManagedAiStatusData, RecordedVoiceClip,
 };
 use super::{
     AiEffect, AiMessage, AppEffect, AppMessage, BackupEffect, BackupMessage, CaptureEffect,
@@ -113,11 +114,33 @@ impl AiRuntime {
     pub async fn execute_media(self, effect: AppEffect) -> Option<AppMessage> {
         let effect = match effect {
             AppEffect::Capture(effect) => effect,
+            AppEffect::OpenExternalUrl(url) => {
+                if let Err(err) = open_external_url(&url) {
+                    tracing::warn!(%err, "failed to open external URL");
+                }
+                return None;
+            }
             AppEffect::Backup(BackupEffect::PickBackupFile) => {
                 let result = pick_backup_file().await;
                 return Some(AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(
                     result,
                 )));
+            }
+            AppEffect::Ai(AiEffect::PickCustomModelFile { field }) => {
+                let filter = match field {
+                    AiCustomPathField::CustomLlmModel | AiCustomPathField::CustomMmprojModel => {
+                        CustomPathFilter::GgufModel
+                    }
+                    AiCustomPathField::CustomWhisperModel => CustomPathFilter::WhisperModel,
+                    AiCustomPathField::CustomLlamaBin
+                    | AiCustomPathField::CustomWhisperBin
+                    | AiCustomPathField::ExternalWhisperCli => CustomPathFilter::EngineBinary,
+                };
+                let result = pick_custom_path_file(filter).await;
+                return Some(AppMessage::Ai(AiMessage::BrowseCustomModelFileFinished {
+                    field,
+                    result,
+                }));
             }
             _ => return None,
         };

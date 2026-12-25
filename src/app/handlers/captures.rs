@@ -180,6 +180,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
         CaptureMessage::SelectCapture(id) => {
             if state.captures.iter().any(|c| c.id == id) {
+                if state.selected_capture.as_deref() != Some(id.as_str()) {
+                    super::push_nav_history(state);
+                }
                 // Switching to another capture always stops the inline
                 // voice memo player: the inspector belongs to one capture.
                 if state.audio_playback.is_active()
@@ -193,6 +196,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }
         }
         CaptureMessage::DeselectCapture => {
+            if state.selected_capture.is_some() {
+                super::push_nav_history(state);
+            }
             // Closing the inspector always releases the inline player and
             // any image lightbox opened from it.
             if state.audio_playback.is_active() {
@@ -411,8 +417,11 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             ));
         }
         CaptureMessage::SelectCollection(id) => {
-            state.selected_collection =
-                id.filter(|id| state.collections.iter().any(|c| &c.id == id));
+            let next = id.filter(|id| state.collections.iter().any(|c| &c.id == id));
+            if next != state.selected_collection {
+                super::push_nav_history(state);
+            }
+            state.selected_collection = next;
         }
         CaptureMessage::CollectionDraftChanged(value) => {
             state.collection_draft = value;
@@ -609,6 +618,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             {
                 state.audio_playback.clear();
                 effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            if state.selected_capture.as_deref() != Some(id.as_str()) {
+                super::push_nav_history(state);
             }
             state.selected_capture = Some(id.clone());
             state.inline_edit.editing_capture_id = Some(id.clone());

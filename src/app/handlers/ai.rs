@@ -89,6 +89,7 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
         AiMessage::AiManagedConfigChanged(config) => {
             if config.preset != state.managed_ai.config.preset {
                 state.managed_ai.text_picker_expanded = false;
+                state.managed_ai.speech_picker_expanded = false;
             }
             state.managed_ai.config = *config;
             // Freshly persisted values supersede any half-typed draft text.
@@ -119,6 +120,28 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     commit_custom_path_draft(state, field, &draft);
                 }
                 persist_committed_path_drafts(state, &fields, &mut effects);
+            }
+        }
+        AiMessage::BrowseCustomModelFileRequested(field) => {
+            if state.managed_ai.browsing_custom_path.is_some() {
+                return effects;
+            }
+            state.managed_ai.browsing_custom_path = Some(field);
+            state.managed_ai.ai_managed_error = None;
+            effects.push(AppEffect::Ai(AiEffect::PickCustomModelFile { field }));
+        }
+        AiMessage::BrowseCustomModelFileFinished { field, result } => {
+            state.managed_ai.browsing_custom_path = None;
+            match result {
+                Ok(Some(path)) => {
+                    state.managed_ai.ai_path_drafts.remove(&field);
+                    commit_custom_path_draft(state, field, &path);
+                    persist_committed_path_drafts(state, &[field], &mut effects);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    state.managed_ai.ai_managed_error = Some(err);
+                }
             }
         }
         AiMessage::AiRefreshManagedStatus => {

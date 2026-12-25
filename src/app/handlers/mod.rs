@@ -8,6 +8,81 @@ mod captures;
 mod hotkeys;
 mod peer_sync;
 
+const MAX_NAV_HISTORY: usize = 64;
+
+fn current_nav_entry(state: &AppState) -> NavEntry {
+    NavEntry {
+        view: state.view,
+        settings_tab: state.settings_tab,
+        selected_collection: state.selected_collection.clone(),
+        selected_capture: state.selected_capture.clone(),
+    }
+}
+
+/// Snapshot the current view / settings tab / selection onto the back stack
+/// before changing destination, skipping consecutive duplicates and clearing
+/// the forward stack.
+pub(super) fn push_nav_history(state: &mut AppState) {
+    let entry = current_nav_entry(state);
+    if state.nav_back_stack.last() != Some(&entry) {
+        if state.nav_back_stack.len() >= MAX_NAV_HISTORY {
+            state.nav_back_stack.remove(0);
+        }
+        state.nav_back_stack.push(entry);
+    }
+    state.nav_forward_stack.clear();
+}
+
+/// Lazy-load side effects triggered whenever Settings enters `tab`
+/// (via direct click or Back / Forward navigation).
+fn on_enter_settings_tab(
+    state: &mut AppState,
+    tab: Option<SettingsTab>,
+    effects: &mut Vec<AppEffect>,
+) {
+    if tab == Some(SettingsTab::LocalAi) && state.managed_ai.managed_ai_status.is_none() {
+        effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+            config: Box::new(state.managed_ai.config.clone()),
+        }));
+    }
+    if tab == Some(SettingsTab::PeerSync) && !state.peer_sync.loaded && !state.peer_sync.loading {
+        state.peer_sync.loading = true;
+        effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
+    }
+    // Opening Peer Sync wants a listener even before the first pair
+    // so a phone can scan the QR code with zero paired devices.
+    if tab == Some(SettingsTab::PeerSync) {
+        auto_start_lan_listen(state, effects);
+    }
+}
+
+fn restore_nav_entry(state: &mut AppState, entry: NavEntry, effects: &mut Vec<AppEffect>) {
+    let next_capture = entry
+        .selected_capture
+        .filter(|id| state.captures.iter().any(|c| &c.id == id));
+    let next_collection = entry
+        .selected_collection
+        .filter(|id| state.collections.iter().any(|c| &c.id == id));
+    if state.audio_playback.is_active()
+        && state.audio_playback.capture_id.as_deref() != next_capture.as_deref()
+    {
+        state.audio_playback.clear();
+        effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+    }
+    state.view = entry.view;
+    state.settings_tab = if entry.view == WorkspaceView::Settings {
+        entry.settings_tab
+    } else {
+        None
+    };
+    state.selected_capture = next_capture;
+    state.selected_collection = next_collection;
+    clear_pending_confirmations(state);
+    if state.view == WorkspaceView::Settings {
+        on_enter_settings_tab(state, state.settings_tab, effects);
+    }
+}
+
 /// Drop every pending inline destructive confirmation when the user leaves
 /// the current view or settings tab, so no stale confirm survives navigation.
 fn clear_pending_confirmations(state: &mut AppState) {
@@ -59,6 +134,11 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             effects.push(AppEffect::StoreSaveIconPack { pack });
         }
         AppMessage::SelectNav(view) => {
+            if view != state.view
+                || (view == WorkspaceView::Settings && state.settings_tab.is_some())
+            {
+                push_nav_history(state);
+            }
             state.view = view;
             clear_pending_confirmations(state);
             if view == WorkspaceView::Settings {
@@ -67,26 +147,64 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             debug!(view = ?view, "navigation view selected");
         }
         AppMessage::SelectSettingsTab(tab) => {
+            if tab != state.settings_tab
+                && tab.unwrap_or(SettingsTab::Appearance)
+                    != state.settings_tab.unwrap_or(SettingsTab::Appearance)
+            {
+                push_nav_history(state);
+            }
             state.settings_tab = tab;
             clear_pending_confirmations(state);
-            if tab == Some(SettingsTab::LocalAi) && state.managed_ai.managed_ai_status.is_none() {
-                effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
-                    config: Box::new(state.managed_ai.config.clone()),
-                }));
-            }
-            if tab == Some(SettingsTab::PeerSync)
-                && !state.peer_sync.loaded
-                && !state.peer_sync.loading
-            {
-                state.peer_sync.loading = true;
-                effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
-            }
-            // Opening Peer Sync wants a listener even before the first pair
-            // so a phone can scan the QR code with zero paired devices.
-            if tab == Some(SettingsTab::PeerSync) {
-                auto_start_lan_listen(state, &mut effects);
-            }
+            on_enter_settings_tab(state, tab, &mut effects);
             debug!(tab = ?tab, "settings tab selected");
+        }
+        AppMessage::NavigateBack => {
+            if state.context_menu.is_some() {
+                state.context_menu = None;
+                return effects;
+            }
+            if state.image_lightbox.is_some() {
+                state.image_lightbox = None;
+                return effects;
+            }
+            if let Some(target) = state.nav_back_stack.pop() {
+                let current = current_nav_entry(state);
+                if state.nav_forward_stack.len() >= MAX_NAV_HISTORY {
+                    state.nav_forward_stack.remove(0);
+                }
+                state.nav_forward_stack.push(current);
+                restore_nav_entry(state, target, &mut effects);
+                debug!(view = ?state.view, tab = ?state.settings_tab, "navigated back");
+            } else if state.view == WorkspaceView::Settings && state.settings_tab.is_some() {
+                let current = current_nav_entry(state);
+                state.nav_forward_stack.push(current);
+                state.settings_tab = None;
+                clear_pending_confirmations(state);
+                debug!("navigated back to settings root");
+            } else if state.selected_capture.is_some() {
+                let current = current_nav_entry(state);
+                state.nav_forward_stack.push(current);
+                if state.audio_playback.is_active() {
+                    state.audio_playback.clear();
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+                }
+                state.selected_capture = None;
+                debug!("navigated back from inspector");
+            }
+        }
+        AppMessage::NavigateForward => {
+            if let Some(target) = state.nav_forward_stack.pop() {
+                let current = current_nav_entry(state);
+                if state.nav_back_stack.len() >= MAX_NAV_HISTORY {
+                    state.nav_back_stack.remove(0);
+                }
+                state.nav_back_stack.push(current);
+                restore_nav_entry(state, target, &mut effects);
+                debug!(view = ?state.view, tab = ?state.settings_tab, "navigated forward");
+            }
+        }
+        AppMessage::ToggleAboutLicenses => {
+            state.about_licenses_expanded = !state.about_licenses_expanded;
         }
         AppMessage::SearchQueryChanged(query) => {
             // Non-mutating: typing a query never touches workspace data.
@@ -476,6 +594,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.confirming_clear_workspace = false;
         }
         AppMessage::CopyToClipboard(_) => {}
+        AppMessage::OpenExternalUrl(url) => {
+            effects.push(AppEffect::OpenExternalUrl(url));
+        }
         AppMessage::DismissToast => {
             state.toast = None;
         }

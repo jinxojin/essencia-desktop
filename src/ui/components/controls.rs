@@ -410,8 +410,20 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
     let label: Cow<'a, str> = label.into();
     toggler(is_on)
         .label(label)
+        .size(ANIMATED_TOGGLE_TRACK_HEIGHT)
         .on_toggle(on_toggle)
         .style(toggle_appearance(mode))
+}
+
+/// Unlabeled pill switch sharing exact `40.0 × 22.0` dimensions, knob size,
+/// padding, and colors with [`animated_toggle_switch`] and
+/// [`animated_toggle_switch_inert`].
+pub fn pill_toggle_switch<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    is_on: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    animated_toggle_switch(mode, is_on, if is_on { 1.0 } else { 0.0 }, on_toggle)
 }
 
 /// Square footprint of the [`expand_collapse_button`] disclosure target: the

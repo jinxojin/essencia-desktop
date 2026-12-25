@@ -63,6 +63,28 @@ pub enum SettingsTab {
     About,
 }
 
+/// Snapshot of a navigable location for mouse Back / Forward history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavEntry {
+    /// Top-level workspace view.
+    pub view: WorkspaceView,
+    /// Active Settings sub-menu tab (`None` = root index).
+    pub settings_tab: Option<SettingsTab>,
+    /// Selected collection id in Collections view, if any.
+    pub selected_collection: Option<String>,
+    /// Selected capture id in the detail inspector, if any.
+    pub selected_capture: Option<String>,
+}
+
+/// Independent collapsible sections inside Settings → Sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerSyncSection {
+    /// QR code and ESSA2 pairing input card.
+    PairDevice,
+    /// Device identity and Linux LAN firewall details card.
+    Details,
+}
+
 impl SettingsTab {
     /// Ordered list of all Settings sub-menu tabs.
     pub const ALL: [Self; 6] = [
@@ -79,7 +101,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "Appearance",
             Self::LocalAi => "Local Models",
-            Self::Hotkeys => "Hotkeys",
+            Self::Hotkeys => "Capture",
             Self::Storage => "Storage",
             Self::PeerSync => "Sync",
             Self::About => "About",
@@ -1245,6 +1267,10 @@ pub struct PeerSyncState {
     pub vault_erase_armed: bool,
     /// `true` while a merge/erase resolution is in flight.
     pub vault_resolving: bool,
+    /// `true` while the collapsible Pair a device card is expanded.
+    pub pair_section_expanded: bool,
+    /// `true` while the collapsible Device & network details card is expanded.
+    pub details_expanded: bool,
 }
 
 impl Default for PeerSyncState {
@@ -1283,6 +1309,8 @@ impl Default for PeerSyncState {
             vault_conflict: None,
             vault_erase_armed: false,
             vault_resolving: false,
+            pair_section_expanded: false,
+            details_expanded: false,
         }
     }
 }
@@ -1326,6 +1354,8 @@ impl std::fmt::Debug for PeerSyncState {
             .field("vault_conflict", &self.vault_conflict)
             .field("vault_erase_armed", &self.vault_erase_armed)
             .field("vault_resolving", &self.vault_resolving)
+            .field("pair_section_expanded", &self.pair_section_expanded)
+            .field("details_expanded", &self.details_expanded)
             .finish()
     }
 }

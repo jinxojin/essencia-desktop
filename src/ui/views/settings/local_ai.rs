@@ -12,23 +12,23 @@ use crate::app::{
 };
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, model_selector_box,
-    svg_icon, toggle_switch,
+    pill_toggle_switch, svg_icon,
 };
 use crate::ui::components::feedback::{
     ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
 };
-use crate::ui::components::surfaces::{card_header, divider_subtle};
+use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{
-    highlight_fill, highlight_ink, parse_hex, spacing, styles, tokens_for, typography,
-};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
-use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, text, text_input};
 use iced::{Alignment, Element, Length};
 use std::path::Path;
 
-use super::settings_card;
+use super::{
+    collapsible_card_header, segmented_pills, setting_row, settings_card, settings_card_header,
+};
 
 const DOWNLOAD_BAR_HEIGHT: f32 = 7.0;
 const DOWNLOAD_BAR_PORTIONS: u16 = 200;
@@ -86,48 +86,8 @@ fn engine_status_pill_label(state: &AppState) -> &'static str {
     }
 }
 
-/// Equal-weight selector pill matching Appearance's `Light | Dark` control.
-fn selector_pill<'a>(
-    mode: ThemeMode,
-    label: &'static str,
-    selected: bool,
-    padding: [f32; 2],
-    on_press: Option<AppMessage>,
-) -> Element<'a, AppMessage> {
-    if selected {
-        container(
-            text(label)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .color(highlight_ink(mode))
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding(padding)
-        .align_x(Alignment::Center)
-        .style(styles::state_badge_style(
-            highlight_ink(mode),
-            highlight_fill(mode),
-        ))
-        .into()
-    } else {
-        let btn = button(
-            text(label)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding(padding)
-        .style(styles::pill_button_style(mode, false));
-        match on_press {
-            Some(msg) => btn.on_press(msg).into(),
-            None => btn.into(),
-        }
-    }
-}
-
 /// Pack-aware disclosure chevron for full-row clickable section headers.
+#[allow(dead_code)]
 fn disclosure_chevron<'a>(
     mode: ThemeMode,
     pack: crate::app::IconPack,
@@ -144,6 +104,57 @@ fn disclosure_chevron<'a>(
         16.0,
         parse_hex(tokens_for(mode).text_muted),
     )
+}
+
+/// Clickable picker option card shared by Text / Vision and Speech recognition.
+fn picker_option_row<'a>(
+    mode: ThemeMode,
+    pack: crate::app::IconPack,
+    label: &'static str,
+    badge: Option<&'static str>,
+    detail_line: String,
+    selected: bool,
+    on_press: AppMessage,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut title_row = Row::new()
+        .push(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary)),
+        )
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM);
+    if let Some(badge_label) = badge {
+        title_row = title_row.push(chip(mode, badge_label, false));
+    }
+    title_row = title_row.push(Space::new().width(Length::Fill));
+    if selected {
+        title_row = title_row.push(svg_icon(
+            pack,
+            UiIcon::Check,
+            false,
+            14.0,
+            parse_hex(tokens.text_primary),
+        ));
+    }
+    button(
+        column![
+            title_row,
+            text(detail_line)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+        ]
+        .spacing(spacing::XS),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SM, spacing::SMD])
+    .style(styles::model_selector_box_style(mode))
+    .on_press(on_press)
+    .into()
 }
 
 /// Install-status line for a curated preset (kept stable for unit tests).
@@ -353,19 +364,51 @@ fn draft_path_field<'a>(
     persisted: Option<&'a String>,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
-    container(labeled_input_advanced(
-        mode,
-        label,
-        placeholder,
-        custom_path_display(state, field, persisted),
-        move |value| AppMessage::Ai(AiMessage::AiCustomPathDraftEdited { field, value }),
-        InputExtras {
-            hint: None,
-            mono: true,
-            id: None,
-            on_submit: Some(AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(field))),
-        },
-    ))
+    let tokens = tokens_for(mode);
+    let browsing = state.managed_ai.browsing_custom_path.is_some();
+    let browse_label = if state.managed_ai.browsing_custom_path == Some(field) {
+        "Opening…"
+    } else {
+        "Browse…"
+    };
+    column![
+        text(label)
+            .font(UI_FONT)
+            .size(typography::CAPTION)
+            .color(parse_hex(tokens.text_muted))
+            .width(Length::Fill),
+        Row::with_children(vec![
+            text_input(placeholder, custom_path_display(state, field, persisted))
+                .on_input(move |value| {
+                    AppMessage::Ai(AiMessage::AiCustomPathDraftEdited { field, value })
+                })
+                .on_submit(AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(field)))
+                .font(MONO_FONT)
+                .size(typography::SMALL)
+                .padding(spacing::SMD)
+                .style(styles::input_style(mode))
+                .width(Length::Fill)
+                .into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                browse_label,
+                if browsing {
+                    None
+                } else {
+                    Some(AppMessage::Ai(AiMessage::BrowseCustomModelFileRequested(
+                        field,
+                    )))
+                },
+            )
+            .height(Length::Fixed(40.0))
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .width(Length::Fill),
+    ]
+    .spacing(spacing::XS)
     .width(Length::Fill)
     .into()
 }
@@ -502,7 +545,7 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let active_badge = (recommended_id == Some(managed.preset.id())).then_some("Recommended");
 
     let mut card = column![
-        card_header(mode, "Text / Vision model", None),
+        settings_card_header(mode, "Text / Vision model", None),
         model_selector_box(
             mode,
             pack,
@@ -544,49 +587,16 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 ),
                 None => "Awaiting status".to_owned(),
             };
-            let mut title_row = Row::new()
-                .push(
-                    text(preset.label())
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary)),
-                )
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM);
-            if recommended {
-                title_row = title_row.push(chip(mode, "Recommended", false));
-            }
-            title_row = title_row.push(Space::new().width(Length::Fill));
-            if selected {
-                title_row = title_row.push(svg_icon(
-                    pack,
-                    UiIcon::Check,
-                    false,
-                    14.0,
-                    parse_hex(tokens.text_primary),
-                ));
-            }
             let detail_line = format!("{} · {}", preset.description(), meta);
-            picker_rows.push(
-                button(
-                    column![
-                        title_row,
-                        text(detail_line)
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .width(Length::Fill),
-                    ]
-                    .spacing(spacing::XS),
-                )
-                .width(Length::Fill)
-                .padding([spacing::SM, spacing::SMD])
-                .style(styles::model_selector_box_style(mode))
-                .on_press(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                    next,
-                ))))
-                .into(),
-            );
+            picker_rows.push(picker_option_row(
+                mode,
+                pack,
+                preset.label(),
+                recommended.then_some("Recommended"),
+                detail_line,
+                selected,
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
+            ));
         }
         card = card.push(Column::with_children(picker_rows).spacing(spacing::SM));
     }
@@ -661,7 +671,6 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
-    let tokens = tokens_for(mode);
     let managed = &state.managed_ai.config;
     let expanded = state.managed_ai.speech_picker_expanded;
     let snapshot = state
@@ -694,7 +703,7 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     };
 
     let mut card = column![
-        card_header(mode, "Speech recognition", None),
+        settings_card_header(mode, "Speech recognition", None),
         model_selector_box(
             mode,
             pack,
@@ -708,73 +717,94 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     ]
     .spacing(spacing::SM);
 
-    if expanded && managed.preset != ModelPreset::Custom {
+    if expanded {
         card = card.push(divider_subtle(mode));
+        let is_custom = managed.preset == ModelPreset::Custom;
+        let bundled_target = snapshot
+            .and_then(|status| {
+                PRESET_TIERS.into_iter().find(|preset| {
+                    *preset != ModelPreset::Custom && preset.id() == status.suggested_preset_id
+                })
+            })
+            .unwrap_or(ModelPreset::Balanced);
+        let bundled_detail = if is_custom {
+            format!(
+                "Bundled with {} · Switch back from Custom",
+                bundled_target.label()
+            )
+        } else if !whisper_bin_found && snapshot.is_some() {
+            format!("Bundled with {} · Engine missing", managed.preset.label())
+        } else {
+            format!("Bundled with {} · Ready", managed.preset.label())
+        };
+        let mut bundled_next = managed.clone();
+        bundled_next.preset = bundled_target;
+        let bundled_on_press = if is_custom {
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(bundled_next)))
+        } else {
+            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+                LocalAiSection::SpeechPicker,
+            ))
+        };
+
+        let custom_detail = match managed.custom_whisper_model.as_deref() {
+            Some(path) if !path.trim().is_empty() => {
+                if Path::new(path).is_file() {
+                    "Separate whisper.cpp GGML .bin · Ready".to_owned()
+                } else {
+                    "Separate whisper.cpp GGML .bin · File not found".to_owned()
+                }
+            }
+            _ => "Separate whisper.cpp GGML .bin · Set a local .bin path".to_owned(),
+        };
         let mut custom_next = managed.clone();
         custom_next.preset = ModelPreset::Custom;
-        if !whisper_bin_found && snapshot.is_some() {
-            card = card.push(
-                text("Whisper engine binary is missing. Download the active pack to rebuild it.")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill),
-            );
-            card = card.push(
-                Row::with_children(vec![
-                    action_button(
-                        mode,
-                        ButtonVariant::Execute,
-                        "Download",
-                        Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
-                            managed.preset,
-                        ))),
-                    )
-                    .into(),
-                    action_button(
-                        mode,
-                        ButtonVariant::Ghost,
-                        "Use custom .bin",
-                        Some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                            custom_next,
-                        )))),
-                    )
-                    .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .wrap(),
-            );
+        let custom_on_press = if is_custom {
+            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+                LocalAiSection::SpeechPicker,
+            ))
         } else {
-            card = card.push(
-                text("Speech model is bundled with the active model pack.")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill),
-            );
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next)))
+        };
+
+        card = card.push(
+            column![
+                picker_option_row(
+                    mode,
+                    pack,
+                    "Whisper STT",
+                    (!is_custom && !whisper_bin_found && snapshot.is_some()).then_some("Missing"),
+                    bundled_detail,
+                    !is_custom,
+                    bundled_on_press,
+                ),
+                picker_option_row(
+                    mode,
+                    pack,
+                    "Custom Whisper",
+                    None,
+                    custom_detail,
+                    is_custom,
+                    custom_on_press,
+                ),
+            ]
+            .spacing(spacing::SM),
+        );
+
+        if !is_custom && !whisper_bin_found && snapshot.is_some() {
             card = card.push(action_button(
                 mode,
-                ButtonVariant::Ghost,
-                "Switch to Custom for a separate .bin",
-                Some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                    custom_next,
-                )))),
+                ButtonVariant::Execute,
+                "Download",
+                Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
+                    managed.preset,
+                ))),
             ));
         }
     }
 
     if managed.preset == ModelPreset::Custom {
         card = card.push(divider_subtle(mode));
-        if expanded {
-            card = card.push(
-                text("Using a separate whisper.cpp GGML .bin model.")
-                    .font(UI_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill),
-            );
-        }
         card = card.push(draft_path_field(
             state,
             AiCustomPathField::CustomWhisperModel,
@@ -798,17 +828,17 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     settings_card(mode, card).into()
 }
 
-/// Card 3 — Engine: `Built-in` vs `External` segmented pills. In `Built-in`
-/// mode shows keep-warm, compact Compute pills, and Reasoning; in `External`
-/// mode renders endpoint inputs and Test connection inline.
+/// Card 3 — Engine: compact right-aligned `Built-in | External` pills
+/// anchored directly under the card header in both modes. In `Built-in` mode
+/// shows keep-warm, compact Compute pills, and Reasoning; in `External` mode
+/// renders endpoint inputs and Test connection inline.
 fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
-    let tokens = tokens_for(mode);
     let managed = &state.managed_ai.config;
 
     let status_pill = chip(mode, engine_status_pill_label(state), false);
 
-    let mode_pills: Vec<Element<'a, AppMessage>> = [
+    let mode_options = [
         ("Built-in", AiRuntimeMode::Managed),
         ("External", AiRuntimeMode::External),
     ]
@@ -817,11 +847,9 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         let selected = managed.mode == target_mode;
         let mut next = managed.clone();
         next.mode = target_mode;
-        selector_pill(
-            mode,
+        (
             label,
             selected,
-            [spacing::SM, spacing::MD],
             (!selected).then_some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
                 next,
             )))),
@@ -830,33 +858,29 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     .collect();
 
     let mut card = column![
-        card_header(mode, "Engine", Some(status_pill)),
-        Row::with_children(mode_pills)
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM)
-            .width(Length::Fill),
-        divider_subtle(mode),
+        settings_card_header(mode, "Engine", Some(status_pill)),
+        setting_row(mode, "Mode", None, segmented_pills(mode, mode_options)),
     ]
     .spacing(spacing::SM);
 
     if managed.mode == AiRuntimeMode::External {
-        card = card.push(external_ai_body(state));
+        card = card
+            .push(divider_subtle(mode))
+            .push(external_ai_body(state));
         return settings_card(mode, card).into();
     }
 
     let warm_config = managed.clone();
     let compute_config = managed.clone();
-    let compute_pills: Vec<Element<'a, AppMessage>> = COMPUTE_OPTIONS
+    let compute_options = COMPUTE_OPTIONS
         .iter()
         .map(|(target, label)| {
             let selected = managed.compute_target == *target;
             let mut next = compute_config.clone();
             next.compute_target = *target;
-            selector_pill(
-                mode,
-                label,
+            (
+                *label,
                 selected,
-                [spacing::XS, spacing::SM],
                 (!selected).then_some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
                     next,
                 )))),
@@ -865,70 +889,42 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .collect();
 
     card = card
-        .push(
-            Row::with_children(vec![
-                column![
-                    text("Keep engine loaded")
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary))
-                        .width(Length::Fill),
-                    text("Unloads after 2 min idle when off.")
-                        .font(UI_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill),
-                ]
-                .spacing(2.0)
-                .width(Length::Fill)
-                .into(),
-                toggle_switch(mode, "", managed.keep_warm, move |on| {
-                    AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                        ManagedAiConfigData {
-                            keep_warm: on,
-                            ..warm_config.clone()
-                        },
-                    )))
-                })
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .width(Length::Fill),
-        )
         .push(divider_subtle(mode))
-        .push(
-            Row::with_children(vec![
-                text("Compute")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into(),
-                Row::with_children(compute_pills)
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::XS)
-                    .width(Length::Fixed(216.0))
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .width(Length::Fill),
-        )
+        .push(setting_row(
+            mode,
+            "Keep engine loaded",
+            Some("Unloads after 2 min idle when off."),
+            pill_toggle_switch(mode, managed.keep_warm, move |on| {
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        keep_warm: on,
+                        ..warm_config.clone()
+                    },
+                )))
+            }),
+        ))
+        .push(divider_subtle(mode))
+        .push(setting_row(
+            mode,
+            "Compute",
+            None,
+            segmented_pills(mode, compute_options),
+        ))
         .push(divider_subtle(mode));
 
     if !reasoning_is_editable(managed.preset) {
+        let tokens = tokens_for(mode);
         card = card.push(
             column![
                 text("Reasoning")
                     .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
+                    .size(typography::BODY)
                     .color(parse_hex(tokens.text_primary))
                     .width(Length::Fill),
                 text(LITE_REASONING_COMPACT)
                     .font(UI_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
                     .width(Length::Fill),
             ]
             .spacing(2.0)
@@ -936,28 +932,19 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         );
     } else {
         let reasoning_config = managed.clone();
-        card = card.push(
-            Row::with_children(vec![
-                text("Reasoning")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill)
-                    .into(),
-                toggle_switch(mode, "", managed.reasoning, move |on| {
-                    AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                        ManagedAiConfigData {
-                            reasoning: on,
-                            ..reasoning_config.clone()
-                        },
-                    )))
-                })
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .width(Length::Fill),
-        );
+        card = card.push(setting_row(
+            mode,
+            "Reasoning",
+            None,
+            pill_toggle_switch(mode, managed.reasoning, move |on| {
+                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    ManagedAiConfigData {
+                        reasoning: on,
+                        ..reasoning_config.clone()
+                    },
+                )))
+            }),
+        ));
     }
 
     settings_card(mode, card).into()
@@ -1069,6 +1056,29 @@ fn diagnostics_details_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> 
     ) {
         lines.push(button);
     }
+
+    lines.push(divider_subtle(mode).into());
+    lines.push(
+        Row::with_children(vec![
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Start",
+                Some(AppMessage::Ai(AiMessage::AiStartManagedRequested)),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Stop",
+                Some(AppMessage::Ai(AiMessage::AiStopManagedRequested)),
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .into(),
+    );
 
     Column::with_children(lines).spacing(spacing::SM).into()
 }
@@ -1223,82 +1233,41 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     Column::with_children(body).spacing(spacing::SM).into()
 }
 
-/// Card 4 — Engine check & diagnostics (Built-in mode only): `Run check`,
-/// `Start`, `Stop`, `Refresh` + full-row clickable `Details`.
+/// Card 4 — Engine check & diagnostics (Built-in mode only): `Run check`
+/// right-aligned in the card header plus full-row clickable `Details` (housing
+/// manual `Start`/`Stop`).
 fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
-    let tokens = tokens_for(mode);
     let expanded = state.managed_ai.ai_advanced_expanded;
 
-    let actions = vec![
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Run check",
-            Some(AppMessage::Ai(AiMessage::AiCheckHealthRequested)),
-        )
-        .into(),
-        action_button(
-            mode,
-            ButtonVariant::Primary,
-            "Start",
-            Some(AppMessage::Ai(AiMessage::AiStartManagedRequested)),
-        )
-        .into(),
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Stop",
-            Some(AppMessage::Ai(AiMessage::AiStopManagedRequested)),
-        )
-        .into(),
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Refresh",
-            Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
-        )
-        .into(),
-    ];
+    let run_check = action_button(
+        mode,
+        ButtonVariant::Secondary,
+        "Run check",
+        Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
+    );
 
-    let details_header = button(
-        Row::with_children(vec![
-            text("Details")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
-            text(if engine_config_is_customised(state) {
-                "Customised"
-            } else {
-                "Advanced"
-            })
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .into(),
-            disclosure_chevron(mode, pack, expanded),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fill)
-    .padding([spacing::XS, spacing::SM])
-    .style(styles::list_row_button_style(mode, false))
-    .on_press(AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-        LocalAiSection::DiagnosticsDetails,
-    )));
+    let details_trailing = if engine_config_is_customised(state) {
+        "Customised"
+    } else {
+        "Advanced"
+    };
 
     let mut card = column![
-        card_header(mode, "Engine check & diagnostics", None),
-        Row::with_children(actions)
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM)
-            .wrap(),
+        settings_card_header(mode, "Engine check & diagnostics", Some(run_check.into())),
         divider_subtle(mode),
-        details_header,
+        collapsible_card_header(
+            mode,
+            pack,
+            "Details",
+            None,
+            Some(details_trailing.to_owned()),
+            expanded,
+            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+                LocalAiSection::DiagnosticsDetails,
+            )),
+        ),
     ]
     .spacing(spacing::SM);
 
@@ -1328,32 +1297,16 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .map(|s| format_bytes(total_installed_bytes(&s.presets)))
         .unwrap_or_else(|| "—".to_owned());
 
-    let header = button(
-        Row::with_children(vec![
-            text("Manage model files")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::MD)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill)
-                .into(),
-            text(total_size_label)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_secondary))
-                .into(),
-            disclosure_chevron(mode, pack, expanded),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM),
-    )
-    .width(Length::Fill)
-    .padding([spacing::XS, spacing::SM])
-    .style(styles::list_row_button_style(mode, false))
-    .on_press(AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-        LocalAiSection::ManageFiles,
-    )));
-
-    let mut card = column![header].spacing(spacing::SM);
+    let mut card = column![collapsible_card_header(
+        mode,
+        pack,
+        "Manage model files",
+        None,
+        Some(total_size_label),
+        expanded,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles,)),
+    )]
+    .spacing(spacing::SM);
 
     if expanded {
         card = card.push(divider_subtle(mode));
@@ -1422,8 +1375,8 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     settings_card(mode, card).into()
 }
 
-/// Settings → Local Models tab: compact cards with independent disclosure state.
-/// In `External` mode only the `Engine` card (with endpoint inputs inline) renders.
+/// Settings → Local Models tab: `Engine` card is anchored first in both
+/// `Built-in` and `External` modes so switching never shifts the mode toggle.
 pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     if state.managed_ai.config.mode == AiRuntimeMode::External {
         return column![engine_hardware_card(state)]
@@ -1431,9 +1384,9 @@ pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessag
             .into();
     }
     column![
+        engine_hardware_card(state),
         text_vision_model_card(state),
         speech_recognition_card(state),
-        engine_hardware_card(state),
         diagnostics_card(state),
         manage_files_card(state),
     ]

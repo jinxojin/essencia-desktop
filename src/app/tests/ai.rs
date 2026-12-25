@@ -786,7 +786,7 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
     );
     assert!(state.managed_ai.text_picker_expanded);
 
-    // Changing preset collapses only text_picker_expanded.
+    // Changing preset collapses both text and speech pickers.
     let mut next_preset = state.managed_ai.config.clone();
     next_preset.preset = if next_preset.preset == ModelPreset::Custom {
         ModelPreset::Balanced
@@ -798,9 +798,61 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
         AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next_preset))),
     );
     assert!(!state.managed_ai.text_picker_expanded);
-    assert!(state.managed_ai.speech_picker_expanded);
+    assert!(!state.managed_ai.speech_picker_expanded);
     assert!(state.managed_ai.ai_advanced_expanded);
     assert!(state.managed_ai.manage_files_expanded);
+}
+
+#[test]
+fn custom_model_file_picker_routes_to_media_and_commits_selection() {
+    let mut state = boot();
+    let pick_effect = AppEffect::Ai(AiEffect::PickCustomModelFile {
+        field: AiCustomPathField::CustomWhisperModel,
+    });
+    assert!(pick_effect.is_media());
+    assert!(!pick_effect.is_store());
+    assert!(!pick_effect.is_ai());
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::BrowseCustomModelFileRequested(
+            AiCustomPathField::CustomWhisperModel,
+        )),
+    );
+    assert_eq!(
+        state.managed_ai.browsing_custom_path,
+        Some(AiCustomPathField::CustomWhisperModel)
+    );
+    assert_eq!(fx, vec![pick_effect]);
+
+    // Second request while busy is a no-op.
+    assert!(
+        update_with_effects(
+            &mut state,
+            AppMessage::Ai(AiMessage::BrowseCustomModelFileRequested(
+                AiCustomPathField::CustomLlmModel,
+            )),
+        )
+        .is_empty()
+    );
+
+    // Selecting a file clears busy flag, commits path, and persists config.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::BrowseCustomModelFileFinished {
+            field: AiCustomPathField::CustomWhisperModel,
+            result: Ok(Some("/tmp/ggml-base.bin".to_owned())),
+        }),
+    );
+    assert_eq!(state.managed_ai.browsing_custom_path, None);
+    assert_eq!(
+        state.managed_ai.config.custom_whisper_model.as_deref(),
+        Some("/tmp/ggml-base.bin")
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+    )));
 }
 
 #[test]

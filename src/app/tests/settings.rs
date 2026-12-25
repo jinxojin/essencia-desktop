@@ -422,18 +422,25 @@ fn backup_file_picker_routes_to_media_and_handles_all_outcomes() {
     );
     assert!(fx.is_empty());
 
-    // Ok(Some(path)) populates backup_import_path and clears the flag.
-    update(
+    // Ok(Some(path)) populates backup_import_path, clears the picker flag, and
+    // immediately triggers StoreImportBackup.
+    let fx = update_with_effects(
         &mut state,
         AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(Ok(Some(
             "/backups/2026/backup.json".to_owned(),
         )))),
     );
     assert!(!state.backup.browsing_import_file);
+    assert!(state.backup.import_in_progress);
     assert_eq!(state.backup.backup_import_path, "/backups/2026/backup.json");
+    assert_eq!(
+        fx,
+        vec![AppEffect::Backup(BackupEffect::StoreImportBackup {
+            path: "/backups/2026/backup.json".to_owned(),
+        })]
+    );
 
     // Picker is blocked while an import is in progress.
-    state.backup.import_in_progress = true;
     let fx = update_with_effects(
         &mut state,
         AppMessage::Backup(BackupMessage::BrowseBackupFileRequested),

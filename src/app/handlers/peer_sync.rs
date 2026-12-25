@@ -70,6 +70,11 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 state.peer_sync.error = None;
                 state.peer_sync.status =
                     "Pairing code copied — share it only with a device you trust.".to_owned();
+                show_info_toast(
+                    state,
+                    "Copied — compare fingerprints on both devices before trusting the pair."
+                        .to_owned(),
+                );
             }
         }
         PeerSyncMessage::PeerSyncPasteDraftChanged(draft) => {
@@ -150,6 +155,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
         PeerSyncMessage::PeerSyncVaultConflictDetected(conflict) => {
             state.peer_sync.pairing_in_progress = false;
             state.peer_sync.vault_conflict = Some(conflict);
+            state.peer_sync.pair_section_expanded = true;
             state.peer_sync.vault_erase_armed = false;
             state.peer_sync.vault_resolving = false;
             state.peer_sync.error = None;
@@ -611,6 +617,14 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 }
             }
         }
+        PeerSyncMessage::ToggleSection(section) => match section {
+            PeerSyncSection::PairDevice => {
+                state.peer_sync.pair_section_expanded = !state.peer_sync.pair_section_expanded;
+            }
+            PeerSyncSection::Details => {
+                state.peer_sync.details_expanded = !state.peer_sync.details_expanded;
+            }
+        },
     }
     effects
 }

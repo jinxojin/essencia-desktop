@@ -38,7 +38,7 @@ pub use crate::ui::components::{
 use crate::ui::components::{modal_overlay_animated, sidebar_overlay_drawer};
 use crate::ui::icons::UiIcon;
 use crate::ui::motion::{AI_PROCESSING_STATUS, MotionState};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{DISPLAY_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 pub use modals::{
     QUICK_CAPTURE_DETAILS_ID, QUICK_CAPTURE_DUE_ID, QUICK_CAPTURE_TITLE_ID, SEARCH_INPUT_ID,
@@ -863,13 +863,13 @@ pub fn scroll_body<'a>(content: impl Into<Element<'a, AppMessage>>) -> Element<'
     scroll_body_with_max_width(content, CONTENT_MAX_WIDTH)
 }
 
-/// Wordmark for the sidebar. Uses the semibold UI title role: Doto is
-/// reserved for >=28px hero metrics per DESIGN_SYSTEM §0.2.
+/// Wordmark for the sidebar: Doto dot-matrix display face at `XL` (28px,
+/// satisfying the `DISPLAY_FONT >= 28px` boundary rule).
 pub fn wordmark(mode: ThemeMode) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
     text(crate::app::APP_TITLE)
-        .font(UI_FONT_SEMIBOLD)
-        .size(typography::LG)
+        .font(DISPLAY_FONT)
+        .size(typography::XL)
         .color(parse_hex(tokens.text_display))
         .into()
 }

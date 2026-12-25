@@ -1,84 +1,17 @@
-//! Settings → Appearance tab: Theme pills (Light / Dark) with Extra dark
-//! (OLED), Icon style pills (Classic / Dot Matrix), and Behavior controls
-//! (Reduce motion, Clipboard auto-detect, Task due reminders).
+//! Settings → Appearance tab: visual preferences only — Theme (Light / Dark +
+//! Extra dark OLED) and Interface (Icon style + Reduce motion). Capture and
+//! reminder toggles live in Settings → Capture.
 
-use crate::app::{AppMessage, AppState, CaptureMessage, IconPack, ThemeMode};
-use crate::ui::components::controls::{
-    animated_toggle_switch, animated_toggle_switch_inert, toggle_switch,
-};
-use crate::ui::components::surfaces::{card_header, divider_subtle};
+use crate::app::{AppMessage, AppState, IconPack};
+use crate::ui::components::controls::{animated_toggle_switch, animated_toggle_switch_inert};
+use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{
-    highlight_fill, highlight_ink, parse_hex, spacing, styles, tokens_for, typography,
-};
-use iced::widget::{Column, Row, button, column, container, text};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use iced::widget::{Column, Row, column, text};
 use iced::{Alignment, Element, Length};
 
-use super::settings_card;
-
-/// Labelled spring-animated pill row (used by Reduce motion).
-fn animated_switch_row<'a>(
-    mode: ThemeMode,
-    label: &'static str,
-    is_on: bool,
-    progress: f32,
-    on_toggle: impl Fn(bool) -> AppMessage + 'a,
-) -> Row<'a, AppMessage> {
-    let tokens = tokens_for(mode);
-    Row::with_children(vec![
-        text(label)
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::BODY)
-            .color(parse_hex(tokens.text_primary))
-            .width(Length::Fill)
-            .into(),
-        animated_toggle_switch(mode, is_on, progress, on_toggle),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::MD)
-}
-
-/// Equal-weight selector pill with full-opacity active highlight (no dimmed
-/// disabled look and no no-op re-dispatch when already selected).
-fn selector_pill<'a>(
-    mode: ThemeMode,
-    label: &'static str,
-    selected: bool,
-    on_press: Option<AppMessage>,
-) -> Element<'a, AppMessage> {
-    if selected {
-        container(
-            text(label)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .color(highlight_ink(mode))
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([spacing::SM, spacing::MD])
-        .align_x(Alignment::Center)
-        .style(styles::state_badge_style(
-            highlight_ink(mode),
-            highlight_fill(mode),
-        ))
-        .into()
-    } else {
-        let btn = button(
-            text(label)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([spacing::SM, spacing::MD])
-        .style(styles::pill_button_style(mode, false));
-        match on_press {
-            Some(msg) => btn.on_press(msg).into(),
-            None => btn.into(),
-        }
-    }
-}
+use super::{segmented_pills, setting_row, settings_card, settings_card_header};
 
 pub(super) fn appearance_section<'a>(
     state: &'a AppState,
@@ -127,142 +60,89 @@ pub(super) fn appearance_section<'a>(
                 .color(extra_desc_color)
                 .width(Length::Fill),
         ]
+        .spacing(2.0)
         .width(Length::Fill)
         .into(),
         extra_switch,
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::MD)
+    .width(Length::Fill)
     .into();
 
     // Theme selector pills: only the inactive pill dispatches ToggleTheme;
     // the active pill renders cleanly at full opacity with no no-op message.
     let dark_selected = state.theme.is_dark();
-    let theme_pills: Vec<Element<'a, AppMessage>> = [("Light", false), ("Dark", true)]
-        .into_iter()
-        .map(|(label, wants_dark)| {
-            let selected = dark_selected == wants_dark;
-            selector_pill(
-                mode,
-                label,
-                selected,
-                (!selected).then_some(AppMessage::ToggleTheme),
-            )
-        })
-        .collect();
+    let theme_pills = segmented_pills(
+        mode,
+        vec![
+            (
+                "Light",
+                !dark_selected,
+                dark_selected.then_some(AppMessage::ToggleTheme),
+            ),
+            (
+                "Dark",
+                dark_selected,
+                (!dark_selected).then_some(AppMessage::ToggleTheme),
+            ),
+        ],
+    );
 
-    // Icon style selector pills (Mobile SettingsAppearancePage.kt:95-112).
-    let icon_pills: Vec<Element<'a, AppMessage>> = [
-        ("Classic", IconPack::Classic),
-        ("Dot Matrix", IconPack::DotMatrix),
-    ]
-    .into_iter()
-    .map(|(label, pack)| {
-        let selected = state.icon_pack == pack;
-        selector_pill(
-            mode,
-            label,
-            selected,
-            (!selected).then_some(AppMessage::SetIconPack(pack)),
-        )
-    })
-    .collect();
+    // Icon style selector pills.
+    let icon_pills = segmented_pills(
+        mode,
+        vec![
+            (
+                "Classic",
+                state.icon_pack == IconPack::Classic,
+                (state.icon_pack != IconPack::Classic)
+                    .then_some(AppMessage::SetIconPack(IconPack::Classic)),
+            ),
+            (
+                "Dot Matrix",
+                state.icon_pack == IconPack::DotMatrix,
+                (state.icon_pack != IconPack::DotMatrix)
+                    .then_some(AppMessage::SetIconPack(IconPack::DotMatrix)),
+            ),
+        ],
+    );
 
-    let clipboard_switch: Element<'_, AppMessage> = Row::with_children(vec![
-        column![
-            text("Clipboard auto-detect")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-            text("Suggest capture for copied text or images.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .into(),
-        toggle_switch(mode, "", state.clipboard_suggest_enabled, |on| {
-            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on))
-        })
-        .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::MD)
-    .width(Length::Fill)
-    .into();
-
-    let reminders_switch: Element<'_, AppMessage> = Row::with_children(vec![
-        text("Task due reminders")
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::BODY)
-            .color(parse_hex(tokens.text_primary))
-            .width(Length::Fill)
-            .into(),
-        toggle_switch(
-            mode,
-            "",
-            state.task_reminders_enabled,
-            AppMessage::SetTaskRemindersEnabled,
-        )
-        .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::MD)
-    .width(Length::Fill)
-    .into();
-
-    // Card 1 — Theme (Mobile SettingsAppearancePage.kt).
+    // Card 1 — Theme.
     let theme_card = settings_card(
         mode,
         column![
-            card_header(mode, "Theme", None),
-            Row::with_children(theme_pills)
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .width(Length::Fill),
+            settings_card_header(mode, "Theme", None),
+            setting_row(mode, "Color mode", None, theme_pills),
             divider_subtle(mode),
             extra_dark_row,
         ]
         .spacing(spacing::SM),
     );
 
-    // Card 2 — Icon style (Mobile SettingsAppearancePage.kt:95-112).
-    let icon_style_card = settings_card(
+    // Card 2 — Interface.
+    let interface_card = settings_card(
         mode,
         column![
-            card_header(mode, "Icon style", None),
-            Row::with_children(icon_pills)
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
-                .width(Length::Fill),
-        ]
-        .spacing(spacing::SM),
-    );
-
-    // Card 3 — Behavior (Desktop-only controls grouped concisely).
-    let behavior_card = settings_card(
-        mode,
-        column![
-            card_header(mode, "Behavior", None),
+            settings_card_header(mode, "Interface", None),
+            setting_row(mode, "Icon style", None, icon_pills),
             divider_subtle(mode),
-            animated_switch_row(
+            setting_row(
                 mode,
                 "Reduce motion",
-                state.reduced_motion,
-                motion.reduced_motion_toggle.clamped(),
-                |_| AppMessage::ToggleReducedMotion,
+                Some("Turns off spring and slide animations."),
+                animated_toggle_switch(
+                    mode,
+                    state.reduced_motion,
+                    motion.reduced_motion_toggle.clamped(),
+                    |_| AppMessage::ToggleReducedMotion,
+                ),
             ),
-            divider_subtle(mode),
-            clipboard_switch,
-            divider_subtle(mode),
-            reminders_switch,
         ]
         .spacing(spacing::SM),
     );
 
-    column![theme_card, icon_style_card, behavior_card].spacing(spacing::MD)
+    column![theme_card, interface_card].spacing(spacing::MD)
 }
 
 #[cfg(test)]
@@ -299,56 +179,6 @@ mod tests {
             assert!(!motion.is_animating());
             let _ = settings_with_motion(&state, &motion);
         }
-    }
-
-    #[test]
-    fn clipboard_auto_detect_switch_toggles_state_and_rebuilds_appearance() {
-        let mut state = boot_with_theme(ThemeMode::Light);
-        update(
-            &mut state,
-            AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
-        );
-        assert!(
-            state.clipboard_suggest_enabled,
-            "switch renders on by default"
-        );
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(
-            &mut state,
-            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(false)),
-        );
-        assert!(!state.clipboard_suggest_enabled);
-        assert!(
-            state.clipboard_preview.is_none(),
-            "off clears the suggestion banner"
-        );
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(
-            &mut state,
-            AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(true)),
-        );
-        assert!(state.clipboard_suggest_enabled);
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-    }
-
-    #[test]
-    fn task_due_reminders_switch_defaults_off_toggles_and_rebuilds_appearance() {
-        let mut state = boot_with_theme(ThemeMode::Light);
-        update(
-            &mut state,
-            AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
-        );
-        assert!(
-            !state.task_reminders_enabled,
-            "reminders are opt-in, so the switch renders off"
-        );
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(&mut state, AppMessage::SetTaskRemindersEnabled(true));
-        assert!(state.task_reminders_enabled);
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
-        update(&mut state, AppMessage::SetTaskRemindersEnabled(false));
-        assert!(!state.task_reminders_enabled);
-        let _ = settings_with_motion(&state, &MotionState::from_state(&state));
     }
 
     #[test]

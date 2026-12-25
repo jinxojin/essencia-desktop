@@ -601,6 +601,13 @@ pub enum UiMessage {
     /// Periodic tick advancing the 3-frame Pica mascot animation when
     /// `!reduced_motion && window_focused && mascot_visible()`.
     MascotTick,
+    /// Mouse side-button navigation (`Back` / `Forward`) on a window.
+    MouseNavigate {
+        /// Originating window; overlay popups ignore navigation clicks.
+        window: WindowId,
+        /// `true` for Forward, `false` for Back.
+        forward: bool,
+    },
 }
 
 /// Hold duration (ms) after which an Essential Key press promotes from tap
@@ -1075,8 +1082,8 @@ pub fn run_with_options(options: LaunchOptions) -> iced::Result {
 fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> {
     let keyboard = iced::event::listen_with(keyboard_event_to_message);
     let mut subscriptions = vec![keyboard];
-    subscriptions.push(iced::event::listen_with(|event, status, _window| {
-        cursor_moved_message(event, status).map(UiMessage::App)
+    subscriptions.push(iced::event::listen_with(|event, status, window| {
+        pointer_event_message(event, status, window)
     }));
     if should_track_sidebar_hover(shell) {
         subscriptions.push(iced::event::listen().filter_map(|event| match event {
@@ -1171,19 +1178,35 @@ fn hotkey_trigger_stream() -> impl iced::futures::Stream<Item = TriggerCommand> 
     })
 }
 
-/// Streams UI messages for the app-core cursor anchor: an idle
-/// `mouse::Event::CursorMoved` becomes [`AppMessage::CursorMoved`] so a later
-/// right-press can anchor the context menu at the pointer. Events a widget
-/// already captured are ignored (they flow through that widget instead), and
-/// every other event maps to `None`. Pure — unit-tested without a window.
-fn cursor_moved_message(event: iced::Event, status: iced::event::Status) -> Option<AppMessage> {
+/// Streams UI messages for idle pointer events: `CursorMoved` becomes
+/// [`AppMessage::CursorMoved`] so a later right-press can anchor the context
+/// menu at the pointer, and mouse `Back`/`Forward` side buttons become
+/// [`UiMessage::MouseNavigate`]. Events a widget already captured are ignored.
+fn pointer_event_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    window: WindowId,
+) -> Option<UiMessage> {
+    if status != iced::event::Status::Ignored {
+        return None;
+    }
     match event {
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })
-            if status == iced::event::Status::Ignored =>
-        {
-            Some(AppMessage::CursorMoved {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            Some(UiMessage::App(AppMessage::CursorMoved {
                 x: position.x,
                 y: position.y,
+            }))
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+            Some(UiMessage::MouseNavigate {
+                window,
+                forward: false,
+            })
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+            Some(UiMessage::MouseNavigate {
+                window,
+                forward: true,
             })
         }
         _ => None,
@@ -1573,6 +1596,17 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
         UiMessage::PointerLeft => {
             let target = sidebar_hover_transition(&shell.app, f32::INFINITY);
             dispatch_hover(shell, target)
+        }
+        UiMessage::MouseNavigate { window, forward } => {
+            if shell.overlay_window == Some(window) {
+                return Task::none();
+            }
+            let message = if forward {
+                AppMessage::NavigateForward
+            } else {
+                AppMessage::NavigateBack
+            };
+            dispatch_app(shell, message)
         }
         UiMessage::EssentialKeyPressed => essential_press(shell),
         UiMessage::EssentialKeyHoldThreshold(seq) => {
@@ -3131,25 +3165,46 @@ mod tests {
 
     #[test]
     fn cursor_subscription_maps_only_idle_cursor_moved_events() {
+        let win = WindowId::unique();
         let moved = iced::Event::Mouse(iced::mouse::Event::CursorMoved {
             position: iced::Point::new(120.0, 64.0),
         });
-        assert_eq!(
-            cursor_moved_message(moved.clone(), iced::event::Status::Ignored),
-            Some(AppMessage::CursorMoved { x: 120.0, y: 64.0 })
-        );
+        assert!(matches!(
+            pointer_event_message(moved.clone(), iced::event::Status::Ignored, win),
+            Some(UiMessage::App(AppMessage::CursorMoved {
+                x: 120.0,
+                y: 64.0
+            }))
+        ));
         // A widget-captured move must not double-anchor the menu.
-        assert_eq!(
-            cursor_moved_message(moved, iced::event::Status::Captured),
-            None
-        );
-        assert_eq!(
-            cursor_moved_message(
+        assert!(pointer_event_message(moved, iced::event::Status::Captured, win).is_none());
+        assert!(
+            pointer_event_message(
                 iced::Event::Mouse(iced::mouse::Event::CursorLeft),
                 iced::event::Status::Ignored,
-            ),
-            None
+                win,
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn pointer_event_message_maps_mouse_back_and_forward() {
+        let win = WindowId::unique();
+        let back = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back));
+        let forward = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Forward,
+        ));
+        assert!(matches!(
+            pointer_event_message(back.clone(), iced::event::Status::Ignored, win),
+            Some(UiMessage::MouseNavigate { window, forward: false }) if window == win
+        ));
+        assert!(matches!(
+            pointer_event_message(forward.clone(), iced::event::Status::Ignored, win),
+            Some(UiMessage::MouseNavigate { window, forward: true }) if window == win
+        ));
+        assert!(pointer_event_message(back, iced::event::Status::Captured, win).is_none());
+        assert!(pointer_event_message(forward, iced::event::Status::Captured, win).is_none());
     }
 
     #[test]

@@ -152,3 +152,18 @@ pub async fn pick_backup_file() -> Result<Option<String>, String> {
         .await
         .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
 }
+
+pub use crate::platform::file_picker::CustomPathFilter;
+
+/// Open the native OS file picker to select a custom AI model or engine binary
+/// file matching `filter`. Returns `Ok(None)` when the user cancels.
+pub async fn pick_custom_path_file(filter: CustomPathFilter) -> Result<Option<String>, String> {
+    file_picker::pick_custom_path_file(filter)
+        .await
+        .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// Open an `http://` or `https://` URL in the user's default browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    platform::open_external_url(url)
+}

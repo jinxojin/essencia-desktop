@@ -191,6 +191,51 @@ pub fn resolve_data_dir(
     PathBuf::from(format!("{APP_DATA_DIR_NAME}-data"))
 }
 
+fn validate_external_url(url: &str) -> Result<(), String> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Ok(())
+    } else {
+        Err(format!("unsupported external URL scheme: {url}"))
+    }
+}
+
+/// Open an `http://` or `https://` URL in the user's default browser without
+/// blocking the caller or adding any crate dependencies.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    validate_external_url(url)?;
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        return Err("opening external URLs is not supported on this platform".to_owned());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("failed to open external URL: {err}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +403,14 @@ mod tests {
             "live data untouched",
         );
         std::fs::remove_dir_all(&root).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn validate_external_url_allows_only_http_and_https() {
+        assert!(validate_external_url("https://github.com/jinxojin/essencia-desktop").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
     }
 }

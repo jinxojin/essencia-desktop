@@ -1,12 +1,11 @@
-//! Settings destination: card-based tabs mirroring Mobile's `Settings*Page.kt`
-//! rhythm — sentence-case card titles (`card_title`/`card_description`),
-//! `divider_subtle` groupings, and one subject per `surface_panel` card — while
-//! preserving every Desktop-specific control: theme and icon-style pills, Extra
-//! dark (OLED), Reduce motion, Clipboard auto-detect, Task due reminders,
-//! hotkey/Global shortcut rebinds, SQLite storage with backup/export/import and
-//! workspace clear, Peer Sync pairing/LAN/UFW helpers, and About licenses +
-//! support card. Styling is delegated to Layer 2 primitives and `styles::*` —
-//! no inline style closures.
+//! Settings destination: calm desktop-native two-pane layout — a persistent
+//! left category rail (`PREFERENCES` / `DEVICE & DATA`) beside a capped
+//! scrollable detail pane (`660px`). Shared helpers lock every card to a
+//! single 14px SemiBold heading tier (`settings_card_header` /
+//! `collapsible_card_header`), compact right-aligned segmented pills
+//! (`segmented_pills`), aligned label/control rows (`setting_row`), and
+//! dividers strictly between sibling rows. Styling is delegated to Layer 2
+//! primitives and `styles::*` — no inline style closures.
 
 mod about;
 mod appearance;
@@ -15,21 +14,25 @@ mod local_ai;
 mod peer_sync;
 mod storage;
 
-use crate::app::{
-    AiRuntimeMode, AppMessage, AppState, GlobalHotkeyBackend, SettingsTab, ThemeMode,
-};
+use crate::app::{AppMessage, AppState, IconPack, SettingsTab, ThemeMode};
 use crate::ui::components::controls::svg_icon;
-use crate::ui::components::surfaces::{
-    divider_subtle, list_row_button, page_header, surface_panel,
-};
+use crate::ui::components::surfaces::{nav_item_appearance, surface_panel};
 use crate::ui::icons::UiIcon;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use iced::widget::{Column, Row, button, column, text};
-use iced::{Alignment, Element, Length};
+use crate::ui::theme::{
+    highlight_fill, highlight_ink, parse_hex, spacing, styles, tokens_for, typography,
+};
+use iced::widget::scrollable::Direction as ScrollDirection;
+use iced::widget::{Column, Row, Space, button, column, container, rule, scrollable, text};
+use iced::{Alignment, Element, Length, Padding};
 
-use super::{scroll_body, section_label};
+use super::section_label;
+
+/// Width of the persistent left Settings category rail.
+const SETTINGS_RAIL_WIDTH: f32 = 216.0;
+/// Readable maximum width of the Settings detail column beside the rail.
+const SETTINGS_CONTENT_MAX_WIDTH: f32 = 660.0;
 
 /// Compact Settings card matching Mobile's `surface_panel` rhythm.
 pub(super) fn settings_card<'a>(
@@ -41,9 +44,31 @@ pub(super) fn settings_card<'a>(
         .width(Length::Fill)
 }
 
-/// Detail-card section title (Mobile's `SettingsCardTitle`,
-/// `SettingsParts.kt`): sentence-case, body SemiBold on `text_primary`. Every
-/// Settings card leads with this instead of an ALL-CAPS `section_label`.
+/// Unified detail-card heading: sentence-case, 14px (`typography::BODY`)
+/// SemiBold on `text_primary`, optional trailing control on the right.
+pub(super) fn settings_card_header<'a>(
+    mode: ThemeMode,
+    title: &'static str,
+    trailing: Option<Element<'a, AppMessage>>,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut row = Row::new()
+        .push(
+            text(title)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        )
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
+    if let Some(trailing_el) = trailing {
+        row = row.push(trailing_el);
+    }
+    row.width(Length::Fill).into()
+}
+
+/// Detail-card section title: unified 14px SemiBold on `text_primary`.
 fn card_title<'a>(mode: ThemeMode, title: &'static str) -> Element<'a, AppMessage> {
     text(title)
         .font(UI_FONT_SEMIBOLD)
@@ -53,8 +78,7 @@ fn card_title<'a>(mode: ThemeMode, title: &'static str) -> Element<'a, AppMessag
         .into()
 }
 
-/// Detail-card supporting copy (Mobile's `SettingsCardDescription`): full
-/// width under the card title in `text_secondary`.
+/// Detail-card supporting copy: full width under the card title.
 fn card_description<'a>(mode: ThemeMode, body: &'static str) -> Element<'a, AppMessage> {
     text(body)
         .font(UI_FONT)
@@ -74,135 +98,234 @@ fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage
         .into()
 }
 
+/// Compact right-aligned segmented pill selector matching `Auto | GPU | CPU`.
+pub(super) fn segmented_pills<'a>(
+    mode: ThemeMode,
+    options: Vec<(&'static str, bool, Option<AppMessage>)>,
+) -> Element<'a, AppMessage> {
+    let items: Vec<Element<'a, AppMessage>> = options
+        .into_iter()
+        .map(|(label, selected, on_press)| {
+            if selected {
+                container(
+                    text(label)
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .color(highlight_ink(mode))
+                        .align_x(Alignment::Center),
+                )
+                .padding([spacing::XS, spacing::SMD])
+                .align_x(Alignment::Center)
+                .style(styles::state_badge_style(
+                    highlight_ink(mode),
+                    highlight_fill(mode),
+                ))
+                .into()
+            } else {
+                button(
+                    text(label)
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .align_x(Alignment::Center),
+                )
+                .padding([spacing::XS, spacing::SMD])
+                .style(styles::pill_button_style(mode, false))
+                .on_press_maybe(on_press)
+                .into()
+            }
+        })
+        .collect();
+    Row::with_children(items)
+        .align_y(Alignment::Center)
+        .spacing(spacing::XS)
+        .width(Length::Shrink)
+        .into()
+}
+
+/// Aligned Settings row: title + optional description left, control right.
+pub(super) fn setting_row<'a>(
+    mode: ThemeMode,
+    title: &'static str,
+    description: Option<&'static str>,
+    control: Element<'a, AppMessage>,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut left_items: Vec<Element<'a, AppMessage>> = vec![
+        text(title)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(desc) = description {
+        left_items.push(
+            text(desc)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    Row::with_children(vec![
+        Column::with_children(left_items)
+            .spacing(2.0)
+            .width(Length::Fill)
+            .into(),
+        control,
+    ])
+    .align_y(Alignment::Center)
+    .spacing(spacing::MD)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Full-row clickable disclosure header at the unified 14px SemiBold tier.
+pub(super) fn collapsible_card_header<'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    title: &'static str,
+    subtitle: Option<String>,
+    trailing: Option<String>,
+    expanded: bool,
+    on_press: AppMessage,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut left_items: Vec<Element<'a, AppMessage>> = vec![
+        text(title)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(sub) = subtitle {
+        left_items.push(
+            text(sub)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    let mut row_items: Vec<Element<'a, AppMessage>> = vec![
+        Column::with_children(left_items)
+            .spacing(2.0)
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(trail) = trailing {
+        row_items.push(
+            text(trail)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
+                .into(),
+        );
+    }
+    row_items.push(svg_icon(
+        pack,
+        if expanded {
+            UiIcon::ChevronDown
+        } else {
+            UiIcon::ChevronRight
+        },
+        false,
+        16.0,
+        parse_hex(tokens.text_muted),
+    ));
+    button(
+        Row::with_children(row_items)
+            .align_y(Alignment::Center)
+            .spacing(spacing::MD)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(0.0)
+    .style(styles::ghost_button(mode))
+    .on_press(on_press)
+    .into()
+}
+
 fn tab_icon(tab: SettingsTab) -> UiIcon {
     match tab {
         SettingsTab::Appearance => UiIcon::Appearance,
         SettingsTab::LocalAi => UiIcon::Brain,
-        SettingsTab::Hotkeys => UiIcon::Keyboard,
+        SettingsTab::Hotkeys => UiIcon::Capture,
         SettingsTab::Storage => UiIcon::Floppy,
         SettingsTab::PeerSync => UiIcon::Sync,
         SettingsTab::About => UiIcon::About,
     }
 }
 
+#[allow(dead_code)]
 fn tab_subtitle(tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::Appearance => "Theme & icons",
         SettingsTab::LocalAi => "Models & engine",
-        SettingsTab::Hotkeys => "Capture & shortcuts",
+        SettingsTab::Hotkeys => "Shortcuts, clipboard & reminders",
         SettingsTab::Storage => "Usage & backup",
         SettingsTab::PeerSync => "Pairing & devices",
         SettingsTab::About => "Version & support",
     }
 }
 
-fn tab_trailing_value(state: &AppState, tab: SettingsTab) -> String {
-    match tab {
-        SettingsTab::Appearance => match state.theme {
-            ThemeMode::Light => "Light",
-            ThemeMode::Dark => "Dark",
-            ThemeMode::ExtraDark => "Extra dark",
-        }
-        .to_owned(),
-        SettingsTab::LocalAi => match state.managed_ai.config.mode {
-            AiRuntimeMode::External => "External",
-            AiRuntimeMode::Managed => state.managed_ai.config.preset.label(),
-        }
-        .to_owned(),
-        SettingsTab::Hotkeys => match state.global_hotkey_status.backend {
-            GlobalHotkeyBackend::Native => "Native",
-            GlobalHotkeyBackend::WaylandPortal => "Portal",
-            GlobalHotkeyBackend::CompositorConfig => "Config",
-            GlobalHotkeyBackend::Inactive => "Off",
-        }
-        .to_owned(),
-        SettingsTab::Storage => {
-            let count = state.captures.len();
-            if count == 1 {
-                "1 capture".to_owned()
-            } else {
-                format!("{count} captures")
-            }
-        }
-        SettingsTab::PeerSync => {
-            let paired = state.peer_sync.paired_devices.len();
-            if paired == 0 {
-                "Not paired".to_owned()
-            } else {
-                format!("{paired} paired")
-            }
-        }
-        SettingsTab::About => format!("v{}", state.app_version),
-    }
-}
-
-fn settings_group<'a>(
-    state: &'a AppState,
+fn rail_group<'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    active_tab: SettingsTab,
     heading: &'static str,
     tabs: &[SettingsTab],
 ) -> Element<'a, AppMessage> {
-    let mode = state.theme;
-    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
-    let mut rows: Vec<Element<'a, AppMessage>> = Vec::new();
-    for (idx, &tab) in tabs.iter().enumerate() {
-        if idx > 0 {
-            rows.push(divider_subtle(mode).into());
-        }
-        let row_body = Row::with_children(vec![
-            svg_icon(
-                pack,
-                tab_icon(tab),
-                false,
-                20.0,
-                parse_hex(tokens.text_secondary),
-            ),
-            column![
-                text(tab.label())
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_display)),
-                text(tab_subtitle(tab))
-                    .font(UI_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted)),
-            ]
-            .spacing(spacing::XS)
-            .width(Length::Fill)
+    let mut items: Vec<Element<'a, AppMessage>> = vec![
+        container(section_label(mode, heading))
+            .padding([0.0, spacing::SM])
             .into(),
-            text(tab_trailing_value(state, tab))
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
+    ];
+    for &tab in tabs {
+        let active = active_tab == tab;
+        let icon_color = if active {
+            parse_hex(tokens.text_primary)
+        } else {
+            parse_hex(tokens.text_secondary)
+        };
+        let label_color = if active {
+            parse_hex(tokens.text_primary)
+        } else {
+            parse_hex(tokens.text_secondary)
+        };
+        let label_font = if active { UI_FONT_SEMIBOLD } else { UI_FONT };
+        let row_body = Row::with_children(vec![
+            svg_icon(pack, tab_icon(tab), active, 17.0, icon_color),
+            text(tab.label())
+                .font(label_font)
+                .size(typography::BODY)
+                .color(label_color)
+                .width(Length::Fill)
                 .into(),
-            svg_icon(
-                pack,
-                UiIcon::ChevronRight,
-                false,
-                16.0,
-                parse_hex(tokens.text_muted),
-            ),
         ])
         .align_y(Alignment::Center)
-        .spacing(spacing::MD);
-        rows.push(list_row_button(
-            mode,
-            false,
-            row_body,
-            Some(AppMessage::SelectSettingsTab(Some(tab))),
-        ));
+        .spacing(spacing::SM);
+        items.push(
+            button(row_body)
+                .width(Length::Fill)
+                .padding([spacing::SM, spacing::SMD])
+                .style(nav_item_appearance(mode, active))
+                .on_press(AppMessage::SelectSettingsTab(Some(tab)))
+                .into(),
+        );
     }
-    column![
-        section_label(mode, heading),
-        settings_card(mode, Column::with_children(rows).spacing(spacing::SM)),
-    ]
-    .spacing(spacing::SM)
-    .width(Length::Fill)
-    .into()
+    Column::with_children(items)
+        .spacing(spacing::XS)
+        .width(Length::Fill)
+        .into()
 }
 
-/// Settings: appearance, local AI, storage, peer sync, and about note.
-/// Settled-form delegation of [`settings_with_motion`].
+/// Settings: persistent two-pane layout with left category rail and capped
+/// right detail pane. Settled-form delegation of [`settings_with_motion`].
 pub fn settings(state: &AppState) -> Element<'_, AppMessage> {
     settings_with_motion(state, &MotionState::from_state(state))
 }
@@ -226,100 +349,112 @@ pub fn settings_with_motion_and_mascot<'a>(
     let mode = state.theme;
     let pack = state.icon_pack;
     let tokens = tokens_for(mode);
+    let active_tab = state.settings_tab.unwrap_or(SettingsTab::Appearance);
 
-    match state.settings_tab {
-        None => {
-            let preferences = settings_group(
-                state,
+    let rail = container(
+        column![
+            container(
+                text("Settings")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::LG)
+                    .color(parse_hex(tokens.text_display))
+            )
+            .padding([0.0, spacing::SM]),
+            rail_group(
+                mode,
+                pack,
+                active_tab,
                 "PREFERENCES",
                 &[
                     SettingsTab::Appearance,
                     SettingsTab::LocalAi,
                     SettingsTab::Hotkeys,
                 ],
-            );
-            let device_and_data = settings_group(
-                state,
+            ),
+            Space::new().height(spacing::SM),
+            rail_group(
+                mode,
+                pack,
+                active_tab,
                 "DEVICE & DATA",
                 &[
                     SettingsTab::Storage,
                     SettingsTab::PeerSync,
                     SettingsTab::About,
                 ],
-            );
-            let content = column![
-                page_header(mode, "Settings", None),
-                preferences,
-                device_and_data,
-            ]
+            ),
+        ]
+        .spacing(spacing::MD)
+        .width(Length::Fill),
+    )
+    .width(Length::Fixed(SETTINGS_RAIL_WIDTH))
+    .height(Length::Fill)
+    .padding(Padding {
+        top: spacing::MD,
+        right: spacing::SM,
+        bottom: spacing::MD,
+        left: spacing::SM,
+    });
+
+    let divider = rule::vertical(1).style(styles::divider_subtle_style(mode));
+
+    let page_title = text(active_tab.label())
+        .font(UI_FONT_SEMIBOLD)
+        .size(typography::LG)
+        .color(parse_hex(tokens.text_display));
+
+    let active_content: Element<'a, AppMessage> = match active_tab {
+        SettingsTab::Appearance => {
+            let appearance = appearance::appearance_section(state, motion);
+            column![page_title, appearance].spacing(spacing::MD).into()
+        }
+        SettingsTab::LocalAi => column![page_title, local_ai::local_ai_section(state)]
             .spacing(spacing::MD)
-            .width(Length::Fill);
-            scroll_body(content)
-        }
-        Some(tab) => {
-            let back_btn = button(
-                Row::with_children(vec![
-                    svg_icon(
-                        pack,
-                        UiIcon::ArrowBack,
-                        false,
-                        16.0,
-                        parse_hex(tokens.text_secondary),
-                    ),
-                    text("Settings")
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_secondary))
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::XS),
-            )
-            .padding([spacing::XS, spacing::SM])
-            .style(styles::ghost_button(mode))
-            .on_press(AppMessage::SelectSettingsTab(None));
-
-            let back_header = Row::with_children(vec![
-                back_btn.into(),
-                text(tab.label())
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::LG)
-                    .color(parse_hex(tokens.text_display))
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD);
-
-            let active_content: Element<'a, AppMessage> = match tab {
-                SettingsTab::Appearance => {
-                    let appearance = appearance::appearance_section(state, motion);
-                    column![back_header, appearance].spacing(spacing::MD).into()
-                }
-                SettingsTab::LocalAi => column![back_header, local_ai::local_ai_section(state)]
-                    .spacing(spacing::MD)
-                    .into(),
-                SettingsTab::Hotkeys => column![back_header, hotkeys::hotkeys_section(state, mode)]
-                    .spacing(spacing::MD)
-                    .into(),
-                SettingsTab::Storage => column![back_header, storage::local_storage_section(state)]
-                    .spacing(spacing::MD)
-                    .into(),
-                SettingsTab::PeerSync => column![
-                    back_header,
-                    peer_sync::peer_sync_section_with_mascot(state, mascot_frame),
-                ]
+            .into(),
+        SettingsTab::Hotkeys => column![page_title, hotkeys::hotkeys_section(state, mode)]
+            .spacing(spacing::MD)
+            .into(),
+        SettingsTab::Storage => column![page_title, storage::local_storage_section(state)]
+            .spacing(spacing::MD)
+            .into(),
+        SettingsTab::PeerSync => column![
+            page_title,
+            peer_sync::peer_sync_section_with_mascot(state, mascot_frame),
+        ]
+        .spacing(spacing::MD)
+        .into(),
+        SettingsTab::About => {
+            let (about, support, licenses) = about::about_sections(state);
+            column![page_title, about, support, licenses]
                 .spacing(spacing::MD)
-                .into(),
-                SettingsTab::About => {
-                    let (about, support, licenses) = about::about_sections(state);
-                    column![back_header, about, support, licenses]
-                        .spacing(spacing::MD)
-                        .into()
-                }
-            };
-            scroll_body(active_content)
+                .into()
         }
-    }
+    };
+
+    let detail_pane = scrollable(
+        container(
+            container(active_content)
+                .width(Length::Fill)
+                .max_width(SETTINGS_CONTENT_MAX_WIDTH),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Start)
+        .padding(Padding {
+            top: spacing::MD,
+            right: spacing::LG,
+            bottom: spacing::LG,
+            left: spacing::LG,
+        }),
+    )
+    .direction(ScrollDirection::Vertical(styles::thin_scrollbar()))
+    .style(styles::scrollable_style_from_theme)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    Row::with_children(vec![rail.into(), divider.into(), detail_pane.into()])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]

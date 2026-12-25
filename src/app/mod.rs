@@ -37,11 +37,11 @@ pub use domain::{
     GlobalHotkeyBindings, GlobalHotkeyStatus, HotkeyAction, HotkeyBindings, HotkeyCombo,
     INFO_TOAST_TTL_MS, IconPack, ImageLightboxState, LanFirewallInfoData, LanFirewallKindData,
     LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, NavDestination,
-    PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome, PeerSyncState,
-    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft,
-    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
-    ToastState, ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    NavEntry, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
+    PeerSyncSection, PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome,
+    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
+    StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone, VaultConflictData,
+    ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
@@ -447,6 +447,15 @@ pub enum AiMessage {
     /// "Apply paths" pressed: trim and commit every pending custom-AI path
     /// draft at once, persisting exactly one managed-config save.
     AiCustomPathDraftsApplied,
+    /// Open the native OS file picker for one custom model path slot.
+    BrowseCustomModelFileRequested(AiCustomPathField),
+    /// Reply from the native OS file picker for a custom model path slot.
+    BrowseCustomModelFileFinished {
+        /// Target custom model slot.
+        field: AiCustomPathField,
+        /// Selected path, `Ok(None)` if cancelled, or failure reason.
+        result: Result<Option<String>, String>,
+    },
 }
 
 /// PeerSync-domain message payloads.
@@ -551,6 +560,8 @@ pub enum PeerSyncMessage {
     /// are delivered here too and never raise an error banner (the phone
     /// may simply be offline).
     PeerSyncAutoSyncFinished(Result<Box<PeerSyncSyncOutcome>, String>),
+    /// Expand or collapse one collapsible card inside Settings → Sync.
+    ToggleSection(PeerSyncSection),
 }
 
 /// Hotkey-domain message payloads.
@@ -600,6 +611,9 @@ pub enum HotkeyMessage {
         /// Optional detail (error copy or apply summary).
         detail: Option<String>,
     },
+    /// Toggle the collapsible compositor CLI triggers & config snippet section
+    /// inside Settings → Capture.
+    ToggleCompositorSetup,
 }
 
 /// Backup-domain message payloads.
@@ -644,6 +658,12 @@ pub enum AppMessage {
     SelectNav(WorkspaceView),
     /// Switch the active sub-menu tab inside Settings (`None` = sub-menu index).
     SelectSettingsTab(Option<SettingsTab>),
+    /// Navigate backward through view / settings / selection history.
+    NavigateBack,
+    /// Navigate forward through view / settings / selection history.
+    NavigateForward,
+    /// Expand or collapse the open-source licenses card inside Settings → About.
+    ToggleAboutLicenses,
     /// Replace the search query.
     SearchQueryChanged(String),
     /// Track the pointer position (viewport pixels) so a right-click can
@@ -743,6 +763,8 @@ pub enum AppMessage {
     /// in `crate::ui::update_app`, because iced text is not mouse-selectable
     /// and error banners are otherwise uncopiable.
     CopyToClipboard(String),
+    /// Open an `http://` or `https://` URL in the user's default browser.
+    OpenExternalUrl(String),
     /// Dismiss the global floating toast explicitly (its Dismiss action);
     /// the only way a pinned error toast leaves the screen.
     DismissToast,
@@ -957,6 +979,11 @@ pub enum AiEffect {
     },
     /// Cancel the active preset download.
     AiCancelDownload,
+    /// Open the native OS file picker for a custom model path slot.
+    PickCustomModelFile {
+        /// Target custom model slot.
+        field: AiCustomPathField,
+    },
     /// Delete every file of a curated preset.
     AiDeletePreset {
         /// Preset to delete.
@@ -1145,6 +1172,8 @@ pub enum AppEffect {
     StoreClearWorkspace,
     /// Reload the full local workspace and preferences from the store.
     StoreReloadWorkspace,
+    /// Open an `http://` or `https://` URL in the user's default browser.
+    OpenExternalUrl(String),
     /// Persist the opt-in task due reminders toggle.
     StoreSaveTaskReminders {
         /// `true` when due reminders are enabled.
@@ -1182,7 +1211,9 @@ impl AppEffect {
                 BackupEffect::StoreExportBackup { .. } | BackupEffect::StoreImportBackup { .. },
             ) => true,
             Self::NotifyTaskDue { .. }
+            | Self::OpenExternalUrl(_)
             | Self::Backup(BackupEffect::PickBackupFile)
+            | Self::Ai(AiEffect::PickCustomModelFile { .. })
             | Self::Capture(
                 CaptureEffect::MediaCaptureScreen { .. }
                 | CaptureEffect::MediaPasteClipboard { .. }
@@ -1250,7 +1281,9 @@ impl AppEffect {
     pub fn is_media(&self) -> bool {
         matches!(
             self,
-            Self::Backup(BackupEffect::PickBackupFile)
+            Self::OpenExternalUrl(_)
+                | Self::Backup(BackupEffect::PickBackupFile)
+                | Self::Ai(AiEffect::PickCustomModelFile { .. })
                 | Self::Capture(
                     CaptureEffect::MediaCaptureScreen { .. }
                         | CaptureEffect::MediaPasteClipboard { .. }
@@ -1410,6 +1443,9 @@ pub struct HotkeyRebindState {
     pub rebinding_global_hotkey: Option<GlobalHotkeyAction>,
     /// Inline validation/conflict copy for the global rebind row.
     pub global_hotkey_rebind_feedback: Option<String>,
+    /// Whether the compositor CLI triggers & config snippet disclosure row in
+    /// Settings → Capture is expanded (defaults to `false`).
+    pub compositor_setup_expanded: bool,
 }
 
 /// Independent collapsible sections inside Settings → Local Models.
@@ -1466,6 +1502,8 @@ pub struct ManagedAiState {
     pub custom_mmproj_gguf_kind: Option<GgufKindData>,
     /// Curated preset armed for deletion via the inline confirmation banner.
     pub pending_delete_preset: Option<ModelPreset>,
+    /// Custom model path slot currently awaiting the native OS file picker.
+    pub browsing_custom_path: Option<AiCustomPathField>,
 }
 
 /// Search overlay query, selection, and result state.
@@ -1506,6 +1544,12 @@ pub struct AppState {
     pub view: WorkspaceView,
     /// Currently selected sub-menu tab inside Settings (`None` = index list).
     pub settings_tab: Option<SettingsTab>,
+    /// Back history stack for mouse Back button navigation.
+    pub nav_back_stack: Vec<NavEntry>,
+    /// Forward history stack for mouse Forward button navigation.
+    pub nav_forward_stack: Vec<NavEntry>,
+    /// `true` while Settings → About open-source licenses list is expanded.
+    pub about_licenses_expanded: bool,
     /// Load state of the currently selected view.
     pub load_state: ViewLoadState,
     /// Captures in the library (synthetic sample data).
@@ -1703,6 +1747,9 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         status: INITIAL_STATUS.to_owned(),
         view: WorkspaceView::ForYou,
         settings_tab: None,
+        nav_back_stack: Vec::new(),
+        nav_forward_stack: Vec::new(),
+        about_licenses_expanded: false,
         load_state: ViewLoadState::Ready,
         captures: service.captures().into_iter().map(Capture::from).collect(),
         selected_capture: None,

@@ -77,8 +77,9 @@ pub use export::{
 };
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, ClipboardProbePayload,
-    RecordedVoiceData, VoiceRecorderHandle, capture_screen_file, open_voice_player,
-    pick_backup_file, probe_clipboard, probe_clipboard_text, read_clipboard_media,
+    CustomPathFilter, RecordedVoiceData, VoiceRecorderHandle, capture_screen_file,
+    open_external_url, open_voice_player, pick_backup_file, pick_custom_path_file, probe_clipboard,
+    probe_clipboard_text, read_clipboard_media,
 };
 pub use peer_sync::{
     AcceptedOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, IncomingPairRequest,

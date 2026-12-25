@@ -574,6 +574,71 @@ fn close_overlay_dismisses_modal_first_then_inspector() {
 }
 
 #[test]
+fn navigate_back_and_forward_walk_views_settings_and_captures() {
+    let mut state = boot();
+    assert_eq!(state.view, WorkspaceView::ForYou);
+
+    // ForYou -> Library -> select capture -> Settings -> LocalAi
+    let capture_id = "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned();
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::Library));
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.clone())),
+    );
+    update(&mut state, AppMessage::SelectNav(WorkspaceView::Settings));
+    update(
+        &mut state,
+        AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi)),
+    );
+
+    // Back -> Settings root
+    update(&mut state, AppMessage::NavigateBack);
+    assert_eq!(state.view, WorkspaceView::Settings);
+    assert_eq!(state.settings_tab, None);
+
+    // Back -> Library with capture selected
+    update(&mut state, AppMessage::NavigateBack);
+    assert_eq!(state.view, WorkspaceView::Library);
+    assert_eq!(state.selected_capture.as_deref(), Some(capture_id.as_str()));
+
+    // Back -> Library with no capture selected
+    update(&mut state, AppMessage::NavigateBack);
+    assert_eq!(state.view, WorkspaceView::Library);
+    assert_eq!(state.selected_capture, None);
+
+    // Back -> ForYou
+    update(&mut state, AppMessage::NavigateBack);
+    assert_eq!(state.view, WorkspaceView::ForYou);
+
+    // Forward -> Library (no capture) -> remove capture from list -> forward sanitizes it
+    update(&mut state, AppMessage::NavigateForward);
+    assert_eq!(state.view, WorkspaceView::Library);
+    state.captures.retain(|c| c.id != capture_id);
+    update(&mut state, AppMessage::NavigateForward);
+    assert_eq!(state.view, WorkspaceView::Library);
+    assert_eq!(state.selected_capture, None);
+
+    // Forward -> Settings root -> LocalAi
+    update(&mut state, AppMessage::NavigateForward);
+    assert_eq!(state.view, WorkspaceView::Settings);
+    assert_eq!(state.settings_tab, None);
+    let fx = update_with_effects(&mut state, AppMessage::NavigateForward);
+    assert_eq!(state.settings_tab, Some(SettingsTab::LocalAi));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })
+    )));
+
+    // Fallback with empty back stack: --settings-tab launch jumps back to Settings root.
+    let mut fresh = boot();
+    fresh.view = WorkspaceView::Settings;
+    fresh.settings_tab = Some(SettingsTab::About);
+    update(&mut fresh, AppMessage::NavigateBack);
+    assert_eq!(fresh.view, WorkspaceView::Settings);
+    assert_eq!(fresh.settings_tab, None);
+}
+
+#[test]
 fn close_overlay_esc_chain_prefers_modal_then_sidebar_overlay_then_inspector() {
     let mut state = boot();
     update(

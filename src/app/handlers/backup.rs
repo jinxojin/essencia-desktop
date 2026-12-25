@@ -57,7 +57,16 @@ pub(super) fn update(state: &mut AppState, message: BackupMessage) -> Vec<AppEff
             state.backup.browsing_import_file = false;
             match result {
                 Ok(Some(path)) => {
-                    state.backup.backup_import_path = path;
+                    let trimmed = path.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        state.backup.backup_import_path = trimmed.clone();
+                        state.backup.import_in_progress = true;
+                        state.backup.last_import_result = None;
+                        debug!("workspace backup import triggered from file picker");
+                        effects.push(AppEffect::Backup(BackupEffect::StoreImportBackup {
+                            path: trimmed,
+                        }));
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {

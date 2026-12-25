@@ -1,28 +1,32 @@
-//! Settings → Sync tab split into 4 focused Mobile-matched
-//! `settings_card` cards: (1) This device, (2) Pair a device, (3) Paired
-//! devices (with animated Pica mascot empty state), and (4) Connection
-//! (LAN listener, Linux UFW firewall helper, and media sync switches).
+//! Settings → Sync tab organized into calm, progressively disclosed cards:
+//! 1. Paired devices (top status card with mascot empty state + primary CTA)
+//! 2. Pair a device (shown only when opened via the Pair a device button or conflict)
+//! 3. Sync options (LAN listener, media sync, and opt-in relay switches)
+//! 4. Device & network details (collapsible identity + Linux firewall helper)
 
-use crate::app::{AppMessage, AppState, PeerSyncMessage, ThemeMode};
+use crate::app::{AppMessage, AppState, PeerSyncMessage, PeerSyncSection, ThemeMode};
 use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, action_button, icon_label_button, labeled_input_advanced, svg_icon,
-    toggle_switch,
+    ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, pill_toggle_switch,
+    svg_icon,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
+    ai_processing_badge, compact_copy_icon_button, confirmation_banner, copyable_error_banner,
     empty_state_with_mascot,
 };
-use crate::ui::components::surfaces::{card_header, divider_subtle, surface_raised_panel};
+use crate::ui::components::surfaces::{divider_subtle, surface_raised_panel};
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use crate::ui::views::meta_pair;
-use iced::widget::{Column, Row, column, container, svg, svg::Handle as SvgHandle, text};
+use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
+use crate::ui::views::{meta_pair, section_label};
+use iced::widget::{Column, Row, container, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length};
 
-use super::{busy_line, card_description, card_title, settings_card};
+use super::{
+    busy_line, card_description, card_title, collapsible_card_header, setting_row, settings_card,
+    settings_card_header,
+};
 
-const QR_SIZE: f32 = 200.0;
+const QR_SIZE: f32 = 160.0;
 
 /// Label/description left column paired with a right-aligned toggle switch.
 fn sync_toggle_row<'a>(
@@ -32,30 +36,33 @@ fn sync_toggle_row<'a>(
     checked: bool,
     on_toggle: impl Fn(bool) -> AppMessage + 'a,
 ) -> Element<'a, AppMessage> {
+    setting_row(
+        mode,
+        title,
+        description,
+        pill_toggle_switch(mode, checked, on_toggle),
+    )
+}
+
+/// Aligned label/mono-value row for `Device & network details`.
+fn detail_row<'a>(mode: ThemeMode, label: &'static str, value: String) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
-    let mut label_col: Vec<Element<'a, AppMessage>> = vec![
-        text(title)
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::BODY)
+    Row::with_children(vec![
+        text(label)
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fixed(112.0))
+            .into(),
+        text(value)
+            .font(MONO_FONT)
+            .size(typography::CAPTION)
             .color(parse_hex(tokens.text_primary))
+            .wrapping(iced::widget::text::Wrapping::Glyph)
             .width(Length::Fill)
             .into(),
-    ];
-    if let Some(desc) = description {
-        label_col.push(
-            text(desc)
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    Row::with_children(vec![
-        Column::with_children(label_col).width(Length::Fill).into(),
-        toggle_switch(mode, "", checked, on_toggle).into(),
     ])
-    .align_y(Alignment::Center)
+    .align_y(Alignment::Start)
     .spacing(spacing::MD)
     .width(Length::Fill)
     .into()
@@ -78,22 +85,29 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     let tokens = tokens_for(mode);
     let peer = &state.peer_sync;
 
-    // Card 1 — This device: compact identity + 200px QR + copy button.
-    let mut device_body: Vec<Element<'a, AppMessage>> = vec![
-        card_header(mode, "This device", None),
-        card_description(
-            mode,
-            "Pairing codes carry your vault key. Share only with trusted devices.",
-        ),
-    ];
+    let status_chip_label = if peer.syncing {
+        "Syncing…".to_owned()
+    } else if peer.paired_devices.is_empty() {
+        "Not paired".to_owned()
+    } else {
+        format!("{} paired", peer.paired_devices.len())
+    };
+    let status_chip = chip(mode, status_chip_label, peer.syncing);
+
+    // Card 1 — Paired devices (top card: calm status + primary actions).
+    let mut paired_body: Vec<Element<'a, AppMessage>> = vec![settings_card_header(
+        mode,
+        "Paired devices",
+        Some(status_chip),
+    )];
 
     if let Some(err) = &peer.error {
-        device_body.push(copyable_error_banner(
+        paired_body.push(copyable_error_banner(
             mode,
             err,
             AppMessage::CopyToClipboard(err.clone()),
         ));
-        device_body.push(
+        paired_body.push(
             action_button(
                 mode,
                 ButtonVariant::Ghost,
@@ -104,326 +118,13 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         );
     }
 
-    if peer.loading {
-        device_body.push(ai_processing_badge(mode, "LOADING"));
-    }
-
-    device_body.push(
-        meta_pair(
-            mode,
-            "Device ID".to_owned(),
-            if peer.device_id.is_empty() {
-                "not loaded yet".to_owned()
-            } else {
-                peer.device_id.clone()
-            },
-        )
-        .into(),
-    );
-    device_body.push(
-        meta_pair(
-            mode,
-            "Fingerprint".to_owned(),
-            if peer.fingerprint.is_empty() {
-                "not loaded yet".to_owned()
-            } else {
-                peer.fingerprint.clone()
-            },
-        )
-        .into(),
-    );
-    device_body.push(
-        meta_pair(
-            mode,
-            "Sealed events".to_owned(),
-            peer.sealed_event_count.to_string(),
-        )
-        .into(),
-    );
-    device_body.push(
-        Row::with_children(vec![
-            text("Node ID")
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fixed(110.0))
-                .into(),
-            text(
-                peer.node_id
-                    .clone()
-                    .unwrap_or_else(|| "not loaded yet".to_owned()),
-            )
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_primary))
-            .wrapping(iced::widget::text::Wrapping::Glyph)
-            .width(Length::Fill)
-            .into(),
-        ])
-        .align_y(Alignment::Start)
-        .spacing(spacing::SM)
-        .width(Length::Fill)
-        .into(),
-    );
-
-    if let Some(notice) = &peer.vault_notice {
-        device_body.push(
-            text(notice.clone())
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-
-    device_body.push(divider_subtle(mode).into());
-    if peer.pairing_code.is_empty() {
-        device_body.push(
-            text("Pairing code loads with this device's sync identity.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
-        );
-    } else {
-        let code_text: Element<'a, AppMessage> = container(
-            text(peer.pairing_code.clone())
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_primary))
-                .wrapping(iced::widget::text::Wrapping::Glyph)
-                .width(Length::Fill),
-        )
-        .padding(spacing::SM)
-        .width(Length::Fill)
-        .clip(true)
-        .style(styles::surface_raised_panel(mode))
-        .into();
-        if peer.pairing_qr_svg.is_empty() {
-            device_body.push(code_text);
-        } else {
-            // Keep QR un-tinted so dark-on-light modules remain scannable.
-            device_body.push(
-                Row::with_children(vec![
-                    svg(SvgHandle::from_memory(peer.pairing_qr_svg.clone()))
-                        .width(Length::Fixed(QR_SIZE))
-                        .height(Length::Fixed(QR_SIZE))
-                        .into(),
-                    Column::with_children(vec![
-                        code_text,
-                        text("Scan with the other device's camera.")
-                            .font(UI_FONT)
-                            .size(typography::SMALL)
-                            .color(parse_hex(tokens.text_secondary))
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(spacing::XS)
-                    .width(Length::Fill)
-                    .into(),
-                ])
-                .align_y(Alignment::Start)
-                .spacing(spacing::MD)
-                .width(Length::Fill)
-                .into(),
-            );
-        }
-    }
-    device_body.push(
-        icon_label_button(
-            mode,
-            pack,
-            UiIcon::Copy,
-            "Copy pairing code",
-            ButtonVariant::Secondary,
-            if peer.pairing_code.is_empty() {
-                None
-            } else {
-                Some(AppMessage::PeerSync(
-                    PeerSyncMessage::PeerSyncCopyCodeRequested,
-                ))
-            },
-        )
-        .width(Length::Fill)
-        .into(),
-    );
-    if peer.pairing_code_copied {
-        device_body.push(
-            text("Copied — compare fingerprints on both devices before trusting the pair.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-
-    let this_device_card = settings_card(
-        mode,
-        Column::with_children(device_body).spacing(spacing::SM),
-    );
-
-    // Card 2 — Pair a device: ESSA2 code input + Pair button + vault conflict flow.
-    let conflict_open = peer.vault_conflict.is_some();
-    let mut pair_body: Vec<Element<'a, AppMessage>> = vec![
-        card_header(mode, "Pair a device", None),
-        card_description(mode, "Paste a pairing code from another device."),
-        container(labeled_input_advanced(
-            mode,
-            "Pairing code",
-            "ESSA2:…",
-            &peer.paste_draft,
-            |draft| AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(draft)),
-            InputExtras {
-                hint: None,
-                mono: true,
-                id: None,
-                on_submit: Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested)),
-            },
-        ))
-        .width(Length::Fill)
-        .into(),
-        action_button(
-            mode,
-            if conflict_open {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Execute
-            },
-            if peer.pairing_in_progress {
-                "Pairing…"
-            } else {
-                "Pair device"
-            },
-            if peer.pairing_in_progress
-                || peer.vault_resolving
-                || conflict_open
-                || peer.paste_draft.trim().is_empty()
-            {
-                None
-            } else {
-                Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested))
-            },
-        )
-        .into(),
-    ];
-
-    if let Some(conflict) = &peer.vault_conflict {
-        let mut conflict_rows: Vec<Element<'a, AppMessage>> = vec![
-            card_title(mode, "Vault conflict"),
-            text(format!(
-                "{} ({}) uses a different vault key, and this desktop already holds local data — the two vaults cannot pair directly.",
-                conflict.label, conflict.device_id
-            ))
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-            meta_pair(
-                mode,
-                "Peer fingerprint".to_owned(),
-                conflict.fingerprint.clone(),
-            )
-            .into(),
-            text("Merge re-seals this desktop's log under the peer vault, keeping local records · Erase deletes this workspace first, then pairs.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
-        ];
-        if peer.vault_erase_armed {
-            conflict_rows.push(
-                text("Erase armed: local captures, tasks, collections, and sync log are permanently deleted · press erase again to confirm, or Cancel.")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.error))
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-        conflict_rows.push(
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Execute,
-                    if peer.vault_resolving {
-                        "Merging…"
-                    } else {
-                        "Merge & pair"
-                    },
-                    if peer.vault_resolving {
-                        None
-                    } else {
-                        Some(AppMessage::PeerSync(
-                            PeerSyncMessage::PeerSyncVaultMergeRequested,
-                        ))
-                    },
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Destructive,
-                    if peer.vault_erase_armed {
-                        "Erase desktop & pair — confirm erase"
-                    } else {
-                        "Erase desktop & pair"
-                    },
-                    if peer.vault_resolving {
-                        None
-                    } else {
-                        Some(AppMessage::PeerSync(
-                            PeerSyncMessage::PeerSyncVaultEraseRequested,
-                        ))
-                    },
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Cancel",
-                    if peer.vault_resolving {
-                        None
-                    } else {
-                        Some(AppMessage::PeerSync(
-                            PeerSyncMessage::PeerSyncVaultConflictCancelled,
-                        ))
-                    },
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM)
-            .wrap()
-            .into(),
-        );
-        pair_body.push(
-            surface_raised_panel(
-                mode,
-                Column::with_children(conflict_rows).spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-
-    let pair_device_card =
-        settings_card(mode, Column::with_children(pair_body).spacing(spacing::SM));
-
-    // Card 3 — Paired devices: rows with UiIcon::Sync, Unpair confirm, or
-    // animated Pica mascot empty state when none are paired.
-    let mut paired_body: Vec<Element<'a, AppMessage>> =
-        vec![card_header(mode, "Paired devices", None)];
     if peer.paired_devices.is_empty() {
         paired_body.push(empty_state_with_mascot(
             mode,
             PicaPose::Sync,
             mascot_frame,
             "No paired devices",
-            "Pair your phone with an ESSA2 code to sync encrypted notes.",
+            "Pair a device to sync encrypted notes.",
             None,
         ));
     } else {
@@ -431,7 +132,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
             if idx > 0 {
                 paired_body.push(divider_subtle(mode).into());
             }
-            let mut detail: Vec<Element<'a, AppMessage>> = vec![
+            let detail: Vec<Element<'a, AppMessage>> = vec![
                 text(device.label.clone())
                     .font(UI_FONT_SEMIBOLD)
                     .size(typography::BODY)
@@ -445,26 +146,6 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                     .width(Length::Fill)
                     .into(),
             ];
-            if let Some(node_id) = &device.node_id {
-                detail.push(
-                    text(node_id.clone())
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                );
-            }
-            if let Some(server_url) = &device.server_url {
-                detail.push(
-                    text(server_url.clone())
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                );
-            }
             let unpairing = peer.unpairing_device_id.as_deref() == Some(device.device_id.as_str());
             let confirming =
                 peer.pending_unpair_device_id.as_deref() == Some(device.device_id.as_str());
@@ -529,23 +210,46 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
             }
         }
     }
+
     paired_body.push(divider_subtle(mode).into());
     paired_body.push(
-        action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Sync now",
-            if peer.syncing || peer.paired_devices.is_empty() {
-                None
-            } else {
-                Some(AppMessage::PeerSync(
-                    PeerSyncMessage::PeerSyncSyncNowRequested,
-                ))
-            },
-        )
+        Row::with_children(vec![
+            action_button(
+                mode,
+                if peer.paired_devices.is_empty() {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                "Pair a device",
+                Some(AppMessage::PeerSync(PeerSyncMessage::ToggleSection(
+                    PeerSyncSection::PairDevice,
+                ))),
+            )
+            .into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Sync now",
+                if peer.syncing || peer.paired_devices.is_empty() {
+                    None
+                } else {
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncSyncNowRequested,
+                    ))
+                },
+            )
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::SM)
+        .wrap()
         .into(),
     );
-    if peer.syncing {
+
+    if peer.loading {
+        paired_body.push(busy_line(mode, "Loading sync info…"));
+    } else if peer.syncing {
         paired_body.push(busy_line(mode, "Syncing…"));
     }
     if let Some(last) = &peer.last_sync {
@@ -568,9 +272,13 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                 .spacing(spacing::XS)
                 .width(Length::Fill)
                 .into(),
-                compact_copy_button(
+                compact_copy_icon_button(
                     mode,
-                    AppMessage::CopyToClipboard(format!("{} ({})", last.summary, last.at)),
+                    pack,
+                    Some(AppMessage::CopyToClipboard(format!(
+                        "{} ({})",
+                        last.summary, last.at
+                    ))),
                 ),
             ])
             .align_y(Alignment::Center)
@@ -578,93 +286,400 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
             .into(),
         );
     }
-    paired_body.push(
-        text(peer.status.clone())
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
+
     let paired_card = settings_card(
         mode,
         Column::with_children(paired_body).spacing(spacing::SM),
     );
 
-    // Card 4 — Connection: LAN listener, Linux UFW firewall helper, and media
-    // sync preferences.
-    let mut connection_body: Vec<Element<'a, AppMessage>> = vec![
-        card_header(mode, "Connection", None),
+    // Card 2 — Pair a device (only shown when opened or resolving a conflict,
+    // avoiding a stacked duplicate "Pair a device" header beside Card 1).
+    let pair_expanded = peer.pair_section_expanded || peer.vault_conflict.is_some();
+    let mut pair_body: Vec<Element<'a, AppMessage>> = vec![collapsible_card_header(
+        mode,
+        pack,
+        "Pair a device",
+        Some("QR code or ESSA2 pairing code".to_owned()),
+        None,
+        pair_expanded,
+        AppMessage::PeerSync(PeerSyncMessage::ToggleSection(PeerSyncSection::PairDevice)),
+    )];
+
+    if pair_expanded {
+        pair_body.push(divider_subtle(mode).into());
+        pair_body.push(card_description(
+            mode,
+            "Pairing codes carry your vault key. Share only with trusted devices.",
+        ));
+        if peer.pairing_code.is_empty() {
+            pair_body.push(
+                text("Pairing code loads with this device's sync identity.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        } else {
+            if !peer.pairing_qr_svg.is_empty() {
+                // Keep QR un-tinted so dark-on-light modules remain scannable.
+                pair_body.push(
+                    container(
+                        svg(SvgHandle::from_memory(peer.pairing_qr_svg.clone()))
+                            .width(Length::Fixed(QR_SIZE))
+                            .height(Length::Fixed(QR_SIZE)),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill)
+                    .into(),
+                );
+            }
+            let code_row = surface_raised_panel(
+                mode,
+                Row::with_children(vec![
+                    text(peer.pairing_code.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_primary))
+                        .wrapping(iced::widget::text::Wrapping::Glyph)
+                        .width(Length::Fill)
+                        .into(),
+                    compact_copy_icon_button(
+                        mode,
+                        pack,
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncCopyCodeRequested,
+                        )),
+                    ),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .width(Length::Fill),
+            )
+            .padding([spacing::XS, spacing::SM])
+            .width(Length::Fill)
+            .clip(true);
+            pair_body.push(code_row.into());
+        }
+
+        pair_body.push(divider_subtle(mode).into());
+        let conflict_open = peer.vault_conflict.is_some();
+        pair_body.push(
+            container(labeled_input_advanced(
+                mode,
+                "Pairing code",
+                "ESSA2:…",
+                &peer.paste_draft,
+                |draft| AppMessage::PeerSync(PeerSyncMessage::PeerSyncPasteDraftChanged(draft)),
+                InputExtras {
+                    hint: None,
+                    mono: true,
+                    id: None,
+                    on_submit: Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested)),
+                },
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+        pair_body.push(
+            action_button(
+                mode,
+                if conflict_open {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Execute
+                },
+                if peer.pairing_in_progress {
+                    "Pairing…"
+                } else {
+                    "Pair device"
+                },
+                if peer.pairing_in_progress
+                    || peer.vault_resolving
+                    || conflict_open
+                    || peer.paste_draft.trim().is_empty()
+                {
+                    None
+                } else {
+                    Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncPairRequested))
+                },
+            )
+            .into(),
+        );
+
+        if let Some(conflict) = &peer.vault_conflict {
+            let mut conflict_rows: Vec<Element<'a, AppMessage>> = vec![
+                card_title(mode, "Vault conflict"),
+                text(format!(
+                    "{} ({}) uses a different vault key, and this desktop already holds local data — the two vaults cannot pair directly.",
+                    conflict.label, conflict.device_id
+                ))
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+                meta_pair(
+                    mode,
+                    "Peer fingerprint".to_owned(),
+                    conflict.fingerprint.clone(),
+                )
+                .into(),
+                text("Merge re-seals this desktop's log under the peer vault, keeping local records · Erase deletes this workspace first, then pairs.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if peer.vault_erase_armed {
+                conflict_rows.push(
+                    text("Erase armed: local captures, tasks, collections, and sync log are permanently deleted · press erase again to confirm, or Cancel.")
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.error))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            conflict_rows.push(
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Execute,
+                        if peer.vault_resolving {
+                            "Merging…"
+                        } else {
+                            "Merge & pair"
+                        },
+                        if peer.vault_resolving {
+                            None
+                        } else {
+                            Some(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncVaultMergeRequested,
+                            ))
+                        },
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Destructive,
+                        if peer.vault_erase_armed {
+                            "Erase desktop & pair — confirm erase"
+                        } else {
+                            "Erase desktop & pair"
+                        },
+                        if peer.vault_resolving {
+                            None
+                        } else {
+                            Some(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncVaultEraseRequested,
+                            ))
+                        },
+                    )
+                    .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Cancel",
+                        if peer.vault_resolving {
+                            None
+                        } else {
+                            Some(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncVaultConflictCancelled,
+                            ))
+                        },
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .wrap()
+                .into(),
+            );
+            pair_body.push(
+                surface_raised_panel(
+                    mode,
+                    Column::with_children(conflict_rows).spacing(spacing::SM),
+                )
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+    }
+
+    let pair_device_card =
+        settings_card(mode, Column::with_children(pair_body).spacing(spacing::SM));
+
+    // Card 3 — Sync options: 4 right-aligned switches separated by hairlines.
+    let mut options_body: Vec<Element<'a, AppMessage>> = vec![
+        settings_card_header(mode, "Sync options", None),
         sync_toggle_row(
             mode,
             "Listen on LAN",
-            Some("Syncs automatically on LAN while open."),
+            Some("Sync automatically on LAN while open."),
             peer.lan_listening,
             |_on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
         ),
     ];
     if peer.lan_listen_pending {
-        connection_body.push(busy_line(mode, "Updating the LAN listener…"));
+        options_body.push(busy_line(mode, "Updating the LAN listener…"));
     }
+    options_body.push(divider_subtle(mode).into());
+    options_body.push(sync_toggle_row(
+        mode,
+        "Sync pictures",
+        None,
+        peer.sync_images,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on)),
+    ));
+    options_body.push(divider_subtle(mode).into());
+    options_body.push(sync_toggle_row(
+        mode,
+        "Sync voice memos",
+        None,
+        peer.sync_audio,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on)),
+    ));
+    options_body.push(divider_subtle(mode).into());
+    options_body.push(sync_toggle_row(
+        mode,
+        "Allow relay (VPN & 5G)",
+        Some("Encrypted relay for VPN or mobile data."),
+        peer.allow_relay,
+        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(on)),
+    ));
+    let options_card = settings_card(
+        mode,
+        Column::with_children(options_body).spacing(spacing::SM),
+    );
 
-    connection_body.push(divider_subtle(mode).into());
-    connection_body.push(card_title(mode, "LAN firewall (Linux)"));
-    connection_body.push(
-        text("Allow LAN UDP traffic through your system firewall.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill)
-            .into(),
-    );
-    connection_body.push(
-        meta_pair(
+    // Card 4 — Device & network details (collapsed by default).
+    let details_expanded =
+        peer.details_expanded || peer.lan_firewall_applying || peer.lan_firewall_feedback.is_some();
+    let details_trailing = if !peer.device_id.is_empty() {
+        let short: String = peer.device_id.chars().take(8).collect();
+        Some(short)
+    } else {
+        Some(peer.lan_firewall.kind.label().to_owned())
+    };
+    let mut details_body: Vec<Element<'a, AppMessage>> = vec![collapsible_card_header(
+        mode,
+        pack,
+        "Device & network details",
+        None,
+        details_trailing,
+        details_expanded,
+        AppMessage::PeerSync(PeerSyncMessage::ToggleSection(PeerSyncSection::Details)),
+    )];
+
+    if details_expanded {
+        details_body.push(divider_subtle(mode).into());
+        details_body.push(section_label(mode, "THIS DEVICE"));
+        details_body.push(detail_row(
             mode,
-            "Firewall".to_owned(),
+            "Device ID",
+            if peer.device_id.is_empty() {
+                "not loaded yet".to_owned()
+            } else {
+                peer.device_id.clone()
+            },
+        ));
+        details_body.push(detail_row(
+            mode,
+            "Fingerprint",
+            if peer.fingerprint.is_empty() {
+                "not loaded yet".to_owned()
+            } else {
+                peer.fingerprint.clone()
+            },
+        ));
+        details_body.push(detail_row(
+            mode,
+            "Node ID",
+            peer.node_id
+                .clone()
+                .unwrap_or_else(|| "not loaded yet".to_owned()),
+        ));
+        details_body.push(detail_row(
+            mode,
+            "Sealed events",
+            peer.sealed_event_count.to_string(),
+        ));
+        if let Some(notice) = &peer.vault_notice {
+            details_body.push(
+                text(notice.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+
+        details_body.push(divider_subtle(mode).into());
+        details_body.push(section_label(mode, "LAN FIREWALL (LINUX)"));
+        details_body.push(card_description(
+            mode,
+            "Allow LAN UDP traffic through your system firewall.",
+        ));
+        details_body.push(detail_row(
+            mode,
+            "Firewall",
             peer.lan_firewall.kind.label().to_owned(),
-        )
-        .into(),
-    );
-    connection_body.push(
-        meta_pair(
+        ));
+        details_body.push(detail_row(
             mode,
-            "LAN subnet".to_owned(),
+            "LAN subnet",
             peer.lan_firewall
                 .lan_cidr
                 .clone()
                 .unwrap_or_else(|| "not detected".to_owned()),
-        )
-        .into(),
-    );
-    if !peer.lan_firewall.detail.is_empty() {
-        connection_body.push(
-            text(peer.lan_firewall.detail.clone())
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
+        ));
+        if !peer.lan_firewall.detail.is_empty() {
+            details_body.push(
+                text(peer.lan_firewall.detail.clone())
+                    .font(UI_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if let Some(preview) = &peer.lan_firewall.command_preview {
+            let can_copy = !preview.trim().is_empty();
+            details_body.push(
+                surface_raised_panel(
+                    mode,
+                    Row::with_children(vec![
+                        text(preview.clone())
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_primary))
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
+                        compact_copy_icon_button(
+                            mode,
+                            pack,
+                            can_copy.then_some(AppMessage::PeerSync(
+                                PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested,
+                            )),
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::SM)
+                    .width(Length::Fill),
+                )
+                .padding([spacing::XS, spacing::SM])
                 .width(Length::Fill)
                 .into(),
-        );
-    }
-    if let Some(preview) = &peer.lan_firewall.command_preview {
-        connection_body.push(
-            surface_raised_panel(
-                mode,
-                text(preview.clone())
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-    if peer.lan_firewall_applying {
-        connection_body.push(ai_processing_badge(mode, "ALLOWING LAN SYNC"));
-    }
-    connection_body.push(
-        Row::with_children(vec![
+            );
+        }
+        if peer.lan_firewall_applying {
+            details_body.push(ai_processing_badge(mode, "ALLOWING LAN SYNC"));
+        }
+        details_body.push(
             action_button(
                 mode,
                 ButtonVariant::Secondary,
@@ -682,90 +697,42 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                 },
             )
             .into(),
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Copy command",
-                if peer
-                    .lan_firewall
-                    .command_preview
-                    .as_deref()
-                    .is_some_and(|preview| !preview.trim().is_empty())
-                {
-                    Some(AppMessage::PeerSync(
-                        PeerSyncMessage::PeerSyncCopyLanFirewallCommandRequested,
-                    ))
-                } else {
-                    None
-                },
-            )
-            .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM)
-        .wrap()
-        .into(),
-    );
-    if peer.lan_firewall_copied {
-        connection_body.push(
-            text("Copied — paste into a terminal if no authorization prompt appears.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
         );
-    }
-    if let Some(feedback) = &peer.lan_firewall_feedback {
-        connection_body.push(
-            text(feedback.clone())
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill)
-                .into(),
-        );
+        if peer.lan_firewall_copied {
+            details_body.push(
+                text("Copied — paste into a terminal if no authorization prompt appears.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if let Some(feedback) = &peer.lan_firewall_feedback {
+            details_body.push(
+                text(feedback.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
     }
 
-    connection_body.push(divider_subtle(mode).into());
-    connection_body.push(card_title(mode, "Media sync"));
-    connection_body.push(sync_toggle_row(
+    let details_card = settings_card(
         mode,
-        "Sync pictures",
-        None,
-        peer.sync_images,
-        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on)),
-    ));
-    connection_body.push(divider_subtle(mode).into());
-    connection_body.push(sync_toggle_row(
-        mode,
-        "Sync voice memos",
-        None,
-        peer.sync_audio,
-        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on)),
-    ));
-    connection_body.push(divider_subtle(mode).into());
-    connection_body.push(sync_toggle_row(
-        mode,
-        "Allow relay (VPN & 5G)",
-        Some("Encrypted relay for VPN or mobile data."),
-        peer.allow_relay,
-        |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncAllowRelayToggled(on)),
-    ));
-
-    let connection_card = settings_card(
-        mode,
-        Column::with_children(connection_body).spacing(spacing::SM),
+        Column::with_children(details_body).spacing(spacing::SM),
     );
 
-    column![
-        this_device_card,
-        pair_device_card,
-        paired_card,
-        connection_card
-    ]
-    .spacing(spacing::MD)
-    .into()
+    let mut cards: Vec<Element<'a, AppMessage>> = vec![paired_card.into()];
+    if pair_expanded {
+        cards.push(pair_device_card.into());
+    }
+    cards.push(options_card.into());
+    cards.push(details_card.into());
+
+    Column::with_children(cards).spacing(spacing::MD).into()
 }
 
 #[cfg(test)]
@@ -823,6 +790,8 @@ mod tests {
             state.peer_sync.vault_notice = Some("Adopted the paired device's vault.".to_owned());
             state.peer_sync.paste_draft = "ESSA1:draft".to_owned();
             state.peer_sync.status = crate::app::domain::peer_sync_status_line(1, 7);
+            state.peer_sync.pair_section_expanded = true;
+            state.peer_sync.details_expanded = true;
             let _ = settings(&state);
 
             state.peer_sync.error = Some("invalid pairing code: bad".to_owned());

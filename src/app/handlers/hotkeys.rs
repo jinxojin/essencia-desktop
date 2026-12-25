@@ -133,6 +133,10 @@ pub(super) fn update(state: &mut AppState, message: HotkeyMessage) -> Vec<AppEff
                 (false, None) => "Applying the Niri global hotkey block failed.".to_owned(),
             });
         }
+        HotkeyMessage::ToggleCompositorSetup => {
+            state.hotkey_rebind.compositor_setup_expanded =
+                !state.hotkey_rebind.compositor_setup_expanded;
+        }
     }
     effects
 }

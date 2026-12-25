@@ -48,25 +48,81 @@ fn parse_dialog_stdout(stdout: &[u8]) -> Option<PathBuf> {
     }
 }
 
+/// Open a native file dialog with a single primary filter plus `All files`.
+///
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub async fn pick_file(
+    title: &str,
+    filter_label: &str,
+    globs: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        pick_linux(title, filter_label, globs).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = filter_label;
+        pick_macos(title, globs).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        pick_windows(title, filter_label, globs).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (title, filter_label, globs);
+        Err("native file picker is not supported on this platform".to_owned())
+    }
+}
+
 /// Open a native file dialog to pick an Essencia `backup.json` file.
 ///
 /// Returns `Ok(None)` when the user cancels the dialog.
 pub async fn pick_backup_file() -> Result<Option<PathBuf>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        pick_linux().await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        pick_macos().await
-    }
-    #[cfg(target_os = "windows")]
-    {
-        pick_windows().await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Err("native file picker is not supported on this platform".to_owned())
+    pick_file(
+        "Select Essencia backup.json",
+        "Essencia backup (backup.json)",
+        &["backup.json", "*.json"],
+    )
+    .await
+}
+
+/// Filter preset for [`pick_custom_path_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomPathFilter {
+    /// `.gguf` weights or vision projector.
+    GgufModel,
+    /// whisper.cpp GGML `.bin` speech model.
+    WhisperModel,
+    /// Executable engine binary (`llama-server`, `whisper-cli`, etc.).
+    EngineBinary,
+}
+
+/// Open a native file dialog to pick a custom AI model or engine binary path.
+///
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub async fn pick_custom_path_file(filter: CustomPathFilter) -> Result<Option<PathBuf>, String> {
+    match filter {
+        CustomPathFilter::GgufModel => {
+            pick_file(
+                "Select GGUF model (.gguf)",
+                "GGUF model (*.gguf)",
+                &["*.gguf"],
+            )
+            .await
+        }
+        CustomPathFilter::WhisperModel => {
+            pick_file(
+                "Select Whisper GGML model (.bin)",
+                "Whisper GGML model (*.bin)",
+                &["*.bin"],
+            )
+            .await
+        }
+        CustomPathFilter::EngineBinary => {
+            pick_file("Select engine binary", "All files", &["*"]).await
+        }
     }
 }
 
@@ -78,21 +134,25 @@ enum PortalOutcome {
 }
 
 #[cfg(target_os = "linux")]
-async fn pick_linux() -> Result<Option<PathBuf>, String> {
+async fn pick_linux(
+    title: &str,
+    filter_label: &str,
+    globs: &[&str],
+) -> Result<Option<PathBuf>, String> {
     let mut failures: Vec<String> = Vec::new();
 
-    match pick_via_xdg_portal().await {
+    match pick_via_xdg_portal(title, filter_label, globs).await {
         PortalOutcome::Selected(path) => return Ok(path),
         PortalOutcome::Fatal(err) => return Err(err),
         PortalOutcome::Unavailable(err) => failures.push(format!("xdg-desktop-portal: {err}")),
     }
 
-    match pick_via_zenity().await {
+    match pick_via_zenity(title, filter_label, globs).await {
         Ok(path) => return Ok(path),
         Err(err) => failures.push(format!("zenity: {err}")),
     }
 
-    match pick_via_kdialog().await {
+    match pick_via_kdialog(filter_label, globs).await {
         Ok(path) => return Ok(path),
         Err(err) => failures.push(format!("kdialog: {err}")),
     }
@@ -104,19 +164,19 @@ async fn pick_linux() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn pick_via_xdg_portal() -> PortalOutcome {
+async fn pick_via_xdg_portal(title: &str, filter_label: &str, globs: &[&str]) -> PortalOutcome {
     use ashpd::desktop::ResponseError;
     use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
 
+    let mut primary = FileFilter::new(filter_label);
+    for glob in globs {
+        primary = primary.glob(glob);
+    }
     let request = match SelectedFiles::open_file()
-        .title("Select Essencia backup.json")
+        .title(title)
         .modal(true)
         .multiple(false)
-        .filter(
-            FileFilter::new("Essencia backup (backup.json)")
-                .glob("backup.json")
-                .glob("*.json"),
-        )
+        .filter(primary)
         .filter(FileFilter::new("All files").glob("*"))
         .send()
         .await
@@ -146,12 +206,18 @@ async fn pick_via_xdg_portal() -> PortalOutcome {
 }
 
 #[cfg(target_os = "linux")]
-async fn pick_via_zenity() -> Result<Option<PathBuf>, String> {
+async fn pick_via_zenity(
+    title: &str,
+    filter_label: &str,
+    globs: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    let title_arg = format!("--title={title}");
+    let filter_arg = format!("--file-filter={filter_label} | {}", globs.join(" "));
     let output = tokio::process::Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Select Essencia backup.json",
-            "--file-filter=Backup JSON | backup.json *.json",
+            &title_arg,
+            &filter_arg,
             "--file-filter=All files | *",
         ])
         .output()
@@ -172,17 +238,14 @@ async fn pick_via_zenity() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn pick_via_kdialog() -> Result<Option<PathBuf>, String> {
+async fn pick_via_kdialog(filter_label: &str, globs: &[&str]) -> Result<Option<PathBuf>, String> {
     let start_dir = std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| ".".to_owned());
+    let filter_arg = format!("{} | {filter_label}", globs.join(" "));
     let output = tokio::process::Command::new("kdialog")
-        .args([
-            "--getopenfilename",
-            &start_dir,
-            "backup.json *.json | Backup JSON",
-        ])
+        .args(["--getopenfilename", &start_dir, &filter_arg])
         .output()
         .await
         .map_err(|err| format!("failed to spawn: {err}"))?;
@@ -201,12 +264,22 @@ async fn pick_via_kdialog() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn pick_macos() -> Result<Option<PathBuf>, String> {
+async fn pick_macos(title: &str, globs: &[&str]) -> Result<Option<PathBuf>, String> {
+    let safe_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let exts: Vec<String> = globs
+        .iter()
+        .filter_map(|g| g.rsplit_once('.').map(|(_, ext)| format!("\"{ext}\"")))
+        .collect();
+    let script = if exts.is_empty() {
+        format!("POSIX path of (choose file with prompt \"{safe_title}\")")
+    } else {
+        format!(
+            "POSIX path of (choose file with prompt \"{safe_title}\" of type {{{}}})",
+            exts.join(", ")
+        )
+    };
     let output = tokio::process::Command::new("osascript")
-        .args([
-            "-e",
-            "POSIX path of (choose file with prompt \"Select Essencia backup.json\" of type {\"json\"})",
-        ])
+        .args(["-e", &script])
         .output()
         .await
         .map_err(|err| format!("osascript failed to spawn: {err}"))?;
@@ -230,10 +303,19 @@ async fn pick_macos() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "windows")]
-async fn pick_windows() -> Result<Option<PathBuf>, String> {
-    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select Essencia backup.json'; $d.Filter = 'Backup JSON (*.json)|*.json|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+async fn pick_windows(
+    title: &str,
+    filter_label: &str,
+    globs: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    let safe_title = title.replace('\'', "''");
+    let safe_label = filter_label.replace('\'', "''");
+    let pattern = globs.join(";");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{safe_title}'; $d.Filter = '{safe_label} ({pattern})|{pattern}|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+    );
     let output = tokio::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", SCRIPT])
+        .args(["-NoProfile", "-STA", "-Command", &script])
         .output()
         .await
         .map_err(|err| format!("powershell failed to spawn: {err}"))?;

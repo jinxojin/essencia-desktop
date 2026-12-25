@@ -17,7 +17,9 @@ use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
 use iced::widget::{Space, button, column, container, row, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Pixels, Theme};
 
-use super::controls::{ButtonVariant, COMPACT_CLOSE_SIZE, action_button, svg_icon};
+use super::controls::{
+    ButtonVariant, COMPACT_CLOSE_SIZE, action_button, svg_icon, svg_icon_button,
+};
 use super::state::{ComponentState, state_badge};
 
 use std::borrow::Cow;
@@ -289,23 +291,30 @@ pub fn error_banner<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Compact caption-sized "Copy" chip: borderless Ghost variant with a
-/// CAPTION label — the 1-click affordance for liftable error text, since
-/// iced text is not mouse-selectable.
+/// Compact pack-aware inline copy icon button (`UiIcon::Copy`, Ghost variant).
+pub fn compact_copy_icon_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    on_copy: Option<Message>,
+) -> Element<'a, Message> {
+    svg_icon_button(
+        mode,
+        pack,
+        UiIcon::Copy,
+        false,
+        16.0,
+        ButtonVariant::Ghost,
+        on_copy,
+    )
+}
+
+/// Compact inline copy icon button defaulting to [`IconPack::default`]:
+/// the 1-click affordance for liftable error text and mono values.
 pub fn compact_copy_button<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     on_copy: Message,
 ) -> Element<'a, Message> {
-    button(
-        text("Copy")
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::CAPTION)
-            .align_x(iced::Alignment::Center),
-    )
-    .padding([spacing::XS, spacing::SM])
-    .style(ButtonVariant::Ghost.style_fn(mode))
-    .on_press(on_copy)
-    .into()
+    compact_copy_icon_button(mode, IconPack::default(), Some(on_copy))
 }
 
 /// [`error_banner`] plus a compact "Copy" button that sends `on_copy`
