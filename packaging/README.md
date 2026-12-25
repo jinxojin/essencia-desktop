@@ -59,7 +59,7 @@ flatpak run io.essencia.Essencia
   headers for them) and nasm for the vendored aws-lc-sys asm.
 - `finish-args` are honest about what the app actually uses: Wayland +
   XWayland fallback, `/dev/dri` for wgpu, PulseAudio/PipeWire for voice
-  capture, `--share=network` for iroh peer sync + MCP HTTPS, and the
+  capture, `--share=network` for iroh peer sync, and the
   session bus for Secret Service keyring + `notify-send` reminders.
 - AppStream metadata lives in `io.essencia.Essencia.metainfo.xml`
   (`GPL-3.0-or-later`, OARS-1.1 all-none; deliberately no screenshots yet).

@@ -126,7 +126,8 @@ fn named_label(named: Named) -> Option<&'static str> {
 /// the Super tier matters: `modifiers.logo()` flows into the candidate's
 /// `super_key` so users can bind `Super + Alt/Shift + letter` combos. On
 /// macOS iced reports Cmd as the Logo bit, so a Cmd press never claims
-/// the Super tier — it is the command key there.
+/// the Super tier — it is the command key there. Off macOS Ctrl is the
+/// command modifier and must not cancel Super: Super+Ctrl keeps both bits.
 /// [`crate::ui::update_shell`] resolves the candidate against `shell.app.hotkey_bindings`: rebind
 /// capture, the Essential Key gesture, paste gating, sidebar navigation,
 /// and the remaining workspace shortcuts all live there. Unmodified or
@@ -147,9 +148,10 @@ pub(super) fn hotkey_candidate_message(
                 command: modifiers.command(),
                 alt: modifiers.alt(),
                 // macOS folds Cmd into the Logo bit (`command()` == `logo()`
-                // there), so only claim Super when Logo is pressed apart
-                // from the command key — a Cmd press stays command-only.
-                super_key: modifiers.logo() && !modifiers.command(),
+                // there), so only there does a held command key cancel the
+                // Super tier. Off macOS Ctrl is the command modifier —
+                // Super+Ctrl must keep `super_key`.
+                super_key: modifiers.logo() && !(cfg!(target_os = "macos") && modifiers.command()),
                 shift: modifiers.shift(),
                 key: label,
             },
@@ -308,7 +310,7 @@ mod tests {
                 command: modifiers.command(),
                 alt: modifiers.alt(),
                 // Mirrors hotkey_candidate_message's Super folding.
-                super_key: modifiers.logo() && !modifiers.command(),
+                super_key: modifiers.logo() && !(cfg!(target_os = "macos") && modifiers.command()),
                 shift: modifiers.shift(),
                 key: key.to_owned(),
             },
@@ -917,6 +919,40 @@ mod tests {
         assert_eq!(
             hotkey_candidate_message(Key::Character("c"), Modifiers::SHIFT, false),
             None
+        );
+    }
+
+    #[test]
+    fn logo_plus_ctrl_preserves_super_key_off_macos() {
+        // Off macOS Ctrl is the platform command modifier; folding it out
+        // of the Super tier is macOS-only behaviour (Cmd ≡ Logo there), so
+        // a Super+Ctrl press must keep both bits.
+        let modifiers = Modifiers::LOGO | Modifiers::CTRL;
+        assert_eq!(
+            hotkey_candidate_message(Key::Character("e"), modifiers, false),
+            Some(candidate("e", modifiers)),
+            "the test helper must mirror production folding for Super+Ctrl"
+        );
+        let combo = match hotkey_candidate_message(Key::Character("e"), modifiers, false) {
+            Some(UiMessage::App(AppMessage::Hotkey(HotkeyMessage::HotkeyCandidate {
+                combo,
+                ..
+            }))) => combo,
+            other => panic!("Super+Ctrl+E must emit a candidate, got {other:?}"),
+        };
+        if cfg!(target_os = "macos") {
+            // Cmd ≡ Logo there, so the Logo bit folds into command and
+            // never claims the Super tier.
+            assert!(!combo.super_key, "macOS folds the command key out of Super");
+        } else {
+            assert!(
+                combo.super_key,
+                "Super+Ctrl+E must keep super_key off macOS"
+            );
+        }
+        assert!(
+            combo.command,
+            "command stays set: Ctrl off macOS, Logo (≡Cmd) on macOS"
         );
     }
 

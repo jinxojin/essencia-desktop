@@ -992,17 +992,23 @@ pub enum PortalConfigOutcome {
 /// The native manager is shared through `Arc<GlobalHotkeyHandle>` handles
 /// behind the runtime lock in `ipc_runtime`, and the upstream managers hold
 /// raw platform handles (`HWND` on Windows, `CFMachPortRef` on macOS) that
-/// are neither `Send` nor `Sync`. Wrap them on those platforms so the
-/// static runtime slot compiles; every access still goes through the
-/// handle's serialized paths.
+/// are neither `Send` nor `Sync`. Wrap them on those platforms so
+/// `Mutex<NativeState>` is `Send + Sync` and the static runtime slot compiles;
+/// every access to the manager is serialized by `NativeHandle::state`'s `Mutex`
+/// (never shared concurrently across threads).
+///
+/// Known follow-up (Windows/macOS): `global-hotkey` requires creating the
+/// manager on the event-loop thread (Windows) or main thread (macOS), whereas
+/// the current runtime still constructs it in `start_global_hotkey_runtime`.
+/// Rewriting runtime thread ownership is tracked separately.
 #[cfg(not(target_os = "linux"))]
 struct SyncManager(GlobalHotKeyManager);
 
+// SAFETY: Every access to the wrapped `GlobalHotKeyManager` is serialized by
+// `NativeHandle::state`'s `Mutex`, so it is never used concurrently. (See the
+// known follow-up above regarding Windows/macOS creator-thread requirements.)
 #[cfg(not(target_os = "linux"))]
 unsafe impl Send for SyncManager {}
-
-#[cfg(not(target_os = "linux"))]
-unsafe impl Sync for SyncManager {}
 
 #[cfg(not(target_os = "linux"))]
 impl std::ops::Deref for SyncManager {
@@ -1018,9 +1024,16 @@ type ManagerSlot = GlobalHotKeyManager;
 #[cfg(not(target_os = "linux"))]
 type ManagerSlot = SyncManager;
 
-struct NativeHandle {
+struct NativeState {
     manager: ManagerSlot,
-    hotkeys: Mutex<Vec<HotKey>>,
+    hotkeys: Vec<HotKey>,
+}
+
+struct NativeHandle {
+    /// Serializes `manager` (`unregister_all` / `register_all`) together with
+    /// the registered `hotkeys` list. Lock order: always acquire `state`
+    /// before `ids`.
+    state: Mutex<NativeState>,
     ids: Arc<Mutex<HashMap<u32, TriggerCommand>>>,
 }
 
@@ -1098,13 +1111,12 @@ impl GlobalHotkeyHandle {
         match &self.inner {
             HandleInner::Native(native) => {
                 let hotkeys = native_hotkeys(&specs)?;
-                let old = native
-                    .hotkeys
+                let mut state = native
+                    .state
                     .lock()
-                    .map_err(|_| "native hotkey registry poisoned".to_owned())?
-                    .clone();
-                let _ = native.manager.unregister_all(&old);
-                native
+                    .map_err(|_| "native hotkey registry poisoned".to_owned())?;
+                let _ = state.manager.unregister_all(&state.hotkeys);
+                state
                     .manager
                     .register_all(&hotkeys)
                     .map_err(|err| format!("native rebind failed: {err:?}"))?;
@@ -1117,10 +1129,7 @@ impl GlobalHotkeyHandle {
                 for (hotkey, spec) in hotkeys.iter().zip(specs.iter()) {
                     ids.insert(hotkey.id(), spec.command);
                 }
-                *native
-                    .hotkeys
-                    .lock()
-                    .map_err(|_| "native hotkey registry poisoned".to_owned())? = hotkeys;
+                state.hotkeys = hotkeys;
                 Ok(RebindOutcome::Registered { bindings })
             }
             #[cfg(target_os = "linux")]
@@ -1317,8 +1326,10 @@ fn start_native(
     Some(GlobalHotkeyHandle {
         capability: GlobalHotkeyCapability::Native,
         inner: HandleInner::Native(Box::new(NativeHandle {
-            manager: into_manager_slot(manager),
-            hotkeys: Mutex::new(hotkeys),
+            state: Mutex::new(NativeState {
+                manager: into_manager_slot(manager),
+                hotkeys,
+            }),
             ids,
         })),
         tx,
