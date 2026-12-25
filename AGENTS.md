@@ -15,7 +15,7 @@ Never invent or assume undocumented Nothing cloud capabilities. Only implement
 integration behavior that is documented in `docs/` or an accepted ADR;
 otherwise record it as unknown and stop.
 
-## 12 always-loaded rules
+## Always-loaded rules
 
 1. Rust edition 2024, `rust-version = 1.94` (per ADR-0002). Keep `Cargo.toml` metadata
    (GPL-3.0-or-later, publish = false) intact.
@@ -56,6 +56,23 @@ otherwise record it as unknown and stop.
     tags (`git tag -a vX.Y.Z`) whose message contains a concise structured
     changelog since the previous release tag (Features, Fixes, Refactors,
     CI/Docs) rather than a bare one-line release summary.
+13. **Unconditional doc, skill, and screenshot sync.** Before finishing or
+    pushing any change (regardless of execution mode — direct, executor, swarm,
+    or worker), update every affected doc, skill, and screenshot strictly from
+    the diff:
+    - `design/TOKENS.toml` or `src/ui/theme/` → `src/ui/theme/mod.rs`,
+      `.agents/skills/essential-design/references/tokens.md`,
+      `docs/DESIGN_SYSTEM.md`, `../essencia-mobile/docs/DESIGN_SYNC.md`.
+    - UI views, defaults, copy, or settings → `docs/COMPONENTS.md`,
+      `docs/PRODUCT.md`, `README.md`, and retake affected
+      `docs/assets/screen-*.png` (never show stale layouts or private/clipboard
+      data).
+    - AI prompts / model presets → `README.md`, `docs/PRODUCT.md`,
+      `../essencia-mobile/docs/DESIGN_SYNC.md`.
+    - `Cargo.toml` dependencies → ADR first + `THIRD_PARTY_NOTICES.md`.
+    - Platform / packaging changes → `README.md`, `docs/PLATFORM_SUPPORT.md`,
+      `CONTRIBUTING.md`.
+    Avoid hardcoded rule/test counts in prose headings or summaries.
 
 ## 5-layer dependency graph (one direction only)
 
@@ -81,10 +98,10 @@ never learns how data was fetched.
 
 ```sh
 cargo fmt --check
-cargo check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo build --release
+AWS_LC_SYS_USE_SYSTEM=0 cargo check
+AWS_LC_SYS_USE_SYSTEM=0 cargo clippy --all-targets --all-features -- -D warnings
+AWS_LC_SYS_USE_SYSTEM=0 cargo test
+AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 ```
 
 Run from the repo root. Do not run `git init`/`add`/`commit` unless the

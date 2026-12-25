@@ -13,7 +13,8 @@
 <p>No account. No cloud. No telemetry. Free and open source under GPL-3.0.</p>
 
 <p>
-  <a href="https://github.com/jinxojin/essencia-desktop"><img alt="Platforms" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-Desktop-111111?style=flat-square&labelColor=262626"></a>
+  <a href="https://github.com/jinxojin/essencia-desktop/releases"><img alt="Linux Packaged" src="https://img.shields.io/badge/Linux-Packaged-111111?style=flat-square&labelColor=262626"></a>
+  <a href="docs/PLATFORM_SUPPORT.md"><img alt="macOS and Windows Untested" src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows-Untested%20(help%20wanted)-111111?style=flat-square&labelColor=262626"></a>
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&labelColor=262626"></a>
   <a href="#support"><img alt="Bitcoin tip jar" src="https://img.shields.io/badge/Bitcoin-tip%20jar-FFD400?style=flat-square&labelColor=262626"></a>
 </p>
@@ -31,13 +32,16 @@
 
 > Independent open-source app inspired by Nothing OS. Nothing Technology Ltd does not endorse, sponsor, or build Essencia.
 
+> [!IMPORTANT]
+> **Linux is the only tested and packaged platform today.** macOS and Windows builds compile in CI, but they are **untested on real hardware** and need maintainers to verify and contribute fixes. Until then, releases only package Linux builds. See [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+
 ## Screenshots
 
 Three core screens. Every capture stays on your machine.
 
-| For You | Library | Settings |
+| For You | Library | Quick Capture |
 | :---: | :---: | :---: |
-| <img src="docs/assets/screen-for-you.png" width="33%" alt="For You overview with pending tasks and quick capture"> | <img src="docs/assets/screen-library.png" width="33%" alt="Library grid with notes, voice memos, screenshots, and links"> | <img src="docs/assets/screen-settings.png" width="33%" alt="Settings drill-down with appearance, local AI, hotkeys, storage, peer sync, and about tabs"> |
+| <img src="docs/assets/screen-for-you.png" width="33%" alt="For You overview with pending tasks and quick capture"> | <img src="docs/assets/screen-library.png" width="33%" alt="Library grid with notes, voice memos, screenshots, and links"> | <img src="docs/assets/screen-quick-capture.png" width="33%" alt="Quick Capture modal over the For You task overview"> |
 
 ---
 
@@ -86,6 +90,9 @@ Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface
 
 ## Build from Source
 
+> [!IMPORTANT]
+> Only Linux builds are tested and packaged for release right now. macOS and Windows build paths compile in CI, but need maintainers with real hardware to test, verify permissions/installers, and contribute fixes — see [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+
 Requirements: Rust **1.94+** (edition 2024), `cmake`, and a sibling `essencia-mobile` checkout for the shared `essencia-core` and `essencia-transport` path dependencies. Set `AWS_LC_SYS_USE_SYSTEM=0` so `aws-lc-sys` compiles from source on every OS.
 
 ```sh
@@ -103,7 +110,7 @@ AWS_LC_SYS_USE_SYSTEM=0 cargo run
 AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 ```
 
-### macOS (Apple Silicon, macOS 13+)
+### macOS (Apple Silicon, macOS 13+) — Untested (maintainers needed)
 
 Install Xcode Command Line Tools (`xcode-select --install`) and Homebrew `cmake` (`brew install cmake`; optional `librsvg` to rasterize `.icns`):
 
@@ -114,7 +121,7 @@ AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 
 Optional `.app` bundle: run `packaging/macos/build-macos-bundle.sh`. Builds are ad-hoc signed; clear Gatekeeper on first launch with right-click → Open or `xattr -cr Essencia.app`.
 
-### Windows (10/11, x86_64)
+### Windows (10/11, x86_64) — Untested (maintainers needed)
 
 Install Visual Studio Build Tools (**Desktop development with C++** / MSVC + Windows SDK), plus `cmake` and `nasm` (for example, `choco install cmake nasm`). Then in PowerShell:
 
