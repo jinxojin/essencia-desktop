@@ -1482,8 +1482,11 @@ fn windows_host_platform_smoke() {
         tier_plan(DesktopSession::Windows),
         vec![GlobalHotkeyCapability::Native]
     );
-    // No CLI screenshot backend and no compositor config on Windows.
-    assert!(backend_plan(std::env::consts::OS, false).is_empty());
+    // Windows ships the built-in GDI screenshot backend and has no compositor config.
+    assert_eq!(
+        backend_plan(std::env::consts::OS, false),
+        vec![ScreenshotBackend::WindowsGdi]
+    );
     assert_eq!(
         compositor_snippet(DesktopSession::Windows, &default_global_shortcuts()),
         None
