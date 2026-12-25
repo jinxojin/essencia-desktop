@@ -51,15 +51,13 @@ fn nav_shortcut_detail() -> &'static str {
     static DETAIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DETAIL
         .get_or_init(|| {
-            let mut names: Vec<&'static str> = SIDEBAR_NAV_VIEWS
+            let names: Vec<&'static str> = SIDEBAR_NAV_VIEWS
                 .iter()
                 .map(|view| view_label(*view))
                 .collect();
-            let last = names.pop().unwrap_or("");
             format!(
-                "Jump directly to {}, or {}. Press , for {}.",
+                "Jump to {}, or press , for {}.",
                 names.join(", "),
-                last,
                 view_label(WorkspaceView::Settings)
             )
         })
@@ -83,7 +81,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     let customisable: [(HotkeyAction, &'static str); 6] = [
         (
             HotkeyAction::EssentialKey,
-            "Tap opens the Quick Capture text bar; hold records mic + screen, release to transcribe & process.",
+            "Tap for text capture, or hold to record voice and screen.",
         ),
         (
             HotkeyAction::LongVoice,
@@ -106,7 +104,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
 
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Shortcuts"),
-        text("Click a keycap, then press a Ctrl/Cmd or Alt combo (macOS: Cmd) · Esc cancels · Ctrl+1–9 reserved for navigation.")
+        text("Click a keycap and press a Ctrl/Cmd or Alt combo. Esc cancels.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -235,11 +233,11 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     let global_rows: [(GlobalHotkeyAction, &'static str); 3] = [
         (
             GlobalHotkeyAction::Capture,
-            "Global Quick Capture: screen grab + capture bar from any window.",
+            "Capture screen and note from any window.",
         ),
         (
             GlobalHotkeyAction::Voice,
-            "Toggle hands-free long voice recording from any window.",
+            "Toggle hands-free voice recording from any window.",
         ),
         (
             GlobalHotkeyAction::Search,
@@ -248,7 +246,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     ];
     let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Global shortcuts"),
-        text("Click a keycap, then press a Super combo · Esc cancels · Ctrl combos rejected by the OS runtime.")
+        text("Click a keycap and press a Super combo. Esc cancels.")
             .font(UI_FONT)
             .size(typography::SMALL)
             .color(parse_hex(tokens.text_secondary))
@@ -346,7 +344,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     ipc_body.push(divider_subtle(mode).into());
     match status.backend {
         GlobalHotkeyBackend::Native => ipc_body.push(
-            text("Native hotkeys active · rebinds register immediately.")
+            text("Native hotkeys are active and update immediately.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -362,7 +360,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                     Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
                 )
                 .into(),
-                text("Opens the GlobalShortcuts dialog · portal shortcuts stay user-owned.")
+                text("Opens your desktop GlobalShortcuts dialog.")
                     .font(UI_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_muted))
@@ -375,7 +373,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         ),
         GlobalHotkeyBackend::CompositorConfig => {
             ipc_body.push(
-                text("This compositor drives binds itself — copy the lines into its config, or trigger the CLI.")
+                text("Add these bindings to your compositor config, or run the CLI commands.")
                     .font(UI_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary))
@@ -416,7 +414,7 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                             Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
                         )
                         .into(),
-                        text("Replaces the managed Niri block · keeps a .bak backup.")
+                        text("Updates the managed Niri block and keeps a .bak backup.")
                             .font(UI_FONT)
                             .size(typography::CAPTION)
                             .color(parse_hex(tokens.text_muted))

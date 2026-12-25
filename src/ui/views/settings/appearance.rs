@@ -19,7 +19,7 @@ use crate::ui::components::controls::{
 };
 use crate::ui::components::surfaces::{divider_subtle, surface_panel};
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{Column, Row, column, text};
 use iced::{Alignment, Element, Length};
@@ -91,7 +91,7 @@ pub(super) fn appearance_section<'a>(
                 .size(typography::BODY)
                 .color(extra_label_color)
                 .width(Length::Fill),
-            text("Pure black on OLED · needs Dark.")
+            text("Pure black for OLED displays.")
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(extra_desc_color)
@@ -151,35 +151,18 @@ pub(super) fn appearance_section<'a>(
     .into();
 
     // Card 1 — Theme (Mobile `SettingsAppearancePage.kt`): title, description,
-    // the selector pills, a divider, and the Extra dark switch, with the live
-    // theme/status readout underneath.
+    // the selector pills, a divider, and the Extra dark switch.
     let theme_card = surface_panel(
         mode,
         column![
             card_title(mode, "Theme"),
-            card_description(
-                mode,
-                "Light and Dark are fixed tiers · Extra dark adds pure black.",
-            ),
+            card_description(mode, "Light or Dark theme."),
             Row::with_children(theme_pills)
                 .align_y(Alignment::Center)
                 .spacing(spacing::SM)
                 .wrap(),
             divider_subtle(mode),
             extra_dark_row,
-            text(format!(
-                "Current theme: {} · {}",
-                match state.theme {
-                    ThemeMode::Light => "Light",
-                    ThemeMode::Dark => "Dark",
-                    ThemeMode::ExtraDark => "Extra Dark (OLED)",
-                },
-                state.status
-            ))
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
         ]
         .spacing(spacing::SM),
     )
@@ -192,7 +175,7 @@ pub(super) fn appearance_section<'a>(
         mode,
         column![
             card_title(mode, "Behavior"),
-            card_description(mode, "Motion and capture habits."),
+            card_description(mode, "Motion, clipboard, and reminders."),
             divider_subtle(mode),
             animated_switch_row(
                 mode,
@@ -201,19 +184,13 @@ pub(super) fn appearance_section<'a>(
                 motion.reduced_motion_toggle.clamped(),
                 |_| AppMessage::ToggleReducedMotion,
             ),
-            card_description(mode, "Cuts slide, spring, and press animations."),
+            card_description(mode, "Turns off slide, spring, and press animations."),
             divider_subtle(mode),
             clipboard_switch,
-            card_description(
-                mode,
-                "Suggests Quick Capture for note-like clipboard content.",
-            ),
+            card_description(mode, "Suggests Quick Capture for copied notes."),
             divider_subtle(mode),
             reminders_switch,
-            card_description(
-                mode,
-                "Opt-in nudges for due tasks · checked every 30s while open.",
-            ),
+            card_description(mode, "Notifies you when tasks are due."),
         ]
         .spacing(spacing::SM),
     )

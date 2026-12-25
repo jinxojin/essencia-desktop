@@ -47,10 +47,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     // the store reported a failure.
     let mut device_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "On this device"),
-        card_description(
-            mode,
-            "Nothing leaves this machine; Essencia has no cloud sync.",
-        ),
+        card_description(mode, "Stored locally on this machine. No cloud sync."),
         divider_subtle(mode).into(),
         meta_pair(mode, "Database".to_owned(), location).into(),
     ];
@@ -82,7 +79,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         card_title(mode, "Backup"),
         card_description(
             mode,
-            "Timestamped backup.json export · import merges, newer local changes win, nothing deleted.",
+            "Export or import a timestamped backup.json. Imports merge without deleting local data.",
         ),
     ];
     if state.backup.export_in_progress {
@@ -101,7 +98,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
         .into(),
     );
     backup_body.push(
-        text("Copies media under media/ · off exports text only.")
+        text("Copies images and voice under media/.")
             .font(UI_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
@@ -223,10 +220,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     // inline two-step confirmation (never a modal).
     let mut workspace_body: Vec<Element<'a, AppMessage>> = vec![
         card_title(mode, "Workspace"),
-        card_description(
-            mode,
-            "Clear empties local captures, tasks, and collections.",
-        ),
+        card_description(mode, "Remove all local captures, tasks, and collections."),
         divider_subtle(mode).into(),
     ];
     if state.confirming_clear_workspace {

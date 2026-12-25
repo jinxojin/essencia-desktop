@@ -1,12 +1,13 @@
 //! For-you workspace: the 1:1 desktop mirror of mobile `ForYouScreen.kt`.
 //!
-//! Pinned filter pills (Overdue / Today / Tomorrow / Future / Past) with
-//! superscript bucket counts sit above a scrollable body that opens with the
-//! pending-task hero, then the pending tasks partitioned by structured due
+//! Pinned filter pills (Overdue / Today / Tomorrow / Future / No date / Past)
+//! with superscript bucket counts sit above a scrollable body that opens with
+//! the pending-task hero, then the pending tasks partitioned by structured due
 //! date — OVERDUE (yesterday and earlier) only when present, TODAY'S TASKS
 //! always with its empty state as the home anchor, UPCOMING (tomorrow and
-//! later) only when present. A selected pill shows just that bucket's section
-//! with its own empty state.
+//! later) only when present, and NO DATE (undated or freeform dues) only
+//! when present. A selected pill shows just that bucket's section with its
+//! own empty state.
 //!
 //! There is deliberately no in-app capture here, and no schedule, flat task
 //! dump, or recent-captures list: capturing happens through the
@@ -28,7 +29,7 @@ use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{clipboard_banner, list_row_button, owned_row, scroll_body, section_label};
+use super::{list_row_button, owned_row, scroll_body, section_label};
 
 /// Heading of the combined tomorrow-and-later section in the unfiltered home
 /// (mobile `ForYouScreen`): the Tomorrow/Future pill buckets split it.
@@ -51,9 +52,6 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
     let snapshot = crate::app::for_you_snapshot(state);
 
     let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
-    if let Some(preview) = &state.clipboard_preview {
-        sections.push(clipboard_banner(mode, preview));
-    }
     sections.push(pending_tasks_hero(mode, &snapshot));
     match state.for_you_bucket {
         // The full partitioned home: overdue and upcoming ride along only
@@ -90,6 +88,16 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
                     None,
                 ));
             }
+            if !snapshot.no_date.is_empty() {
+                sections.push(due_tasks_section(
+                    mode,
+                    motion,
+                    &snapshot,
+                    ForYouBucket::NoDate.section_title(),
+                    &snapshot.no_date,
+                    None,
+                ));
+            }
         }
         // One bucket at a time: the selected filter's section, with its own
         // empty state.
@@ -114,7 +122,7 @@ pub fn for_you_with_motion(state: &AppState, motion: &MotionState) -> Element<'s
 }
 
 /// The pinned filter-pill row (mobile collapsing section + horizontal scroll):
-/// five compact pills, each carrying its bucket count as a raised superscript,
+/// six compact pills, each carrying its bucket count as a raised superscript,
 /// scrolling sideways instead of wrapping. Re-tapping the selected pill clears
 /// back to the full home — [`AppMessage::ToggleForYouBucket`] owns that rule.
 fn filter_pills(
@@ -230,24 +238,17 @@ fn due_tasks_section(
         };
     }
 
-    let rows: Vec<Element<AppMessage>> = tasks
-        .iter()
-        .enumerate()
-        .map(|(index, task)| {
-            let row = due_task_row(mode, motion, snapshot, task);
-            if index > 0 {
-                column![divider_subtle(mode), row]
-                    .spacing(spacing::XS)
-                    .into()
-            } else {
-                row
-            }
-        })
-        .collect();
+    let mut items: Vec<Element<'static, AppMessage>> = Vec::with_capacity(tasks.len() * 2);
+    for (index, task) in tasks.iter().enumerate() {
+        if index > 0 {
+            items.push(divider_subtle(mode).into());
+        }
+        items.push(due_task_row(mode, motion, snapshot, task));
+    }
 
     column![
         section_label(mode, title),
-        surface_panel(mode, column(rows).spacing(spacing::XS)).width(Length::Fill)
+        surface_panel(mode, column(items).spacing(0)).width(Length::Fill)
     ]
     .spacing(spacing::SM)
     .into()
@@ -278,7 +279,7 @@ fn due_task_row(
         mode,
         motion.task_check_progress(&task.id),
     ))
-    .padding(spacing::XS)
+    .padding(2.0)
     .style(styles::transparent_button_style())
     .on_press(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
         task.id.clone(),
@@ -301,7 +302,7 @@ fn due_task_row(
             }))
             .width(Length::Fill),
     )
-    .padding([spacing::XS, spacing::SM])
+    .padding([2.0, spacing::XS])
     .style(styles::transparent_button_style())
     .on_press_maybe(
         task.capture_id
@@ -430,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn pill_counts_track_the_five_bucket_partitions() {
+    fn pill_counts_track_the_six_bucket_partitions() {
         let state = fixture_state(
             ThemeMode::Dark,
             vec![
@@ -463,8 +464,10 @@ mod tests {
         assert_eq!(snapshot.bucket_count(ForYouBucket::Today), 0);
         assert_eq!(snapshot.bucket_count(ForYouBucket::Tomorrow), 0);
         assert_eq!(snapshot.bucket_count(ForYouBucket::Future), 1);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::NoDate), 1);
+        assert_eq!(bucket_ids(&snapshot, ForYouBucket::NoDate), ["undated"]);
         assert_eq!(snapshot.bucket_count(ForYouBucket::Past), 1);
-        // Undated pending tasks count in the hero only, exactly like mobile.
+        // The five open buckets partition all pending tasks.
         assert_eq!(snapshot.pending.len(), 3);
 
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
@@ -684,43 +687,6 @@ mod tests {
             AppMessage::ToggleForYouBucket(ForYouBucket::Past),
         );
         let _element: Element<'static, AppMessage> = for_you(&state);
-    }
-
-    #[test]
-    fn for_you_shows_and_clears_the_shared_clipboard_banner() {
-        let mut state = boot_with_theme(ThemeMode::Light);
-        assert!(
-            state.clipboard_preview.is_some(),
-            "boot preview renders the shared banner on For You"
-        );
-        let _element: Element<'static, AppMessage> = for_you(&state);
-        update(
-            &mut state,
-            AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
-        );
-        assert!(state.clipboard_preview.is_none());
-        let _element: Element<'static, AppMessage> = for_you(&state);
-        // Live probe text re-shows the banner branch on the next build.
-        update(
-            &mut state,
-            AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
-        );
-        update(
-            &mut state,
-            AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
-                seq: 1,
-                result: Ok("fresh copy".to_owned()),
-            }),
-        );
-        let _element: Element<'static, AppMessage> = for_you(&state);
-        assert_eq!(
-            state
-                .clipboard_preview
-                .as_ref()
-                .expect("re-shown banner")
-                .text,
-            "fresh copy"
-        );
     }
 
     #[test]

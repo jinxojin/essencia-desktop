@@ -1,8 +1,8 @@
-//! Library view: clipboard quick-add, kind-filter chips, and the capture grid
-//! narrowed by the pure `library_filtered_captures` helper. Cards flow in a
-//! true 2-column masonry (`Row` of two independent `Fill`-width columns) so a
-//! tall screenshot card never leaves an empty vertical gap beside a short one,
-//! matching the mobile app's independent vertical alignment.
+//! Library view: kind-filter chips and the capture grid narrowed by the pure
+//! `library_filtered_captures` helper. Cards flow in a true 2-column masonry
+//! (`Row` of two independent `Fill`-width columns) so a tall screenshot card
+//! never leaves an empty vertical gap beside a short one, matching the mobile
+//! app's independent vertical alignment.
 
 use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::{Column, Row, column, container, scrollable};
@@ -14,8 +14,7 @@ use crate::ui::components::feedback::empty_state;
 use crate::ui::theme::{spacing, styles};
 
 use super::{
-    LIBRARY_MAX_WIDTH, capture_card, capture_preview, clipboard_banner, kind_title,
-    scroll_body_with_max_width,
+    LIBRARY_MAX_WIDTH, capture_card, capture_preview, kind_title, scroll_body_with_max_width,
 };
 
 /// Approximate rendered card height used only to balance the two masonry
@@ -101,9 +100,6 @@ pub fn library(state: &AppState) -> Element<'static, AppMessage> {
         .into();
 
     let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
-    if let Some(preview) = &state.clipboard_preview {
-        body.push(clipboard_banner(mode, preview));
-    }
 
     let filtered = app::library_filtered_captures(state);
     if filtered.is_empty() {

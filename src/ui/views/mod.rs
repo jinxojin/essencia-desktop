@@ -207,12 +207,19 @@ pub fn root_main_window<'a>(
         .clip(true);
         shell = shell.push(sidebar_slot).push(vertical_divider(mode));
     }
-    shell = shell.push(
-        container(main.spacing(spacing::MD))
-            .padding(spacing::LG)
+    let workspace_pane = container(main.spacing(spacing::MD))
+        .padding(spacing::LG)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let workspace_slot: Element<'_, AppMessage> = if let Some(preview) = &state.clipboard_preview {
+        container(stack![workspace_pane, clipboard_overlay(mode, preview)])
             .width(Length::Fill)
-            .height(Length::Fill),
-    );
+            .height(Length::Fill)
+            .into()
+    } else {
+        workspace_pane.into()
+    };
+    shell = shell.push(workspace_slot);
 
     // Inspector PHYSICALLY slides in from off-screen right:
     // `visible_inspector_capture_id` keeps the departing capture rendered
@@ -576,6 +583,9 @@ pub fn owned_row(children: Vec<Element<'static, AppMessage>>) -> Row<'static, Ap
 /// `CaptureClipboard`.
 pub const CLIPBOARD_PREVIEW_DISPLAY_CHARS: usize = 240;
 
+/// Maximum width of the floating bottom-center clipboard overlay card.
+pub const CLIPBOARD_OVERLAY_MAX_WIDTH: f32 = 520.0;
+
 /// Truncate clipboard preview text for banner display, appending an ASCII
 /// ellipsis marker once the char budget is exceeded. Char-based so multibyte
 /// text is never split mid-codepoint; pure so tests can pin the behavior.
@@ -588,12 +598,12 @@ pub fn clipboard_preview_display(text: &str) -> String {
     shown
 }
 
-/// Shared CLIPBOARD DETECTED suggestion banner (rendered in both For You
-/// and Library): source label on the header row, preview text capped for
-/// display, and Capture/Dismiss actions. `Capture to library` uses
-/// `Secondary` — the sidebar "+ Quick capture" is the shell's single
-/// `Execute` fill (DESIGN_SYSTEM §0.1), so the banner never adds a second
-/// yellow on screen.
+/// Shared CLIPBOARD DETECTED suggestion banner (floated above the active
+/// workspace via [`clipboard_overlay`]): source label on the header row,
+/// preview text capped for display, and Capture/Dismiss actions.
+/// `Capture to library` uses `Secondary` — the sidebar "+ Quick capture" is
+/// the shell's single `Execute` fill (DESIGN_SYSTEM §0.1), so the banner
+/// never adds a second yellow on screen.
 pub fn clipboard_banner(
     mode: ThemeMode,
     preview: &ClipboardPreview,
@@ -645,6 +655,28 @@ pub fn clipboard_banner(
     )
     .width(Length::Fill)
     .into()
+}
+
+/// Floating bottom-center overlay wrapping [`clipboard_banner`] inside a
+/// pass-through container matching [`toast_overlay`], keeping the banner
+/// clickable above the scroll area without shifting page content or
+/// colliding with the bottom-right toast.
+pub fn clipboard_overlay(
+    mode: ThemeMode,
+    preview: &ClipboardPreview,
+) -> Element<'static, AppMessage> {
+    container(container(clipboard_banner(mode, preview)).max_width(CLIPBOARD_OVERLAY_MAX_WIDTH))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            top: 0.0,
+            right: spacing::LG,
+            bottom: spacing::LG,
+            left: spacing::LG,
+        })
+        .into()
 }
 
 /// Global pair-request banner for a vault-authenticated inbound
@@ -1070,6 +1102,56 @@ mod tests {
         };
         for mode in MODES {
             let _element: Element<'static, AppMessage> = clipboard_banner(mode, &preview);
+        }
+    }
+
+    #[test]
+    fn shell_renders_and_clears_floating_clipboard_banner() {
+        for mode in MODES {
+            let mut state = boot_with_theme(mode);
+            assert!(state.clipboard_preview.is_some());
+            for view in [
+                WorkspaceView::ForYou,
+                WorkspaceView::Library,
+                WorkspaceView::Settings,
+            ] {
+                update(&mut state, AppMessage::SelectNav(view));
+                let _ = root(&state);
+            }
+
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::DismissClipboardBanner),
+            );
+            assert!(state.clipboard_preview.is_none());
+            let _ = root(&state);
+
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ClipboardProbeRequested),
+            );
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ClipboardProbeReady {
+                    seq: 1,
+                    result: Ok("fresh copy".to_owned()),
+                }),
+            );
+            assert_eq!(
+                state
+                    .clipboard_preview
+                    .as_ref()
+                    .map(|preview| preview.text.as_str()),
+                Some("fresh copy")
+            );
+            for view in [
+                WorkspaceView::ForYou,
+                WorkspaceView::Library,
+                WorkspaceView::Settings,
+            ] {
+                update(&mut state, AppMessage::SelectNav(view));
+                let _ = root(&state);
+            }
         }
     }
 

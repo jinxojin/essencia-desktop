@@ -2,15 +2,17 @@
 //! `home/ForYouData.kt` (ADR-0017 as amended by mobile ADR-0070 and the
 //! 2026-12-14 filter-pill rework).
 //!
-//! The hero counts *pending* tasks; the five pinned pills partition them by
+//! The hero counts *pending* tasks; the six pinned pills partition them by
 //! the structured `due_at` local date relative to today — before (Overdue),
-//! on (Today), exactly tomorrow (Tomorrow), after tomorrow (Future) — plus
-//! Past for completed tasks. The structured timestamp is the only authority:
-//! freeform/unparseable dues are never due on any date, so undated pending
-//! tasks ride in the hero count only. Tasks whose source capture sits in the
-//! Trash stay hidden everywhere. Within a bucket the rows are ordered by the
-//! *parsed* due datetime — raw `due_at` strings only break ties — because
-//! wire-offset and space-separated forms do not order by their characters.
+//! on (Today), exactly tomorrow (Tomorrow), after tomorrow (Future), without
+//! a structured date (No date) — plus Past for completed tasks. The structured
+//! timestamp is the only authority: freeform/unparseable dues are never due on
+//! any date, so they live in No date alongside `due_at == None`, making the
+//! five open buckets a complete disjoint partition of pending tasks. Tasks
+//! whose source capture sits in the Trash stay hidden everywhere. Within a
+//! bucket the rows are ordered by the *parsed* due datetime — raw `due_at`
+//! strings only break ties — because wire-offset and space-separated forms do
+//! not order by their characters.
 //!
 //! Row labels are derived live from `due_at` at `now` (mobile ADR-0069)
 //! rather than the extraction-time `due_label` snapshot, so a task captured
@@ -46,17 +48,20 @@ pub enum ForYouBucket {
     Tomorrow,
     /// Pending tasks due after tomorrow.
     Future,
+    /// Pending tasks without a structured due date.
+    NoDate,
     /// Completed tasks, most recently due first.
     Past,
 }
 
 impl ForYouBucket {
-    /// The five pills, in the pinned left-to-right order mobile renders.
-    pub const PILLS: [Self; 5] = [
+    /// The six pills, in the pinned left-to-right order mobile renders.
+    pub const PILLS: [Self; 6] = [
         Self::Overdue,
         Self::Today,
         Self::Tomorrow,
         Self::Future,
+        Self::NoDate,
         Self::Past,
     ];
 
@@ -67,6 +72,7 @@ impl ForYouBucket {
             Self::Today => "Today",
             Self::Tomorrow => "Tomorrow",
             Self::Future => "Future",
+            Self::NoDate => "No date",
             Self::Past => "Past",
         }
     }
@@ -78,6 +84,7 @@ impl ForYouBucket {
             Self::Today => "TODAY'S TASKS",
             Self::Tomorrow => "TOMORROW'S TASKS",
             Self::Future => "FUTURE TASKS",
+            Self::NoDate => "NO DATE",
             Self::Past => "PAST TASKS",
         }
     }
@@ -89,6 +96,7 @@ impl ForYouBucket {
             Self::Today => "Nothing due today",
             Self::Tomorrow => "Nothing due tomorrow",
             Self::Future => "Nothing coming up",
+            Self::NoDate => "Nothing undated",
             Self::Past => "Nothing completed yet",
         }
     }
@@ -100,6 +108,7 @@ impl ForYouBucket {
             Self::Today => "Tasks due today will appear here.",
             Self::Tomorrow => "Tasks due tomorrow will appear here.",
             Self::Future => "Tasks due after tomorrow will appear here.",
+            Self::NoDate => "Tasks without a due date will appear here.",
             Self::Past => "Completed tasks will appear here.",
         }
     }
@@ -268,6 +277,16 @@ pub fn future_tasks<'a>(
     upcoming_tasks(tasks, tomorrow, hidden)
 }
 
+/// The No date pill bucket: pending tasks without a structured due date
+/// (either absent or unparseable freeform). Tasks whose capture is hidden
+/// never show.
+pub fn no_date_tasks<'a>(tasks: &'a [SpaceTask], hidden: &HiddenCaptureIds) -> Vec<&'a SpaceTask> {
+    pending_tasks(tasks, hidden)
+        .into_iter()
+        .filter(|task| task_due_date(task).is_none())
+        .collect()
+}
+
 /// The Past pill bucket: completed tasks, most recently due (parsed due
 /// datetime) first; undated completions last. Tasks whose capture is hidden
 /// never show.
@@ -316,6 +335,8 @@ pub struct ForYouSnapshot<'a> {
     pub tomorrows: Vec<&'a SpaceTask>,
     /// Future pill bucket.
     pub future: Vec<&'a SpaceTask>,
+    /// No date pill bucket.
+    pub no_date: Vec<&'a SpaceTask>,
     /// Combined tomorrow-and-later partition shown when no pill is selected.
     pub upcoming: Vec<&'a SpaceTask>,
     /// Past pill bucket.
@@ -330,6 +351,7 @@ impl<'a> ForYouSnapshot<'a> {
             ForYouBucket::Today => self.todays.as_slice(),
             ForYouBucket::Tomorrow => self.tomorrows.as_slice(),
             ForYouBucket::Future => self.future.as_slice(),
+            ForYouBucket::NoDate => self.no_date.as_slice(),
             ForYouBucket::Past => self.completed.as_slice(),
         }
     }
@@ -363,6 +385,7 @@ pub fn for_you_snapshot(state: &AppState) -> ForYouSnapshot<'_> {
         todays: todays_tasks(tasks, today, &hidden),
         tomorrows: tomorrows_tasks(tasks, today, &hidden),
         future: future_tasks(tasks, today, &hidden),
+        no_date: no_date_tasks(tasks, &hidden),
         upcoming: upcoming_tasks(tasks, today, &hidden),
         completed: completed_tasks(tasks, &hidden),
         now,
@@ -480,14 +503,46 @@ mod tests {
         assert_eq!(ids(&todays_tasks(&tasks, today, &empty)), ["today"]);
         assert_eq!(ids(&tomorrows_tasks(&tasks, today, &empty)), ["tomorrow"]);
         assert_eq!(ids(&future_tasks(&tasks, today, &empty)), ["later"]);
+        assert_eq!(ids(&no_date_tasks(&tasks, &empty)), ["undated"]);
         assert_eq!(
             ids(&upcoming_tasks(&tasks, today, &empty)),
             ["tomorrow", "later"]
         );
         assert_eq!(ids(&completed_tasks(&tasks, &empty)), ["done"]);
-        // Undated pending tasks ride the hero only, never a date bucket.
+        // The five open buckets partition every pending task without overlap.
         assert_eq!(ids(&pending_tasks(&tasks, &empty)).len(), 5);
         assert_eq!(overdue_task_count(&tasks, today, &empty), 1);
+    }
+
+    #[test]
+    fn no_date_tasks_includes_open_undated_and_excludes_completed_and_trashed() {
+        let tasks = vec![
+            task("none", "No due", TaskStatus::Upcoming, None),
+            task(
+                "freeform",
+                "Unparseable due",
+                TaskStatus::Upcoming,
+                Some("sometime soon"),
+            ),
+            task(
+                "dated",
+                "Has due",
+                TaskStatus::Upcoming,
+                Some("2026-12-07T18:00:00"),
+            ),
+            task(
+                "done-undated",
+                "Completed undated",
+                TaskStatus::Completed,
+                None,
+            ),
+            SpaceTask {
+                capture_id: Some("cap-trash".to_owned()),
+                ..task("trashed", "Trashed source", TaskStatus::Upcoming, None)
+            },
+        ];
+        let hidden = hidden(&["cap-trash"]);
+        assert_eq!(ids(&no_date_tasks(&tasks, &hidden)), ["none", "freeform"]);
     }
 
     #[test]
@@ -807,7 +862,7 @@ mod tests {
                 .iter()
                 .map(|bucket| bucket.pill_label())
                 .collect::<Vec<_>>(),
-            ["Overdue", "Today", "Tomorrow", "Future", "Past"]
+            ["Overdue", "Today", "Tomorrow", "Future", "No date", "Past"]
         );
         assert_eq!(
             ForYouBucket::PILLS
@@ -819,6 +874,7 @@ mod tests {
                 "TODAY'S TASKS",
                 "TOMORROW'S TASKS",
                 "FUTURE TASKS",
+                "NO DATE",
                 "PAST TASKS"
             ]
         );
@@ -832,6 +888,7 @@ mod tests {
                 "Nothing due today",
                 "Nothing due tomorrow",
                 "Nothing coming up",
+                "Nothing undated",
                 "Nothing completed yet"
             ]
         );
@@ -845,6 +902,7 @@ mod tests {
                 "Tasks due today will appear here.",
                 "Tasks due tomorrow will appear here.",
                 "Tasks due after tomorrow will appear here.",
+                "Tasks without a due date will appear here.",
                 "Completed tasks will appear here."
             ]
         );
@@ -887,6 +945,7 @@ mod tests {
         assert_eq!(snapshot.today, snapshot.now.date());
         assert_eq!(ids(&snapshot.pending), ["t-1", "t-2"]);
         assert_eq!(snapshot.bucket_count(ForYouBucket::Today), 0);
+        assert_eq!(snapshot.bucket_count(ForYouBucket::NoDate), 1);
         assert_eq!(snapshot.bucket_tasks(ForYouBucket::Past).len(), 0);
 
         // A capture moved to the Trash takes its tasks out of every bucket.

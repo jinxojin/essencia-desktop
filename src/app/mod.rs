@@ -45,9 +45,9 @@ pub use domain::{
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
-    future_tasks, hidden_capture_ids, overdue_task_count, overdue_tasks, pending_task_count,
-    pending_tasks, task_due_date, task_due_datetime, task_due_label, task_is_overdue, todays_tasks,
-    tomorrows_tasks, upcoming_tasks,
+    future_tasks, hidden_capture_ids, no_date_tasks, overdue_task_count, overdue_tasks,
+    pending_task_count, pending_tasks, task_due_date, task_due_datetime, task_due_label,
+    task_is_overdue, todays_tasks, tomorrows_tasks, upcoming_tasks,
 };
 pub use queries::{
     ScheduleEntry, ShareFormat, captures_in_collection, filtered_captures,
