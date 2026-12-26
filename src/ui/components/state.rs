@@ -12,7 +12,7 @@ use crate::ui::theme::styles;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use iced::widget::{container, row, text};
-use iced::{Color, Element};
+use iced::{Alignment, Color, Element, Length};
 
 /// The five lifecycle states a component can display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,15 +110,21 @@ pub fn state_badge<'a, Message: Clone + 'a>(
     let background = state.background(mode);
     container(
         row![
-            text(state.shape_glyph()).font(UI_FONT).size(typography::MD),
+            text(state.shape_glyph())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .align_y(Alignment::Center),
             text(state.label())
                 .font(UI_FONT_SEMIBOLD)
-                .size(typography::CAPTION),
+                .size(typography::CAPTION)
+                .align_y(Alignment::Center),
         ]
-        .spacing(spacing::SM)
-        .align_y(iced::Alignment::Center),
+        .spacing(spacing::XS)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
+    .height(Length::Fixed(24.0))
+    .align_y(Alignment::Center)
+    .padding([0.0, spacing::SM])
     .style(styles::state_badge_style(foreground, background))
     .into()
 }

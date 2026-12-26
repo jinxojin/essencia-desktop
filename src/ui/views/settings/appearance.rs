@@ -3,146 +3,93 @@
 //! reminder toggles live in Settings → Capture.
 
 use crate::app::{AppMessage, AppState, IconPack};
-use crate::ui::components::controls::{animated_toggle_switch, animated_toggle_switch_inert};
-use crate::ui::components::surfaces::divider_subtle;
+use crate::ui::components::adw;
 use crate::ui::motion::MotionState;
-use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use iced::widget::{Column, Row, column, text};
-use iced::{Alignment, Element, Length};
-
-use super::{segmented_pills, setting_row, settings_card, settings_card_header};
+use crate::ui::theme::spacing;
+use iced::widget::{Column, column};
 
 pub(super) fn appearance_section<'a>(
     state: &'a AppState,
     motion: &MotionState,
 ) -> Column<'a, AppMessage> {
     let mode = state.theme;
-    let tokens = tokens_for(mode);
-
-    // Extra dark (OLED) switch: interactive while a dark tier is active;
-    // while Light mode is on the row is inert — the switch renders disabled
-    // (0.5 alpha, no press handler) and ToggleExtraDark is never dispatched.
-    let extra_switch: Element<'a, AppMessage> = if state.theme.is_dark() {
-        animated_toggle_switch(
-            mode,
-            state.extra_dark_preferred,
-            motion.extra_dark_toggle.clamped(),
-            |_| AppMessage::ToggleExtraDark,
-        )
-    } else {
-        animated_toggle_switch_inert(
-            mode,
-            state.extra_dark_preferred,
-            motion.extra_dark_toggle.clamped(),
-        )
-    };
-    let extra_label_color = if state.theme.is_dark() {
-        parse_hex(tokens.text_primary)
-    } else {
-        styles::with_alpha(parse_hex(tokens.text_primary), 0.5)
-    };
-    let extra_desc_color = if state.theme.is_dark() {
-        parse_hex(tokens.text_secondary)
-    } else {
-        styles::with_alpha(parse_hex(tokens.text_secondary), 0.5)
-    };
-    let extra_dark_row: Element<'a, AppMessage> = Row::with_children(vec![
-        column![
-            text("Extra dark")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .color(extra_label_color)
-                .width(Length::Fill),
-            text("Pure black on OLED.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(extra_desc_color)
-                .width(Length::Fill),
-        ]
-        .spacing(2.0)
-        .width(Length::Fill)
-        .into(),
-        extra_switch,
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::MD)
-    .width(Length::Fill)
-    .into();
-
-    // Theme selector pills: only the inactive pill dispatches ToggleTheme;
-    // the active pill renders cleanly at full opacity with no no-op message.
     let dark_selected = state.theme.is_dark();
-    let theme_pills = segmented_pills(
+
+    let theme_group = adw::preferences_group(
         mode,
+        "Theme",
+        None,
+        None,
         vec![
-            (
-                "Light",
-                !dark_selected,
-                dark_selected.then_some(AppMessage::ToggleTheme),
+            adw::segmented_row(
+                mode,
+                "Color mode",
+                None,
+                vec![
+                    (
+                        "Light",
+                        !dark_selected,
+                        dark_selected.then_some(AppMessage::ToggleTheme),
+                    ),
+                    (
+                        "Dark",
+                        dark_selected,
+                        (!dark_selected).then_some(AppMessage::ToggleTheme),
+                    ),
+                ],
             ),
-            (
-                "Dark",
+            adw::switch_row(
+                mode,
+                "Extra dark",
+                Some("Pure black on OLED.".into()),
+                state.extra_dark_preferred,
+                Some(motion.extra_dark_toggle.clamped()),
                 dark_selected,
-                (!dark_selected).then_some(AppMessage::ToggleTheme),
+                |_| AppMessage::ToggleExtraDark,
             ),
         ],
     );
 
-    // Icon style selector pills.
-    let icon_pills = segmented_pills(
+    let interface_group = adw::preferences_group(
         mode,
+        "Interface",
+        None,
+        None,
         vec![
-            (
-                "Classic",
-                state.icon_pack == IconPack::Classic,
-                (state.icon_pack != IconPack::Classic)
-                    .then_some(AppMessage::SetIconPack(IconPack::Classic)),
+            adw::segmented_row(
+                mode,
+                "Icon style",
+                None,
+                vec![
+                    (
+                        "Classic",
+                        state.icon_pack == IconPack::Classic,
+                        (state.icon_pack != IconPack::Classic)
+                            .then_some(AppMessage::SetIconPack(IconPack::Classic)),
+                    ),
+                    (
+                        "Dot Matrix",
+                        state.icon_pack == IconPack::DotMatrix,
+                        (state.icon_pack != IconPack::DotMatrix)
+                            .then_some(AppMessage::SetIconPack(IconPack::DotMatrix)),
+                    ),
+                ],
             ),
-            (
-                "Dot Matrix",
-                state.icon_pack == IconPack::DotMatrix,
-                (state.icon_pack != IconPack::DotMatrix)
-                    .then_some(AppMessage::SetIconPack(IconPack::DotMatrix)),
-            ),
-        ],
-    );
-
-    // Card 1 — Theme.
-    let theme_card = settings_card(
-        mode,
-        column![
-            settings_card_header(mode, "Theme", None),
-            setting_row(mode, "Color mode", None, theme_pills),
-            divider_subtle(mode),
-            extra_dark_row,
-        ]
-        .spacing(spacing::SM),
-    );
-
-    // Card 2 — Interface.
-    let interface_card = settings_card(
-        mode,
-        column![
-            settings_card_header(mode, "Interface", None),
-            setting_row(mode, "Icon style", None, icon_pills),
-            divider_subtle(mode),
-            setting_row(
+            adw::switch_row(
                 mode,
                 "Reduce motion",
-                Some("Turns off spring and slide animations."),
-                animated_toggle_switch(
-                    mode,
-                    state.reduced_motion,
-                    motion.reduced_motion_toggle.clamped(),
-                    |_| AppMessage::ToggleReducedMotion,
-                ),
+                Some("Skip slide and spring animations.".into()),
+                state.reduced_motion,
+                Some(motion.reduced_motion_toggle.clamped()),
+                true,
+                |_| AppMessage::ToggleReducedMotion,
             ),
-        ]
-        .spacing(spacing::SM),
+        ],
     );
 
-    column![theme_card, interface_card].spacing(spacing::MD)
+    column![theme_group, interface_group]
+        .spacing(spacing::LG)
+        .width(iced::Length::Fill)
 }
 
 #[cfg(test)]

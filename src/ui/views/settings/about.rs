@@ -2,16 +2,14 @@
 //! Support Essencia Bitcoin tip card, and open-source license index.
 
 use crate::app::{AppMessage, AppState, ViewLoadState};
+use crate::ui::components::adw;
 use crate::ui::components::feedback::{compact_copy_icon_button, copyable_error_banner};
-use crate::ui::components::surfaces::{divider_subtle, surface_raised_panel};
 use crate::ui::icons::pica_brand_bytes;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
-use iced::widget::{Column, Row, button, column, svg, svg::Handle as SvgHandle, text};
+use iced::widget::{Column, Row, button, column, container, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length};
-
-use super::{card_description, collapsible_card_header, settings_card, settings_card_header};
 
 const SOURCE_CODE_URL: &str = "https://github.com/jinxojin/essencia-desktop";
 const NOTICES_URL: &str =
@@ -87,33 +85,16 @@ fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     .align_y(Alignment::Center)
     .spacing(spacing::MD);
 
-    let source_section = column![
-        text("Source code")
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted)),
-        button(
-            text(SOURCE_CODE_URL)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
-        )
-        .padding(0.0)
-        .style(styles::ghost_button(mode))
-        .on_press(AppMessage::OpenExternalUrl(SOURCE_CODE_URL.to_owned())),
-    ]
-    .spacing(spacing::XS)
-    .width(Length::Fill);
-
     let mut body: Vec<Element<'a, AppMessage>> = vec![
         header_row.into(),
-        card_description(
-            mode,
+        text(
             "Independent, local-first, GPL-3.0-or-later · no cloud required · no affiliation with Nothing Technology Ltd.",
-        ),
-        divider_subtle(mode).into(),
-        source_section.into(),
+        )
+        .font(UI_FONT)
+        .size(typography::SMALL)
+        .color(parse_hex(tokens.text_secondary))
+        .width(Length::Fill)
+        .into(),
     ];
 
     if let ViewLoadState::Error(message) = &state.load_state {
@@ -124,55 +105,38 @@ fn about_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         ));
     }
 
-    settings_card(mode, Column::with_children(body).spacing(spacing::SM)).into()
+    container(Column::with_children(body).spacing(spacing::SM))
+        .padding(spacing::LG)
+        .width(Length::Fill)
+        .style(styles::boxed_list_style(mode))
+        .into()
 }
 
 fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
-    let tokens = tokens_for(mode);
 
-    let address_box = surface_raised_panel(
+    adw::preferences_group(
         mode,
-        Row::with_children(vec![
-            text(BITCOIN_ADDRESS)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_primary))
-                .wrapping(iced::widget::text::Wrapping::Glyph)
-                .width(Length::Fill)
+        "Support Essencia",
+        Some(
+            "Essencia is free and open source with no ads or paid features. Voluntary Bitcoin tips help fund development."
                 .into(),
-            compact_copy_icon_button(
+        ),
+        None,
+        vec![adw::property_row(
+            mode,
+            "Bitcoin (on-chain)",
+            BITCOIN_ADDRESS,
+            true,
+            Some(compact_copy_icon_button(
                 mode,
                 pack,
                 Some(AppMessage::CopyToClipboard(BITCOIN_ADDRESS.to_owned())),
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM)
-        .width(Length::Fill),
+            )),
+            None,
+        )],
     )
-    .width(Length::Fill)
-    .padding([spacing::XS, spacing::MD]);
-
-    settings_card(
-        mode,
-        column![
-            settings_card_header(mode, "Support Essencia", None),
-            card_description(
-                mode,
-                "Essencia is free and open source with no ads or paid features. If you want to support development, you can send a voluntary Bitcoin tip.",
-            ),
-            text("BITCOIN (ON-CHAIN)")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill),
-            address_box,
-        ]
-        .spacing(spacing::SM),
-    )
-    .into()
 }
 
 fn licenses_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
@@ -181,58 +145,85 @@ fn licenses_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
     let expanded = state.about_licenses_expanded;
 
-    let mut body = column![collapsible_card_header(
-        mode,
-        pack,
-        "Open-source licenses",
-        Some("GPL-3.0-or-later".to_owned()),
-        None,
-        expanded,
-        AppMessage::ToggleAboutLicenses,
-    )]
-    .spacing(spacing::SM);
-    if expanded {
-        let license_rows: Vec<Element<'_, AppMessage>> = OPEN_SOURCE_LICENSE_ROWS
-            .iter()
-            .map(|(names, spdx)| meta_pair(mode, (*names).to_owned(), (*spdx).to_owned()).into())
-            .collect();
-        body = body
-            .push(divider_subtle(mode))
-            .extend(license_rows)
-            .push(divider_subtle(mode))
-            .push(
-                text(open_source_reference())
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill),
-            )
-            .push(
-                Row::with_children(vec![
-                    button(
-                        text("THIRD_PARTY_NOTICES.md")
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill),
-                    )
-                    .padding(0.0)
-                    .style(styles::ghost_button(mode))
-                    .on_press(AppMessage::OpenExternalUrl(NOTICES_URL.to_owned()))
-                    .into(),
-                    compact_copy_icon_button(
-                        mode,
-                        pack,
-                        Some(AppMessage::CopyToClipboard(NOTICES_URL.to_owned())),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM)
+    let mut license_nested: Vec<Element<'_, AppMessage>> = OPEN_SOURCE_LICENSE_ROWS
+        .iter()
+        .map(|(names, spdx)| {
+            container(meta_pair(mode, (*names).to_owned(), (*spdx).to_owned()))
+                .padding([spacing::SM, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
+    license_nested.push(
+        container(
+            text(open_source_reference())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted))
                 .width(Length::Fill),
-            );
-    }
+        )
+        .padding([spacing::SM, adw::ROW_PAD_X])
+        .width(Length::Fill)
+        .into(),
+    );
+    license_nested.push(
+        container(
+            Row::with_children(vec![
+                button(
+                    text("THIRD_PARTY_NOTICES.md")
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_primary))
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .padding([spacing::XS, spacing::SM])
+                .style(styles::ghost_button(mode))
+                .on_press(AppMessage::OpenExternalUrl(NOTICES_URL.to_owned()))
+                .into(),
+                compact_copy_icon_button(
+                    mode,
+                    pack,
+                    Some(AppMessage::CopyToClipboard(NOTICES_URL.to_owned())),
+                ),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .width(Length::Fill),
+        )
+        .padding([spacing::SM, adw::ROW_PAD_X])
+        .width(Length::Fill)
+        .into(),
+    );
 
-    settings_card(mode, body).into()
+    adw::preferences_group(
+        mode,
+        "Project",
+        None,
+        None,
+        vec![
+            adw::property_row_button(
+                mode,
+                "Source code",
+                SOURCE_CODE_URL,
+                true,
+                None,
+                adw::RowCorners::Top,
+                AppMessage::OpenExternalUrl(SOURCE_CODE_URL.to_owned()),
+            ),
+            adw::expander_row(
+                mode,
+                pack,
+                "Open-source licenses",
+                Some("GPL-3.0-or-later".into()),
+                None,
+                expanded,
+                adw::RowCorners::Bottom,
+                AppMessage::ToggleAboutLicenses,
+                license_nested,
+            ),
+        ],
+    )
 }
 
 pub(super) fn about_sections<'a>(

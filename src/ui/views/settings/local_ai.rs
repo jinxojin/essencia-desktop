@@ -10,12 +10,13 @@ use crate::app::{
     EngineRunState, GgufKindData, LocalAiSection, ManagedAiConfigData, ModelPreset,
     PresetStatusSummary, ThemeMode,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, model_selector_box,
-    pill_toggle_switch, svg_icon,
+    ACTION_BUTTON_HEIGHT, ButtonVariant, InputExtras, action_button, chip, compact_action_button,
+    labeled_input_advanced, svg_icon,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, compact_copy_button, confirmation_banner, copyable_error_banner,
+    ai_processing_badge, compact_copy_icon_button, confirmation_banner, copyable_error_banner,
 };
 use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::icons::UiIcon;
@@ -23,12 +24,8 @@ use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::meta_pair;
 use iced::widget::{Column, Row, Space, button, column, container, row, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
-
-use super::{
-    collapsible_card_header, segmented_pills, setting_row, settings_card, settings_card_header,
-};
 
 const DOWNLOAD_BAR_HEIGHT: f32 = 7.0;
 const DOWNLOAD_BAR_PORTIONS: u16 = 200;
@@ -66,16 +63,18 @@ fn engine_state_label(engine: &EngineRunState) -> String {
 }
 
 /// Calm sentence-case pill label for the engine status badge.
-fn engine_status_pill_label(state: &AppState) -> &'static str {
+/// Returns `None` when External mode has not been probed yet so the header
+/// does not repeat the already-selected `External` toggle option.
+fn engine_status_pill_label(state: &AppState) -> Option<&'static str> {
     if state.managed_ai.config.mode == AiRuntimeMode::External {
         return match &state.managed_ai.ai_health {
-            Some(health) if health.llm_ok && health.whisper_ok => "Ready",
-            Some(health) if health.llm_ok || health.whisper_ok => "Partial",
-            Some(_) => "Off",
-            None => "External",
+            Some(health) if health.llm_ok && health.whisper_ok => Some("Ready"),
+            Some(health) if health.llm_ok || health.whisper_ok => Some("Partial"),
+            Some(_) => Some("Off"),
+            None => None,
         };
     }
-    match state.managed_ai.managed_ai_status.as_ref() {
+    Some(match state.managed_ai.managed_ai_status.as_ref() {
         Some(status) => match (&status.snapshot.llm_state, &status.snapshot.whisper_state) {
             (EngineRunState::Error(_), _) | (_, EngineRunState::Error(_)) => "Error",
             (EngineRunState::Running { .. }, _) | (_, EngineRunState::Running { .. }) => "Ready",
@@ -83,7 +82,7 @@ fn engine_status_pill_label(state: &AppState) -> &'static str {
             _ => "Idle",
         },
         None => "Off",
-    }
+    })
 }
 
 /// Pack-aware disclosure chevron for full-row clickable section headers.
@@ -107,6 +106,7 @@ fn disclosure_chevron<'a>(
 }
 
 /// Clickable picker option card shared by Text / Vision and Speech recognition.
+#[allow(clippy::too_many_arguments)]
 fn picker_option_row<'a>(
     mode: ThemeMode,
     pack: crate::app::IconPack,
@@ -114,6 +114,7 @@ fn picker_option_row<'a>(
     badge: Option<&'static str>,
     detail_line: String,
     selected: bool,
+    corners: adw::RowCorners,
     on_press: AppMessage,
 ) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
@@ -151,8 +152,8 @@ fn picker_option_row<'a>(
         .spacing(spacing::XS),
     )
     .width(Length::Fill)
-    .padding([spacing::SM, spacing::SMD])
-    .style(styles::model_selector_box_style(mode))
+    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+    .style(styles::adw_nested_row_button_style(mode, selected, corners))
     .on_press(on_press)
     .into()
 }
@@ -239,15 +240,16 @@ fn download_progress_bar(mode: ThemeMode, fraction: f32) -> Element<'static, App
         .min(DOWNLOAD_BAR_PORTIONS);
     let remaining = DOWNLOAD_BAR_PORTIONS - filled;
     let mut children: Vec<Element<'static, AppMessage>> = Vec::new();
+    let inner_height = (DOWNLOAD_BAR_HEIGHT - 1.0).max(4.0);
     if filled > 0 {
         children.push(
             container(
                 Space::new()
                     .width(Length::Fill)
-                    .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT)),
+                    .height(Length::Fixed(inner_height)),
             )
             .width(Length::FillPortion(filled))
-            .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+            .height(Length::Fixed(inner_height))
             .style(styles::download_progress_fill_style(mode))
             .into(),
         );
@@ -257,16 +259,17 @@ fn download_progress_bar(mode: ThemeMode, fraction: f32) -> Element<'static, App
             container(
                 Space::new()
                     .width(Length::Fill)
-                    .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT)),
+                    .height(Length::Fixed(inner_height)),
             )
             .width(Length::FillPortion(remaining))
-            .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+            .height(Length::Fixed(inner_height))
             .into(),
         );
     }
     container(Row::with_children(children))
         .width(Length::Fill)
-        .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT))
+        .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT + 1.0))
+        .padding(1.0)
         .style(styles::download_progress_track_style(mode))
         .into()
 }
@@ -373,22 +376,27 @@ fn draft_path_field<'a>(
     };
     column![
         text(label)
-            .font(UI_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
             .width(Length::Fill),
         Row::with_children(vec![
-            text_input(placeholder, custom_path_display(state, field, persisted))
-                .on_input(move |value| {
-                    AppMessage::Ai(AiMessage::AiCustomPathDraftEdited { field, value })
-                })
-                .on_submit(AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(field)))
-                .font(MONO_FONT)
-                .size(typography::SMALL)
-                .padding(spacing::SMD)
-                .style(styles::input_style(mode))
-                .width(Length::Fill)
-                .into(),
+            container(
+                text_input(placeholder, custom_path_display(state, field, persisted))
+                    .on_input(move |value| {
+                        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited { field, value })
+                    })
+                    .on_submit(AppMessage::Ai(AiMessage::AiCustomPathDraftApplied(field)))
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .padding([spacing::SM, spacing::SMD])
+                    .style(styles::input_style(mode))
+                    .width(Length::Fill),
+            )
+            .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
             action_button(
                 mode,
                 ButtonVariant::Secondary,
@@ -401,7 +409,7 @@ fn draft_path_field<'a>(
                     )))
                 },
             )
-            .height(Length::Fixed(40.0))
+            .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
             .into(),
         ])
         .align_y(Alignment::Center)
@@ -504,8 +512,8 @@ fn preset_action<'a>(
     }
 }
 
-/// Card 1 — Text / Vision model (Built-in mode only): `model_selector_box`
-/// expanding whole-row clickable compact preset tiers and Custom GGUF inputs.
+/// Row 1 inside `Models` (Built-in mode only): unified `adw::expander_row`
+/// expanding compact clickable preset tiers and Custom GGUF inputs.
 fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
@@ -542,78 +550,64 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     } else {
         managed.preset.description().to_owned()
     };
-    let active_badge = (recommended_id == Some(managed.preset.id())).then_some("Recommended");
+    let active_trailing = if recommended_id == Some(managed.preset.id()) {
+        format!("{} · Recommended", managed.preset.label())
+    } else {
+        managed.preset.label().to_owned()
+    };
 
-    let mut card = column![
-        settings_card_header(mode, "Text / Vision model", None),
-        model_selector_box(
+    let mut nested: Vec<Element<'a, AppMessage>> = Vec::new();
+    for preset in PRESET_TIERS {
+        let mut next = managed.clone();
+        next.preset = preset;
+        let selected = managed.preset == preset;
+        let recommended = recommended_id == Some(preset.id());
+        let summary = snapshot.and_then(|status| {
+            status
+                .presets
+                .iter()
+                .find(|entry| entry.preset_id == preset.id())
+        });
+        let meta = match summary {
+            Some(entry) => calm_preset_status_line(
+                entry,
+                preset_includes_whisper(preset) && !whisper_bin_found,
+            ),
+            None if preset == ModelPreset::Custom => calm_custom_llm_subtitle(
+                managed.custom_llm_model.as_deref(),
+                custom_model_paths_present(
+                    Path::new(managed.custom_llm_model.as_deref().unwrap_or("")),
+                    managed.custom_mmproj_model.as_deref().map(Path::new),
+                ),
+            ),
+            None => "Awaiting status".to_owned(),
+        };
+        let detail_line = format!("{} · {}", preset.description(), meta);
+        nested.push(picker_option_row(
             mode,
             pack,
-            managed.preset.label(),
-            active_subtitle,
-            active_badge,
-            Some(AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::TextPicker,
-            ))),
-        ),
-    ]
-    .spacing(spacing::SM);
-
-    if expanded {
-        card = card.push(divider_subtle(mode));
-        let mut picker_rows: Vec<Element<'a, AppMessage>> = Vec::new();
-        for preset in PRESET_TIERS {
-            let mut next = managed.clone();
-            next.preset = preset;
-            let selected = managed.preset == preset;
-            let recommended = recommended_id == Some(preset.id());
-            let summary = snapshot.and_then(|status| {
-                status
-                    .presets
-                    .iter()
-                    .find(|entry| entry.preset_id == preset.id())
-            });
-            let meta = match summary {
-                Some(entry) => calm_preset_status_line(
-                    entry,
-                    preset_includes_whisper(preset) && !whisper_bin_found,
-                ),
-                None if preset == ModelPreset::Custom => calm_custom_llm_subtitle(
-                    managed.custom_llm_model.as_deref(),
-                    custom_model_paths_present(
-                        Path::new(managed.custom_llm_model.as_deref().unwrap_or("")),
-                        managed.custom_mmproj_model.as_deref().map(Path::new),
-                    ),
-                ),
-                None => "Awaiting status".to_owned(),
-            };
-            let detail_line = format!("{} · {}", preset.description(), meta);
-            picker_rows.push(picker_option_row(
-                mode,
-                pack,
-                preset.label(),
-                recommended.then_some("Recommended"),
-                detail_line,
-                selected,
-                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
-            ));
-        }
-        card = card.push(Column::with_children(picker_rows).spacing(spacing::SM));
+            preset.label(),
+            recommended.then_some("Recommended"),
+            detail_line,
+            selected,
+            adw::RowCorners::None,
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
+        ));
     }
 
+    let mut extras: Vec<Element<'a, AppMessage>> = Vec::new();
     if managed.preset == ModelPreset::Custom {
-        card = card.push(divider_subtle(mode));
-        card = card.push(draft_path_field(
+        let mut custom_fields: Vec<Element<'a, AppMessage>> = vec![draft_path_field(
             state,
             AiCustomPathField::CustomLlmModel,
             "LLM model (.gguf)",
             "/home/user/models/model.gguf",
             managed.custom_llm_model.as_ref(),
-        ));
+        )];
         if let Some(badge) = custom_gguf_kind_badge(state.managed_ai.custom_llm_gguf_kind, false) {
-            card = card.push(mono_line(badge, mode));
+            custom_fields.push(mono_line(badge, mode));
         }
-        card = card.push(draft_path_field(
+        custom_fields.push(draft_path_field(
             state,
             AiCustomPathField::CustomMmprojModel,
             "Vision projector (.gguf, optional)",
@@ -622,7 +616,7 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         ));
         if let Some(badge) = custom_gguf_kind_badge(state.managed_ai.custom_mmproj_gguf_kind, true)
         {
-            card = card.push(mono_line(badge, mode));
+            custom_fields.push(mono_line(badge, mode));
         }
         if let Some(button) = apply_paths_button(
             state,
@@ -633,40 +627,80 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 AiCustomPathField::CustomWhisperModel,
             ],
         ) {
-            card = card.push(button);
+            custom_fields.push(button);
         }
+        extras.push(
+            container(Column::with_children(custom_fields).spacing(spacing::SM))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+        );
     }
 
     if let Some((label, fraction)) = &state.managed_ai.ai_download_active {
-        card = card.push(divider_subtle(mode));
-        card = card.push(ai_processing_badge(mode, "DOWNLOADING"));
-        card = card.push(
-            text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
-                .font(MONO_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_primary))
-                .width(Length::Fill),
+        extras.push(
+            container(
+                column![
+                    ai_processing_badge(mode, "DOWNLOADING"),
+                    text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
+                        .font(MONO_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                    download_progress_bar(mode, *fraction),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Cancel",
+                        Some(AppMessage::Ai(AiMessage::AiCancelDownloadRequested)),
+                    ),
+                ]
+                .spacing(spacing::SM),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
         );
-        card = card.push(download_progress_bar(mode, *fraction));
-        card = card.push(action_button(
-            mode,
-            ButtonVariant::Ghost,
-            "Cancel",
-            Some(AppMessage::Ai(AiMessage::AiCancelDownloadRequested)),
-        ));
     }
     if let Some(err) = &state.managed_ai.ai_managed_error {
-        card = card.push(copyable_error_banner(
-            mode,
-            err,
-            AppMessage::CopyToClipboard(err.clone()),
-        ));
+        extras.push(
+            container(copyable_error_banner(
+                mode,
+                err,
+                AppMessage::CopyToClipboard(err.clone()),
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
     }
 
-    settings_card(mode, card).into()
+    let expander = adw::expander_row(
+        mode,
+        pack,
+        "Text / Vision model",
+        Some(active_subtitle.into()),
+        Some(active_trailing.into()),
+        expanded,
+        adw::RowCorners::Top,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+        nested,
+    );
+    if extras.is_empty() {
+        return expander;
+    }
+    let mut rows = vec![expander];
+    for extra in extras {
+        rows.push(divider_subtle(mode).into());
+        rows.push(extra);
+    }
+    Column::with_children(rows)
+        .spacing(0.0)
+        .width(Length::Fill)
+        .into()
 }
 
-/// Card 2 — Speech recognition (Built-in mode only): `model_selector_box`
+/// Row 2 inside `Models` (Built-in mode only): unified `adw::expander_row`
 /// toggling `SpeechPicker` independently for Whisper status and Custom `.bin`.
 fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
@@ -680,7 +714,7 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .map(|status| &status.snapshot);
     let whisper_bin_found = snapshot.is_some_and(|status| status.whisper_bin_found);
 
-    let (title, subtitle, badge) = if managed.preset == ModelPreset::Custom {
+    let (title, subtitle, trailing) = if managed.preset == ModelPreset::Custom {
         let subtitle = match managed.custom_whisper_model.as_deref() {
             Some(path) if !path.trim().is_empty() => {
                 if Path::new(path).is_file() {
@@ -691,152 +725,171 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             }
             _ => "Optional · set a whisper.cpp GGML .bin path".to_owned(),
         };
-        ("Custom Whisper", subtitle, None)
+        ("Custom Whisper", subtitle, Some("Custom".into()))
     } else {
         let subtitle = if !whisper_bin_found && snapshot.is_some() {
             format!("Bundled with {} · Engine missing", managed.preset.label())
         } else {
             format!("Bundled with {}", managed.preset.label())
         };
-        let badge = (!whisper_bin_found && snapshot.is_some()).then_some("Missing");
-        ("Whisper STT", subtitle, badge)
+        let trailing = (!whisper_bin_found && snapshot.is_some())
+            .then(|| "Missing".into())
+            .or_else(|| Some("Whisper STT".into()));
+        ("Whisper STT", subtitle, trailing)
     };
 
-    let mut card = column![
-        settings_card_header(mode, "Speech recognition", None),
-        model_selector_box(
+    let is_custom = managed.preset == ModelPreset::Custom;
+    let bundled_target = snapshot
+        .and_then(|status| {
+            PRESET_TIERS.into_iter().find(|preset| {
+                *preset != ModelPreset::Custom && preset.id() == status.suggested_preset_id
+            })
+        })
+        .unwrap_or(ModelPreset::Balanced);
+    let bundled_detail = if is_custom {
+        format!(
+            "Bundled with {} · Switch back from Custom",
+            bundled_target.label()
+        )
+    } else if !whisper_bin_found && snapshot.is_some() {
+        format!("Bundled with {} · Engine missing", managed.preset.label())
+    } else {
+        format!("Bundled with {} · Ready", managed.preset.label())
+    };
+    let mut bundled_next = managed.clone();
+    bundled_next.preset = bundled_target;
+    let bundled_on_press = if is_custom {
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(bundled_next)))
+    } else {
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::SpeechPicker,
+        ))
+    };
+
+    let custom_detail = match managed.custom_whisper_model.as_deref() {
+        Some(path) if !path.trim().is_empty() => {
+            if Path::new(path).is_file() {
+                "Separate whisper.cpp GGML .bin · Ready".to_owned()
+            } else {
+                "Separate whisper.cpp GGML .bin · File not found".to_owned()
+            }
+        }
+        _ => "Separate whisper.cpp GGML .bin · Set a local .bin path".to_owned(),
+    };
+    let mut custom_next = managed.clone();
+    custom_next.preset = ModelPreset::Custom;
+    let custom_on_press = if is_custom {
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::SpeechPicker,
+        ))
+    } else {
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next)))
+    };
+
+    let speech_download_shown = !is_custom && !whisper_bin_found && snapshot.is_some();
+    let speech_expander_corners = if is_custom {
+        adw::RowCorners::None
+    } else {
+        adw::RowCorners::Bottom
+    };
+    let custom_whisper_corners = if !is_custom && !speech_download_shown {
+        adw::RowCorners::Bottom
+    } else {
+        adw::RowCorners::None
+    };
+
+    let mut nested: Vec<Element<'a, AppMessage>> = vec![
+        picker_option_row(
             mode,
             pack,
-            title,
-            subtitle,
-            badge,
-            Some(AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeechPicker,
-            ))),
+            "Whisper STT",
+            speech_download_shown.then_some("Missing"),
+            bundled_detail,
+            !is_custom,
+            adw::RowCorners::None,
+            bundled_on_press,
         ),
-    ]
-    .spacing(spacing::SM);
-
-    if expanded {
-        card = card.push(divider_subtle(mode));
-        let is_custom = managed.preset == ModelPreset::Custom;
-        let bundled_target = snapshot
-            .and_then(|status| {
-                PRESET_TIERS.into_iter().find(|preset| {
-                    *preset != ModelPreset::Custom && preset.id() == status.suggested_preset_id
-                })
-            })
-            .unwrap_or(ModelPreset::Balanced);
-        let bundled_detail = if is_custom {
-            format!(
-                "Bundled with {} · Switch back from Custom",
-                bundled_target.label()
-            )
-        } else if !whisper_bin_found && snapshot.is_some() {
-            format!("Bundled with {} · Engine missing", managed.preset.label())
-        } else {
-            format!("Bundled with {} · Ready", managed.preset.label())
-        };
-        let mut bundled_next = managed.clone();
-        bundled_next.preset = bundled_target;
-        let bundled_on_press = if is_custom {
-            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(bundled_next)))
-        } else {
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeechPicker,
-            ))
-        };
-
-        let custom_detail = match managed.custom_whisper_model.as_deref() {
-            Some(path) if !path.trim().is_empty() => {
-                if Path::new(path).is_file() {
-                    "Separate whisper.cpp GGML .bin · Ready".to_owned()
-                } else {
-                    "Separate whisper.cpp GGML .bin · File not found".to_owned()
-                }
-            }
-            _ => "Separate whisper.cpp GGML .bin · Set a local .bin path".to_owned(),
-        };
-        let mut custom_next = managed.clone();
-        custom_next.preset = ModelPreset::Custom;
-        let custom_on_press = if is_custom {
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeechPicker,
-            ))
-        } else {
-            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next)))
-        };
-
-        card = card.push(
-            column![
-                picker_option_row(
-                    mode,
-                    pack,
-                    "Whisper STT",
-                    (!is_custom && !whisper_bin_found && snapshot.is_some()).then_some("Missing"),
-                    bundled_detail,
-                    !is_custom,
-                    bundled_on_press,
-                ),
-                picker_option_row(
-                    mode,
-                    pack,
-                    "Custom Whisper",
-                    None,
-                    custom_detail,
-                    is_custom,
-                    custom_on_press,
-                ),
-            ]
-            .spacing(spacing::SM),
-        );
-
-        if !is_custom && !whisper_bin_found && snapshot.is_some() {
-            card = card.push(action_button(
+        picker_option_row(
+            mode,
+            pack,
+            "Custom Whisper",
+            None,
+            custom_detail,
+            is_custom,
+            custom_whisper_corners,
+            custom_on_press,
+        ),
+    ];
+    if speech_download_shown {
+        nested.push(
+            container(action_button(
                 mode,
                 ButtonVariant::Execute,
                 "Download",
                 Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
                     managed.preset,
                 ))),
-            ));
-        }
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
     }
 
-    if managed.preset == ModelPreset::Custom {
-        card = card.push(divider_subtle(mode));
-        card = card.push(draft_path_field(
-            state,
+    let expander = adw::expander_row(
+        mode,
+        pack,
+        "Speech recognition",
+        Some(subtitle.into()),
+        trailing.or(Some(title.into())),
+        expanded,
+        speech_expander_corners,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::SpeechPicker,
+        )),
+        nested,
+    );
+
+    if managed.preset != ModelPreset::Custom {
+        return expander;
+    }
+    let mut custom_fields: Vec<Element<'a, AppMessage>> = vec![draft_path_field(
+        state,
+        AiCustomPathField::CustomWhisperModel,
+        "STT model (.bin, whisper.cpp GGML, optional)",
+        "/home/user/models/whisper.bin",
+        managed.custom_whisper_model.as_ref(),
+    )];
+    if let Some(button) = apply_paths_button(
+        state,
+        "Apply custom paths",
+        &[
+            AiCustomPathField::CustomLlmModel,
+            AiCustomPathField::CustomMmprojModel,
             AiCustomPathField::CustomWhisperModel,
-            "STT model (.bin, whisper.cpp GGML, optional)",
-            "/home/user/models/whisper.bin",
-            managed.custom_whisper_model.as_ref(),
-        ));
-        if let Some(button) = apply_paths_button(
-            state,
-            "Apply custom paths",
-            &[
-                AiCustomPathField::CustomLlmModel,
-                AiCustomPathField::CustomMmprojModel,
-                AiCustomPathField::CustomWhisperModel,
-            ],
-        ) {
-            card = card.push(button);
-        }
+        ],
+    ) {
+        custom_fields.push(button);
     }
-
-    settings_card(mode, card).into()
+    column![
+        expander,
+        divider_subtle(mode),
+        container(Column::with_children(custom_fields).spacing(spacing::SM))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill),
+    ]
+    .spacing(0.0)
+    .width(Length::Fill)
+    .into()
 }
 
-/// Card 3 — Engine: compact right-aligned `Built-in | External` pills
-/// anchored directly under the card header in both modes. In `Built-in` mode
-/// shows keep-warm, compact Compute pills, and Reasoning; in `External` mode
-/// renders endpoint inputs and Test connection inline.
+/// Group `Engine`: zero-jump `Built-in | External` `toggle_group` anchored
+/// directly under the group header in both modes.
 fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let managed = &state.managed_ai.config;
 
-    let status_pill = chip(mode, engine_status_pill_label(state), false);
+    let status_pill = engine_status_pill_label(state).map(|label| chip(mode, label, false));
 
     let mode_options = [
         ("Built-in", AiRuntimeMode::Managed),
@@ -857,17 +910,17 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     })
     .collect();
 
-    let mut card = column![
-        settings_card_header(mode, "Engine", Some(status_pill)),
-        setting_row(mode, "Mode", None, segmented_pills(mode, mode_options)),
-    ]
-    .spacing(spacing::SM);
+    let mut rows: Vec<Element<'a, AppMessage>> =
+        vec![adw::segmented_row(mode, "Mode", None, mode_options)];
 
     if managed.mode == AiRuntimeMode::External {
-        card = card
-            .push(divider_subtle(mode))
-            .push(external_ai_body(state));
-        return settings_card(mode, card).into();
+        rows.push(
+            container(external_ai_body(state))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+        );
+        return adw::preferences_group(mode, "Engine", None, status_pill, rows);
     }
 
     let warm_config = managed.clone();
@@ -888,66 +941,53 @@ fn engine_hardware_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         })
         .collect();
 
-    card = card
-        .push(divider_subtle(mode))
-        .push(setting_row(
-            mode,
-            "Keep engine loaded",
-            Some("Unloads after 2 min idle when off."),
-            pill_toggle_switch(mode, managed.keep_warm, move |on| {
-                AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
-                    ManagedAiConfigData {
-                        keep_warm: on,
-                        ..warm_config.clone()
-                    },
-                )))
-            }),
-        ))
-        .push(divider_subtle(mode))
-        .push(setting_row(
-            mode,
-            "Compute",
-            None,
-            segmented_pills(mode, compute_options),
-        ))
-        .push(divider_subtle(mode));
+    rows.push(adw::switch_row(
+        mode,
+        "Keep engine loaded",
+        Some("Unloads after 2 min idle when off.".into()),
+        managed.keep_warm,
+        None,
+        true,
+        move |on| {
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                ManagedAiConfigData {
+                    keep_warm: on,
+                    ..warm_config.clone()
+                },
+            )))
+        },
+    ));
+    rows.push(adw::segmented_row(mode, "Compute", None, compute_options));
 
     if !reasoning_is_editable(managed.preset) {
-        let tokens = tokens_for(mode);
-        card = card.push(
-            column![
-                text("Reasoning")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill),
-                text(LITE_REASONING_COMPACT)
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill),
-            ]
-            .spacing(2.0)
-            .width(Length::Fill),
-        );
+        rows.push(adw::action_row(
+            mode,
+            "Reasoning",
+            Some(LITE_REASONING_COMPACT.into()),
+            None,
+            None,
+        ));
     } else {
         let reasoning_config = managed.clone();
-        card = card.push(setting_row(
+        rows.push(adw::switch_row(
             mode,
             "Reasoning",
             None,
-            pill_toggle_switch(mode, managed.reasoning, move |on| {
+            managed.reasoning,
+            None,
+            true,
+            move |on| {
                 AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
                     ManagedAiConfigData {
                         reasoning: on,
                         ..reasoning_config.clone()
                     },
                 )))
-            }),
+            },
         ));
     }
 
-    settings_card(mode, card).into()
+    adw::preferences_group(mode, "Engine", None, status_pill, rows)
 }
 
 /// Hardware + binary + engine-state lines inside the collapsible Diagnostics details.
@@ -1007,8 +1047,13 @@ fn diagnostics_details_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> 
             let engine_slot: Element<'a, AppMessage> = if engine_error {
                 row![
                     mono_line(engine_line.clone(), mode),
-                    compact_copy_button(mode, AppMessage::CopyToClipboard(engine_line)),
+                    compact_copy_icon_button(
+                        mode,
+                        state.icon_pack,
+                        Some(AppMessage::CopyToClipboard(engine_line)),
+                    ),
                 ]
+                .spacing(spacing::SM)
                 .align_y(Alignment::Center)
                 .into()
             } else {
@@ -1233,20 +1278,11 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     Column::with_children(body).spacing(spacing::SM).into()
 }
 
-/// Card 4 — Engine check & diagnostics (Built-in mode only): `Run check`
-/// right-aligned in the card header plus full-row clickable `Details` (housing
-/// manual `Start`/`Stop`).
+/// Expander row 1 inside `Diagnostics & storage` (Built-in mode only).
 fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
     let expanded = state.managed_ai.ai_advanced_expanded;
-
-    let run_check = action_button(
-        mode,
-        ButtonVariant::Secondary,
-        "Run check",
-        Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
-    );
 
     let details_trailing = if engine_config_is_customised(state) {
         "Customised"
@@ -1254,36 +1290,30 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         "Advanced"
     };
 
-    let mut card = column![
-        settings_card_header(mode, "Engine check & diagnostics", Some(run_check.into())),
-        divider_subtle(mode),
-        collapsible_card_header(
-            mode,
-            pack,
-            "Details",
-            None,
-            Some(details_trailing.to_owned()),
-            expanded,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::DiagnosticsDetails,
-            )),
-        ),
-    ]
-    .spacing(spacing::SM);
-
-    if expanded {
-        card = card.push(diagnostics_details_body(state));
-    }
-
-    settings_card(mode, card).into()
+    adw::expander_row(
+        mode,
+        pack,
+        "Engine check & diagnostics",
+        Some("Hardware, binaries & path overrides".into()),
+        Some(details_trailing.into()),
+        expanded,
+        adw::RowCorners::Top,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::DiagnosticsDetails,
+        )),
+        vec![
+            container(diagnostics_details_body(state))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+        ],
+    )
 }
 
-/// Card 5 — Manage model files (Built-in mode only): full-row clickable header
-/// showing total installed size + chevron, expanding per-pack Download / Delete.
+/// Expander row 2 inside `Diagnostics & storage` (Built-in mode only).
 fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
-    let tokens = tokens_for(mode);
     let expanded = state.managed_ai.manage_files_expanded;
     let snapshot = state
         .managed_ai
@@ -1297,101 +1327,109 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .map(|s| format_bytes(total_installed_bytes(&s.presets)))
         .unwrap_or_else(|| "—".to_owned());
 
-    let mut card = column![collapsible_card_header(
+    let mut nested: Vec<Element<'a, AppMessage>> = Vec::new();
+    for preset in [
+        ModelPreset::Lite,
+        ModelPreset::Balanced,
+        ModelPreset::Quality,
+    ] {
+        let summary = snapshot.and_then(|status| {
+            status
+                .presets
+                .iter()
+                .find(|entry| entry.preset_id == preset.id())
+        });
+        let engine_missing = preset_includes_whisper(preset) && !whisper_bin_found;
+        let status_line = match summary {
+            Some(entry) => calm_preset_status_line(entry, engine_missing),
+            None => "Awaiting status".to_owned(),
+        };
+        let confirming_delete = state.managed_ai.pending_delete_preset == Some(preset);
+        let action = if confirming_delete {
+            None
+        } else {
+            preset_action(mode, preset, summary, llama_bin_found, whisper_bin_found)
+        };
+        let row = adw::action_row(mode, preset.label(), Some(status_line.into()), None, action);
+        if confirming_delete {
+            nested.push(
+                column![
+                    row,
+                    container(confirmation_banner(
+                        mode,
+                        format!("Delete {} package?", preset.label()),
+                        "This permanently removes the downloaded model and engine files for this pack from this device. You can download it again later.",
+                        "Delete package",
+                        AppMessage::Ai(AiMessage::AiDeletePresetConfirmed(preset)),
+                        AppMessage::Ai(AiMessage::AiDeletePresetCancelled),
+                    ))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: adw::ROW_PAD_X,
+                        bottom: adw::ROW_PAD_Y,
+                        left: adw::ROW_PAD_X,
+                    })
+                    .width(Length::Fill),
+                ]
+                .spacing(0.0)
+                .width(Length::Fill)
+                .into(),
+            );
+        } else {
+            nested.push(row);
+        }
+    }
+
+    adw::expander_row(
         mode,
         pack,
         "Manage model files",
         None,
-        Some(total_size_label),
+        Some(total_size_label.into()),
         expanded,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles,)),
-    )]
-    .spacing(spacing::SM);
-
-    if expanded {
-        card = card.push(divider_subtle(mode));
-        for (idx, preset) in [
-            ModelPreset::Lite,
-            ModelPreset::Balanced,
-            ModelPreset::Quality,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if idx > 0 {
-                card = card.push(divider_subtle(mode));
-            }
-            let summary = snapshot.and_then(|status| {
-                status
-                    .presets
-                    .iter()
-                    .find(|entry| entry.preset_id == preset.id())
-            });
-            let engine_missing = preset_includes_whisper(preset) && !whisper_bin_found;
-            let status_line = match summary {
-                Some(entry) => calm_preset_status_line(entry, engine_missing),
-                None => "Awaiting status".to_owned(),
-            };
-            let confirming_delete = state.managed_ai.pending_delete_preset == Some(preset);
-            let mut row_items: Vec<Element<'a, AppMessage>> = vec![
-                column![
-                    text(preset.label())
-                        .font(UI_FONT_SEMIBOLD)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary)),
-                    text(status_line)
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted)),
-                ]
-                .spacing(spacing::XS)
-                .width(Length::Fill)
-                .into(),
-            ];
-            if !confirming_delete
-                && let Some(action) =
-                    preset_action(mode, preset, summary, llama_bin_found, whisper_bin_found)
-            {
-                row_items.push(action);
-            }
-            card = card.push(
-                Row::with_children(row_items)
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::MD),
-            );
-            if confirming_delete {
-                card = card.push(confirmation_banner(
-                    mode,
-                    format!("Delete {} package?", preset.label()),
-                    "This permanently removes the downloaded model and engine files for this pack from this device. You can download it again later.",
-                    "Delete package",
-                    AppMessage::Ai(AiMessage::AiDeletePresetConfirmed(preset)),
-                    AppMessage::Ai(AiMessage::AiDeletePresetCancelled),
-                ));
-            }
-        }
-    }
-
-    settings_card(mode, card).into()
+        adw::RowCorners::Bottom,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+        nested,
+    )
 }
 
-/// Settings → Local Models tab: `Engine` card is anchored first in both
+/// Settings → Local Models tab: `Engine` group is anchored first in both
 /// `Built-in` and `External` modes so switching never shifts the mode toggle.
 pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+    let mode = state.theme;
     if state.managed_ai.config.mode == AiRuntimeMode::External {
         return column![engine_hardware_card(state)]
-            .spacing(spacing::SMD)
+            .spacing(spacing::LG)
+            .width(Length::Fill)
             .into();
     }
-    column![
-        engine_hardware_card(state),
-        text_vision_model_card(state),
-        speech_recognition_card(state),
-        diagnostics_card(state),
-        manage_files_card(state),
-    ]
-    .spacing(spacing::SMD)
-    .into()
+    let models_group = adw::preferences_group(
+        mode,
+        "Models",
+        None,
+        None,
+        vec![
+            text_vision_model_card(state),
+            speech_recognition_card(state),
+        ],
+    );
+    let run_check = compact_action_button(
+        mode,
+        ButtonVariant::Secondary,
+        "Run check",
+        Some(AppMessage::Ai(AiMessage::AiRefreshManagedStatus)),
+    );
+    let diagnostics_group = adw::preferences_group(
+        mode,
+        "Diagnostics & storage",
+        None,
+        Some(run_check.into()),
+        vec![diagnostics_card(state), manage_files_card(state)],
+    );
+    column![engine_hardware_card(state), models_group, diagnostics_group]
+        .spacing(spacing::LG)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -2170,5 +2208,29 @@ mod tests {
             );
             let _ = settings(&state);
         }
+    }
+
+    #[test]
+    fn engine_status_pill_omits_redundant_external_label_until_probed() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        state.managed_ai.config.mode = AiRuntimeMode::External;
+        state.managed_ai.ai_health = None;
+        assert_eq!(engine_status_pill_label(&state), None);
+
+        state.managed_ai.ai_health = Some(crate::app::AiHealthData {
+            llm_ok: true,
+            llm_detail: "ok".to_owned(),
+            whisper_ok: true,
+            whisper_detail: "ok".to_owned(),
+        });
+        assert_eq!(engine_status_pill_label(&state), Some("Ready"));
+
+        state.managed_ai.config.mode = AiRuntimeMode::Managed;
+        let mut snap = managed_snapshot_fixture();
+        snap.llm_state = EngineRunState::Idle;
+        snap.whisper_state = EngineRunState::Idle;
+        state.managed_ai.managed_ai_status =
+            Some(crate::app::ManagedAiStatusData { snapshot: snap });
+        assert_eq!(engine_status_pill_label(&state), Some("Idle"));
     }
 }

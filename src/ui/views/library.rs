@@ -4,27 +4,24 @@
 //! never leaves an empty vertical gap beside a short one, matching the mobile
 //! app's independent vertical alignment.
 
-use iced::widget::{Column, Row, Space, column, container, image, text};
+use iced::widget::{Column, Row, Space, button, column, container, image, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use crate::app::{
     self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, ThemeMode,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, chip, clickable_pill_with_count, svg_icon,
 };
-use crate::ui::components::feedback::empty_state_with_mascot;
-use crate::ui::components::surfaces::{card_button_with_processing, media_frame, page_header};
+use crate::ui::components::surfaces::adw_media_frame;
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::motion::AI_PROCESSING_STATUS;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
 use super::for_you::humanize_date_label;
-use super::{
-    LIBRARY_MAX_WIDTH, capture_preview, kind_title, media, scroll_body_with_max_width,
-    wrap_capture_right_press,
-};
+use super::{LIBRARY_MAX_WIDTH, capture_preview, kind_title, media, wrap_capture_right_press};
 
 /// Maximum number of tag pills rendered directly on a library capture card.
 const MAX_CARD_TAGS: usize = 3;
@@ -76,10 +73,13 @@ fn card_meta_pill(
         text(label)
             .font(if mono { MONO_FONT } else { UI_FONT_SEMIBOLD })
             .size(typography::CAPTION)
-            .color(ink),
+            .color(ink)
+            .align_y(Alignment::Center),
     );
     container(row)
-        .padding([2.0, spacing::SM])
+        .height(Length::Fixed(22.0))
+        .align_y(Alignment::Center)
+        .padding([0.0, spacing::SM])
         .style(styles::chip_style(mode))
         .into()
 }
@@ -108,15 +108,14 @@ pub(super) fn enriched_capture_card(
         .and_then(media::sample_image_handle)
     {
         card = card.push(
-            media_frame(
+            adw_media_frame(
                 mode,
                 image(handle)
                     .width(Length::Fill)
                     .height(Length::Fixed(140.0))
                     .content_fit(ContentFit::Cover),
             )
-            .width(Length::Fill)
-            .clip(true),
+            .width(Length::Fill),
         );
     } else if capture.image_asset.is_some() || capture.kind == CaptureKind::Screenshot {
         let placeholder = container(
@@ -140,11 +139,7 @@ pub(super) fn enriched_capture_card(
         .height(Length::Fixed(104.0))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
-        card = card.push(
-            media_frame(mode, placeholder)
-                .width(Length::Fill)
-                .clip(true),
-        );
+        card = card.push(adw_media_frame(mode, placeholder).width(Length::Fill));
     }
 
     let mut meta = Row::new()
@@ -208,18 +203,25 @@ pub(super) fn enriched_capture_card(
         card = card.push(Row::with_children(tag_pills).spacing(spacing::XS).wrap());
     }
 
-    wrap_capture_right_press(
-        card_button_with_processing(
-            mode,
-            selected,
-            processing,
-            card,
-            Some(AppMessage::Capture(CaptureMessage::SelectCapture(
+    let card_btn = if processing {
+        button(card)
+            .padding(spacing::MD)
+            .width(Length::Fill)
+            .style(styles::adw_processing_card_button_style(mode, selected))
+            .on_press(AppMessage::Capture(CaptureMessage::SelectCapture(
                 capture.id.clone(),
-            ))),
-        ),
-        capture.id.clone(),
-    )
+            )))
+    } else {
+        button(card)
+            .padding(spacing::MD)
+            .width(Length::Fill)
+            .style(styles::adw_card_button_style(mode, selected))
+            .on_press(AppMessage::Capture(CaptureMessage::SelectCapture(
+                capture.id.clone(),
+            )))
+    };
+
+    wrap_capture_right_press(card_btn.into(), capture.id.clone())
 }
 
 /// Pure, testable masonry partition: greedily assign each item (in original
@@ -289,23 +291,19 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
     .align_y(Alignment::Center)
     .spacing(spacing::SM)
     .wrap();
-    let pinned_pills: Element<'static, AppMessage> = container(pills)
-        .padding(Padding::ZERO.bottom(spacing::SM))
-        .width(Length::Fill)
-        .into();
-
-    let pinned_header = container(
-        container(column![page_header(mode, "Library", None), pinned_pills].spacing(spacing::SM))
+    let pinned_pills = container(
+        container(pills)
+            .padding(Padding::ZERO.bottom(spacing::XS))
             .width(Length::Fill)
             .max_width(LIBRARY_MAX_WIDTH),
     )
     .width(Length::Fill)
     .align_x(Alignment::Center)
     .padding(Padding {
-        top: 0.0,
-        right: spacing::SMD,
+        top: spacing::SM,
+        right: spacing::LG,
         bottom: 0.0,
-        left: 0.0,
+        left: spacing::LG,
     });
 
     let mut body: Vec<Element<'static, AppMessage>> = Vec::new();
@@ -339,7 +337,7 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
                 .into(),
             )
         };
-        body.push(empty_state_with_mascot(
+        body.push(adw::status_page(
             mode,
             PicaPose::Library,
             mascot_frame,
@@ -385,10 +383,13 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
     }
 
     column![
-        pinned_header,
-        scroll_body_with_max_width(column(body).spacing(spacing::MD), LIBRARY_MAX_WIDTH)
+        adw::header_bar(mode, "Library", None, None),
+        pinned_pills,
+        adw::clamp_scroll(mode, LIBRARY_MAX_WIDTH, column(body).spacing(spacing::MD)),
     ]
-    .spacing(spacing::SM)
+    .spacing(0.0)
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
 

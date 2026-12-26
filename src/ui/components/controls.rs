@@ -8,9 +8,7 @@
 use crate::app::{AppMessage, IconPack, SidebarMode, ThemeMode};
 use crate::ui::icons::{UiIcon, icon_bytes};
 use crate::ui::theme::fonts::{MONO_FONT, MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::styles::{
-    self, chip_style, input_style, selected_chip_style, surface_raised_panel,
-};
+use crate::ui::theme::styles::{self, chip_style, input_style, selected_chip_style};
 use crate::ui::theme::{motion, parse_hex, radius, spacing, tokens_for, typography};
 
 use super::surfaces::keycap;
@@ -61,6 +59,12 @@ impl ButtonVariant {
 /// Fixed square footprint for [`icon_button`] — 32x32, glyph centered.
 pub const ICON_BUTTON_SIZE: f32 = 32.0;
 
+/// Canonical height of standard action and icon-label buttons.
+pub const ACTION_BUTTON_HEIGHT: f32 = 36.0;
+
+/// Canonical height of compact header/toolbar buttons, chips, and segmented items.
+pub const COMPACT_BUTTON_HEIGHT: f32 = 28.0;
+
 /// A token-styled text button with a centered label; `None` press renders it
 /// disabled.
 pub fn action_button<'a, Message: Clone + 'a>(
@@ -71,12 +75,80 @@ pub fn action_button<'a, Message: Clone + 'a>(
 ) -> iced::widget::Button<'a, Message> {
     let label: Cow<'a, str> = label.into();
     let button = iced::widget::button(
-        text(label)
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::BODY)
-            .align_x(iced::Alignment::Center),
+        container(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::SM, spacing::MLG])
+    .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+    .padding([0.0, spacing::MD])
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => button.on_press(message),
+        None => button,
+    }
+}
+
+/// Full-width variant of [`action_button`] whose label centers horizontally
+/// and vertically across the stretched width (e.g. `FillPortion` buttons).
+pub fn action_button_fill<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    variant: ButtonVariant,
+    label: impl Into<Cow<'a, str>>,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    let label: Cow<'a, str> = label.into();
+    let button = iced::widget::button(
+        container(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+    .padding([0.0, spacing::MD])
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => button.on_press(message),
+        None => button,
+    }
+}
+
+/// Compact `28px` action button matching `chip` and `toggle_group` heights.
+pub fn compact_action_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    variant: ButtonVariant,
+    label: impl Into<Cow<'a, str>>,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    let label: Cow<'a, str> = label.into();
+    let button = iced::widget::button(
+        container(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SMD])
     .style(variant.style_fn(mode));
     match on_press {
         Some(message) => button.on_press(message),
@@ -194,17 +266,20 @@ pub fn icon_label_button<'a, Message: Clone + 'a>(
         text(label.into())
             .font(UI_FONT_SEMIBOLD)
             .size(typography::BODY)
-            .align_x(Alignment::Center),
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
     ]
     .spacing(spacing::SM)
     .align_y(Alignment::Center);
     let btn = iced::widget::button(
         container(content)
             .width(Length::Fill)
+            .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
-    .padding([spacing::SM, spacing::MD])
+    .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+    .padding([0.0, spacing::MD])
     .style(variant.style_fn(mode));
     match on_press {
         Some(message) => btn.on_press(message),
@@ -276,11 +351,13 @@ pub fn icon_button<'a, Message: Clone + 'a>(
         text(glyph)
             .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
-            .align_x(iced::Alignment::Center),
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .align_x(iced::Alignment::Center)
-    .align_y(iced::Alignment::Center);
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
     let button = iced::widget::button(square)
         .width(ICON_BUTTON_SIZE)
         .height(ICON_BUTTON_SIZE)
@@ -293,10 +370,11 @@ pub fn icon_button<'a, Message: Clone + 'a>(
     let tip = container(
         text(tooltip_label)
             .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL),
+            .size(typography::SMALL)
+            .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
-    .style(surface_raised_panel(mode));
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::adw_tooltip_style(mode));
     tooltip(button, tip, Position::Bottom).into()
 }
 
@@ -313,10 +391,11 @@ pub fn button_with_tooltip<'a, Message: Clone + 'a>(
     let tip = container(
         text(tooltip_label)
             .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL),
+            .size(typography::SMALL)
+            .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
-    .style(surface_raised_panel(mode));
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::adw_tooltip_style(mode));
     tooltip(button, tip, Position::Bottom).into()
 }
 
@@ -348,10 +427,13 @@ pub fn chip<'a, Message: Clone + 'a>(
         text(label)
             .font(UI_FONT_SEMIBOLD)
             .size(typography::SMALL)
-            .align_x(iced::Alignment::Center),
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
     )
-    .align_x(iced::Alignment::Center)
-    .padding([spacing::XS, spacing::MD])
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .padding([0.0, spacing::SMD])
     .style(chip_appearance(mode, selected))
     .into()
 }
@@ -646,12 +728,19 @@ pub fn quiet_text_button<'a, Message: Clone + 'a>(
     on_press: Option<Message>,
 ) -> iced::widget::Button<'a, Message> {
     let button = iced::widget::button(
-        text(label.into())
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL)
-            .align_x(iced::Alignment::Center),
+        container(
+            text(label.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SM])
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SM])
     .style(styles::quiet_button(mode));
     match on_press {
         Some(message) => button.on_press(message),
@@ -701,12 +790,19 @@ pub fn clickable_chip<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     button(
-        text(label.into())
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL)
-            .align_x(Alignment::Center),
+        container(
+            text(label.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::MD])
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SMD])
     .style(styles::pill_button_style(mode, selected))
     .on_press(on_press)
     .into()
@@ -728,22 +824,29 @@ pub fn clickable_pill_with_count<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     button(
-        Row::with_children(vec![
-            text(label.into())
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL)
-                .into(),
-            // Superscript: the smaller count rides the row's top edge,
-            // which is the label's cap line.
-            text(count.to_string())
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::SMALL * PILL_COUNT_SCALE)
-                .into(),
-        ])
-        .align_y(Alignment::Start)
-        .spacing(spacing::XS),
+        container(
+            Row::with_children(vec![
+                text(label.into())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL)
+                    .align_y(Alignment::Center)
+                    .into(),
+                // Superscript: the smaller count rides the row's top edge,
+                // which is the label's cap line.
+                text(count.to_string())
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL * PILL_COUNT_SCALE)
+                    .into(),
+            ])
+            .align_y(Alignment::Start)
+            .spacing(spacing::XS),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::MD])
+    .height(Length::Fixed(30.0))
+    .padding([0.0, spacing::MD])
     .style(styles::pill_button_style(mode, selected))
     .on_press(on_press)
     .into()
@@ -777,10 +880,11 @@ pub fn search_icon_button_pack(
     let tip = container(
         text("Search")
             .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL),
+            .size(typography::SMALL)
+            .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
-    .style(surface_raised_panel(mode));
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::adw_tooltip_style(mode));
     tooltip(btn, tip, Position::Bottom).into()
 }
 
@@ -811,9 +915,14 @@ pub fn compact_close_icon_button(mode: ThemeMode, pack: IconPack) -> Element<'st
         .padding(0)
         .style(styles::ghost_button(mode))
         .on_press(AppMessage::CloseOverlay);
-    let tip = container(text("Close").font(UI_FONT_SEMIBOLD).size(typography::SMALL))
-        .padding([spacing::XS, spacing::SMD])
-        .style(surface_raised_panel(mode));
+    let tip = container(
+        text("Close")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .align_y(Alignment::Center),
+    )
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::adw_tooltip_style(mode));
     tooltip(btn, tip, Position::Bottom).into()
 }
 
@@ -955,10 +1064,11 @@ fn sidebar_ghost_button(
     let tip = container(
         text(tooltip_label)
             .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL),
+            .size(typography::SMALL)
+            .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
-    .style(surface_raised_panel(mode));
+    .padding([spacing::XS, spacing::SM])
+    .style(styles::adw_tooltip_style(mode));
     tooltip(btn, tip, Position::Bottom).into()
 }
 

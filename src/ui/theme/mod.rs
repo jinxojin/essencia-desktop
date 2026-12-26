@@ -322,6 +322,21 @@ pub fn surface_inset(mode: ThemeMode) -> Color {
     }
 }
 
+/// Derived tonal surface for the docked sidebar and inspector split panes:
+/// gives calm GNOME Adwaita separation from both the workspace canvas and
+/// boxed-list cards without modifying `design/TOKENS.toml`.
+pub fn sidebar_surface(mode: ThemeMode) -> Color {
+    let tokens = tokens_for(mode);
+    match mode {
+        ThemeMode::Light => parse_hex(tokens.surface_raised),
+        ThemeMode::Dark | ThemeMode::ExtraDark => styles::mix_colors(
+            parse_hex(tokens.background),
+            parse_hex(tokens.surface),
+            0.55,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,5 +934,17 @@ mod tests {
         assert_eq!(surface_inset(ThemeMode::Light), color(0xF6F6F6));
         assert_eq!(surface_inset(ThemeMode::Dark), color(0x242424));
         assert_eq!(surface_inset(ThemeMode::ExtraDark), color(0x171717));
+    }
+
+    #[test]
+    fn sidebar_surface_differs_from_background_in_all_modes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let bg = parse_hex(tokens_for(mode).background);
+            let side = sidebar_surface(mode);
+            assert_ne!(
+                side, bg,
+                "sidebar_surface must separate from background in {mode:?}"
+            );
+        }
     }
 }

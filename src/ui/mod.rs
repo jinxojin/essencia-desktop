@@ -664,6 +664,8 @@ pub fn sidebar_hover_transition(state: &AppState, cursor_x: f32) -> Option<AppMe
         if state.sidebar_mode == SidebarMode::Hidden
             && !state.search_overlay.search_open
             && !state.quick_capture_open
+            && state.image_lightbox.is_none()
+            && state.context_menu.is_none()
         {
             Some(AppMessage::OpenSidebarOverlay)
         } else {
@@ -948,6 +950,7 @@ pub fn overlay_window_settings(kind: OverlayKind) -> WindowSettings {
 /// exits via `iced::exit()`.
 pub fn main_window_settings() -> WindowSettings {
     WindowSettings {
+        min_size: Some(Size::new(760.0, 520.0)),
         exit_on_close_request: false,
         ..WindowSettings::default()
     }

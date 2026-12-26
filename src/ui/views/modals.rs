@@ -7,13 +7,14 @@ use crate::app::{
     self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, ImageLightboxState,
     SpaceTask, TaskStatus, VoiceCaptureMode,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated_pack,
     clickable_chip, icon_label_button, labeled_input, modal_close_control_pack, quiet_text_button,
     search_icon_pack, svg_icon, svg_icon_button,
 };
 use crate::ui::components::feedback::empty_state_with_mascot;
-use crate::ui::components::surfaces::{card_header, divider_subtle, section_card};
+use crate::ui::components::surfaces::{adw_media_frame, divider_subtle};
 use crate::ui::icons::{PicaPose, UiIcon, pica_brand_bytes};
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -26,7 +27,7 @@ use iced::widget::{
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use super::media;
-use super::{capture_card, kind_title, list_row_button, scroll_body, section_label};
+use super::{CONTENT_MAX_WIDTH, kind_title, list_row_button, section_label};
 
 /// Maps a capture kind to its pack-aware [`UiIcon`] glyph for search results.
 fn capture_kind_icon(kind: CaptureKind) -> UiIcon {
@@ -77,7 +78,7 @@ pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, App
 
     let mut sections: Vec<Element<'static, AppMessage>> = Vec::new();
     if query.is_empty() {
-        sections.push(empty_state_with_mascot(
+        sections.push(adw::status_page(
             mode,
             PicaPose::Search,
             mascot_frame,
@@ -86,7 +87,7 @@ pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, App
             None,
         ));
     } else if capture_hits.is_empty() && task_hits.is_empty() {
-        sections.push(empty_state_with_mascot(
+        sections.push(adw::status_page(
             mode,
             PicaPose::Search,
             mascot_frame,
@@ -101,33 +102,54 @@ pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, App
                 capture_hits.len(),
                 if capture_hits.len() == 1 { "" } else { "S" }
             );
-            let cap_children: Vec<Element<'static, AppMessage>> = capture_hits
+            let cap_total = capture_hits.len();
+            let cap_rows: Vec<Element<'static, AppMessage>> = capture_hits
                 .iter()
-                .map(|capture| {
-                    capture_card(
+                .enumerate()
+                .map(|(idx, capture)| {
+                    let selected = state.selected_capture.as_deref() == Some(capture.id.as_str());
+                    let subtitle = if capture.summary.trim().is_empty() {
+                        None
+                    } else {
+                        Some(capture.summary.clone().into())
+                    };
+                    adw::action_row_button(
                         mode,
-                        capture,
-                        state.selected_capture.as_deref() == Some(capture.id.as_str()),
+                        display_capture_title(&capture.title),
+                        subtitle,
+                        Some(svg_icon(
+                            pack,
+                            capture_kind_icon(capture.kind),
+                            false,
+                            15.0,
+                            parse_hex(tokens.text_secondary),
+                        )),
+                        Some(
+                            text(kind_title(capture.kind).to_uppercase())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
+                                .align_y(Alignment::Center)
+                                .into(),
+                        ),
+                        selected,
+                        adw::row_corners(idx, cap_total),
+                        Some(AppMessage::OpenSearchResult(capture.id.clone())),
                     )
                 })
                 .collect();
-            sections.push(section_card(
+            sections.push(adw::preferences_group(
                 mode,
-                card_header(
-                    mode,
-                    "Captures",
-                    Some(
-                        text(cap_count)
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into(),
-                    ),
+                "Captures",
+                None,
+                Some(
+                    text(cap_count)
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
                 ),
-                Column::with_children(cap_children)
-                    .spacing(spacing::SM)
-                    .width(Length::Fill)
-                    .into(),
+                cap_rows,
             ));
         }
 
@@ -137,23 +159,22 @@ pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, App
                 task_hits.len(),
                 if task_hits.len() == 1 { "" } else { "S" }
             );
-            let task_children: Vec<Element<'static, AppMessage>> = task_hits
+            let task_total = task_hits.len();
+            let task_rows: Vec<Element<'static, AppMessage>> = task_hits
                 .iter()
                 .enumerate()
-                .map(|(index, task)| {
+                .map(|(idx, task)| {
                     let completed = task.status == TaskStatus::Completed;
-                    let ink = parse_hex(if completed {
-                        tokens.text_muted
-                    } else {
-                        tokens.text_primary
-                    });
                     let due_ink = parse_hex(if task.status == TaskStatus::Overdue {
                         tokens.error
                     } else {
                         tokens.text_muted
                     });
-                    let row_content = Row::with_children(vec![
-                        svg_icon(
+                    adw::action_row_button(
+                        mode,
+                        task.title.clone(),
+                        None,
+                        Some(svg_icon(
                             pack,
                             UiIcon::Check,
                             false,
@@ -163,60 +184,51 @@ pub fn search_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, App
                             } else {
                                 tokens.text_muted
                             }),
+                        )),
+                        Some(
+                            text(task.due_label.clone())
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(due_ink)
+                                .align_y(Alignment::Center)
+                                .into(),
                         ),
-                        text(task.title.clone())
-                            .font(UI_FONT)
-                            .size(typography::BODY)
-                            .color(ink)
-                            .width(Length::Fill)
-                            .into(),
-                        text(task.due_label.clone())
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(due_ink)
-                            .into(),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::SM);
-                    let row = list_row_button(
-                        mode,
                         false,
-                        row_content,
+                        adw::row_corners(idx, task_total),
                         task.capture_id
                             .as_ref()
                             .map(|cid| AppMessage::OpenSearchResult(cid.clone())),
-                    );
-                    if index > 0 {
-                        column![divider_subtle(mode), row]
-                            .spacing(spacing::XS)
-                            .into()
-                    } else {
-                        row
-                    }
+                    )
                 })
                 .collect();
-            sections.push(section_card(
+            sections.push(adw::preferences_group(
                 mode,
-                card_header(
-                    mode,
-                    "Tasks",
-                    Some(
-                        text(task_count)
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into(),
-                    ),
+                "Tasks",
+                None,
+                Some(
+                    text(task_count)
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
                 ),
-                Column::with_children(task_children)
-                    .spacing(spacing::SM)
-                    .width(Length::Fill)
-                    .into(),
+                task_rows,
             ));
         }
     }
 
-    scroll_body(column![input, column(sections).spacing(spacing::MD)].spacing(spacing::MD))
+    column![
+        adw::header_bar(mode, "Search", None, None),
+        adw::clamp_scroll(
+            mode,
+            CONTENT_MAX_WIDTH,
+            column![input, column(sections).spacing(spacing::LG)].spacing(spacing::LG),
+        ),
+    ]
+    .spacing(0.0)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 /// Stable [`iced::widget::Id`] for the Quick Capture TITLE field. Iced keys
@@ -329,9 +341,12 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 text("Capturing screen…")
                     .font(MONO_FONT)
                     .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted)),
+                    .color(parse_hex(tokens.text_muted))
+                    .align_y(Alignment::Center),
             )
-            .padding([spacing::XS, spacing::SM])
+            .height(Length::Fixed(24.0))
+            .align_y(Alignment::Center)
+            .padding([0.0, spacing::SM])
             .style(styles::chip_style(mode))
             .into(),
         );
@@ -341,15 +356,14 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
     {
         context_children.push(
             Row::with_children(vec![
-                container(
+                adw_media_frame(
+                    mode,
                     image(handle)
                         .width(Length::Fill)
                         .height(Length::Fixed(QUICK_CAPTURE_THUMB_HEIGHT))
                         .content_fit(ContentFit::Contain),
                 )
                 .width(Length::Fill)
-                .clip(true)
-                .style(styles::media_frame_style(mode))
                 .into(),
                 button_with_tooltip(
                     mode,
@@ -490,12 +504,15 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                     .font(MONO_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.accent_ink))
+                    .align_y(Alignment::Center)
                     .into(),
             ])
             .align_y(Alignment::Center)
             .spacing(spacing::XS),
         )
-        .padding([spacing::XS, spacing::SM])
+        .height(Length::Fixed(24.0))
+        .align_y(Alignment::Center)
+        .padding([0.0, spacing::SM])
         .style(styles::recording_pill_style(mode));
 
         let lit = rms_active_segments(state.quick_capture.voice_rms, RMS_METER_SEGMENTS);
@@ -753,26 +770,34 @@ pub fn search_dialog_with_motion_and_mascot<'a>(
                             .width(Length::Fill),
                     ]
                     .spacing(spacing::XS);
-                    let row = list_row_button(
+                    let row = container(list_row_button(
                         mode,
                         index == selected,
                         row_content,
                         Some(AppMessage::OpenSearchResult(capture.id.clone())),
-                    );
+                    ))
+                    .padding([spacing::XS, 0.0])
+                    .width(Length::Fill)
+                    .into();
                     if index > 0 {
-                        result_items.push(
-                            column![divider_subtle(mode), row]
-                                .spacing(spacing::XS)
-                                .into(),
-                        );
-                    } else {
-                        result_items.push(row);
+                        result_items.push(divider_subtle(mode).into());
                     }
+                    result_items.push(row);
                 }
             }
 
             if !task_list.is_empty() {
-                result_items.push(section_label(mode, format!("TASKS · {}", task_list.len())));
+                result_items.push(
+                    container(section_label(mode, format!("TASKS · {}", task_list.len())))
+                        .padding(Padding {
+                            top: spacing::SM,
+                            right: 0.0,
+                            bottom: spacing::XS,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill)
+                        .into(),
+                );
                 for (index, task) in task_list.iter().enumerate() {
                     let completed = task.status == TaskStatus::Completed;
                     let ink = parse_hex(if completed {
@@ -807,23 +832,21 @@ pub fn search_dialog_with_motion_and_mascot<'a>(
                     .spacing(spacing::SM);
                     // Clicking a task hit opens its parent capture instead of
                     // mutating completion status in place.
-                    let row = list_row_button(
+                    let row = container(list_row_button(
                         mode,
                         capture_list.len() + index == selected,
                         row_content,
                         task.capture_id
                             .as_ref()
                             .map(|cid| AppMessage::OpenSearchResult(cid.clone())),
-                    );
+                    ))
+                    .padding([spacing::XS, 0.0])
+                    .width(Length::Fill)
+                    .into();
                     if index > 0 {
-                        result_items.push(
-                            column![divider_subtle(mode), row]
-                                .spacing(spacing::XS)
-                                .into(),
-                        );
-                    } else {
-                        result_items.push(row);
+                        result_items.push(divider_subtle(mode).into());
                     }
+                    result_items.push(row);
                 }
             }
         }
@@ -846,18 +869,9 @@ pub fn search_dialog_with_motion_and_mascot<'a>(
     let results_content = column![
         divider_subtle(mode),
         scrollable(
-            container(
-                Column::with_children(result_items)
-                    .spacing(spacing::SM)
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 0.0,
-                right: spacing::MD,
-                bottom: 0.0,
-                left: 0.0,
-            }),
+            Column::with_children(result_items)
+                .spacing(0.0)
+                .width(Length::Fill),
         )
         .id(search_results_scroll_id())
         .direction(ScrollDirection::Vertical(styles::thin_scrollbar()))
@@ -973,41 +987,37 @@ pub fn image_lightbox_modal_with_mascot<'a>(
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
             .width(Length::Fill)
+            .align_y(Alignment::Center)
             .into(),
-        button_with_tooltip(
-            mode,
-            svg_icon_button(
-                mode,
-                pack,
-                UiIcon::Close,
-                false,
-                14.0,
-                ButtonVariant::Ghost,
-                Some(AppMessage::Capture(CaptureMessage::CloseImageLightbox)),
-            ),
-            "Close (Esc)",
-        ),
+        modal_close_control_pack(mode, pack).into(),
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
 
     let image_slot: Element<'a, AppMessage> = match media::sample_image_handle(&lightbox.path) {
-        Some(handle) => container(
+        Some(handle) => adw_media_frame(
+            mode,
             image(handle)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .content_fit(ContentFit::Contain),
         )
-        .style(styles::media_frame_style(mode))
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into(),
-        None => empty_state_with_mascot(
+        None => container(adw::status_page(
             mode,
             PicaPose::Library,
             mascot_frame,
             "Image unavailable",
             "The media file could not be loaded.",
             None,
-        ),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into(),
     };
 
     let filename = std::path::Path::new(&lightbox.path)
@@ -1087,39 +1097,45 @@ pub fn overlay_window_view_with_mascot<'a>(
     } else {
         quick_capture_panel(state)
     };
-    let card_width = if is_search {
-        super::SEARCH_MODAL_WIDTH
+    let card_padding = if is_search {
+        super::SEARCH_MODAL_PADDING
     } else {
-        OVERLAY_CAPTURE_CARD_WIDTH
+        Padding::from(spacing::LG)
     };
-    let card_slot: Element<'_, AppMessage> =
-        container(card).width(Length::Fixed(card_width)).into();
+    let card_slot: Element<'_, AppMessage> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(card_padding)
+        .style(styles::adw_floating_panel_style(mode))
+        .into();
     if is_search {
         container(
-            column![
-                Space::new().height(Length::FillPortion(1)),
-                container(card_slot)
-                    .width(Length::Fill)
-                    .height(Length::FillPortion(2))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Start),
-            ]
-            .height(Length::Fill),
+            container(card_slot)
+                .width(Length::Fill)
+                .max_width(super::SEARCH_MODAL_WIDTH)
+                .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(spacing::MD)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Start)
+        .padding(spacing::SM)
         .style(styles::shell_panel_style(mode))
         .into()
     } else {
-        container(card_slot)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .padding(spacing::MD)
-            .style(styles::shell_panel_style(mode))
-            .into()
+        container(
+            container(card_slot)
+                .width(Length::Fill)
+                .max_width(OVERLAY_CAPTURE_CARD_WIDTH)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .padding(spacing::SM)
+        .style(styles::shell_panel_style(mode))
+        .into()
     }
 }
 

@@ -23,15 +23,14 @@ use crate::app::{
     AppMessage, AppState, CaptureMessage, ForYouBucket, ForYouSnapshot, IconPack, SpaceTask,
     TaskStatus, ThemeMode,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{checkbox_glyph_animated_pack, clickable_pill_with_count};
-use crate::ui::components::feedback::empty_state_with_mascot;
-use crate::ui::components::surfaces::{divider_subtle, page_header, surface_panel};
 use crate::ui::icons::PicaPose;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{CONTENT_MAX_WIDTH, list_row_button, owned_row, scroll_body, section_label};
+use super::{CONTENT_MAX_WIDTH, owned_row};
 
 /// Heading of the combined tomorrow-and-later section in the unfiltered home
 /// (mobile `ForYouScreen`): the Tomorrow/Future pill buckets split it.
@@ -170,31 +169,32 @@ pub fn for_you_with_mascot(
         }
     }
 
-    let pinned_header = container(
-        container(
-            column![
-                page_header(mode, "For you", None),
-                filter_pills(mode, state, &snapshot),
-            ]
-            .spacing(spacing::SM),
-        )
-        .width(Length::Fill)
-        .max_width(CONTENT_MAX_WIDTH),
+    let pinned_pills = container(
+        container(filter_pills(mode, state, &snapshot))
+            .width(Length::Fill)
+            .max_width(CONTENT_MAX_WIDTH),
     )
     .width(Length::Fill)
     .align_x(Alignment::Center)
     .padding(Padding {
-        top: 0.0,
-        right: spacing::SMD,
+        top: spacing::SM,
+        right: spacing::LG,
         bottom: 0.0,
-        left: 0.0,
+        left: spacing::LG,
     });
 
     column![
-        pinned_header,
-        scroll_body(column(sections).spacing(spacing::MD))
+        adw::header_bar(mode, "For you", None, None),
+        pinned_pills,
+        adw::clamp_scroll(
+            mode,
+            CONTENT_MAX_WIDTH,
+            column(sections).spacing(spacing::LG)
+        ),
     ]
-    .spacing(spacing::SM)
+    .spacing(0.0)
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
 
@@ -276,8 +276,7 @@ fn pending_tasks_hero(
         );
     }
 
-    surface_panel(
-        mode,
+    container(
         owned_row(vec![
             text(count.to_string())
                 .font(MONO_FONT)
@@ -286,15 +285,17 @@ fn pending_tasks_hero(
                 .into(),
             container(detail).width(Length::Fill).into(),
         ])
-        .spacing(spacing::SM),
+        .spacing(spacing::MD),
     )
+    .padding([spacing::MD, spacing::LG])
     .width(Length::Fill)
+    .style(styles::boxed_list_style(mode))
     .into()
 }
 
-/// One due-date section (mobile `DueTasksSection`): section label over a
-/// single card of task rows, or the empty state when the section is empty.
-/// Callers omit a section entirely when it has no tasks and no empty state.
+/// One due-date section using `adw::preferences_group` + `adw::boxed_list`
+/// so headings sit outside above crisp `12px`-radius cards with edge-to-edge
+/// `1px` dividers. Empty sections show `adw::status_page`.
 #[allow(clippy::too_many_arguments)]
 fn due_tasks_section(
     mode: ThemeMode,
@@ -308,37 +309,30 @@ fn due_tasks_section(
 ) -> Element<'static, AppMessage> {
     if tasks.is_empty() {
         return match empty {
-            Some((empty_title, empty_body)) => column![
-                section_label(mode, title),
-                empty_state_with_mascot(
+            Some((empty_title, empty_body)) => adw::preferences_group(
+                mode,
+                title,
+                None,
+                None,
+                vec![adw::status_page(
                     mode,
                     PicaPose::ForYou,
                     mascot_frame,
                     empty_title,
                     empty_body,
                     None,
-                )
-            ]
-            .spacing(spacing::SM)
-            .into(),
-            None => section_label(mode, title),
+                )],
+            ),
+            None => adw::preferences_group(mode, title, None, None, Vec::new()),
         };
     }
 
-    let mut items: Vec<Element<'static, AppMessage>> = Vec::with_capacity(tasks.len() * 2);
-    for (index, task) in tasks.iter().enumerate() {
-        if index > 0 {
-            items.push(divider_subtle(mode).into());
-        }
-        items.push(due_task_row(mode, icon_pack, motion, snapshot, task));
-    }
+    let rows: Vec<Element<'static, AppMessage>> = tasks
+        .iter()
+        .map(|task| due_task_row(mode, icon_pack, motion, snapshot, task))
+        .collect();
 
-    column![
-        section_label(mode, title),
-        surface_panel(mode, column(items).spacing(0)).width(Length::Fill)
-    ]
-    .spacing(spacing::SM)
-    .into()
+    adw::preferences_group(mode, title, None, None, rows)
 }
 
 /// Whether one row's due label takes the red error ink: overdue at the
@@ -412,20 +406,19 @@ fn due_task_row(
             }))
             .into();
 
-    // The row frame itself stays inert: completion belongs to the checkbox and
-    // opening to the title, exactly like mobile — nested press targets still
-    // receive their presses because the outer button has no `on_press`.
-    list_row_button(
-        mode,
-        false,
+    // Flat boxed-list row: completion belongs to the checkbox and opening to
+    // the title, matching mobile `DueTaskRow`.
+    container(
         owned_row(vec![
             checkbox,
             container(title_region).width(Length::Fill).into(),
             due_label,
         ])
         .spacing(spacing::SM),
-        None,
     )
+    .padding([spacing::XS, adw::ROW_PAD_X])
+    .width(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]

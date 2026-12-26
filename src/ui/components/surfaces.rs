@@ -4,7 +4,9 @@
 //! zero gradients (design/TOKENS.toml `motion`).
 
 use crate::app::{AppMessage, IconPack, ThemeMode};
-use crate::ui::components::controls::{ButtonVariant, COMPACT_CLOSE_SIZE, svg_icon};
+use crate::ui::components::controls::{
+    ButtonVariant, COMPACT_BUTTON_HEIGHT, COMPACT_CLOSE_SIZE, svg_icon,
+};
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{self, no_shadow, status_emphasis};
@@ -300,9 +302,14 @@ pub fn keycap_label<'a, Message: 'a>(mode: ThemeMode, label: &'static str) -> El
         text(label)
             .font(MONO_FONT)
             .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted)),
+            .color(parse_hex(tokens.text_muted))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
     )
-    .padding([2.0, spacing::SM])
+    .height(Length::Fixed(24.0))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .padding([0.0, spacing::SM])
     .style(styles::keycap_style(mode))
     .into()
 }
@@ -373,13 +380,21 @@ pub fn keycap_button<'a, Message: Clone + 'a>(
         ButtonVariant::Secondary
     };
     let button = iced::widget::button(
-        text(label)
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .align_x(Alignment::Center),
+        container(
+            text(label)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fixed(164.0))
-    .padding([2.0, spacing::SM])
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SM])
     .style(variant.style_fn(mode));
     match on_press {
         Some(message) => button.on_press(message),
@@ -463,6 +478,18 @@ pub fn media_frame<'a, Message>(
     content: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Container<'a, Message> {
     container(content).style(styles::media_frame_style(mode))
+}
+
+/// Concentric `8px`-radius media frame (`1px` inset padding + rectangular clip)
+/// designed to nest cleanly inside `12px` cards without overwriting its border.
+pub fn adw_media_frame<'a, Message>(
+    mode: ThemeMode,
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Container<'a, Message> {
+    container(content)
+        .padding(1.0)
+        .clip(true)
+        .style(styles::adw_media_frame_style(mode))
 }
 
 /// Vertical anchoring strategy for [`modal_overlay`].
@@ -603,8 +630,8 @@ pub fn sidebar_overlay_drawer<'a>(
     let drawer_inner = container(drawer_content)
         .width(Length::Fixed(SIDEBAR_DRAWER_WIDTH))
         .height(Length::Fill)
-        .padding(spacing::MD)
-        .style(styles::overlay_drawer_style(mode));
+        .padding(0.0)
+        .style(styles::adw_overlay_drawer_style(mode));
     let slide_x = (drawer_width - SIDEBAR_DRAWER_WIDTH).min(0.0);
     let drawer = container(
         pin(opaque(drawer_inner))

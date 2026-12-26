@@ -308,6 +308,7 @@ fn ui_layer_touches_only_app_and_iced() {
         "src/ui/views/settings/peer_sync.rs",
         "src/ui/views/settings/about.rs",
         "src/ui/views/media.rs",
+        "src/ui/components/adw.rs",
         "src/ui/components/surfaces.rs",
         "src/ui/components/controls.rs",
         "src/ui/components/feedback.rs",

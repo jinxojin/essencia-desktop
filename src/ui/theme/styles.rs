@@ -25,12 +25,38 @@ use crate::app::{ThemeMode, ToastTone};
 use super::fonts::{DISPLAY_FONT, EDITORIAL_FONT, MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use super::{
     card_border, grey_strong, highlight_fill, highlight_ink, motion, parse_hex, radius,
-    surface_elevated, surface_inset, tokens_for,
+    sidebar_surface, surface_elevated, surface_inset, tokens_for,
 };
 
 /// Mobile-parity radius for inner selector boxes and floating toasts sitting
 /// inside `radius::MEDIUM` (20px) cards without altering `radius::SMALL` (6px).
 pub(crate) const INNER_CARD_RADIUS: f32 = 12.0;
+
+/// GNOME HIG / Libadwaita desktop geometry constants (all on the 4px grid).
+pub const ADW_CARD_RADIUS: f32 = 12.0;
+/// Concentric inner radius for rows inside a `12px`-radius `1px`-bordered boxed list.
+pub const ADW_INNER_RADIUS: f32 = ADW_CARD_RADIUS - 1.0;
+pub const ADW_NAV_RADIUS: f32 = 8.0;
+pub const ADW_TOGGLE_RADIUS: f32 = 8.0;
+
+/// Corner rounding applied to a row inside a rounded `boxed_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCorners {
+    None,
+    Top,
+    Bottom,
+    Both,
+}
+
+/// Maps [`RowCorners`] to concentric `iced::border::Radius` matching `boxed_list`.
+pub fn row_radius(corners: RowCorners) -> iced::border::Radius {
+    match corners {
+        RowCorners::None => iced::border::Radius::default(),
+        RowCorners::Top => iced::border::top(ADW_INNER_RADIUS),
+        RowCorners::Bottom => iced::border::bottom(ADW_INNER_RADIUS),
+        RowCorners::Both => iced::border::radius(ADW_INNER_RADIUS),
+    }
+}
 
 /// Pressed-state alpha emphasis — visibly distinct from `motion::HOVER_OPACITY` (0.8).
 pub(crate) const PRESSED_EMPHASIS: f32 = 0.68;
@@ -1462,6 +1488,458 @@ pub fn scrollable_style_from_theme(theme: &Theme, status: ScrollStatus) -> scrol
     scrollable_style(mode)(theme, status)
 }
 
+/// Docked sidebar and inspector split-pane surface: derived
+/// [`sidebar_surface`] fill, zero border, zero radius, zero shadow.
+pub fn sidebar_pane_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = sidebar_surface(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), Color::TRANSPARENT, 0.0, radius::NONE)
+}
+
+/// Top workspace/rail header bar: flat `background` fill, zero border, zero
+/// radius (callers render a full-width `1px` `divider_subtle` below it).
+pub fn header_bar_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = parse_hex(tokens.background);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), Color::TRANSPARENT, 0.0, radius::NONE)
+}
+
+/// Libadwaita boxed list / desktop card container: `surface` fill, `1px`
+/// [`card_border`], crisp `ADW_CARD_RADIUS` (`12px`), zero shadow.
+pub fn boxed_list_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = parse_hex(tokens.surface);
+    let ink = parse_hex(tokens.text_primary);
+    let border = card_border(mode);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_CARD_RADIUS)
+}
+
+/// Desktop capture card button with `ADW_CARD_RADIUS` (`12px`) and
+/// Essential Yellow processing hairline while Local AI runs.
+pub fn adw_processing_card_button_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let fill = parse_hex(if selected {
+        tokens.surface_raised
+    } else {
+        tokens.surface
+    });
+    let yellow_border = with_alpha(parse_hex(tokens.essential_yellow), 0.55);
+    let ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        let emphasis = status_emphasis(status);
+        button::Style {
+            background: Some(Background::Color(with_alpha(fill, emphasis))),
+            text_color: ink,
+            border: Border {
+                color: yellow_border,
+                width: 1.5,
+                radius: ADW_CARD_RADIUS.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Desktop capture card button with `ADW_CARD_RADIUS` (`12px`): `surface`
+/// fill (raised when selected), [`card_border`] idle, `divider_strong` on
+/// hover/selected, zero shadow.
+pub fn adw_card_button_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let fill = parse_hex(if selected {
+        tokens.surface_raised
+    } else {
+        tokens.surface
+    });
+    let idle_border = card_border(mode);
+    let strong_border = parse_hex(tokens.divider_strong);
+    let ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        let emphasis = status_emphasis(status);
+        button::Style {
+            background: Some(Background::Color(with_alpha(fill, emphasis))),
+            text_color: ink,
+            border: Border {
+                color: if selected
+                    || matches!(status, ButtonStatus::Hovered | ButtonStatus::Pressed)
+                {
+                    strong_border
+                } else {
+                    idle_border
+                },
+                width: 1.0,
+                radius: ADW_CARD_RADIUS.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Flat row hover/press button for `ActionRow` / `ExpanderRow` inside a
+/// `boxed_list`: transparent when idle & unselected, [`surface_inset`] when
+/// selected or hovered, deepened on press, zero border, concentric `corners`.
+pub fn adw_row_button_style_with_corners(
+    mode: ThemeMode,
+    selected: bool,
+    corners: RowCorners,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let inset = surface_inset(mode);
+    let pressed = mix_colors(inset, parse_hex(tokens.divider_strong), 0.35);
+    let ink = parse_hex(tokens.text_primary);
+    let radius = row_radius(corners);
+    move |_, status| {
+        let (background, text_color) = match status {
+            ButtonStatus::Active => (selected.then_some(Background::Color(inset)), ink),
+            ButtonStatus::Hovered => (Some(Background::Color(inset)), ink),
+            ButtonStatus::Pressed => (Some(Background::Color(pressed)), ink),
+            ButtonStatus::Disabled => (
+                selected.then_some(Background::Color(with_alpha(inset, 0.5))),
+                with_alpha(ink, 0.5),
+            ),
+        };
+        button::Style {
+            background,
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius,
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Flat row hover/press button for interior `ActionRow` / `ExpanderRow` items
+/// inside a `boxed_list` (zero radius).
+pub fn adw_row_button_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    adw_row_button_style_with_corners(mode, selected, RowCorners::None)
+}
+
+/// Clickable nested row button sitting inside `adw_expander_nested_style`
+/// (`surface_inset` fill), mixing toward `divider_strong` so selection,
+/// hover, and press stay clearly distinct with concentric corner rounding.
+pub fn adw_nested_row_button_style(
+    mode: ThemeMode,
+    selected: bool,
+    corners: RowCorners,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let inset = surface_inset(mode);
+    let strong = parse_hex(tokens.divider_strong);
+    let sel_fill = mix_colors(inset, strong, 0.22);
+    let hover_fill = mix_colors(inset, strong, 0.28);
+    let pressed_fill = mix_colors(inset, strong, 0.44);
+    let ink = parse_hex(tokens.text_primary);
+    let radius = row_radius(corners);
+    move |_, status| {
+        let (background, text_color) = match status {
+            ButtonStatus::Active => (selected.then_some(Background::Color(sel_fill)), ink),
+            ButtonStatus::Hovered => (Some(Background::Color(hover_fill)), ink),
+            ButtonStatus::Pressed => (Some(Background::Color(pressed_fill)), ink),
+            ButtonStatus::Disabled => (
+                selected.then_some(Background::Color(with_alpha(sel_fill, 0.5))),
+                with_alpha(ink, 0.5),
+            ),
+        };
+        button::Style {
+            background,
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius,
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Subtle recessed fill for expanded child rows inside an `ExpanderRow`,
+/// rounding the specified bottom/top corners concentrically with `boxed_list`.
+pub fn adw_expander_nested_style_with_corners(
+    mode: ThemeMode,
+    corners: RowCorners,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_inset(mode);
+    let ink = parse_hex(tokens.text_primary);
+    let radius = row_radius(corners);
+    move |_| container::Style {
+        text_color: Some(ink),
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius,
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Subtle recessed fill for interior expanded child rows inside an `ExpanderRow`.
+pub fn adw_expander_nested_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    adw_expander_nested_style_with_corners(mode, RowCorners::None)
+}
+
+/// Header bar matching `sidebar_surface` split panes (Settings rail and Inspector).
+pub fn adw_pane_header_bar_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = sidebar_surface(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), Color::TRANSPARENT, 0.0, radius::NONE)
+}
+
+/// Inset sub-panel inside a `boxed_list` or expander (`8px` radius).
+pub fn adw_inset_panel_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_inset(mode);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_TOGGLE_RADIUS)
+}
+
+/// Elevated floating panel (`12px` radius) for context menus, floating
+/// banners, and the standalone popup window.
+pub fn adw_floating_panel_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_elevated(mode);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_CARD_RADIUS)
+}
+
+/// Compact tooltip container (`6px` radius).
+pub fn adw_tooltip_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_elevated(mode);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::SMALL)
+}
+
+/// Hover-revealed overlay drawer matching the docked sidebar surface with a
+/// flat left window edge and `12px` right corners.
+pub fn adw_overlay_drawer_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = sidebar_surface(mode);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| container::Style {
+        text_color: Some(ink),
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: iced::border::right(ADW_CARD_RADIUS),
+        },
+        shadow: no_shadow(),
+        snap: false,
+    }
+}
+
+/// Media frame (`8px` radius) designed to nest concentrically inside `12px` cards.
+pub fn adw_media_frame_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = parse_hex(tokens.surface);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_TOGGLE_RADIUS)
+}
+
+/// Inline confirmation banner (`8px` radius) nested inside `12px` boxed lists.
+pub fn adw_confirmation_banner_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_elevated(mode);
+    let border = parse_hex(tokens.error);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_TOGGLE_RADIUS)
+}
+
+/// High-contrast ghost button painted on top of a solid `tokens.error` banner.
+pub fn on_error_ghost_button(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let ink = parse_hex(tokens_for(mode).accent_ink);
+    let hover_bg = with_alpha(ink, 0.14);
+    let pressed_bg = with_alpha(ink, 0.24);
+    move |_, status| {
+        let (background, text_color) = match status {
+            ButtonStatus::Active => (None, ink),
+            ButtonStatus::Hovered => (Some(Background::Color(hover_bg)), ink),
+            ButtonStatus::Pressed => (Some(Background::Color(pressed_bg)), ink),
+            ButtonStatus::Disabled => (None, with_alpha(ink, 0.5)),
+        };
+        button::Style {
+            background,
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: radius::SMALL.into(),
+            },
+            shadow: no_shadow(),
+            snap: false,
+        }
+    }
+}
+
+/// Recessed track container for `AdwToggleGroup`: [`surface_inset`] fill,
+/// `1px` [`card_border`], `ADW_TOGGLE_RADIUS` (`8px`).
+pub fn adw_toggle_group_track_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_inset(mode);
+    let border = card_border(mode);
+    let ink = parse_hex(tokens.text_primary);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, ADW_TOGGLE_RADIUS)
+}
+
+/// Segment button inside `AdwToggleGroup`: active uses [`highlight_fill`] /
+/// [`highlight_ink`] with `radius::SMALL` (`6px`); inactive is transparent at
+/// rest with subtle hover fill.
+pub fn adw_toggle_group_item_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let sel_fill = highlight_fill(mode);
+    let sel_ink = highlight_ink(mode);
+    let inset = surface_inset(mode);
+    let strong = parse_hex(tokens.divider_strong);
+    let hover_fill = mix_colors(inset, strong, 0.25);
+    let pressed_fill = mix_colors(inset, strong, 0.4);
+    let idle_ink = parse_hex(tokens.text_secondary);
+    let primary_ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        if selected {
+            let (fill, text_color) = match status {
+                ButtonStatus::Active => (sel_fill, sel_ink),
+                ButtonStatus::Hovered => (with_alpha(sel_fill, motion::HOVER_OPACITY), sel_ink),
+                ButtonStatus::Pressed => (mix_colors(sel_fill, sel_ink, 0.12), sel_ink),
+                ButtonStatus::Disabled => (with_alpha(sel_fill, 0.5), with_alpha(sel_ink, 0.5)),
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::SMALL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        } else {
+            let (background, text_color) = match status {
+                ButtonStatus::Active => (None, idle_ink),
+                ButtonStatus::Hovered => (Some(Background::Color(hover_fill)), primary_ink),
+                ButtonStatus::Pressed => (Some(Background::Color(pressed_fill)), primary_ink),
+                ButtonStatus::Disabled => (None, with_alpha(idle_ink, 0.5)),
+            };
+            button::Style {
+                background,
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::SMALL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        }
+    }
+}
+
+/// Unified GNOME-style navigation row for both the main sidebar and Settings
+/// category rail (`ADW_NAV_RADIUS = 8px`).
+pub fn adw_nav_row_style(
+    mode: ThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let active_fill = match mode {
+        ThemeMode::Light => parse_hex(tokens.surface),
+        ThemeMode::Dark | ThemeMode::ExtraDark => parse_hex(tokens.surface_raised),
+    };
+    let active_border = match mode {
+        ThemeMode::Light => card_border(mode),
+        ThemeMode::Dark | ThemeMode::ExtraDark => parse_hex(tokens.divider_strong),
+    };
+    let display_ink = parse_hex(tokens.text_display);
+    let primary_ink = parse_hex(tokens.text_primary);
+    let idle_ink = parse_hex(tokens.text_secondary);
+    let side_bg = sidebar_surface(mode);
+    let hover_fill = mix_colors(side_bg, primary_ink, 0.06);
+    let pressed_fill = mix_colors(side_bg, primary_ink, 0.11);
+    move |_, status| {
+        if active {
+            let emphasis = status_emphasis(status);
+            button::Style {
+                background: Some(Background::Color(with_alpha(active_fill, emphasis))),
+                text_color: display_ink,
+                border: Border {
+                    color: active_border,
+                    width: 1.0,
+                    radius: ADW_NAV_RADIUS.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        } else {
+            let (background, text_color) = match status {
+                ButtonStatus::Active => (None, idle_ink),
+                ButtonStatus::Hovered => (Some(Background::Color(hover_fill)), primary_ink),
+                ButtonStatus::Pressed => (Some(Background::Color(pressed_fill)), primary_ink),
+                ButtonStatus::Disabled => (None, with_alpha(idle_ink, 0.5)),
+            };
+            button::Style {
+                background,
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: ADW_NAV_RADIUS.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        }
+    }
+}
+
 /// Pick list field chrome: `surface` fill, 1px `divider_strong` hairline
 /// (`small` radius), `text_primary` value / `text_muted` placeholder /
 /// `text_secondary` handle. Hovered or open lifts the hairline to
@@ -2400,6 +2878,214 @@ mod tests {
                 svg_icon_style_interactive(idle_ink, hover_ink)(&theme, SvgStatus::Hovered).color,
                 Some(hover_ink)
             );
+        }
+    }
+
+    #[test]
+    fn adw_styles_are_token_derived_and_shadowless() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+            let theme = super::super::theme_for(mode);
+            let tokens = tokens_for(mode);
+
+            let side = sidebar_pane_style(mode)(&theme);
+            assert_eq!(
+                side.background,
+                Some(Background::Color(sidebar_surface(mode)))
+            );
+            assert_eq!(side.border.width, 0.0);
+            assert_eq!(side.border.radius, radius::NONE.into());
+            assert_eq!(side.shadow, no_shadow());
+
+            let hdr = header_bar_style(mode)(&theme);
+            assert_eq!(
+                hdr.background,
+                Some(Background::Color(hex(tokens.background)))
+            );
+            assert_eq!(hdr.border.width, 0.0);
+            assert_eq!(hdr.border.radius, radius::NONE.into());
+            assert_eq!(hdr.shadow, no_shadow());
+
+            let boxed = boxed_list_style(mode)(&theme);
+            assert_eq!(
+                boxed.background,
+                Some(Background::Color(hex(tokens.surface)))
+            );
+            assert_eq!(boxed.border.color, card_border(mode));
+            assert_eq!(boxed.border.width, 1.0);
+            assert_eq!(boxed.border.radius, ADW_CARD_RADIUS.into());
+            assert_eq!(boxed.shadow, no_shadow());
+
+            let card_idle = adw_card_button_style(mode, false)(&theme, ButtonStatus::Active);
+            let card_sel = adw_card_button_style(mode, true)(&theme, ButtonStatus::Active);
+            assert_eq!(card_idle.border.radius, ADW_CARD_RADIUS.into());
+            assert_eq!(card_sel.border.color, hex(tokens.divider_strong));
+            assert_eq!(card_idle.shadow, no_shadow());
+            assert_eq!(card_sel.shadow, no_shadow());
+
+            let proc_card =
+                adw_processing_card_button_style(mode, false)(&theme, ButtonStatus::Active);
+            assert_eq!(proc_card.border.radius, ADW_CARD_RADIUS.into());
+            assert_eq!(proc_card.border.width, 1.5);
+            assert_eq!(proc_card.shadow, no_shadow());
+
+            let row_idle = adw_row_button_style(mode, false)(&theme, ButtonStatus::Active);
+            let row_hover = adw_row_button_style(mode, false)(&theme, ButtonStatus::Hovered);
+            let row_sel = adw_row_button_style(mode, true)(&theme, ButtonStatus::Active);
+            assert_eq!(row_idle.background, None);
+            assert_eq!(
+                row_hover.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(
+                row_sel.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(row_idle.border.radius, radius::NONE.into());
+            assert_eq!(row_idle.shadow, no_shadow());
+
+            let nested = adw_expander_nested_style(mode)(&theme);
+            assert_eq!(
+                nested.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(nested.border.width, 0.0);
+            assert_eq!(nested.border.radius, radius::NONE.into());
+            assert_eq!(nested.shadow, no_shadow());
+
+            let track = adw_toggle_group_track_style(mode)(&theme);
+            assert_eq!(
+                track.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(track.border.color, card_border(mode));
+            assert_eq!(track.border.radius, ADW_TOGGLE_RADIUS.into());
+            assert_eq!(track.shadow, no_shadow());
+
+            let seg_on = adw_toggle_group_item_style(mode, true)(&theme, ButtonStatus::Active);
+            let seg_off = adw_toggle_group_item_style(mode, false)(&theme, ButtonStatus::Active);
+            assert_eq!(
+                seg_on.background,
+                Some(Background::Color(highlight_fill(mode)))
+            );
+            assert_eq!(seg_on.text_color, highlight_ink(mode));
+            assert_eq!(seg_on.border.radius, radius::SMALL.into());
+            assert_eq!(seg_off.background, None);
+            assert_eq!(seg_off.border.radius, radius::SMALL.into());
+            assert_eq!(seg_on.shadow, no_shadow());
+
+            let nav_on = adw_nav_row_style(mode, true)(&theme, ButtonStatus::Active);
+            let nav_off = adw_nav_row_style(mode, false)(&theme, ButtonStatus::Active);
+            let nav_off_hover = adw_nav_row_style(mode, false)(&theme, ButtonStatus::Hovered);
+            assert_eq!(nav_on.border.radius, ADW_NAV_RADIUS.into());
+            assert_eq!(nav_on.border.width, 1.0);
+            assert_eq!(nav_on.text_color, hex(tokens.text_display));
+            assert_eq!(nav_off.background, None);
+            assert!(nav_off_hover.background.is_some());
+            assert_eq!(nav_off.border.radius, ADW_NAV_RADIUS.into());
+            assert_eq!(nav_off.border.width, 0.0);
+            assert_eq!(nav_on.shadow, no_shadow());
+            assert_eq!(nav_off.shadow, no_shadow());
+
+            assert_eq!(
+                row_radius(RowCorners::None),
+                iced::border::Radius::default()
+            );
+            assert_eq!(
+                row_radius(RowCorners::Top),
+                iced::border::top(ADW_INNER_RADIUS)
+            );
+            assert_eq!(
+                row_radius(RowCorners::Bottom),
+                iced::border::bottom(ADW_INNER_RADIUS)
+            );
+            assert_eq!(
+                row_radius(RowCorners::Both),
+                iced::border::radius(ADW_INNER_RADIUS)
+            );
+
+            let row_top = adw_row_button_style_with_corners(mode, false, RowCorners::Top)(
+                &theme,
+                ButtonStatus::Pressed,
+            );
+            assert_eq!(row_top.border.radius, iced::border::top(ADW_INNER_RADIUS));
+            assert_eq!(row_top.shadow, no_shadow());
+
+            let nested_idle = adw_nested_row_button_style(mode, false, RowCorners::Bottom)(
+                &theme,
+                ButtonStatus::Active,
+            );
+            let nested_sel = adw_nested_row_button_style(mode, true, RowCorners::Bottom)(
+                &theme,
+                ButtonStatus::Active,
+            );
+            let nested_hov = adw_nested_row_button_style(mode, false, RowCorners::Bottom)(
+                &theme,
+                ButtonStatus::Hovered,
+            );
+            assert_eq!(nested_idle.background, None);
+            assert_ne!(
+                nested_sel.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_ne!(
+                nested_hov.background,
+                Some(Background::Color(surface_inset(mode)))
+            );
+            assert_eq!(
+                nested_sel.border.radius,
+                iced::border::bottom(ADW_INNER_RADIUS)
+            );
+            assert_eq!(nested_sel.shadow, no_shadow());
+
+            let nested_bottom =
+                adw_expander_nested_style_with_corners(mode, RowCorners::Bottom)(&theme);
+            assert_eq!(
+                nested_bottom.border.radius,
+                iced::border::bottom(ADW_INNER_RADIUS)
+            );
+            assert_eq!(nested_bottom.shadow, no_shadow());
+
+            let pane_hdr = adw_pane_header_bar_style(mode)(&theme);
+            assert_eq!(
+                pane_hdr.background,
+                Some(Background::Color(sidebar_surface(mode)))
+            );
+            assert_eq!(pane_hdr.shadow, no_shadow());
+
+            let inset_panel = adw_inset_panel_style(mode)(&theme);
+            assert_eq!(inset_panel.border.radius, ADW_TOGGLE_RADIUS.into());
+            assert_eq!(inset_panel.shadow, no_shadow());
+
+            let float_panel = adw_floating_panel_style(mode)(&theme);
+            assert_eq!(float_panel.border.radius, ADW_CARD_RADIUS.into());
+            assert_eq!(float_panel.shadow, no_shadow());
+
+            let tip = adw_tooltip_style(mode)(&theme);
+            assert_eq!(tip.border.radius, radius::SMALL.into());
+            assert_eq!(tip.shadow, no_shadow());
+
+            let drawer = adw_overlay_drawer_style(mode)(&theme);
+            assert_eq!(
+                drawer.background,
+                Some(Background::Color(sidebar_surface(mode)))
+            );
+            assert_eq!(drawer.border.radius, iced::border::right(ADW_CARD_RADIUS));
+            assert_eq!(drawer.shadow, no_shadow());
+
+            let media = adw_media_frame_style(mode)(&theme);
+            assert_eq!(media.border.radius, ADW_TOGGLE_RADIUS.into());
+            assert_eq!(media.shadow, no_shadow());
+
+            let confirm = adw_confirmation_banner_style(mode)(&theme);
+            assert_eq!(confirm.border.radius, ADW_TOGGLE_RADIUS.into());
+            assert_eq!(confirm.border.color, hex(tokens.error));
+            assert_eq!(confirm.shadow, no_shadow());
+
+            let err_ghost = on_error_ghost_button(mode)(&theme, ButtonStatus::Hovered);
+            assert_eq!(err_ghost.text_color, hex(tokens.accent_ink));
+            assert_eq!(err_ghost.border.radius, radius::SMALL.into());
+            assert!(err_ghost.background.is_some());
+            assert_eq!(err_ghost.shadow, no_shadow());
         }
     }
 }

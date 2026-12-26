@@ -1,7 +1,7 @@
-//! Right-side Detail Inspector: clean sentence-case header with pack-aware
-//! action bar (`Edit`, `Copy`, `Share`, `Trash`), uniform `surface_panel`
-//! cards with `card_header`s for Summary, Tags, Original / Media / Links,
-//! Tasks, Related, and Collections.
+//! Right-side Detail Inspector: clean sentence-case pane header with
+//! pack-aware action bar (`Edit`, `Copy`, `Share`, `Trash`) and uniform
+//! `adw::preferences_group` sections for Summary, Tags, Original / Media /
+//! Links, Tasks, Related, and Collections.
 //!
 //! Never renders fabricated screenshot pixels or fake audio playback — voice
 //! memos show honest missing-audio fallback when the WAV file is unavailable,
@@ -11,26 +11,29 @@
 use std::path::Path;
 
 use iced::ContentFit;
-use iced::widget::{Column, Row, Space, button, column, container, image, slider, text};
+use iced::widget::scrollable::Direction as ScrollDirection;
+use iced::widget::{
+    Column, Row, Space, button, column, container, image, scrollable, slider, text,
+};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
     self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, ShareFormat,
     TaskStatus, ThemeMode, format_mm_ss,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated_pack,
-    clickable_chip, edit_icon_button_pack, icon_label_button, labeled_input, svg_icon,
-    svg_icon_button, toggle_switch, trash_icon_button_pack,
+    clickable_chip, icon_label_button, labeled_input, svg_icon, svg_icon_button,
 };
 use crate::ui::components::feedback::ai_processing_badge;
-use crate::ui::components::surfaces::{card_header, divider_subtle, section_card};
+use crate::ui::components::surfaces::{adw_media_frame, divider_subtle};
 use crate::ui::icons::UiIcon;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{AI_PROCESSING_STATUS, kind_title, list_row_button, meta_row, owned_row, scroll_body};
+use super::{AI_PROCESSING_STATUS, kind_title, meta_row, owned_row};
 
 /// Fixed width for the Play/Pause button so toggling never shifts the row.
 const AUDIO_TOGGLE_WIDTH: f32 = 96.0;
@@ -171,19 +174,12 @@ pub fn inspector_with_motion<'a>(
     let editing = state.inline_edit.editing_capture_id.as_deref() == Some(capture.id.as_str());
     let title_text = display_capture_title(&capture.title);
 
-    // Clean sentence-case capture title header + pack-aware Close button.
-    let mut header_children: Vec<Element<'static, AppMessage>> = vec![
-        text(title_text.clone())
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::LG)
-            .color(parse_hex(tokens.text_display))
-            .width(Length::Fill)
-            .into(),
-    ];
+    // Pinned `52px` header bar matching the shell header grammar.
+    let mut trailing_items: Vec<Element<'static, AppMessage>> = Vec::new();
     if capture.ai_status == AI_PROCESSING_STATUS {
-        header_children.push(ai_processing_badge(mode, "AI PROCESSING"));
+        trailing_items.push(ai_processing_badge(mode, "AI PROCESSING"));
     }
-    header_children.push(button_with_tooltip(
+    trailing_items.push(button_with_tooltip(
         mode,
         svg_icon_button(
             mode,
@@ -196,72 +192,101 @@ pub fn inspector_with_motion<'a>(
         ),
         "Close",
     ));
-    let header = owned_row(header_children)
-        .align_y(Alignment::Center)
-        .spacing(spacing::SM)
-        .width(Length::Fill);
+    let header = adw::pane_header_bar(
+        mode,
+        title_text.clone(),
+        None,
+        Some(
+            Row::with_children(trailing_items)
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .into(),
+        ),
+    );
 
-    // Top action bar: Edit · Copy · Share · Trash (hidden mid-edit).
-    let action_bar = owned_row(vec![
-        edit_icon_button_pack(
-            mode,
-            pack,
-            Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
-                capture.id.clone(),
-            ))),
-        ),
-        button_with_tooltip(
-            mode,
-            svg_icon_button(
+    // Top action bar: uniform 32x32 Edit · Copy · Share · Trash (hidden mid-edit).
+    let action_bar = container(
+        owned_row(vec![
+            button_with_tooltip(
                 mode,
-                pack,
-                UiIcon::Copy,
-                false,
-                16.0,
-                ButtonVariant::Ghost,
-                Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                    capture_id: capture.id.clone(),
-                    format: ShareFormat::Plaintext,
-                })),
+                svg_icon_button(
+                    mode,
+                    pack,
+                    UiIcon::Edit,
+                    false,
+                    16.0,
+                    ButtonVariant::Ghost,
+                    Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
+                        capture.id.clone(),
+                    ))),
+                ),
+                "Edit capture",
             ),
-            "Copy",
-        ),
-        button_with_tooltip(
-            mode,
-            svg_icon_button(
+            button_with_tooltip(
                 mode,
-                pack,
-                UiIcon::ShareUpload,
-                false,
-                16.0,
-                ButtonVariant::Ghost,
-                Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                    capture_id: capture.id.clone(),
-                    format: ShareFormat::Markdown,
-                })),
+                svg_icon_button(
+                    mode,
+                    pack,
+                    UiIcon::Copy,
+                    false,
+                    16.0,
+                    ButtonVariant::Ghost,
+                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
+                        capture_id: capture.id.clone(),
+                        format: ShareFormat::Plaintext,
+                    })),
+                ),
+                "Copy",
             ),
-            "Share as Markdown",
-        ),
-        Space::new().width(Length::Fill).into(),
-        trash_icon_button_pack(
-            mode,
-            pack,
-            Some(AppMessage::Capture(CaptureMessage::TrashCapture(
-                capture.id.clone(),
-            ))),
-        ),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::XS)
+            button_with_tooltip(
+                mode,
+                svg_icon_button(
+                    mode,
+                    pack,
+                    UiIcon::ShareUpload,
+                    false,
+                    16.0,
+                    ButtonVariant::Ghost,
+                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
+                        capture_id: capture.id.clone(),
+                        format: ShareFormat::Markdown,
+                    })),
+                ),
+                "Share as Markdown",
+            ),
+            Space::new().width(Length::Fill).into(),
+            button_with_tooltip(
+                mode,
+                svg_icon_button(
+                    mode,
+                    pack,
+                    UiIcon::Delete,
+                    false,
+                    16.0,
+                    ButtonVariant::Ghost,
+                    Some(AppMessage::Capture(CaptureMessage::TrashCapture(
+                        capture.id.clone(),
+                    ))),
+                ),
+                "Move to Trash",
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(spacing::XS)
+        .width(Length::Fill),
+    )
+    .padding([spacing::XS, spacing::MD])
     .width(Length::Fill);
 
-    // Summary card — omitted when blank or merely repeating the header title.
+    // Summary group — omitted when blank or merely repeating the header title.
     let summary_trimmed = capture.summary.trim();
     let summary_card: Option<Element<'static, AppMessage>> =
         if !summary_trimmed.is_empty() && summary_trimmed != title_text.trim() {
-            Some(section_card(
+            Some(adw::preferences_group_custom(
                 mode,
-                card_header(mode, "Summary", None),
+                "Summary",
+                None,
+                None,
                 text(summary_trimmed.to_owned())
                     .font(UI_FONT)
                     .size(typography::BODY)
@@ -273,7 +298,7 @@ pub fn inspector_with_motion<'a>(
             None
         };
 
-    // Compact monochrome tag chip card (omitted when untagged).
+    // Compact monochrome tag chip group (omitted when untagged).
     let tag_chips: Option<Element<'static, AppMessage>> = if capture.tags.is_empty() {
         None
     } else {
@@ -289,22 +314,26 @@ pub fn inspector_with_motion<'a>(
                 )
             })
             .collect();
-        Some(section_card(
+        Some(adw::preferences_group_custom(
             mode,
-            card_header(mode, "Tags", None),
+            "Tags",
+            None,
+            None,
             Row::with_children(chips).spacing(spacing::XS).wrap().into(),
         ))
     };
 
-    // Inline edit mode: swaps Original card to title/body inputs; Save is
+    // Inline edit mode: swaps Original group to title/body inputs; Save is
     // disabled when both title and body drafts are empty.
     let original: Element<'a, AppMessage> = if editing {
         let can_save = !state.inline_edit.edit_title_draft.trim().is_empty()
             || !state.inline_edit.edit_body_draft.trim().is_empty();
         let save_action = can_save.then_some(AppMessage::Capture(CaptureMessage::SaveCaptureEdit));
-        section_card(
+        adw::preferences_group_custom(
             mode,
-            card_header(mode, "Edit capture", None),
+            "Edit capture",
+            None,
+            None,
             column![
                 labeled_input(
                     mode,
@@ -416,14 +445,14 @@ pub fn inspector_with_motion<'a>(
                     .width(Length::Fill)
                     .content_fit(ContentFit::Contain),
             )
-            .clip(true)
-            .style(styles::media_frame_style(mode));
+            .padding(1.0)
+            .clip(true);
             original_body = original_body.push(button_with_tooltip(
                 mode,
                 button(preview)
                     .width(Length::Fill)
                     .padding(0)
-                    .style(styles::ghost_button(mode))
+                    .style(styles::adw_card_button_style(mode, false))
                     .on_press(trigger)
                     .into(),
                 "View full image",
@@ -438,29 +467,32 @@ pub fn inspector_with_motion<'a>(
                     .is_none()
             {
                 original_body = original_body.push(
-                    container(
-                        column![
-                            svg_icon(
-                                pack,
-                                UiIcon::ShareImage,
-                                false,
-                                20.0,
-                                parse_hex(tokens.text_muted),
-                            ),
-                            text("Image unavailable")
-                                .font(UI_FONT)
-                                .size(typography::SMALL)
-                                .color(parse_hex(tokens.text_muted)),
-                        ]
-                        .spacing(spacing::XS)
-                        .align_x(Alignment::Center),
+                    adw_media_frame(
+                        mode,
+                        container(
+                            column![
+                                svg_icon(
+                                    pack,
+                                    UiIcon::ShareImage,
+                                    false,
+                                    20.0,
+                                    parse_hex(tokens.text_muted),
+                                ),
+                                text("Image unavailable")
+                                    .font(UI_FONT)
+                                    .size(typography::SMALL)
+                                    .color(parse_hex(tokens.text_muted)),
+                            ]
+                            .spacing(spacing::XS)
+                            .align_x(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fixed(96.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .padding(spacing::MD),
                     )
-                    .width(Length::Fill)
-                    .height(Length::Fixed(96.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .padding(spacing::MD)
-                    .style(styles::media_frame_style(mode)),
+                    .width(Length::Fill),
                 );
             }
             if let Some(caption) = &capture.image_caption {
@@ -515,9 +547,11 @@ pub fn inspector_with_motion<'a>(
                 );
             }
         }
-        section_card(
+        adw::preferences_group_custom(
             mode,
-            card_header(mode, "Original", Some(kind_badge)),
+            "Original",
+            None,
+            Some(kind_badge),
             original_body.into(),
         )
     };
@@ -525,27 +559,28 @@ pub fn inspector_with_motion<'a>(
     let linked: Vec<&crate::app::SpaceTask> = app::tasks_for_capture(state, &capture.id);
     let task_rows: Vec<Element<'static, AppMessage>> = if linked.is_empty() {
         vec![
-            text("No tasks linked to this capture.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
+            container(
+                text("No tasks linked to this capture.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
         ]
     } else {
         linked
             .iter()
-            .enumerate()
-            .map(|(index, task)| {
+            .map(|task| {
                 let completed = task.status == TaskStatus::Completed;
                 let ink = parse_hex(if completed {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 });
-                let row = list_row_button(
-                    mode,
-                    false,
+                let toggle = button(
                     Column::with_children(vec![
                         Row::with_children(vec![
                             checkbox_glyph_animated_pack(
@@ -561,7 +596,7 @@ pub fn inspector_with_motion<'a>(
                                 .into(),
                         ])
                         .align_y(Alignment::Center)
-                        .spacing(spacing::MD)
+                        .spacing(spacing::SM)
                         .into(),
                         container(
                             text(task.due_label.clone())
@@ -579,42 +614,45 @@ pub fn inspector_with_motion<'a>(
                             top: 0.0,
                             right: 0.0,
                             bottom: 0.0,
-                            left: 34.0,
+                            left: 24.0,
                         })
                         .into(),
                     ])
-                    .spacing(spacing::XS),
-                    Some(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
-                        task.id.clone(),
-                    ))),
-                );
-                let row = owned_row(vec![
-                    row,
-                    button_with_tooltip(
-                        mode,
-                        svg_icon_button(
+                    .spacing(2.0)
+                    .width(Length::Fill),
+                )
+                .padding([spacing::SM, spacing::SM])
+                .width(Length::Fill)
+                .style(styles::list_row_button_style(mode, false))
+                .on_press(AppMessage::Capture(CaptureMessage::ToggleTaskComplete(
+                    task.id.clone(),
+                )));
+                container(
+                    owned_row(vec![
+                        toggle.into(),
+                        button_with_tooltip(
                             mode,
-                            pack,
-                            UiIcon::Delete,
-                            false,
-                            15.0,
-                            ButtonVariant::Ghost,
-                            Some(AppMessage::Capture(CaptureMessage::DeleteTask(
-                                task.id.clone(),
-                            ))),
+                            svg_icon_button(
+                                mode,
+                                pack,
+                                UiIcon::Delete,
+                                false,
+                                15.0,
+                                ButtonVariant::Ghost,
+                                Some(AppMessage::Capture(CaptureMessage::DeleteTask(
+                                    task.id.clone(),
+                                ))),
+                            ),
+                            "Delete task",
                         ),
-                        "Delete task",
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(spacing::SM);
-                if index > 0 {
-                    column![divider_subtle(mode), row]
-                        .spacing(spacing::XS)
-                        .into()
-                } else {
-                    row.into()
-                }
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::XS)
+                    .width(Length::Fill),
+                )
+                .padding([spacing::XS, spacing::SM])
+                .width(Length::Fill)
+                .into()
             })
             .collect()
     };
@@ -629,132 +667,137 @@ pub fn inspector_with_motion<'a>(
                 .into(),
         )
     };
-    let tasks = section_card(
-        mode,
-        card_header(mode, "Tasks", tasks_count),
-        Column::with_children(task_rows)
-            .spacing(spacing::XS)
-            .width(Length::Fill)
-            .into(),
-    );
+    let tasks = adw::preferences_group(mode, "Tasks", None, tasks_count, task_rows);
 
     let related_captures = app::related_captures(state, &capture.id);
-    let related_body: Element<'static, AppMessage> = if related_captures.is_empty() {
-        text("Nothing related yet.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_muted))
+    let related_rows: Vec<Element<'static, AppMessage>> = if related_captures.is_empty() {
+        vec![
+            container(
+                text("Nothing related yet.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
             .width(Length::Fill)
-            .into()
+            .into(),
+        ]
     } else {
-        let rows: Vec<Element<AppMessage>> = related_captures
+        let total_related = related_captures.len();
+        related_captures
             .iter()
             .enumerate()
-            .map(|(index, other)| {
-                let row = list_row_button(
-                    mode,
-                    state.selected_capture.as_deref() == Some(other.id.as_str()),
-                    Column::with_children(vec![
-                        meta_row(mode, kind_title(other.kind), other.created_label.clone()).into(),
-                        text(display_capture_title(&other.title))
-                            .font(UI_FONT_SEMIBOLD)
-                            .size(typography::SMALL)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(spacing::XS),
-                    Some(AppMessage::Capture(CaptureMessage::SelectCapture(
-                        other.id.clone(),
-                    ))),
-                );
-                if index > 0 {
-                    column![divider_subtle(mode), row]
-                        .spacing(spacing::XS)
-                        .into()
-                } else {
-                    row
-                }
-            })
-            .collect();
-        column(rows).spacing(spacing::XS).width(Length::Fill).into()
-    };
-    let related = section_card(mode, card_header(mode, "Related", None), related_body);
-
-    let collections = section_card(
-        mode,
-        card_header(mode, "Collections", None),
-        Column::with_children(
-            state
-                .collections
-                .iter()
-                .map(|collection| {
-                    if collection.smart {
-                        let members = app::captures_in_collection(state, &collection.id).len();
+            .map(|(idx, other)| {
+                let is_sel = state.selected_capture.as_deref() == Some(other.id.as_str());
+                button(
+                    container(
                         Column::with_children(vec![
-                            text(collection.name.clone())
+                            meta_row(mode, kind_title(other.kind), other.created_label.clone())
+                                .into(),
+                            text(display_capture_title(&other.title))
                                 .font(UI_FONT_SEMIBOLD)
                                 .size(typography::SMALL)
                                 .color(parse_hex(tokens.text_primary))
                                 .width(Length::Fill)
                                 .into(),
-                            text(format!(
-                                "rule '{}' · {} live · read-only",
-                                collection.rule.as_deref().unwrap_or("auto"),
-                                members
-                            ))
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .width(Length::Fill)
-                            .into(),
                         ])
-                        .spacing(spacing::XS)
-                        .width(Length::Fill)
-                        .into()
-                    } else {
-                        let capture_id = capture.id.clone();
-                        let collection_id = collection.id.clone();
-                        toggle_switch(
-                            mode,
-                            collection.name.clone(),
-                            capture.collection_ids.iter().any(|id| id == &collection_id),
-                            move |_| {
-                                AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
-                                    capture_id: capture_id.clone(),
-                                    collection_id: collection_id.clone(),
-                                })
-                            },
-                        )
-                        .width(Length::Fill)
-                        .into()
-                    }
-                })
-                .collect::<Vec<Element<AppMessage>>>(),
-        )
-        .spacing(spacing::XS)
-        .width(Length::Fill)
-        .into(),
-    );
+                        .spacing(2.0),
+                    )
+                    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                    .width(Length::Fill),
+                )
+                .padding(0.0)
+                .width(Length::Fill)
+                .style(styles::adw_row_button_style_with_corners(
+                    mode,
+                    is_sel,
+                    adw::row_corners(idx, total_related),
+                ))
+                .on_press(AppMessage::Capture(CaptureMessage::SelectCapture(
+                    other.id.clone(),
+                )))
+                .into()
+            })
+            .collect()
+    };
+    let related = adw::preferences_group(mode, "Related", None, None, related_rows);
 
-    let mut sections: Vec<Element<'a, AppMessage>> = vec![header.into()];
-    if !editing {
-        sections.push(action_bar.into());
-    }
+    let collection_rows: Vec<Element<'a, AppMessage>> = state
+        .collections
+        .iter()
+        .map(|collection| {
+            if collection.smart {
+                let members = app::captures_in_collection(state, &collection.id).len();
+                adw::action_row(
+                    mode,
+                    collection.name.clone(),
+                    Some(
+                        format!(
+                            "rule '{}' · {} live · read-only",
+                            collection.rule.as_deref().unwrap_or("auto"),
+                            members
+                        )
+                        .into(),
+                    ),
+                    None,
+                    None,
+                )
+            } else {
+                let capture_id = capture.id.clone();
+                let collection_id = collection.id.clone();
+                adw::switch_row(
+                    mode,
+                    collection.name.clone(),
+                    None,
+                    capture.collection_ids.iter().any(|id| id == &collection_id),
+                    None,
+                    true,
+                    move |_| {
+                        AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
+                            capture_id: capture_id.clone(),
+                            collection_id: collection_id.clone(),
+                        })
+                    },
+                )
+            }
+        })
+        .collect();
+    let collections = adw::preferences_group(mode, "Collections", None, None, collection_rows);
+
+    let mut body_sections: Vec<Element<'a, AppMessage>> = Vec::new();
     if let Some(summary) = summary_card {
-        sections.push(summary);
+        body_sections.push(summary);
     }
     if let Some(tags) = tag_chips {
-        sections.push(tags);
+        body_sections.push(tags);
     }
-    sections.push(original);
-    sections.push(tasks);
-    sections.push(related);
+    body_sections.push(original);
+    body_sections.push(tasks);
+    body_sections.push(related);
     if !state.collections.is_empty() {
-        sections.push(collections);
+        body_sections.push(collections);
     }
 
-    scroll_body(Column::with_children(sections).spacing(spacing::MD))
+    let scroll = scrollable(
+        container(Column::with_children(body_sections).spacing(spacing::MD))
+            .padding(spacing::MD)
+            .width(Length::Fill),
+    )
+    .direction(ScrollDirection::Vertical(styles::thin_scrollbar()))
+    .style(styles::scrollable_style(mode))
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let mut shell = column![header].spacing(0.0);
+    if !editing {
+        shell = shell.push(action_bar).push(divider_subtle(mode));
+    }
+    shell
+        .push(scroll)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]

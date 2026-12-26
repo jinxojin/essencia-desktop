@@ -9,10 +9,11 @@ use crate::app::{IconPack, ThemeMode, ToastTone};
 use crate::ui::icons::{PicaPose, UiIcon, mascot_bytes};
 use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{
-    ai_badge_style, ai_dot_style, confirmation_banner_style, ghost_button, mascot_container_style,
-    no_shadow, segment_cell_style, toast_container_style,
+    ADW_TOGGLE_RADIUS, adw_confirmation_banner_style, ai_badge_style, ai_dot_style, ghost_button,
+    mascot_container_style, no_shadow, on_error_ghost_button, segment_cell_style,
+    toast_container_style,
 };
-use crate::ui::theme::{parse_hex, radius, spacing, tokens_for, typography};
+use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
 use iced::widget::{Space, button, column, container, row, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Pixels, Theme};
@@ -82,6 +83,7 @@ pub fn segmented_bar<'a, Message: Clone + 'a>(
             .collect::<Vec<Element<'a, Message>>>(),
     )
     .spacing(spacing::XS)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -94,15 +96,17 @@ pub fn status_indicator<'a, Message: Clone + 'a>(
     row![
         text(state.shape_glyph())
             .font(UI_FONT)
-            .size(typography::MD)
-            .color(state.indicator_color(mode)),
+            .size(typography::SMALL)
+            .color(state.indicator_color(mode))
+            .align_y(Alignment::Center),
         text(state.label())
             .font(UI_FONT_SEMIBOLD)
             .size(typography::CAPTION)
-            .color(state.indicator_color(mode)),
+            .color(state.indicator_color(mode))
+            .align_y(Alignment::Center),
     ]
-    .spacing(spacing::SM)
-    .align_y(iced::Alignment::Center)
+    .spacing(spacing::XS)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -263,7 +267,7 @@ pub fn error_banner_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Styl
             border: Border {
                 color: fill,
                 width: 1.0,
-                radius: radius::MEDIUM.into(),
+                radius: ADW_TOGGLE_RADIUS.into(),
             },
             shadow: no_shadow(),
             snap: false,
@@ -280,12 +284,18 @@ pub fn error_banner<'a, Message: Clone + 'a>(
         row![
             text(ComponentState::Error.shape_glyph())
                 .font(UI_FONT_SEMIBOLD)
-                .size(typography::MD),
-            text(message).font(UI_FONT_SEMIBOLD).size(typography::BODY),
+                .size(typography::SMALL)
+                .align_y(Alignment::Center),
+            text(message)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
         ]
         .spacing(spacing::SM)
-        .align_y(iced::Alignment::Center),
+        .align_y(Alignment::Center),
     )
+    .width(Length::Fill)
     .padding([spacing::SMD, spacing::MD])
     .style(error_banner_style(mode))
     .into()
@@ -317,6 +327,49 @@ pub fn compact_copy_button<'a, Message: Clone + 'a>(
     compact_copy_icon_button(mode, IconPack::default(), Some(on_copy))
 }
 
+/// [`error_banner`] plus a pack-aware high-contrast copy icon button on the
+/// red banner (`on_error_ghost_button` + `accent_ink` glyph).
+pub fn copyable_error_banner_with_pack<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    message: &'a str,
+    on_copy: Message,
+) -> Element<'a, Message> {
+    let ink = parse_hex(tokens_for(mode).accent_ink);
+    let copy_btn = button(
+        container(svg_icon(pack, UiIcon::Copy, false, 15.0, ink))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(COMPACT_CLOSE_SIZE)
+    .height(COMPACT_CLOSE_SIZE)
+    .padding(0)
+    .style(on_error_ghost_button(mode))
+    .on_press(on_copy);
+    container(
+        row![
+            text(ComponentState::Error.shape_glyph())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_y(Alignment::Center),
+            text(message)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+            copy_btn,
+        ]
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SMD, spacing::MD])
+    .style(error_banner_style(mode))
+    .into()
+}
+
 /// [`error_banner`] plus a compact "Copy" button that sends `on_copy`
 /// (typically `AppMessage::CopyToClipboard`). `error_banner` itself stays
 /// untouched for callers and tests that have no copy affordance.
@@ -325,23 +378,7 @@ pub fn copyable_error_banner<'a, Message: Clone + 'a>(
     message: &'a str,
     on_copy: Message,
 ) -> Element<'a, Message> {
-    container(
-        row![
-            text(ComponentState::Error.shape_glyph())
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::MD),
-            text(message)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .width(Length::Fill),
-            compact_copy_button(mode, on_copy),
-        ]
-        .spacing(spacing::SM)
-        .align_y(iced::Alignment::Center),
-    )
-    .padding([spacing::SMD, spacing::MD])
-    .style(error_banner_style(mode))
-    .into()
+    copyable_error_banner_with_pack(mode, IconPack::default(), message, on_copy)
 }
 
 /// Shared inline two-step confirmation banner: warning title and copy above a
@@ -388,7 +425,7 @@ pub fn confirmation_banner<'a, Message: Clone + 'a>(
     )
     .width(Length::Fill)
     .padding([spacing::SMD, spacing::MD])
-    .style(confirmation_banner_style(mode))
+    .style(adw_confirmation_banner_style(mode))
     .into()
 }
 
@@ -415,13 +452,21 @@ pub fn error_banner_with_actions<'a, Message: Clone + 'a>(
     if let Some((label, msg)) = action {
         r = r.push(
             button(
-                text(label)
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::CAPTION)
-                    .color(ink),
+                container(
+                    text(label)
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::CAPTION)
+                        .color(ink)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([spacing::XS, spacing::SM])
-            .style(ghost_button(mode))
+            .height(Length::Fixed(COMPACT_CLOSE_SIZE))
+            .padding([0.0, spacing::SM])
+            .style(on_error_ghost_button(mode))
             .on_press(msg),
         );
     }
@@ -437,7 +482,7 @@ pub fn error_banner_with_actions<'a, Message: Clone + 'a>(
             .width(COMPACT_CLOSE_SIZE)
             .height(COMPACT_CLOSE_SIZE)
             .padding(0)
-            .style(ghost_button(mode))
+            .style(on_error_ghost_button(mode))
             .on_press(dismiss_msg),
         );
     }
@@ -484,12 +529,20 @@ pub fn toast_card<'a, Message: Clone + 'a>(
     if let Some((label, msg)) = action {
         header = header.push(
             button(
-                text(label)
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_primary)),
+                container(
+                    text(label)
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_primary))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([spacing::XS, spacing::SM])
+            .height(Length::Fixed(COMPACT_CLOSE_SIZE))
+            .padding([0.0, spacing::SM])
             .style(ghost_button(mode))
             .on_press(msg),
         );
@@ -540,12 +593,17 @@ pub fn ai_processing_badge<'a, Message: Clone + 'a>(
         row![
             container(Space::new().width(AI_DOT_SIZE).height(AI_DOT_SIZE))
                 .style(ai_dot_style(mode)),
-            text(label).font(UI_FONT_SEMIBOLD).size(typography::CAPTION),
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::CAPTION)
+                .align_y(Alignment::Center),
         ]
         .spacing(spacing::SM)
-        .align_y(iced::Alignment::Center),
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SMD])
+    .height(Length::Fixed(24.0))
+    .align_y(Alignment::Center)
+    .padding([0.0, spacing::SM])
     .style(ai_badge_style(mode))
     .into()
 }
@@ -554,7 +612,7 @@ pub fn ai_processing_badge<'a, Message: Clone + 'a>(
 mod tests {
     use super::*;
     use crate::app::AppMessage;
-    use crate::ui::theme::theme_for;
+    use crate::ui::theme::{radius, theme_for};
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
 
@@ -658,7 +716,7 @@ mod tests {
         for mode in MODES {
             let theme = theme_for(mode);
             let tokens = tokens_for(mode);
-            let style = confirmation_banner_style(mode)(&theme);
+            let style = crate::ui::theme::styles::confirmation_banner_style(mode)(&theme);
             assert_eq!(
                 style.background,
                 Some(Background::Color(parse_hex(tokens.surface_raised)))

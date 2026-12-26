@@ -15,12 +15,11 @@ use iced::widget::{Column, Row, Space, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{AppMessage, AppState, CaptureMessage, SidebarMode, ThemeMode, WorkspaceView};
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, icon_label_button, search_icon_button_pack, sidebar_dock_button,
 };
-use crate::ui::components::surfaces::{
-    divider_subtle, sidebar_nav_pill_item, sidebar_nav_pill_item_with_badge,
-};
+use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::MONO_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
@@ -64,6 +63,7 @@ pub fn trash_count_badge(mode: ThemeMode, count: usize) -> Option<Element<'stati
             .font(MONO_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
+            .align_y(Alignment::Center)
             .into(),
     )
 }
@@ -116,58 +116,73 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
     .spacing(spacing::SM)
     .align_y(Alignment::Center);
 
-    // Main destinations with Mobile-parity filled highlight pill when active
-    // and pack-aware active/inactive icon pairs.
+    // Main destinations using unified GNOME HIG navigation rows with
+    // pack-aware active/inactive icon pairs.
     let nav_children: Vec<Element<'static, AppMessage>> = SIDEBAR_NAV_VIEWS
         .iter()
         .map(|view| {
-            let item = if *view == WorkspaceView::Trash {
-                sidebar_nav_pill_item_with_badge(
-                    mode,
-                    pack,
-                    nav_icon(*view),
-                    view_label(*view),
-                    state.view == *view,
-                    Some(AppMessage::SelectNav(*view)),
-                    trash_count_badge(mode, state.trashed_captures.len()),
-                )
+            let badge = if *view == WorkspaceView::Trash {
+                trash_count_badge(mode, state.trashed_captures.len())
             } else {
-                sidebar_nav_pill_item(
-                    mode,
-                    pack,
-                    nav_icon(*view),
-                    view_label(*view),
-                    state.view == *view,
-                    Some(AppMessage::SelectNav(*view)),
-                )
+                None
             };
-            item.width(Length::Fill).into()
+            adw::nav_row(
+                mode,
+                pack,
+                nav_icon(*view),
+                view_label(*view),
+                state.view == *view,
+                badge,
+                Some(AppMessage::SelectNav(*view)),
+            )
+            .into()
         })
         .collect();
     let nav = Column::with_children(nav_children).spacing(spacing::XS);
 
-    let settings_item = sidebar_nav_pill_item(
+    let settings_item = adw::nav_row(
         mode,
         pack,
         nav_icon(WorkspaceView::Settings),
         view_label(WorkspaceView::Settings),
         state.view == WorkspaceView::Settings,
+        None,
         Some(AppMessage::SelectNav(WorkspaceView::Settings)),
-    )
-    .width(Length::Fill);
+    );
 
-    column![
-        brand,
-        action_row,
-        divider_subtle(mode),
-        nav,
-        container(Space::new()).height(Length::Fill),
-        divider_subtle(mode),
-        settings_item,
-    ]
-    .spacing(spacing::MD)
-    .height(Length::Fill)
-    .align_x(Alignment::Start)
+    let header = container(brand)
+        .width(Length::Fill)
+        .height(Length::Fixed(adw::HEADER_BAR_HEIGHT))
+        .padding([0.0, spacing::MD])
+        .align_y(Alignment::Center);
+
+    let body = container(
+        column![
+            action_row,
+            nav,
+            container(Space::new()).height(Length::Fill),
+            divider_subtle(mode),
+            settings_item,
+        ]
+        .spacing(spacing::SMD)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start),
+    )
+    .padding(iced::Padding {
+        top: spacing::SMD,
+        right: spacing::SMD,
+        bottom: spacing::MD,
+        left: spacing::SMD,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    column![header, divider_subtle(mode), body]
+        .spacing(0.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start)
 }
 
 #[cfg(test)]

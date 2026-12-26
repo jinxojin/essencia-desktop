@@ -8,47 +8,20 @@ use crate::app::{
     AppMessage, AppState, CaptureMessage, GlobalHotkeyAction, GlobalHotkeyBackend, HotkeyAction,
     HotkeyMessage, ThemeMode, WorkspaceView,
 };
-use crate::ui::components::controls::{ButtonVariant, action_button, chip, pill_toggle_switch};
+use crate::ui::components::adw;
+use crate::ui::components::controls::{
+    ButtonVariant, COMPACT_BUTTON_HEIGHT, action_button, chip, compact_action_button,
+};
 use crate::ui::components::feedback::compact_copy_icon_button;
-use crate::ui::components::surfaces::{divider_subtle, keycap, surface_raised_panel};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
-use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
-use crate::ui::views::{SIDEBAR_NAV_VIEWS, meta_pair, section_label, view_label};
+use crate::ui::components::surfaces::{divider_subtle, keycap};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
+use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
+use crate::ui::views::{SIDEBAR_NAV_VIEWS, meta_pair, view_label};
 use iced::widget::{Column, Row, button, column, container, text};
 use iced::{Alignment, Element, Length};
 
-use super::{
-    card_description, collapsible_card_header, setting_row, settings_card, settings_card_header,
-};
-
-/// Title column for a shortcut row; omits the caption entirely when `detail` is `None`.
-fn shortcut_label_col<'a>(
-    mode: ThemeMode,
-    title: &'static str,
-    detail: Option<&'static str>,
-) -> Element<'a, AppMessage> {
-    let tokens = tokens_for(mode);
-    let heading = text(title)
-        .font(UI_FONT_SEMIBOLD)
-        .size(typography::BODY)
-        .color(parse_hex(tokens.text_primary));
-    match detail {
-        Some(copy) => column![
-            heading,
-            text(copy)
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted)),
-        ]
-        .spacing(spacing::XS)
-        .width(Length::Fill)
-        .into(),
-        None => heading.width(Length::Fill).into(),
-    }
-}
-
 /// Wide right-aligned keycap column so `"CTRL+1 / 2 / 3 / 4 / 5 / ,"` never clips.
-const HOTKEY_KEYCAP_WIDTH: f32 = 228.0;
+const HOTKEY_KEYCAP_WIDTH: f32 = 180.0;
 
 /// Keycap copy for workspace navigation, generated from the canonical
 /// sidebar nav list so the hotkey reference can never drift from the
@@ -85,7 +58,7 @@ fn nav_shortcut_detail() -> &'static str {
         .as_str()
 }
 
-/// Wide click-to-rebind keycap button aligned cleanly inside the 228px slot.
+/// Click-to-rebind keycap button aligned cleanly inside the 180px slot.
 fn hotkey_keycap_button<'a>(
     mode: ThemeMode,
     label: String,
@@ -98,12 +71,19 @@ fn hotkey_keycap_button<'a>(
         ButtonVariant::Secondary
     };
     let btn = button(
-        text(label)
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .align_x(Alignment::Center),
+        container(
+            text(label)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
-    .padding([spacing::XS, spacing::SM])
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SM])
     .style(variant.style_fn(mode));
     let btn = match on_press {
         Some(message) => btn.on_press(message),
@@ -121,34 +101,35 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     let tokens = tokens_for(mode);
     let pack = state.icon_pack;
 
-    // Card 1 — Capture & reminders (moved from Appearance to match Mobile).
-    let capture_card = settings_card(
+    // Group 1 — Capture & reminders.
+    let capture_group = adw::preferences_group(
         mode,
-        column![
-            settings_card_header(mode, "Capture & reminders", None),
-            setting_row(
+        "Capture & reminders",
+        None,
+        None,
+        vec![
+            adw::switch_row(
                 mode,
                 "Clipboard auto-detect",
-                Some("Suggest capture for copied text or images."),
-                pill_toggle_switch(mode, state.clipboard_suggest_enabled, |on| {
-                    AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on))
-                }),
+                Some("Suggest capture for copied text or images.".into()),
+                state.clipboard_suggest_enabled,
+                None,
+                true,
+                |on| AppMessage::Capture(CaptureMessage::SetClipboardSuggestEnabled(on)),
             ),
-            divider_subtle(mode),
-            setting_row(
+            adw::switch_row(
                 mode,
                 "Task due reminders",
-                Some("Notify when tasks are due."),
-                pill_toggle_switch(
-                    mode,
-                    state.task_reminders_enabled,
-                    AppMessage::SetTaskRemindersEnabled,
-                ),
+                Some("Notify when tasks are due.".into()),
+                state.task_reminders_enabled,
+                None,
+                true,
+                AppMessage::SetTaskRemindersEnabled,
             ),
-        ]
-        .spacing(spacing::SM),
+        ],
     );
 
+    // Group 2 — Rebindable in-app shortcuts.
     let customisable: [(HotkeyAction, Option<&'static str>); 6] = [
         (
             HotkeyAction::EssentialKey,
@@ -161,97 +142,103 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
         (HotkeyAction::Settings, None),
     ];
 
-    let mut body: Vec<Element<'a, AppMessage>> = vec![
-        settings_card_header(
-            mode,
-            "Shortcuts",
-            Some(
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Reset",
-                    Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
-                )
-                .into(),
-            ),
-        ),
-        card_description(mode, "Click a shortcut to rebind. Esc cancels."),
-    ];
-    for (idx, (action, detail)) in customisable.into_iter().enumerate() {
-        if idx > 0 {
-            body.push(divider_subtle(mode).into());
-        }
-        let rebinding = state.hotkey_rebind.rebinding_hotkey == Some(action);
-        let keycap_label = if rebinding {
-            "PRESS KEYS…".to_owned()
-        } else {
-            state.hotkey_bindings.combo(action).label()
-        };
-        body.push(
-            Row::with_children(vec![
-                shortcut_label_col(mode, action.label(), detail),
-                hotkey_keycap_button(
+    let mut shortcut_rows: Vec<Element<'a, AppMessage>> = customisable
+        .into_iter()
+        .map(|(action, detail)| {
+            let rebinding = state.hotkey_rebind.rebinding_hotkey == Some(action);
+            let keycap_label = if rebinding {
+                "PRESS KEYS…".to_owned()
+            } else {
+                state.hotkey_bindings.combo(action).label()
+            };
+            adw::action_row(
+                mode,
+                action.label(),
+                detail.map(Into::into),
+                None,
+                Some(hotkey_keycap_button(
                     mode,
                     keycap_label,
                     Some(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(action))),
                     rebinding,
-                ),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
-            .into(),
-        );
-    }
+                )),
+            )
+        })
+        .collect();
     if let Some(feedback) = &state.hotkey_rebind.hotkey_rebind_feedback {
-        body.push(
-            text(feedback)
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.error))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    body.push(divider_subtle(mode).into());
-    body.push(section_label(mode, "FIXED"));
-
-    // Fixed, non-rebindable reference rows in the same right-aligned slot.
-    let fixed_rows: [(&'static str, &'static str, Option<&'static str>); 2] = [
-        (
-            nav_shortcut_keycap(),
-            "Workspace Navigation",
-            Some(nav_shortcut_detail()),
-        ),
-        ("ESC", "Dismiss Overlay", None),
-    ];
-    for (idx, (shortcut, title, detail)) in fixed_rows.into_iter().enumerate() {
-        if idx > 0 {
-            body.push(divider_subtle(mode).into());
-        }
-        body.push(
-            Row::with_children(vec![
-                shortcut_label_col(mode, title, detail),
-                container(keycap(mode, shortcut))
-                    .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
-                    .align_x(Alignment::End)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
+        shortcut_rows.push(
+            container(
+                text(feedback)
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.error))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
             .into(),
         );
     }
+    let shortcuts_group = adw::preferences_group(
+        mode,
+        "Shortcuts",
+        Some("Click a shortcut to rebind. Esc cancels.".into()),
+        Some(
+            compact_action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Reset",
+                Some(AppMessage::Hotkey(HotkeyMessage::ResetHotkeyBindings)),
+            )
+            .into(),
+        ),
+        shortcut_rows,
+    );
 
-    // Card 3 — Global shortcuts (ADR-0007 slice 3).
+    // Group 3 — Fixed shortcuts.
+    let fixed_group = adw::preferences_group(
+        mode,
+        "Fixed shortcuts",
+        None,
+        None,
+        vec![
+            adw::action_row(
+                mode,
+                "Workspace Navigation",
+                Some(nav_shortcut_detail().into()),
+                None,
+                Some(
+                    container(keycap(mode, nav_shortcut_keycap()))
+                        .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
+                        .align_x(Alignment::End)
+                        .into(),
+                ),
+            ),
+            adw::action_row(
+                mode,
+                "Dismiss Overlay",
+                None,
+                None,
+                Some(
+                    container(keycap(mode, "ESC"))
+                        .width(Length::Fixed(HOTKEY_KEYCAP_WIDTH))
+                        .align_x(Alignment::End)
+                        .into(),
+                ),
+            ),
+        ],
+    );
+
+    // Group 4 — Global shortcuts (ADR-0007 slice 3).
     let status = state.global_hotkey_status.clone();
-    let global_rows: [GlobalHotkeyAction; 3] = [
+    let global_actions: [GlobalHotkeyAction; 3] = [
         GlobalHotkeyAction::Capture,
         GlobalHotkeyAction::Voice,
         GlobalHotkeyAction::Search,
     ];
     let global_trailing = Row::with_children(vec![
         chip(mode, status.summary(), false),
-        action_button(
+        compact_action_button(
             mode,
             ButtonVariant::Ghost,
             "Reset",
@@ -262,130 +249,136 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
 
-    let mut ipc_body: Vec<Element<'a, AppMessage>> = vec![
-        settings_card_header(mode, "Global shortcuts", Some(global_trailing.into())),
-        card_description(mode, "Click a keycap and press a Super combo. Esc cancels."),
-    ];
-    for (idx, action) in global_rows.into_iter().enumerate() {
-        if idx > 0 {
-            ipc_body.push(divider_subtle(mode).into());
-        }
-        let rebinding = state.hotkey_rebind.rebinding_global_hotkey == Some(action);
-        let keycap_label = if rebinding {
-            "PRESS KEYS…".to_owned()
-        } else {
-            state.global_hotkey_bindings.combo(action).label()
-        };
-        ipc_body.push(
-            Row::with_children(vec![
-                shortcut_label_col(mode, action.label(), None),
-                hotkey_keycap_button(
+    let mut global_rows: Vec<Element<'a, AppMessage>> = global_actions
+        .into_iter()
+        .map(|action| {
+            let rebinding = state.hotkey_rebind.rebinding_global_hotkey == Some(action);
+            let keycap_label = if rebinding {
+                "PRESS KEYS…".to_owned()
+            } else {
+                state.global_hotkey_bindings.combo(action).label()
+            };
+            adw::action_row(
+                mode,
+                action.label(),
+                None,
+                None,
+                Some(hotkey_keycap_button(
                     mode,
                     keycap_label,
                     Some(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
                         action,
                     ))),
                     rebinding,
-                ),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::MD)
+                )),
+            )
+        })
+        .collect();
+    if let Some(feedback) = &state.hotkey_rebind.global_hotkey_rebind_feedback {
+        global_rows.push(
+            container(
+                text(feedback)
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.error))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
             .into(),
         );
     }
-    if let Some(feedback) = &state.hotkey_rebind.global_hotkey_rebind_feedback {
-        ipc_body.push(
-            text(feedback)
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.error))
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    ipc_body.push(divider_subtle(mode).into());
     match status.backend {
-        GlobalHotkeyBackend::Native => ipc_body.push(card_description(
-            mode,
-            "Native hotkeys are active and update immediately.",
-        )),
-        GlobalHotkeyBackend::WaylandPortal => ipc_body.push(
-            action_button(
+        GlobalHotkeyBackend::Native => global_rows.push(
+            container(
+                text("Native hotkeys are active and update immediately.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        ),
+        GlobalHotkeyBackend::WaylandPortal => global_rows.push(
+            container(action_button(
                 mode,
                 ButtonVariant::Secondary,
                 "Configure Global Shortcuts",
                 Some(AppMessage::Hotkey(HotkeyMessage::OpenGlobalShortcutPortal)),
-            )
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
             .into(),
         ),
         GlobalHotkeyBackend::CompositorConfig => {
             if status.detail.as_deref() == Some("niri") {
-                ipc_body.push(
-                    Row::with_children(vec![
-                        action_button(
-                            mode,
-                            ButtonVariant::Secondary,
-                            "Apply to ~/.config/niri/config.kdl",
-                            Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
-                        )
-                        .into(),
-                        text("Updates managed block (.bak saved).")
-                            .font(UI_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .width(Length::Fill)
+                global_rows.push(
+                    container(
+                        Row::with_children(vec![
+                            action_button(
+                                mode,
+                                ButtonVariant::Secondary,
+                                "Apply to ~/.config/niri/config.kdl",
+                                Some(AppMessage::Hotkey(HotkeyMessage::ApplyNiriGlobalHotkeys)),
+                            )
                             .into(),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::MD)
+                            text("Updates managed block (.bak saved).")
+                                .font(UI_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .align_y(Alignment::Center)
+                        .spacing(spacing::MD)
+                        .wrap(),
+                    )
+                    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                    .width(Length::Fill)
                     .into(),
                 );
-                ipc_body.push(divider_subtle(mode).into());
             }
             let expanded = state.hotkey_rebind.compositor_setup_expanded;
-            ipc_body.push(collapsible_card_header(
-                mode,
-                pack,
-                "Compositor setup",
-                Some("CLI triggers & config snippet".to_owned()),
-                None,
-                expanded,
-                AppMessage::Hotkey(HotkeyMessage::ToggleCompositorSetup),
-            ));
-            if expanded {
-                for (label, command) in [
-                    ("CAPTURE", "essencia --trigger capture"),
-                    ("VOICE", "essencia --trigger voice"),
-                    ("SEARCH", "essencia --trigger search"),
-                ] {
-                    ipc_body.push(meta_pair(mode, label.to_owned(), command.to_owned()).into());
-                }
-                if let Some(snippet) =
-                    global_compositor_snippet(&status, &state.global_hotkey_bindings)
-                {
-                    let snippet_header = Row::with_children(vec![
-                        text(if status.detail.as_deref() == Some("niri") {
-                            "~/.config/niri/config.kdl"
-                        } else {
-                            "Compositor snippet"
-                        })
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_muted))
-                        .width(Length::Fill)
-                        .into(),
-                        compact_copy_icon_button(
-                            mode,
-                            pack,
-                            Some(AppMessage::CopyToClipboard(snippet.clone())),
-                        ),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::SM);
+            let mut nested: Vec<Element<'a, AppMessage>> = [
+                ("CAPTURE", "essencia --trigger capture"),
+                ("VOICE", "essencia --trigger voice"),
+                ("SEARCH", "essencia --trigger search"),
+            ]
+            .into_iter()
+            .map(|(label, command)| {
+                container(meta_pair(mode, label.to_owned(), command.to_owned()))
+                    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                    .width(Length::Fill)
+                    .into()
+            })
+            .collect();
+            if let Some(snippet) = global_compositor_snippet(&status, &state.global_hotkey_bindings)
+            {
+                let snippet_header = Row::with_children(vec![
+                    text(if status.detail.as_deref() == Some("niri") {
+                        "~/.config/niri/config.kdl"
+                    } else {
+                        "Compositor snippet"
+                    })
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill)
+                    .into(),
+                    compact_copy_icon_button(
+                        mode,
+                        pack,
+                        Some(AppMessage::CopyToClipboard(snippet.clone())),
+                    ),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM);
 
-                    ipc_body.push(
-                        surface_raised_panel(
-                            mode,
+                nested.push(
+                    container(
+                        container(
                             column![
                                 snippet_header,
                                 divider_subtle(mode),
@@ -397,29 +390,58 @@ pub(super) fn hotkeys_section<'a>(state: &'a AppState, mode: ThemeMode) -> Eleme
                             ]
                             .spacing(spacing::SM),
                         )
+                        .padding(spacing::MD)
                         .width(Length::Fill)
-                        .into(),
-                    );
-                }
+                        .style(styles::adw_inset_panel_style(mode)),
+                    )
+                    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                    .width(Length::Fill)
+                    .into(),
+                );
             }
+            global_rows.push(adw::expander_row(
+                mode,
+                pack,
+                "Compositor setup",
+                Some("CLI triggers & config snippet".into()),
+                None,
+                expanded,
+                adw::RowCorners::Bottom,
+                AppMessage::Hotkey(HotkeyMessage::ToggleCompositorSetup),
+                nested,
+            ));
         }
-        GlobalHotkeyBackend::Inactive => ipc_body.push(
-            text("Detecting the global hotkey backend…")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted))
-                .width(Length::Fill)
-                .into(),
+        GlobalHotkeyBackend::Inactive => global_rows.push(
+            container(
+                text("Detecting the global hotkey backend…")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
         ),
     }
 
-    let in_app_card = settings_card(mode, Column::with_children(body).spacing(spacing::SM));
-    let ipc_card = settings_card(mode, Column::with_children(ipc_body).spacing(spacing::SM));
+    let global_group = adw::preferences_group(
+        mode,
+        "Global shortcuts",
+        Some("Click a keycap and press a Super combo. Esc cancels.".into()),
+        Some(global_trailing.into()),
+        global_rows,
+    );
 
-    column![capture_card, in_app_card, ipc_card]
-        .spacing(spacing::MD)
-        .width(Length::Fill)
-        .into()
+    Column::with_children(vec![
+        capture_group,
+        shortcuts_group,
+        fixed_group,
+        global_group,
+    ])
+    .spacing(spacing::LG)
+    .width(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]

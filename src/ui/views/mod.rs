@@ -26,12 +26,12 @@ use crate::app::{
     ClipboardPreviewKind, ContextMenuState, ContextMenuTarget, IconPack, PeerSyncMessage,
     PendingPairRequest, SidebarMode, ToastState, ViewLoadState, WorkspaceView,
 };
-use crate::ui::components::controls::{ButtonVariant, action_button, svg_icon};
+use crate::ui::components::controls::{ButtonVariant, action_button, action_button_fill, svg_icon};
 pub use crate::ui::components::feedback::TOAST_WIDTH;
 use crate::ui::components::feedback::{
     copyable_error_banner, empty_state, loading_state, toast_card,
 };
-use crate::ui::components::surfaces::{card_button_with_processing, surface_raised_panel};
+use crate::ui::components::surfaces::card_button_with_processing;
 pub use crate::ui::components::{
     ModalAnchor, card_button, checkbox_glyph, divider_subtle, list_row_button, modal_overlay,
 };
@@ -171,16 +171,16 @@ pub fn root_main_window_with_mascot<'a>(
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
 
-    let mut main: Column<'_, AppMessage> = Column::new();
+    let mut banners: Vec<Element<'_, AppMessage>> = Vec::new();
     if let Some(banner) = view_load_banner(mode, &state.load_state) {
-        main = main.push(banner);
+        banners.push(banner);
     }
     // Persistence failures surface everywhere EXCEPT Settings, which renders
     // its own richer local-storage banner (with dismiss) for the same error.
     if state.view != WorkspaceView::Settings
         && let Some(err) = &state.persistence_error
     {
-        main = main.push(copyable_error_banner(
+        banners.push(copyable_error_banner(
             mode,
             err,
             AppMessage::CopyToClipboard(err.clone()),
@@ -189,7 +189,20 @@ pub fn root_main_window_with_mascot<'a>(
     // Inbound pair requests surface on EVERY tab while pending: the
     // phone's 60s decision window must never hide behind navigation.
     if let Some(pending) = &state.peer_sync.pending_pair_request {
-        main = main.push(pair_request_banner(mode, pending));
+        banners.push(pair_request_banner(mode, pending));
+    }
+    let mut main: Column<'_, AppMessage> = Column::new();
+    if !banners.is_empty() {
+        main = main.push(
+            container(Column::with_children(banners).spacing(spacing::SM))
+                .padding(Padding {
+                    top: spacing::SM,
+                    right: spacing::LG,
+                    bottom: spacing::SM,
+                    left: spacing::LG,
+                })
+                .width(Length::Fill),
+        );
     }
     main = main.push(match state.view {
         WorkspaceView::ForYou => for_you::for_you_with_mascot(state, motion, mascot_frame),
@@ -213,7 +226,8 @@ pub fn root_main_window_with_mascot<'a>(
         let sidebar_inner = container(sidebar::sidebar(state))
             .width(Length::Fixed(SIDEBAR_WIDTH))
             .height(Length::Fill)
-            .padding(spacing::MD);
+            .padding(0.0)
+            .style(styles::sidebar_pane_style(mode));
         let sidebar_slot = container(
             pin(sidebar_inner)
                 .width(Length::Fixed(docked_width))
@@ -225,8 +239,7 @@ pub fn root_main_window_with_mascot<'a>(
         .clip(true);
         shell = shell.push(sidebar_slot).push(vertical_divider(mode));
     }
-    let workspace_pane = container(main.spacing(spacing::MD))
-        .padding(spacing::LG)
+    let workspace_pane = container(main.spacing(0.0))
         .width(Length::Fill)
         .height(Length::Fill);
     let workspace_slot: Element<'_, AppMessage> = if let Some(preview) = &state.clipboard_preview {
@@ -259,8 +272,8 @@ pub fn root_main_window_with_mascot<'a>(
                 container(inspector::inspector_with_motion(state, capture, motion))
                     .width(Length::Fixed(INSPECTOR_WIDTH))
                     .height(Length::Fill)
-                    .padding(spacing::MD)
-                    .style(styles::surface_raised_panel(mode));
+                    .padding(0.0)
+                    .style(styles::sidebar_pane_style(mode));
             let inspector_slot: Element<'_, AppMessage> =
                 if inspector_width >= INSPECTOR_WIDTH - 0.5 {
                     inspector_inner.into()
@@ -474,7 +487,7 @@ pub fn capture_card(
             .color(parse_hex(tokens.text_secondary))
             .into(),
     ])
-    .align_y(Alignment::Start)
+    .align_y(Alignment::Center)
     .spacing(spacing::SM)
     .width(Length::Fill);
     card = card.push(title_row);
@@ -699,7 +712,7 @@ pub fn clipboard_banner_with_pack(
         .into(),
     };
     let actions = Row::with_children(vec![
-        action_button(
+        action_button_fill(
             mode,
             ButtonVariant::Execute,
             "Capture & Process",
@@ -707,7 +720,7 @@ pub fn clipboard_banner_with_pack(
         )
         .width(Length::FillPortion(3))
         .into(),
-        action_button(
+        action_button_fill(
             mode,
             ButtonVariant::Ghost,
             "Close",
@@ -719,8 +732,7 @@ pub fn clipboard_banner_with_pack(
     .width(Length::Fill)
     .align_y(Alignment::Center)
     .spacing(spacing::MD);
-    surface_raised_panel(
-        mode,
+    container(
         column![
             section_label(mode, "CLIPBOARD DETECTED"),
             preview_body,
@@ -728,8 +740,10 @@ pub fn clipboard_banner_with_pack(
         ]
         .spacing(spacing::SM),
     )
+    .padding(spacing::MD)
     .width(Length::Fill)
     .clip(true)
+    .style(styles::adw_floating_panel_style(mode))
     .into()
 }
 
@@ -753,7 +767,7 @@ pub fn clipboard_overlay_with_pack(
     preview: &ClipboardPreview,
 ) -> Element<'static, AppMessage> {
     container(
-        container(clipboard_banner_with_pack(mode, pack, preview))
+        container(opaque(clipboard_banner_with_pack(mode, pack, preview)))
             .max_width(CLIPBOARD_OVERLAY_MAX_WIDTH),
     )
     .width(Length::Fill)
@@ -780,8 +794,7 @@ pub fn pair_request_banner(
     pending: &PendingPairRequest,
 ) -> Element<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    surface_raised_panel(
-        mode,
+    container(
         column![
             section_label(mode, "PAIR REQUEST"),
             text(pending.label.clone())
@@ -824,7 +837,9 @@ pub fn pair_request_banner(
         ]
         .spacing(spacing::SM),
     )
+    .padding(spacing::MD)
     .width(Length::Fill)
+    .style(styles::adw_floating_panel_style(mode))
     .into()
 }
 
@@ -871,6 +886,7 @@ pub fn wordmark(mode: ThemeMode) -> Element<'static, AppMessage> {
         .font(DISPLAY_FONT)
         .size(typography::XL)
         .color(parse_hex(tokens.text_display))
+        .align_y(Alignment::Center)
         .into()
 }
 
@@ -916,8 +932,12 @@ fn context_menu_item(
             .font(UI_FONT_SEMIBOLD)
             .size(typography::BODY)
             .color(parse_hex(tokens.text_primary))
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
             .into(),
-    ]);
+    ])
+    .spacing(spacing::SM)
+    .width(Length::Fill);
     list_row_button(mode, false, content, on_press)
 }
 
@@ -941,8 +961,11 @@ fn context_menu_subitem(
                 .size(typography::BODY)
                 .color(parse_hex(tokens.text_primary))
                 .width(Length::Fill)
+                .align_y(Alignment::Center)
                 .into(),
-        ]),
+        ])
+        .spacing(spacing::SM)
+        .width(Length::Fill),
         on_press,
     )
 }
@@ -1066,7 +1089,7 @@ pub fn context_menu_overlay<'a>(
     let card = container(column(items).spacing(spacing::XS))
         .width(Length::Fixed(CONTEXT_MENU_WIDTH))
         .padding(spacing::SM)
-        .style(styles::surface_raised_panel(mode));
+        .style(styles::adw_floating_panel_style(mode));
     let scrim = mouse_area(
         container(Space::new())
             .width(Length::Fill)
@@ -1096,7 +1119,7 @@ pub fn toast_overlay<'a>(state: &'a AppState, toast: &ToastState) -> Element<'a,
         Some(("Copy", AppMessage::CopyToClipboard(toast.text.clone()))),
         AppMessage::DismissToast,
     );
-    container(card)
+    container(opaque(card))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)

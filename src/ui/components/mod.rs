@@ -10,6 +10,7 @@
 //!
 //! No DB/integration imports; colors come only from `crate::ui::theme`.
 
+pub mod adw;
 pub mod controls;
 pub mod feedback;
 pub mod state;

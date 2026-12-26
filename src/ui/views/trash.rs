@@ -13,25 +13,23 @@
 //! boundaries test enforces no `crate::services`).
 
 use chrono::{Local, NaiveDateTime};
-use iced::widget::{Column, column, mouse_area, text};
+use iced::widget::{Column, Row, column, container, mouse_area, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
     AppMessage, AppState, Capture, CaptureMessage, ContextMenuTarget, IconPack, ThemeMode,
     trash_days_remaining,
 };
+use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, svg_icon_button,
 };
-use crate::ui::components::feedback::{confirmation_banner, empty_state_with_mascot};
-use crate::ui::components::surfaces::{
-    divider_subtle, list_row_button, page_header, surface_panel,
-};
+use crate::ui::components::feedback::confirmation_banner;
 use crate::ui::icons::{PicaPose, UiIcon};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::UI_FONT;
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
-use super::{kind_title, owned_row, scroll_body, section_label};
+use super::{CONTENT_MAX_WIDTH, kind_title};
 
 /// Pure countdown copy for one trashed capture, testable with a fixed clock:
 /// `"23 days left"`, `"purges today"` at day zero, and an honest fallback
@@ -56,35 +54,18 @@ fn trash_row(
     days_label: String,
     confirming_delete: bool,
 ) -> Element<'static, AppMessage> {
-    let tokens = tokens_for(mode);
     let title = if capture.title.trim().is_empty() {
         "(untitled)".to_owned()
     } else {
         capture.title.clone()
     };
-    let row = list_row_button(
-        mode,
-        false,
-        column![
-            text(title)
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_display))
-                .width(Length::Fill),
-            text(format!(
-                "{} · {}",
-                kind_title(capture.kind).to_uppercase(),
-                days_label
-            ))
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted)),
-        ]
-        .spacing(2.0)
-        .width(Length::Fill),
-        None,
+    let subtitle = format!(
+        "{} · {}",
+        kind_title(capture.kind).to_uppercase(),
+        days_label
     );
     if confirming_delete {
+        let row = adw::action_row(mode, title, Some(subtitle.into()), None, None);
         let confirmation = confirmation_banner(
             mode,
             "Delete this capture permanently?",
@@ -95,13 +76,18 @@ fn trash_row(
             )),
             AppMessage::Capture(CaptureMessage::CancelPermanentlyDeleteCapture),
         );
-        return column![
-            mouse_area(row).on_right_press(AppMessage::OpenContextMenu(
-                ContextMenuTarget::Capture(capture.id.clone())
-            )),
-            confirmation,
-        ]
-        .spacing(spacing::XS)
+        return mouse_area(
+            column![
+                row,
+                container(confirmation)
+                    .padding([spacing::SM, adw::ROW_PAD_X])
+                    .width(Length::Fill),
+            ]
+            .spacing(0.0),
+        )
+        .on_right_press(AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
+            capture.id.clone(),
+        )))
         .into();
     }
     let delete_btn = button_with_tooltip(
@@ -119,8 +105,7 @@ fn trash_row(
         ),
         "Delete permanently",
     );
-    let actions = owned_row(vec![
-        row,
+    let suffix = Row::with_children(vec![
         action_button(
             mode,
             ButtonVariant::Primary,
@@ -134,7 +119,14 @@ fn trash_row(
     ])
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
-    mouse_area(actions)
+    let row = adw::action_row(
+        mode,
+        title,
+        Some(subtitle.into()),
+        None,
+        Some(suffix.into()),
+    );
+    mouse_area(row)
         .on_right_press(AppMessage::OpenContextMenu(ContextMenuTarget::Capture(
             capture.id.clone(),
         )))
@@ -150,7 +142,7 @@ pub fn trash(state: &AppState) -> Element<'_, AppMessage> {
 /// (`0..=2`).
 pub fn trash_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppMessage> {
     let mode = state.theme;
-    let icon_pack = state.icon_pack;
+    let pack = state.icon_pack;
     let tokens = tokens_for(mode);
     let now = Local::now().naive_local();
 
@@ -166,15 +158,12 @@ pub fn trash_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppM
     );
 
     let mut content: Vec<Element<AppMessage>> = vec![
-        column![
-            page_header(mode, "Trash", Some(empty_trash_button.into())),
-            text("Trashed captures are removed automatically after 30 days.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_muted)),
-        ]
-        .spacing(spacing::XS)
-        .into(),
+        text("Trashed captures are removed automatically after 30 days.")
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
     ];
 
     if state.confirming_empty_trash {
@@ -194,7 +183,7 @@ pub fn trash_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppM
     }
 
     let panel: Element<AppMessage> = if state.trashed_captures.is_empty() {
-        empty_state_with_mascot(
+        adw::status_page(
             mode,
             PicaPose::Trash,
             mascot_frame,
@@ -203,40 +192,35 @@ pub fn trash_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'_, AppM
             None,
         )
     } else {
-        let mut rows: Vec<Element<AppMessage>> = Vec::new();
-        for (index, capture) in state.trashed_captures.iter().enumerate() {
-            let row = trash_row(
-                mode,
-                icon_pack,
-                capture,
-                days_remaining_label(capture.deleted_at.as_deref(), now),
-                state.confirming_permanent_delete_id.as_deref() == Some(capture.id.as_str()),
-            );
-            let row = if index > 0 {
-                column![divider_subtle(mode), row]
-                    .spacing(spacing::XS)
-                    .into()
-            } else {
-                row
-            };
-            rows.push(row);
-        }
-        surface_panel(
-            mode,
-            Column::with_children(
-                std::iter::once(section_label(mode, "TRASHED CAPTURES"))
-                    .chain(rows)
-                    .collect::<Vec<Element<AppMessage>>>(),
-            )
-            .spacing(spacing::XS),
-        )
-        .width(Length::Fill)
-        .into()
+        let rows: Vec<Element<AppMessage>> = state
+            .trashed_captures
+            .iter()
+            .map(|capture| {
+                trash_row(
+                    mode,
+                    pack,
+                    capture,
+                    days_remaining_label(capture.deleted_at.as_deref(), now),
+                    state.confirming_permanent_delete_id.as_deref() == Some(capture.id.as_str()),
+                )
+            })
+            .collect();
+        adw::preferences_group(mode, "Trashed captures", None, None, rows)
     };
     content.push(panel);
 
-    // Row right-press raises the same capture context menu as the cards.
-    scroll_body(Column::with_children(content).spacing(spacing::MD))
+    column![
+        adw::header_bar(mode, "Trash", None, Some(empty_trash_button.into())),
+        adw::clamp_scroll(
+            mode,
+            CONTENT_MAX_WIDTH,
+            Column::with_children(content).spacing(spacing::MD),
+        ),
+    ]
+    .spacing(0.0)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]
