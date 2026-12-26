@@ -81,7 +81,7 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin
 `Settings → Local AI` probes RAM and live free VRAM, recommends a preset, and installs everything with one **Download** click:
 
 - **Lite** — Qwen 3.5 0.8B **Q6_K** + vision + Whisper base (~904 MB; shared with mobile).
-- **Standard** — Qwen 3.5 2B **Q4_K_M** + vision + Whisper small (shared with mobile).
+- **Standard** — Qwen 3.5 2B **Q4_K_M** + vision + Whisper small.
 - **Quality** — Qwen 3.5 4B **Q4_K_M** + vision + Whisper large-v3-turbo (~4.25 GB, 8 GB+ VRAM).
 - **Custom** — bring your own `.gguf` files or URLs, with a header probe and optional external engines.
 
