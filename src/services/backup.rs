@@ -583,10 +583,12 @@ pub async fn import_backup_merge(
     }
 
     // Tasks, then events.
-    let existing = load().await.map_err(err("load workspace"))?;
+    let existing_tasks = store
+        .load_all_tasks()
+        .await
+        .map_err(err("load all tasks"))?;
     for task in &payload.tasks {
-        if existing
-            .tasks
+        if existing_tasks
             .iter()
             .any(|current| tasks_equivalent(current, task))
         {
@@ -1050,6 +1052,73 @@ mod tests {
             row.deleted_at.as_deref(),
             Some("2026-11-01T08:00:00"),
             "the backup's original trash stamp must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn import_backup_merge_is_idempotent_for_tasks_on_trashed_captures() {
+        let root = temp_root("trash-task-idempotent");
+        let capture_id = EntityId::new().as_str().to_owned();
+        let task_id = EntityId::new().as_str().to_owned();
+        let mut capture = fixture_capture(&capture_id, "unused-image", "unused-audio");
+        capture.title = "Trashed with task".to_owned();
+        capture.image_asset = None;
+        capture.audio_path = None;
+        capture.deleted_at = Some(super::super::datetime::format_local_iso(
+            super::super::datetime::now_local() - chrono::Duration::days(1),
+        ));
+        let backup = WorkspaceSnapshot {
+            version: WorkspaceSnapshot::CURRENT_VERSION,
+            data: WorkspaceData {
+                captures: Vec::new(),
+                trashed_captures: vec![capture],
+                events: Vec::new(),
+                tasks: vec![TaskRecord {
+                    id: task_id.clone(),
+                    title: "Task under trashed capture".to_owned(),
+                    due_label: String::new(),
+                    status: ServiceTaskStatus::Upcoming,
+                    capture_id: Some(capture_id.clone()),
+                    priority: None,
+                    updated_at: None,
+                    due_at: None,
+                }],
+                collections: Vec::new(),
+                clipboard: None,
+                preferences: crate::services::WorkspacePreferences::default(),
+            },
+        };
+        let folder = root.join("trash-task-backup");
+        std::fs::create_dir_all(&folder).expect("backup dir");
+        std::fs::write(folder.join("backup.json"), backup.to_json().expect("json"))
+            .expect("write backup.json");
+
+        let dest = isolated_store(&root.join("blobs-dst")).await;
+        let first = import_backup_merge(&dest, &folder)
+            .await
+            .expect("first import");
+        assert_eq!(first.trashed_captures, 1);
+        assert_eq!(first.tasks, 1);
+        let events_after_first = dest
+            .database()
+            .count_sync_events()
+            .await
+            .expect("count sync events after first");
+
+        let second = import_backup_merge(&dest, &folder)
+            .await
+            .expect("second import");
+        assert_eq!(second.trashed_captures, 0);
+        assert_eq!(second.tasks, 0);
+        assert_eq!(
+            dest.database()
+                .count_sync_events()
+                .await
+                .expect("count sync events after second"),
+            events_after_first,
+            "re-importing a backup must not re-save tasks under trashed captures"
         );
 
         let _ = std::fs::remove_dir_all(&root);

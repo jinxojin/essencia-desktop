@@ -1813,36 +1813,7 @@ impl SpaceStore {
             .list_tasks(LOCAL_SOURCE_ID, None)
             .await?
             .into_iter()
-            .map(|t| {
-                let stored_status = task_status_from_label(&t.status);
-                // Overdue is evaluated dynamically against the current local
-                // clock; completed tasks keep their stored status and due label.
-                let structured_due = t.due_at.as_deref().and_then(datetime::parse_local_iso);
-                let status = if stored_status == ServiceTaskStatus::Completed {
-                    ServiceTaskStatus::Completed
-                } else if let Some(due) = structured_due {
-                    if due < now {
-                        ServiceTaskStatus::Overdue
-                    } else {
-                        ServiceTaskStatus::Upcoming
-                    }
-                } else {
-                    stored_status
-                };
-                let due_label = structured_due
-                    .map(|due| datetime::format_relative_label(due, now))
-                    .unwrap_or(t.due_label);
-                TaskRecord {
-                    id: t.task_id,
-                    title: t.title,
-                    due_label,
-                    status,
-                    capture_id: t.capture_id,
-                    priority: None,
-                    updated_at: t.remote_updated_at,
-                    due_at: t.due_at,
-                }
-            })
+            .map(|t| db_task_to_record(t, now))
             .collect();
 
         let collections = collections_db
@@ -1865,6 +1836,19 @@ impl SpaceStore {
             trashed_captures,
             preferences: self.load_preferences().await?,
         })
+    }
+
+    /// All non-deleted tasks in the local source, including tasks whose parent
+    /// capture is currently trashed (used by backup merge idempotency).
+    pub(crate) async fn load_all_tasks(&self) -> Result<Vec<TaskRecord>, DbError> {
+        let now = datetime::now_local();
+        Ok(self
+            .db
+            .list_all_tasks(LOCAL_SOURCE_ID)
+            .await?
+            .into_iter()
+            .map(|t| db_task_to_record(t, now))
+            .collect())
     }
 
     /// Insert-or-update a capture in `source_id`, reconciling collection
@@ -2850,6 +2834,40 @@ fn task_status_from_label(label: &str) -> ServiceTaskStatus {
         TASK_STATUS_UPCOMING => ServiceTaskStatus::Upcoming,
         TASK_STATUS_OVERDUE => ServiceTaskStatus::Overdue,
         _ => ServiceTaskStatus::Completed,
+    }
+}
+
+fn db_task_to_record(
+    t: crate::database::queries::DbTask,
+    now: chrono::NaiveDateTime,
+) -> TaskRecord {
+    let stored_status = task_status_from_label(&t.status);
+    // Overdue is evaluated dynamically against the current local
+    // clock; completed tasks keep their stored status and due label.
+    let structured_due = t.due_at.as_deref().and_then(datetime::parse_local_iso);
+    let status = if stored_status == ServiceTaskStatus::Completed {
+        ServiceTaskStatus::Completed
+    } else if let Some(due) = structured_due {
+        if due < now {
+            ServiceTaskStatus::Overdue
+        } else {
+            ServiceTaskStatus::Upcoming
+        }
+    } else {
+        stored_status
+    };
+    let due_label = structured_due
+        .map(|due| datetime::format_relative_label(due, now))
+        .unwrap_or(t.due_label);
+    TaskRecord {
+        id: t.task_id,
+        title: t.title,
+        due_label,
+        status,
+        capture_id: t.capture_id,
+        priority: None,
+        updated_at: t.remote_updated_at,
+        due_at: t.due_at,
     }
 }
 
@@ -3929,8 +3947,9 @@ mod tests {
     async fn save_capture_persists_created_at_and_refreshes_relative_label() {
         let store = mem_store().await;
         let now = datetime::now_local();
+        let two_hours_ago = now - chrono::Duration::minutes(125);
         let mut record = sample_capture("cap-ts-1", ServiceCaptureKind::Note, "Timestamped note");
-        record.created_at = Some(datetime::format_local_iso(now - chrono::Duration::hours(2)));
+        record.created_at = Some(datetime::format_local_iso(two_hours_ago));
         store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
         let stored = store
             .database()
@@ -3949,13 +3968,17 @@ mod tests {
             .expect("loaded")
             .clone();
         assert_eq!(loaded.created_at, record.created_at);
-        assert_eq!(loaded.created_label, "2 hr ago");
+        let expected_two_hours = if two_hours_ago.date() == now.date() {
+            "2 hr ago".to_owned()
+        } else {
+            datetime::format_relative_label(two_hours_ago, now)
+        };
+        assert_eq!(loaded.created_label, expected_two_hours);
 
         // Update path backfills a newer structured created_at.
+        let one_hour_ago = now - chrono::Duration::minutes(65);
         let mut edited = record.clone();
-        edited.created_at = Some(datetime::format_local_iso(
-            now - chrono::Duration::minutes(90),
-        ));
+        edited.created_at = Some(datetime::format_local_iso(one_hour_ago));
         store.save_capture(LOCAL_SOURCE_ID, &edited).await.unwrap();
         let data = store.load_workspace().await.unwrap();
         let loaded = data
@@ -3964,7 +3987,12 @@ mod tests {
             .find(|c| c.id == "cap-ts-1")
             .expect("reloaded");
         assert_eq!(loaded.created_at, edited.created_at);
-        assert_eq!(loaded.created_label, "1 hr ago");
+        let expected_one_hour = if one_hour_ago.date() == now.date() {
+            "1 hr ago".to_owned()
+        } else {
+            datetime::format_relative_label(one_hour_ago, now)
+        };
+        assert_eq!(loaded.created_label, expected_one_hour);
     }
 
     #[tokio::test]

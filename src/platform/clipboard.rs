@@ -107,6 +107,7 @@ fn sha256_hex_prefix(chunks: &[&[u8]], hex_len: usize) -> String {
 
 const IMAGE_FINGERPRINT_HEX_LEN: usize = 16;
 
+#[cfg(any(target_os = "linux", test))]
 fn format_png_image_payload(bytes: &[u8]) -> ClipboardProbePayload {
     let dimensions = png_dimensions(bytes);
     let prefix = sha256_hex_prefix(&[bytes], IMAGE_FINGERPRINT_HEX_LEN);

@@ -23,6 +23,6 @@ pkgbase = essencia-desktop-bin
 	options = !strip
 	options = !debug
 	source = essencia-desktop-bin-0.1.0.tar.gz::https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-0.1.0-linux-x86_64.tar.gz
-	sha256sums = SKIP
+	sha256sums = 79cfc2fff9ee76c5dbf1d5776d7caa8a063e3fb9ab6b574bb88e5f4198b72ae3
 
 pkgname = essencia-desktop-bin

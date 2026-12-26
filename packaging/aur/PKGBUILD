@@ -20,11 +20,10 @@ provides=('essencia')
 conflicts=('essencia' 'essencia-desktop' 'essencia-desktop-git')
 options=('!strip' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/essencia-${pkgver}-linux-x86_64.tar.gz")
-# IMPORTANT: Placeholder checksum only. NEVER push 'SKIP' to the AUR.
-# Before publishing to AUR, run:
+# SHA-256 checksum from the published GitHub Release v0.1.0 SHA256SUMS.
+# Update future releases with:
 #   packaging/aur/update-pkgbuild.sh --version "${pkgver}" --checksums-file SHA256SUMS
-# against the published GitHub Release SHA256SUMS file.
-sha256sums=('SKIP')
+sha256sums=('79cfc2fff9ee76c5dbf1d5776d7caa8a063e3fb9ab6b574bb88e5f4198b72ae3')
 
 package() {
   local src="${srcdir}/essencia-${pkgver}-linux-x86_64"

@@ -481,6 +481,9 @@ const TASK_SELECT_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label
      AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = tasks.source_id \
      AND c.capture_id = tasks.capture_id \
      AND (c.deleted_at IS NOT NULL OR c.deleted = 1)) ORDER BY rowid";
+const TASK_SELECT_ALL_BY_SOURCE: &str = "SELECT task_id, source_id, title, due_label, status, \
+     capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
+     WHERE source_id = ? AND deleted = 0 ORDER BY rowid";
 const TASK_SELECT_BY_SOURCE_STATUS: &str = "SELECT task_id, source_id, title, due_label, status, \
      capture_id, remote_id, sync_state, remote_updated_at, raw_payload_json, due_at FROM tasks \
      WHERE source_id = ? AND status = ? AND tasks.deleted = 0 \
@@ -1578,6 +1581,22 @@ impl Database {
         }))
     }
 
+    fn row_to_task(row: &SqliteRow) -> Result<DbTask, DbError> {
+        Ok(DbTask {
+            task_id: get_str(row, "task_id")?,
+            source_id: get_str(row, "source_id")?,
+            title: get_str(row, "title")?,
+            due_label: get_str(row, "due_label")?,
+            status: get_str(row, "status")?,
+            capture_id: get_opt_str(row, "capture_id")?,
+            remote_id: get_opt_str(row, "remote_id")?,
+            sync_state: get_str(row, "sync_state")?,
+            remote_updated_at: get_opt_str(row, "remote_updated_at")?,
+            raw_payload_json: get_opt_str(row, "raw_payload_json")?,
+            due_at: get_opt_str(row, "due_at")?,
+        })
+    }
+
     /// All tasks in `source_id`, optional status filter, insertion-ordered.
     pub async fn list_tasks(
         &self,
@@ -1593,23 +1612,17 @@ impl Database {
             query = query.bind(status);
         }
         let rows = query.fetch_all(&self.pool).await?;
-        rows.iter()
-            .map(|row| {
-                Ok(DbTask {
-                    task_id: get_str(row, "task_id")?,
-                    source_id: get_str(row, "source_id")?,
-                    title: get_str(row, "title")?,
-                    due_label: get_str(row, "due_label")?,
-                    status: get_str(row, "status")?,
-                    capture_id: get_opt_str(row, "capture_id")?,
-                    remote_id: get_opt_str(row, "remote_id")?,
-                    sync_state: get_str(row, "sync_state")?,
-                    remote_updated_at: get_opt_str(row, "remote_updated_at")?,
-                    raw_payload_json: get_opt_str(row, "raw_payload_json")?,
-                    due_at: get_opt_str(row, "due_at")?,
-                })
-            })
-            .collect()
+        rows.iter().map(Self::row_to_task).collect()
+    }
+
+    /// All non-deleted tasks in `source_id`, including tasks whose parent
+    /// capture is currently trashed.
+    pub async fn list_all_tasks(&self, source_id: &str) -> Result<Vec<DbTask>, DbError> {
+        let rows = sqlx::query(TASK_SELECT_ALL_BY_SOURCE)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(Self::row_to_task).collect()
     }
 
     /// Update task title/due/status; `due_at` is preserved untouched and the
