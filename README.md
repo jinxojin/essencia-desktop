@@ -37,13 +37,9 @@
 
 ## Demo
 
-<p align="center">
-  <a href="https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-demo-16x9.mp4">
-    <img src="docs/assets/demo-poster.png" width="100%" alt="Essencia 32-second product demo (1080p 60fps MP4)">
-  </a>
-  <br>
-  <sub><a href="https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-demo-16x9.mp4">Watch or download the 32-second 1080p 60fps demo (MP4, 3.7 MB)</a></sub>
-</p>
+https://github.com/user-attachments/assets/5aa2899c-41d5-477a-9758-1a23a5e366b6
+
+<sub>32-second 1080p 60fps demo · <a href="https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-demo-16x9.mp4">Download MP4 (3.7 MB)</a></sub>
 
 ## Screenshots
 
