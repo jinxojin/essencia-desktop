@@ -35,13 +35,23 @@
 > [!IMPORTANT]
 > **Linux x86_64 is the primary tested platform today.** macOS arm64 (`macos-arm64.tar.gz`) and Windows x86_64 (`windows-x86_64.zip`) are **CI-built in GitHub Releases — untested on real hardware, hardware testers welcome**. See [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) for the 10-minute verification checklists.
 
+## Demo
+
+<p align="center">
+  <a href="https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-demo-16x9.mp4">
+    <img src="docs/assets/demo-poster.png" width="100%" alt="Essencia 32-second product demo (1080p 60fps MP4)">
+  </a>
+  <br>
+  <sub><a href="https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.0/essencia-demo-16x9.mp4">Watch or download the 32-second 1080p 60fps demo (MP4, 3.7 MB)</a></sub>
+</p>
+
 ## Screenshots
 
 Three core screens. Every capture stays on your machine.
 
-| For You | Library | Quick Capture |
+| For You | Library | Detail Inspector |
 | :---: | :---: | :---: |
-| <img src="docs/assets/screen-for-you.png" width="33%" alt="For You overview with pending tasks and quick capture"> | <img src="docs/assets/screen-library.png" width="33%" alt="Library grid with notes, voice memos, screenshots, and links"> | <img src="docs/assets/screen-quick-capture.png" width="33%" alt="Quick Capture modal over the For You task overview"> |
+| <img src="docs/assets/screen-for-you.png" width="100%" alt="For You overview with pending tasks and quick capture"> | <img src="docs/assets/screen-library.png" width="100%" alt="Library grid with notes, voice memos, screenshots, and links"> | <img src="docs/assets/screen-inspector.png" width="100%" alt="Detail Inspector with summary, tags, image preview, tasks, and collections"> |
 
 ## Download & Install
 
