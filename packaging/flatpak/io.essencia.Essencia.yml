@@ -9,9 +9,9 @@
 # been built end-to-end yet. Two things must settle before a Flathub
 # submission —
 #   1. the sibling `essencia-mobile` repo (Cargo path dependency, ADR-0008)
-#      is not published yet, so its git source below tracks `main` and must
-#      later be pinned to a commit (same `vars.ESSENCIA_MOBILE_REPO` reality
-#      as .github/workflows/release.yml);
+#      is published at `jinxojin/essencia`; its git source below currently
+#      tracks `master` and must later be pinned to a commit (same
+#      `vars.ESSENCIA_MOBILE_REPO` convention as .github/workflows/release.yml);
 #   2. cargo deps should be vendored (`cargo vendor` + `--offline`) per
 #      Flathub policy; until then the build sandbox needs network (below).
 # ============================================================================
@@ -119,6 +119,8 @@ modules:
         # Keep cargo's registry/git cache inside the build sandbox so the
         # final app never carries it.
         CARGO_HOME: /run/build/essencia/.cargo
+        # Compile aws-lc-sys from source (same as CI and release.yml).
+        AWS_LC_SYS_USE_SYSTEM: "0"
     build-commands:
       # Both repos sit side-by-side in the module build dir, which is what
       # Cargo.toml's `../essencia-mobile/crates/...` path deps (ADR-0008)

@@ -14,8 +14,8 @@ Before larger changes, read `AGENTS.md`, `docs/ARCHITECTURE.md`,
 - The manifest has two **path dependencies in a sibling repository**
   (ADR-0008/0009): `../essencia-mobile/crates/essencia-core` and
   `../essencia-mobile/crates/essencia-transport`. Clone both repos side by
-  side, exactly as CI does (`essencia-mobile` is not published yet; CI
-  resolves it via `vars.ESSENCIA_MOBILE_REPO`):
+  side, exactly as CI does (defaults to `<owner>/essencia`; overridable via
+  `vars.ESSENCIA_MOBILE_REPO`):
 
   ```sh
   git clone https://github.com/jinxojin/essencia-desktop.git

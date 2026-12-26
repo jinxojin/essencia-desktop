@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to Essencia Desktop are documented in this file.
+
+## [v0.1.0] — 2026-12-26
+
+First public release of Essencia Desktop — a local-first Rust + Iced workspace companion for [Essencia Mobile](https://github.com/jinxojin/essencia). No account, no cloud, no telemetry. Licensed GPL-3.0-or-later.
+
+### Highlights
+
+- **Local-first SQLite vault:** Stores captures, tasks, collections, smart collections, tags, and extracted links locally with SQLite migrations `0001`–`0008` (aligned with Essencia Mobile), FTS5 BM25 full-text search, and recoverable trash.
+- **Quick Capture & global hotkeys:** Capture screenshots, voice memos, typed notes, and links with clipboard detection and a floating clipboard quick-capture card. Single-instance IPC drives Essential Key triggers (`capture`, `voice`, `search`, `focus`) over Unix sockets (Linux/macOS) or named pipes (Windows), with 3-tier global hotkeys on Linux (X11 native, Wayland XDG portal, and compositor IPC snippets incl. opt-in Niri KDL apply) and native Tier-1 hotkeys on macOS/Windows.
+- **GNOME HIG / Libadwaita UI:** Iced 0.14 interface featuring boxed-list Preferences groups, two-pane Settings, Classic and Dot Matrix icon packs, light/dark/extra-dark themes with Pica mascots, and bundled OFL-1.1 fonts (Geist, Geist Mono, Doto, Newsreader).
+- **On-device & external OpenAI-compatible AI:** Hardware-aware `Settings → Local Models` probes RAM and free VRAM, downloads pinned SHA-256-verified `llama.cpp` + `whisper.cpp` presets (Lite, Standard, Quality, or Custom `.gguf`/`.bin`), auto-unloads after idle, falls back deterministically offline, and supports external OpenAI-compatible endpoints with model-mismatch health hints and surfaced HTTP error details.
+- **Encrypted P2P sync with Essencia Mobile:** Pair via `ESSA2:` QR codes (with `ESSA1:` decode compatibility) and sync directly over encrypted `iroh` QUIC (`X25519` + `ChaCha20-Poly1305`) with mDNS LAN discovery, opt-in relay support, BLAKE3 content-addressed media blobs, explicit Merge & pair / two-step Erase & pair conflict handling, and OS keyring identity storage.
+- **Backup export & merge import:** Export lossless `backup.json` alongside human-readable Markdown (`TASKS.md`, `COLLECTIONS.md`, `captures/<slug>.md`) and verified `media/<hash>` sidecars. Merge-by-id import never wipes local data and accepts both Desktop and Essencia Mobile (`essencia-core::backup`) schemas while rejecting corrupt media blobs.
+- **Packaging & cross-platform builds:**
+  - **Linux x86_64 (primary, tested):** Release FHS tarball (`essencia-0.1.0-linux-x86_64.tar.gz`), Arch/CachyOS AUR recipe (`packaging/aur/PKGBUILD`, `essencia-desktop-bin`), plus AppImage and Flatpak recipes.
+  - **macOS arm64 & Windows x86_64 (CI-built preview, hardware testers welcome):** Automated GitHub Releases archives (`essencia-0.1.0-macos-arm64.tar.gz` ad-hoc signed `.app`, `essencia-0.1.0-windows-x86_64.zip` portable bundle) with unified `SHA256SUMS` and verification checklists in [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+
+### Known Notes
+
+- macOS arm64 and Windows x86_64 archives are CI-built and untested on real hardware (unsigned/ad-hoc signed); see [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) for first-launch instructions and 10-minute verification checklists.
+- `packaging/aur/PKGBUILD` ships with `sha256sums=('SKIP')` in-tree as a placeholder until populated via `packaging/aur/update-pkgbuild.sh` against the published release `SHA256SUMS`.
+- `packaging/flatpak/io.essencia.Essencia.yml` has not been built end-to-end yet; commit pinning and offline cargo vendoring remain before Flathub submission.

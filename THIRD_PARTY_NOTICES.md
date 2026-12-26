@@ -70,7 +70,7 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 | arboard | 3.7.0 | MIT OR Apache-2.0 | 1.71 | clipboard read/write |
 | cpal | 0.15.3 | Apache-2.0 | 1.70 | microphone capture for local STT |
 | global-hotkey | 0.11.0 | Apache-2.0 OR MIT | 1.77 | X11/Wayland/macOS/Windows global shortcuts (ADR-0007) |
-| ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` + `screenshot` (ADR-0007 Tier 2) |
+| ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` + `screenshot` + `file_chooser` (ADR-0007 Tier 2) |
 | qrcode | 0.14.1 | MIT OR Apache-2.0 | 1.67 | `svg` only, `default-features = false` — pairing QR |
 | tracing | 0.1.44 | MIT | 1.65 | instrumentation; no telemetry is sent |
 | tracing-subscriber | 0.3.23 | MIT | 1.65 | `env-filter` only |
@@ -88,6 +88,7 @@ Only the license-sensitive ones are listed; anything else resolved is in
 | libsqlite3-sys | 0.40.0 | MIT | SQLite C sources compiled in via sqlx's resolved `sqlite-bundled` feature; the SQLite code itself is public domain |
 | rustls / rustls-webpki / webpki-roots | 0.23.48 / 0.103.17 / 1.0.12 | Apache-2.0 OR ISC OR MIT / ISC / CDLA-Permissive-2.0 | TLS for reqwest; the root-certificate list is under CDLA-Permissive-2.0 |
 | ring | 0.17.14 | Apache-2.0 AND ISC | crypto primitives behind rustls |
+| aws-lc-rs / aws-lc-sys | 1.19.0 / 0.47.0 | ISC AND (Apache-2.0 OR ISC) / ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | TLS/crypto backend built from source (`AWS_LC_SYS_USE_SYSTEM=0`) |
 | curve25519-dalek / x25519-dalek / ed25519-dalek | 5.1.0 / 3.0.0 / 3.0.0 | BSD-3-Clause | iroh + sync identities |
 | chacha20poly1305 / postcard / zeroize | 0.11.0 / 1.2.0 / 1.9.2 | Apache-2.0 OR MIT (postcard also MIT OR Apache-2.0) | sealed envelopes, wire format, key hygiene |
 | blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | content hashing via `essencia-core` |

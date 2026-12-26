@@ -129,7 +129,7 @@ flatpak run io.essencia.Essencia
 - AppStream metadata lives in `io.essencia.Essencia.metainfo.xml`
   (`GPL-3.0-or-later`, OARS-1.1 all-none; deliberately no screenshots yet).
 - **Not built end-to-end yet:** `essencia-mobile` is now published at
-  `jinxojin/essencia`, but its source still tracks `main` and cargo deps are
+  `jinxojin/essencia`, but its source still tracks `master` and cargo deps are
   fetched online — pin the commit and add offline cargo vendoring before a
   Flathub submission. See the manifest header for the exact checklist.
 

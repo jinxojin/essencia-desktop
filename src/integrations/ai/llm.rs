@@ -227,8 +227,9 @@ async fn request_extraction(
             return parse_completion_body(&body);
         }
         if !retriable_rejection(status.as_u16()) {
-            return Err(AiError::Unavailable(format!(
-                "LLM endpoint {url} returned HTTP {status}"
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AiError::Unavailable(format_http_error(
+                url, status, &err_body,
             )));
         }
         last_status = Some(status);
@@ -289,8 +290,9 @@ async fn request_vision_gate(
             return parse_vision_completion_body(&body).map(Some);
         }
         if !retriable_rejection(status.as_u16()) {
-            return Err(AiError::Unavailable(format!(
-                "LLM endpoint {url} returned HTTP {status}"
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AiError::Unavailable(format_http_error(
+                url, status, &err_body,
             )));
         }
     }
@@ -888,8 +890,88 @@ fn strip_markdown_fence(text: &str) -> Option<&str> {
     Some(text[body_start..close].trim())
 }
 
+/// Maximum length of the server error snippet included in [`format_http_error`].
+const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 240;
+
+/// Format a non-retriable HTTP error with OpenAI-style `error.message` (or a
+/// trimmed UTF-8-safe snippet of the raw body) so operators see actionable
+/// diagnostics such as a server's loaded model name on HTTP 404.
+fn format_http_error(url: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let raw_detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" "));
+    let trimmed = raw_detail.trim();
+    if trimmed.is_empty() {
+        return format!("LLM endpoint {url} returned HTTP {status}");
+    }
+    let detail = if trimmed.chars().count() > MAX_HTTP_ERROR_DETAIL_CHARS {
+        let head: String = trimmed.chars().take(MAX_HTTP_ERROR_DETAIL_CHARS).collect();
+        format!("{head}...")
+    } else {
+        trimmed.to_owned()
+    };
+    format!("LLM endpoint {url} returned HTTP {status}: {detail}")
+}
+
+/// Extract non-empty model ids from an OpenAI-compatible `/models` response.
+fn parse_model_ids(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Build the health-check detail line from a successful `/models` response,
+/// surfacing loaded model ids when the configured model is absent so external
+/// engine mismatches (e.g. default `qwen3.5-2b` against Strata) are obvious.
+fn format_llm_health_detail(
+    url: &str,
+    status: reqwest::StatusCode,
+    configured_model: &str,
+    body: &str,
+) -> String {
+    let ids = parse_model_ids(body);
+    if ids.is_empty() {
+        return format!("LLM reachable at {url} (HTTP {status})");
+    }
+    let configured = configured_model.trim();
+    if !configured.is_empty() && ids.iter().any(|id| id == configured) {
+        return format!("LLM reachable at {url} (HTTP {status}; model '{configured}' loaded)");
+    }
+    let preview = ids
+        .iter()
+        .take(5)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if ids.len() > 5 { ", ..." } else { "" };
+    if configured.is_empty() {
+        format!("LLM reachable at {url} (HTTP {status}; loaded: {preview}{suffix})")
+    } else {
+        format!(
+            "LLM reachable at {url} (HTTP {status}) — loaded: {preview}{suffix}; configured '{configured}' not listed"
+        )
+    }
+}
+
 /// `true` when the local LLM answers its `/models` endpoint within 2s,
-/// with a detail line explaining any failure.
+/// with a detail line explaining any failure or loaded-model mismatch.
 pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
     let url = format!("{}/models", config.llm_base_url.trim_end_matches('/'));
     let client = match reqwest::Client::builder().timeout(HEALTH_TIMEOUT).build() {
@@ -897,10 +979,14 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
         Err(err) => return (false, format!("cannot build HTTP client: {err}")),
     };
     match client.get(&url).send().await {
-        Ok(response) if response.status().is_success() => (
-            true,
-            format!("LLM reachable at {url} (HTTP {})", response.status()),
-        ),
+        Ok(response) if response.status().is_success() => {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            (
+                true,
+                format_llm_health_detail(&url, status, &config.llm_model, &body),
+            )
+        }
         Ok(response) => (false, format!("{url} returned HTTP {}", response.status())),
         Err(err) => (false, format!("{url} unreachable: {err}")),
     }
@@ -909,12 +995,13 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        GateDecision, SYSTEM_PROMPT, VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate,
-        capture_extraction_response_format, chat_payload, extract_capture, extract_json_object,
+        GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, VISION_GATE_PROMPT,
+        VisionGateResult, apply_vision_gate, capture_extraction_response_format, chat_payload,
+        extract_capture, extract_json_object, format_http_error, format_llm_health_detail,
         image_only_discarded_extraction, lock_text_only_extraction, parse_llm_json,
-        parse_vision_json, retriable_rejection, should_retry_text_only, sniff_image_mime,
-        strip_image_context_labels, user_references_visual, vision_gate_response_format,
-        vision_gate_user_content,
+        parse_model_ids, parse_vision_json, retriable_rejection, should_retry_text_only,
+        sniff_image_mime, strip_image_context_labels, user_references_visual,
+        vision_gate_response_format, vision_gate_user_content,
     };
     use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -2052,5 +2139,65 @@ RULES:
 
         // Substring inside a larger word must not trigger the override.
         assert!(!user_references_visual("turn off screensaver"));
+    }
+
+    #[test]
+    fn parse_model_ids_reads_openai_models_list_and_skips_blanks() {
+        let body = r#"{"object":"list","data":[{"id":"qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"},{"id":"  "},{"other":1}]}"#;
+        assert_eq!(
+            parse_model_ids(body),
+            vec!["qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"]
+        );
+        assert!(parse_model_ids("not json").is_empty());
+        assert!(parse_model_ids(r#"{"data":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn format_llm_health_detail_surfaces_loaded_model_or_mismatch() {
+        let url = "http://127.0.0.1:8080/v1/models";
+        let body = r#"{"data":[{"id":"qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"}]}"#;
+        let matched = format_llm_health_detail(
+            url,
+            reqwest::StatusCode::OK,
+            "qwen4-35b-a3b-ukisai-gsq-rco-iq3_s",
+            body,
+        );
+        assert!(matched.contains("model 'qwen4-35b-a3b-ukisai-gsq-rco-iq3_s' loaded"));
+
+        let mismatch = format_llm_health_detail(url, reqwest::StatusCode::OK, "qwen3.5-2b", body);
+        assert!(mismatch.contains("loaded: qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"));
+        assert!(mismatch.contains("configured 'qwen3.5-2b' not listed"));
+
+        let plain = format_llm_health_detail(url, reqwest::StatusCode::OK, "qwen3.5-2b", "ok");
+        assert_eq!(
+            plain,
+            "LLM reachable at http://127.0.0.1:8080/v1/models (HTTP 200 OK)"
+        );
+
+        let no_cfg = format_llm_health_detail(url, reqwest::StatusCode::OK, "  ", body);
+        assert!(no_cfg.contains("loaded: qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"));
+        assert!(!no_cfg.contains("configured"));
+    }
+
+    #[test]
+    fn format_http_error_extracts_openai_message_and_truncates_utf8_safely() {
+        let url = "http://127.0.0.1:8080/v1/chat/completions";
+        let strata_404 = r#"{"error":{"message":"The model 'qwen3.5-2b' is not loaded; currently serving 'qwen4-35b-a3b-ukisai-gsq-rco-iq3_s'","code":"model_not_found"}}"#;
+        let formatted = format_http_error(url, reqwest::StatusCode::NOT_FOUND, strata_404);
+        assert_eq!(
+            formatted,
+            "LLM endpoint http://127.0.0.1:8080/v1/chat/completions returned HTTP 404 Not Found: The model 'qwen3.5-2b' is not loaded; currently serving 'qwen4-35b-a3b-ukisai-gsq-rco-iq3_s'"
+        );
+
+        let empty = format_http_error(url, reqwest::StatusCode::BAD_GATEWAY, "   ");
+        assert_eq!(
+            empty,
+            "LLM endpoint http://127.0.0.1:8080/v1/chat/completions returned HTTP 502 Bad Gateway"
+        );
+
+        let long_utf8 = "é".repeat(300);
+        let truncated = format_http_error(url, reqwest::StatusCode::NOT_FOUND, &long_utf8);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.contains(&"é".repeat(MAX_HTTP_ERROR_DETAIL_CHARS)));
     }
 }
