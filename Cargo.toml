@@ -9,7 +9,7 @@ description = "Essencia — local-first desktop companion for Essencia (Iced 0.1
 
 [dependencies]
 arboard = "3"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 cpal = "0.15"
 # ADR-0008: shared Essencia core (domain/crypto/sync/pairing), pure build —
@@ -19,9 +19,9 @@ essencia-core = { path = "../essencia-mobile/crates/essencia-core", default-feat
 global-hotkey = "0.11"
 iced = { version = "0.14", features = ["image", "svg", "tokio"] }
 essencia-transport = { path = "../essencia-mobile/crates/essencia-transport", default-features = false }
-iroh = "1.6"
+iroh = "1.7"
 keyring = "4.2"
-mdns-sd = "0.22"
+mdns-sd = "0.23"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.13", features = ["json", "multipart"] }
 serde = { version = "1", features = ["derive"] }
