@@ -156,9 +156,12 @@ byte-compatible.
   (`All`, `Note`, `Voice`, `Screenshot`, `Web`), a 2-column masonry capture
   grid, and a right-hand Detail Inspector (uppercase Doto summary, original
   capture + kind-specific cues, **tag chips** that jump into tag search,
-  extracted links, linked tasks, related captures, collection membership, and
-  delete). Clipboard suggestions float as a bottom-center shell overlay
-  (`clipboard_overlay`) instead of shifting Library or For You inline.
+  extracted links, linked tasks, related captures, collection membership,
+  delete, and a Local AI job button — **Stop** while the capture is queued or
+  processing (cooperative cancellation, immediate idle reset, late output
+  discarded), **Process** otherwise). Clipboard suggestions float as a
+  bottom-center shell overlay (`clipboard_overlay`) instead of shifting
+  Library or For You inline.
 - **Tags & Smart Collections** — AI-extracted tags persist as normalized
   `capture_tags` rows (migration 0004); captures that share tags are
   **auto-related** (up to 3 per AI pass); smart collections evaluate rules

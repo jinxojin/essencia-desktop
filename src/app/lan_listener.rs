@@ -30,6 +30,7 @@ pub(super) fn is_local_write_effect(effect: &AppEffect) -> bool {
         effect,
         AppEffect::Capture(CaptureEffect::StoreSaveCapture { .. })
             | AppEffect::Capture(CaptureEffect::StoreSaveTask { .. })
+            | AppEffect::Capture(CaptureEffect::StoreSaveAiResult { .. })
             | AppEffect::Capture(CaptureEffect::StoreToggleTask { .. })
             | AppEffect::Capture(CaptureEffect::StoreDeleteCapture { .. })
             | AppEffect::Capture(CaptureEffect::StoreTrashCapture { .. })

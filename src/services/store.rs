@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
+use sqlx::Row as _;
 
 use crate::database::queries::{
     AiEnrichment, DbCapture, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection, NewEvent,
@@ -1867,6 +1868,213 @@ impl SpaceStore {
         )
         .await?;
         Ok(())
+    }
+
+    /// Commit one Local AI enrichment result atomically: the capture's
+    /// enriched fields AND every extracted task land in a single
+    /// transaction. The transaction first re-reads the row's live state —
+    /// a missing row, a tombstone (`deleted`), or a trashed capture
+    /// (`deleted_at` set) rejects the whole write, so late AI output is
+    /// discarded, deleted/trashed captures are never overwritten or
+    /// resurrected, and nothing commits partially. `Ok(false)` means the
+    /// guard rejected the write; `Ok(true)` means capture + tasks landed.
+    pub async fn save_ai_result(
+        &self,
+        source_id: &str,
+        record: &CaptureRecord,
+        tasks: &[TaskRecord],
+    ) -> Result<bool, DbError> {
+        let sync_state = mutation_sync_state(source_id);
+        let dual = dual_sync_target(source_id, &record.id);
+        // Pre-reads run outside the transaction (single-connection pool).
+        let existing = self.db.get_capture(source_id, &record.id).await?;
+        // D9: ingest existing local media BEFORE the tx (filesystem reads
+        // must not run inside the single-connection transaction).
+        let blob_pair = if dual {
+            self.blob_asset_pair(
+                record.audio_path.as_deref(),
+                existing.as_ref().and_then(|row| row.audio_asset.as_deref()),
+                record.image_asset.as_deref(),
+            )
+        } else {
+            (None, None)
+        };
+        let hlc_enc = if dual {
+            self.tick_sync_hlc()
+        } else {
+            String::new()
+        };
+        let device = self
+            .sync
+            .identity_snapshot()
+            .device_id()
+            .as_str()
+            .to_owned();
+        // Per-task pre-reads + HLC ticks, all before the tx opens (the
+        // persisted clock is a pool write and must not run mid-tx).
+        let mut task_plan = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let exists = self.db.get_task(source_id, &task.id).await?.is_some();
+            let task_hlc = if dual_sync_target(source_id, &task.id) {
+                self.tick_sync_hlc()
+            } else {
+                String::new()
+            };
+            task_plan.push((task, exists, task_hlc));
+        }
+
+        let mut tx = self.db.pool().begin().await?;
+        // GUARD (single transaction): re-read the row's live state at commit
+        // time — tombstones and trashed captures win over any late AI write.
+        let guard = sqlx::query(
+            "SELECT deleted, deleted_at FROM captures WHERE source_id = ? AND capture_id = ?",
+        )
+        .bind(source_id)
+        .bind(&record.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(guard) = guard else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let tombstoned: bool = guard.get("deleted");
+        let trashed: Option<String> = guard.get("deleted_at");
+        if tombstoned || trashed.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let Some(existing) = existing else {
+            // Row vanished between the pre-read and the guard: no sync meta
+            // to preserve, nothing to stamp.
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        // Capture write — mirrors the synced `Save` mutation exactly.
+        let capture = new_capture(source_id, record, sync_state);
+        self.db.update_capture_full_tx(&mut tx, &capture).await?;
+        self.db
+            .set_capture_sync_meta_tx(
+                &mut tx,
+                source_id,
+                &record.id,
+                &SyncMeta {
+                    sync_state,
+                    remote_id: existing.remote_id.as_deref(),
+                    remote_updated_at: existing.remote_updated_at.as_deref(),
+                    raw_payload_json: existing.raw_payload_json.as_deref(),
+                },
+            )
+            .await?;
+        if let Some(created_at) = record.created_at.as_deref() {
+            self.db
+                .set_capture_created_at_tx(&mut tx, source_id, &record.id, Some(created_at))
+                .await?;
+        }
+        let current: Vec<String> = sqlx::query_scalar::<_, String>(COLLECTION_IDS_FOR_CAPTURE_SQL)
+            .bind(&record.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for stale in current
+            .iter()
+            .filter(|c| !record.collection_ids.contains(c))
+        {
+            self.db
+                .remove_collection_capture_tx(&mut tx, source_id, stale, &record.id)
+                .await?;
+        }
+        for wanted in &record.collection_ids {
+            self.db
+                .add_collection_capture_tx(&mut tx, source_id, wanted, &record.id)
+                .await?;
+        }
+        let current_relations = self
+            .db
+            .list_capture_relations_tx(&mut tx, &record.id)
+            .await?;
+        for stale in current_relations
+            .iter()
+            .filter(|r| !record.related_ids.contains(r))
+        {
+            self.db
+                .remove_capture_relation_tx(&mut tx, &record.id, stale)
+                .await?;
+        }
+        for related in &record.related_ids {
+            self.db
+                .add_capture_relation_tx(&mut tx, source_id, &record.id, related)
+                .await?;
+        }
+        if dual {
+            self.db
+                .set_capture_sync_stamp_tx(&mut tx, source_id, &record.id, &hlc_enc, &device)
+                .await?;
+            self.db
+                .set_capture_blob_assets_tx(
+                    &mut tx,
+                    source_id,
+                    &record.id,
+                    blob_pair.0.as_deref(),
+                    blob_pair.1.as_deref(),
+                )
+                .await?;
+            let payload =
+                self.capture_payload_from_record(record, &hlc_enc, blob_pair.0, blob_pair.1)?;
+            let event = self.seal_capture_event(&payload)?;
+            self.log_sync_event_tx(&mut tx, &hlc_enc, &event).await?;
+        }
+        // Tasks commit in the SAME transaction — no partial commit is
+        // possible between the capture write and its extracted tasks.
+        for (task, exists, task_hlc) in &task_plan {
+            let status = task_status_label(task.status);
+            if *exists {
+                self.db
+                    .update_task_tx(
+                        &mut tx,
+                        source_id,
+                        &task.id,
+                        &task.title,
+                        &task.due_label,
+                        status,
+                    )
+                    .await?;
+                if task.due_at.is_some() {
+                    self.db
+                        .set_task_due_at_tx(&mut tx, source_id, &task.id, task.due_at.as_deref())
+                        .await?;
+                }
+            } else {
+                self.db
+                    .insert_task_tx(&mut tx, &new_task(source_id, task, sync_state))
+                    .await?;
+            }
+            sqlx::query(TASK_SYNC_STATE_SQL)
+                .bind(sync_state)
+                .bind(source_id)
+                .bind(&task.id)
+                .execute(&mut *tx)
+                .await?;
+            if dual_sync_target(source_id, &task.id) {
+                self.db
+                    .set_task_sync_stamp_tx(&mut tx, source_id, &task.id, task_hlc, &device)
+                    .await?;
+                let payload = self.task_payload(
+                    TaskPayload {
+                        task_id: &task.id,
+                        title: &task.title,
+                        due_at: task.due_at.as_deref(),
+                        due_label: &task.due_label,
+                        status,
+                        capture_id: task.capture_id.as_deref(),
+                    },
+                    task_hlc,
+                )?;
+                let event = self.seal_task_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, task_hlc, &event).await?;
+            }
+        }
+        tx.commit().await?;
+        tracing::debug!(capture_id = %record.id, "guarded AI result committed");
+        Ok(true)
     }
 
     /// Delete a capture within `source_id`. D8: local UUID-ID rows become

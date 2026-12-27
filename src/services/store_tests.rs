@@ -2348,3 +2348,147 @@ async fn sample_ids_and_mcp_rows_never_queue_sync_events() {
         .unwrap();
     assert_eq!(hlc, None, "skipped rows carry no stamp");
 }
+
+#[tokio::test]
+async fn guarded_ai_result_commits_capture_and_tasks_atomically() {
+    // A live capture accepts the guarded AI write: the enriched fields AND
+    // the extracted task commit together in one transaction.
+    let store = mem_store().await;
+    let capture_id = EntityId::new().as_str().to_owned();
+    let task_id = EntityId::new().as_str().to_owned();
+    let mut record = sample_capture(&capture_id, ServiceCaptureKind::Note, "Original");
+    record.ai_status = "processing".to_owned();
+    record.summary = "Original".to_owned();
+    store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+
+    let mut enriched = record.clone();
+    enriched.title = "Buy coffee".to_owned();
+    enriched.summary = "Buy coffee tomorrow".to_owned();
+    enriched.ai_status = "completed".to_owned();
+    let task = TaskRecord {
+        id: task_id.clone(),
+        title: "Buy coffee".to_owned(),
+        due_label: "tomorrow".to_owned(),
+        status: ServiceTaskStatus::Upcoming,
+        capture_id: Some(capture_id.clone()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    };
+    let committed = store
+        .save_ai_result(LOCAL_SOURCE_ID, &enriched, std::slice::from_ref(&task))
+        .await
+        .unwrap();
+    assert!(committed, "a live capture accepts the guarded AI write");
+    let row = store
+        .database()
+        .get_capture(LOCAL_SOURCE_ID, &capture_id)
+        .await
+        .unwrap()
+        .expect("capture row");
+    assert_eq!(row.title, "Buy coffee");
+    assert_eq!(row.ai_status, "completed");
+    assert!(
+        store
+            .database()
+            .get_task(LOCAL_SOURCE_ID, &task_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the extracted task commits in the same transaction"
+    );
+}
+
+#[tokio::test]
+async fn guarded_ai_result_rejects_trashed_tombstoned_and_missing_captures() {
+    let store = mem_store().await;
+    let task = TaskRecord {
+        id: EntityId::new().as_str().to_owned(),
+        title: "Ghost task".to_owned(),
+        due_label: "tomorrow".to_owned(),
+        status: ServiceTaskStatus::Upcoming,
+        capture_id: None,
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    };
+
+    // Trashed capture: the `deleted_at` stamp rejects the whole write and
+    // the row keeps its pre-trash content (no overwrite, no orphan task).
+    let capture_id = EntityId::new().as_str().to_owned();
+    let mut record = sample_capture(&capture_id, ServiceCaptureKind::Note, "Original");
+    record.ai_status = "processing".to_owned();
+    store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+    store
+        .trash_capture(LOCAL_SOURCE_ID, &capture_id)
+        .await
+        .unwrap();
+    let mut enriched = record.clone();
+    enriched.title = "Resurrected".to_owned();
+    enriched.ai_status = "completed".to_owned();
+    let trashed_task = TaskRecord {
+        capture_id: Some(capture_id.clone()),
+        ..task.clone()
+    };
+    let committed = store
+        .save_ai_result(
+            LOCAL_SOURCE_ID,
+            &enriched,
+            std::slice::from_ref(&trashed_task),
+        )
+        .await
+        .unwrap();
+    assert!(!committed, "a trashed capture rejects late AI output");
+    let row = store
+        .database()
+        .get_capture(LOCAL_SOURCE_ID, &capture_id)
+        .await
+        .unwrap()
+        .expect("trashed row survives");
+    assert_eq!(
+        row.title, "Original",
+        "the trashed row is never overwritten"
+    );
+    assert!(row.deleted_at.is_some());
+    assert!(
+        store
+            .database()
+            .get_task(LOCAL_SOURCE_ID, &trashed_task.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "no orphan task commits with the rejected write"
+    );
+
+    // Tombstoned capture: the D8 delete tombstone rejects the write too.
+    let tombstone_id = EntityId::new().as_str().to_owned();
+    let mut doomed = sample_capture(&tombstone_id, ServiceCaptureKind::Note, "Doomed");
+    doomed.ai_status = "processing".to_owned();
+    store.save_capture(LOCAL_SOURCE_ID, &doomed).await.unwrap();
+    store
+        .delete_capture(LOCAL_SOURCE_ID, &tombstone_id)
+        .await
+        .unwrap();
+    let mut resurrect = doomed.clone();
+    resurrect.title = "Resurrected".to_owned();
+    let committed = store
+        .save_ai_result(LOCAL_SOURCE_ID, &resurrect, &[])
+        .await
+        .unwrap();
+    assert!(!committed, "a tombstoned capture rejects late AI output");
+    let stamp = store
+        .database()
+        .get_entity_stamp("capture", LOCAL_SOURCE_ID, &tombstone_id)
+        .await
+        .unwrap()
+        .expect("tombstone stamp");
+    assert!(stamp.deleted, "the tombstone survives the rejected write");
+
+    // Missing row: nothing to write onto.
+    let missing = sample_capture(EntityId::new().as_str(), ServiceCaptureKind::Note, "Ghost");
+    let committed = store
+        .save_ai_result(LOCAL_SOURCE_ID, &missing, &[])
+        .await
+        .unwrap();
+    assert!(!committed, "a missing capture rejects the write");
+}

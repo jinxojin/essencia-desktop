@@ -11,7 +11,9 @@
 //! Strict isolation: only `std`, `tokio`, and `crate::services` — never
 //! `crate::platform`, `crate::integrations`, `crate::database`, or `iced`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Mutex;
 
@@ -42,6 +44,11 @@ pub struct AiRuntime {
     recorder: Arc<Mutex<Option<VoiceRecorderHandle>>>,
     player: Arc<Mutex<Option<AudioPlayerHandle>>>,
     supervisor: crate::services::AiSupervisor,
+    /// Cooperative-cancellation registry for in-flight Local AI jobs, keyed
+    /// by capture id: every running pipeline owns one shared
+    /// `Arc<AtomicBool>` checked at stage boundaries, and a Stop click flips
+    /// it so late output is discarded before it can be committed.
+    jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl std::fmt::Debug for AiRuntime {
@@ -77,6 +84,7 @@ impl AiRuntime {
             recorder: Arc::new(Mutex::new(None)),
             player: Arc::new(Mutex::new(None)),
             supervisor: crate::services::AiSupervisor::new(),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -350,17 +358,44 @@ impl AiRuntime {
                 };
                 let pipeline = CapturePipeline::Local(LocalAiProcessor { config: effective });
                 let _in_flight = self.supervisor.begin_inference();
+                // Cooperative cancellation: this job owns one shared flag.
+                // A Stop click flips it, the pipeline bails at its next stage
+                // boundary, and the post-run check below discards the late
+                // output before it can ever become an `AiCaptureProcessed`.
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.jobs
+                    .lock()
+                    .await
+                    .insert(capture_id.clone(), Arc::clone(&cancel));
                 let output = pipeline
                     .process(CapturePipelineInput {
                         capture_id,
                         text,
                         image_path,
                         audio_path,
+                        cancellation: Some(Arc::clone(&cancel)),
                     })
                     .await;
+                self.jobs.lock().await.remove(output.capture_id.as_str());
+                if cancel.load(Ordering::Acquire) {
+                    debug!("cancelled AI job produced late output — discarded");
+                    return None;
+                }
                 Some(AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(
                     AiProcessedCapture::from(output),
                 ))))
+            }
+            AiEffect::AiCancelProcessing { capture_id } => {
+                // Flip the job's shared flag (if it is still tracked): the
+                // pipeline observes it at its next stage boundary and the
+                // runtime discards whatever late output it produces. An
+                // untracked id (job never started or already finished) is a
+                // no-op — the handler already reset the persisted status.
+                if let Some(cancel) = self.jobs.lock().await.remove(&capture_id) {
+                    cancel.store(true, Ordering::Release);
+                    debug!(capture_id = %capture_id, "AI processing cancellation requested");
+                }
+                None
             }
             AiEffect::AiCheckHealth { config } => {
                 let status = check_ai_health(&AiConfig::from(&*config)).await;
@@ -441,6 +476,49 @@ mod tests {
     use super::{AiEffect, AiRuntime, AppEffect, ManagedAiConfig};
     use crate::app::ManagedAiConfigData;
     use crate::services::ModelPreset;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    /// The Stop gate's runtime half: `AiCancelProcessing` flips the tracked
+    /// job's shared `Arc<AtomicBool>` (the pipeline checks it at its next
+    /// stage boundary) and drops the registry entry. An untracked id is a
+    /// no-op — the handler already reset the persisted status.
+    #[tokio::test]
+    async fn cancel_processing_effect_flips_the_tracked_job_flag() {
+        let runtime = AiRuntime::new();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime
+            .jobs
+            .lock()
+            .await
+            .insert("cap-x".to_owned(), Arc::clone(&flag));
+
+        let message = runtime
+            .clone()
+            .execute_ai(AppEffect::Ai(AiEffect::AiCancelProcessing {
+                capture_id: "cap-x".to_owned(),
+            }))
+            .await;
+
+        assert!(message.is_none(), "cancellation emits no app message");
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the shared job flag flips immediately"
+        );
+        assert!(
+            runtime.jobs.lock().await.is_empty(),
+            "the registry entry is dropped after cancellation"
+        );
+
+        // Unknown ids stay harmless.
+        let message = runtime
+            .clone()
+            .execute_ai(AppEffect::Ai(AiEffect::AiCancelProcessing {
+                capture_id: "cap-unknown".to_owned(),
+            }))
+            .await;
+        assert!(message.is_none());
+    }
 
     /// Toggling `keep_warm` in Settings dispatches `AppEffect::AiSetKeepWarm`;
     /// it must mirror into the live [`AiSupervisor`](crate::services::AiSupervisor)

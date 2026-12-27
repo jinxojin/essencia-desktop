@@ -393,3 +393,39 @@ fn inspector_move_to_trash_dispatches_trash_capture() {
         "Trash carries a deleted_at stamp for the 30-day countdown"
     );
 }
+
+#[test]
+fn inspector_ai_action_button_gates_stop_and_process() {
+    // The action bar's Local AI job button: a queued/actively processed
+    // capture offers Stop (cooperative cancellation + immediate idle
+    // reset); an idle capture offers Process alongside Edit/Copy/Share/
+    // Trash. The gate is pure so both states are assertable without
+    // widget introspection, and both inspector forms still construct.
+    let mut state = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.ai_status = "processing".to_owned();
+    }
+    let capture = app::selected_capture(&state).unwrap();
+    assert_eq!(
+        inspector_ai_action(capture),
+        AppMessage::Capture(CaptureMessage::StopAiProcessing(capture.id.clone())),
+        "processing captures offer Stop"
+    );
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+
+    let idle = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    let idle_capture = app::selected_capture(&idle).unwrap();
+    assert_ne!(idle_capture.ai_status, "processing");
+    assert_eq!(
+        inspector_ai_action(idle_capture),
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            idle_capture.id.clone()
+        )),
+        "idle captures offer Process"
+    );
+    let _element: Element<'_, AppMessage> = inspector(&idle, idle_capture);
+}

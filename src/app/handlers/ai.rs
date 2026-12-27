@@ -7,6 +7,13 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
     match message {
         AiMessage::AiCaptureProcessed(processed) => {
             let processed = *processed;
+            // Cooperative-cancellation guard: a stopped job's late output is
+            // discarded here (and again inside the runtime before it is ever
+            // emitted), so cancelled results never reach the store.
+            if state.ai_cancelled_jobs.remove(&processed.capture_id) {
+                debug!(capture_id = %processed.capture_id, "cancelled AI output discarded");
+                return effects;
+            }
             // Rank auto-links before taking the mutable borrow of captures.
             let auto_related =
                 auto_related_captures(&state.captures, &processed.capture_id, &processed.tags);
@@ -17,6 +24,13 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             else {
                 return effects;
             };
+            // Deleted/trashed guard: a capture moved to Trash (or deleted)
+            // while the pipeline ran is never overwritten or resurrected by
+            // late AI output — the store transaction re-checks this atomically.
+            if capture.deleted_at.is_some() {
+                debug!(capture_id = %processed.capture_id, "AI output dropped for trashed capture");
+                return effects;
+            }
             capture.title = processed.title;
             capture.summary = processed.summary;
             capture.body = processed.body;
@@ -35,13 +49,12 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     capture.related_ids.push(related_id);
                 }
             }
-            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
-                capture: Box::new(capture.clone()),
-            }));
-            for extracted in processed.extracted_tasks {
-                let task_id = new_local_id();
-                let task = SpaceTask {
-                    id: task_id,
+            // Appending mirrors the store's rowid order (see C-parity rule).
+            let tasks: Vec<SpaceTask> = processed
+                .extracted_tasks
+                .iter()
+                .map(|extracted| SpaceTask {
+                    id: new_local_id(),
                     title: extracted.title.clone(),
                     due_label: extracted.due_label.clone(),
                     status: extracted.status,
@@ -49,13 +62,15 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     priority: None,
                     updated_at: None,
                     due_at: extracted.due_at.clone(),
-                };
-                // Appending mirrors the store's rowid order (see C-parity rule).
-                state.tasks.push(task.clone());
-                effects.push(AppEffect::Capture(CaptureEffect::StoreSaveTask {
-                    task: Box::new(task),
-                }));
-            }
+                })
+                .collect();
+            state.tasks.extend(tasks.iter().cloned());
+            // One guarded transaction commits the enriched capture AND its
+            // tasks together; a deleted/trashed row rejects the whole write.
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
+                capture: Box::new(capture.clone()),
+                tasks: tasks.into_iter().map(Box::new).collect(),
+            }));
             debug!(capture_id = %processed.capture_id, "AI capture processed");
         }
         AiMessage::AiConfigChanged(config) => {

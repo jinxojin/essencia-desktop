@@ -488,12 +488,9 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
     assert_eq!(task.due_label, "tomorrow");
     assert!(fx.iter().any(|e| matches!(
         e,
-        AppEffect::Capture(CaptureEffect::StoreSaveCapture { .. })
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { capture, tasks })
+            if capture.id == capture_id && tasks.len() == 1
     )));
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, AppEffect::Capture(CaptureEffect::StoreSaveTask { .. })))
-    );
 }
 
 #[test]
@@ -1103,7 +1100,7 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
     // The store update carries tags + merged relations so capture_tags
     // and capture_relations persist exactly what the core decided.
     assert!(
-        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveCapture{ capture })
+        matches!(&fx[0], AppEffect::Capture(CaptureEffect::StoreSaveAiResult{ capture, .. })
             if capture.tags == target.tags && capture.related_ids == target.related_ids)
     );
 }
@@ -1140,4 +1137,189 @@ fn ai_capture_fallback_tags_keep_existing_tags_and_add_no_links() {
         .expect("target capture");
     assert_eq!(target.tags, vec!["meeting".to_owned()]);
     assert_eq!(target.related_ids, Vec::<String>::new());
+}
+
+#[test]
+fn stop_ai_processing_resets_to_idle_and_cancels_the_job() {
+    // The Stop gate: an actively processing capture flips straight back to
+    // idle (persisted via the store save effect, which ticks the HLC and
+    // seals the sync event) and the in-flight worker is cancelled.
+    let mut state = boot();
+    let mut processing = capture("cap-stop", "Stopping");
+    processing.ai_status = AI_STATUS_PROCESSING.to_owned();
+    state.captures.push(processing);
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::StopAiProcessing("cap-stop".to_owned())),
+    );
+
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-stop")
+        .expect("stopped capture");
+    assert_eq!(capture.ai_status, AI_STATUS_IDLE);
+    assert!(
+        state.ai_cancelled_jobs.contains("cap-stop"),
+        "the job is tracked as cancelled so late output is discarded"
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { capture })
+            if capture.id == "cap-stop" && capture.ai_status == AI_STATUS_IDLE
+    )));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiCancelProcessing { capture_id }) if capture_id == "cap-stop"
+    )));
+
+    // Stopping an idle capture is inert (no phantom job, no extra write).
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::StopAiProcessing("cap-stop".to_owned())),
+    );
+    assert!(fx.is_empty(), "stopping a non-processing capture is inert");
+}
+
+#[test]
+fn process_capture_requested_requeues_idle_captures_and_guards_the_rest() {
+    let mut state = boot();
+    state.captures.push(capture("cap-run", "Running"));
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-run".to_owned(),
+        )),
+    );
+
+    let capture = state.captures.iter().find(|c| c.id == "cap-run").unwrap();
+    assert_eq!(capture.ai_status, AI_STATUS_PROCESSING);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveCapture { capture })
+            if capture.id == "cap-run" && capture.ai_status == AI_STATUS_PROCESSING
+    )));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiProcessCapture { capture_id, .. }) if capture_id == "cap-run"
+    )));
+
+    // A second Process click while processing is inert (no double job).
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-run".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "re-processing an active job is inert");
+
+    // Unknown captures are inert.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-unknown".to_owned(),
+        )),
+    );
+    assert!(fx.is_empty(), "unknown captures never queue AI work");
+}
+
+#[test]
+fn cancelled_ai_output_is_discarded_and_untracked() {
+    // A stopped job's late pipeline output never touches state or the store.
+    let mut state = boot();
+    let mut target = capture("cap-late", "Late");
+    target.ai_status = AI_STATUS_PROCESSING.to_owned();
+    state.captures.push(target);
+    state.ai_cancelled_jobs.insert("cap-late".to_owned());
+    let processed = AiProcessedCapture {
+        capture_id: "cap-late".to_owned(),
+        title: "Discarded".to_owned(),
+        summary: "Discarded".to_owned(),
+        body: "Discarded".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: vec![AiExtractedTask {
+            title: "Ghost task".to_owned(),
+            due_label: "tomorrow".to_owned(),
+            due_at: None,
+            status: TaskStatus::Upcoming,
+        }],
+        tags: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    assert!(fx.is_empty(), "cancelled output emits no store effects");
+    let capture = state.captures.iter().find(|c| c.id == "cap-late").unwrap();
+    assert_eq!(
+        capture.title, "Late",
+        "cancelled output never overwrites fields"
+    );
+    assert_eq!(capture.ai_status, AI_STATUS_PROCESSING);
+    assert!(
+        state.tasks.iter().all(|t| t.title != "Ghost task"),
+        "cancelled output never creates tasks"
+    );
+    assert!(
+        !state.ai_cancelled_jobs.contains("cap-late"),
+        "the cancelled marker clears once the late output is consumed"
+    );
+}
+
+#[test]
+fn trashed_capture_never_overwrites_late_ai_output() {
+    // Soft-trash guard: a capture carrying a trash stamp rejects the AI
+    // write at the app layer (the store transaction re-checks atomically).
+    let mut state = boot();
+    let mut target = capture("cap-trashed", "Trashed");
+    target.ai_status = AI_STATUS_PROCESSING.to_owned();
+    target.deleted_at = Some("2026-12-27T10:00:00".to_owned());
+    state.captures.push(target);
+    let processed = AiProcessedCapture {
+        capture_id: "cap-trashed".to_owned(),
+        title: "Resurrected".to_owned(),
+        summary: "Resurrected".to_owned(),
+        body: "Resurrected".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    assert!(fx.is_empty(), "trashed captures reject late AI output");
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-trashed")
+        .unwrap();
+    assert_eq!(capture.title, "Trashed");
+    assert_eq!(capture.ai_status, AI_STATUS_PROCESSING);
+}
+
+#[test]
+fn synced_unprocessed_captures_are_never_auto_reprocessed() {
+    // Mobile -> Desktop sync safety: a workspace reload (which is how synced
+    // rows land) never queues AI work for idle/unprocessed captures.
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::WorkspaceLoaded(Ok(Box::new(sample_local_data()))),
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, AppEffect::Ai(AiEffect::AiProcessCapture { .. }))),
+        "loaded captures are never auto-reprocessed"
+    );
+    let capture = state.captures.iter().find(|c| c.id == "cap-db-1").unwrap();
+    assert_eq!(capture.ai_status, crate::services::DEFAULT_AI_STATUS);
 }

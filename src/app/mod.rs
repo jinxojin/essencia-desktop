@@ -223,6 +223,17 @@ pub enum CaptureMessage {
     /// Take a trashed capture out of Trash, making it and its linked tasks
     /// visible again (ignored when unknown).
     RestoreCapture(String),
+    /// Re-run the Local AI pipeline for one capture from the Capture
+    /// Inspector action bar: stamps `ai_status = processing`, persists, and
+    /// queues [`AiEffect::AiProcessCapture`]. Ignored when unknown, trashed
+    /// (`deleted_at` set), or already processing.
+    ProcessCaptureRequested(String),
+    /// Stop Local AI processing for one capture (Capture Inspector action
+    /// bar): immediately resets `ai_status` to idle (persisted with a fresh
+    /// HLC + sealed sync event), cancels the in-flight worker
+    /// cooperatively, and marks the job so any late pipeline output is
+    /// discarded instead of committed.
+    StopAiProcessing(String),
     /// Request the inline confirmation before permanently deleting a capture.
     /// No-op when unknown.
     RequestPermanentlyDeleteCapture(String),
@@ -802,6 +813,17 @@ pub enum CaptureEffect {
         /// Task to insert-or-update.
         task: Box<SpaceTask>,
     },
+    /// Commit one Local AI result atomically: the capture's enriched fields
+    /// AND its extracted tasks land in a single guarded SQLite transaction.
+    /// The store re-checks `deleted || trashed_at` inside the transaction —
+    /// a deleted or trashed capture rejects the whole write (late output is
+    /// discarded, nothing is resurrected or partially committed).
+    StoreSaveAiResult {
+        /// Enriched capture to commit.
+        capture: Box<Capture>,
+        /// Tasks extracted by the pipeline (committed together).
+        tasks: Vec<Box<SpaceTask>>,
+    },
     /// Persist a task completion toggle.
     StoreToggleTask {
         /// Task identifier.
@@ -952,6 +974,14 @@ pub enum AiEffect {
         config: Box<AiConfigData>,
         /// Managed runtime configuration snapshot at emit time (C2).
         managed: Box<ManagedAiConfigData>,
+    },
+    /// Cooperatively cancel the tracked Local AI job for one capture: the
+    /// runtime flips the job's shared `Arc<AtomicBool>` cancellation flag so
+    /// the pipeline stops at its next stage boundary and any late output is
+    /// discarded before it can reach the store.
+    AiCancelProcessing {
+        /// Capture identifier whose processing job is cancelled.
+        capture_id: String,
     },
     /// Probe both Local AI endpoints for reachability.
     AiCheckHealth {
@@ -1229,6 +1259,7 @@ impl AppEffect {
             )
             | Self::Ai(
                 AiEffect::AiProcessCapture { .. }
+                | AiEffect::AiCancelProcessing { .. }
                 | AiEffect::AiCheckHealth { .. }
                 | AiEffect::AiRefreshManagedStatus { .. }
                 | AiEffect::AiDownloadPreset { .. }
@@ -1245,6 +1276,7 @@ impl AppEffect {
             Self::Capture(
                 CaptureEffect::StoreSaveCapture { .. }
                 | CaptureEffect::StoreSaveTask { .. }
+                | CaptureEffect::StoreSaveAiResult { .. }
                 | CaptureEffect::StoreToggleTask { .. }
                 | CaptureEffect::StoreDeleteCapture { .. }
                 | CaptureEffect::StoreTrashCapture { .. }
@@ -1306,6 +1338,7 @@ impl AppEffect {
             self,
             Self::Ai(
                 AiEffect::AiProcessCapture { .. }
+                    | AiEffect::AiCancelProcessing { .. }
                     | AiEffect::AiCheckHealth { .. }
                     | AiEffect::AiRefreshManagedStatus { .. }
                     | AiEffect::AiDownloadPreset { .. }
@@ -1626,6 +1659,11 @@ pub struct AppState {
     pub managed_ai: ManagedAiState,
     /// Monotonic sequence number for dropping stale media capture replies.
     pub media_request_seq: u64,
+    /// Capture ids whose Local AI job the user stopped: the matching
+    /// [`AiMessage::AiCaptureProcessed`] reply is discarded (late output
+    /// never reaches the store) and the entry is cleared on discard or on
+    /// the next processing run for the same capture.
+    pub ai_cancelled_jobs: BTreeSet<String>,
     /// Grouped BackupState state.
     pub backup: BackupState,
     /// Inline Detail Inspector voice memo player state.
@@ -1703,6 +1741,11 @@ pub const UNTITLED_COLLECTION_NAME: &str = "Untitled collection";
 
 /// AI pipeline status for a capture awaiting Local AI processing.
 pub const AI_STATUS_PROCESSING: &str = "processing";
+
+/// AI pipeline status of a capture that is not being processed (fresh or
+/// stopped jobs): mirrors `services::DEFAULT_AI_STATUS` without the app
+/// layer reaching into the store for a constant.
+pub const AI_STATUS_IDLE: &str = crate::services::DEFAULT_AI_STATUS;
 
 /// Fallback title for a voice capture recorded without a typed title.
 pub const VOICE_CAPTURE_TITLE: &str = "Voice memo";
@@ -1787,6 +1830,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         store_backed: false,
         managed_ai: ManagedAiState::default(),
         media_request_seq: 0,
+        ai_cancelled_jobs: BTreeSet::new(),
         backup: BackupState::default(),
         audio_playback: AudioPlaybackState::default(),
         image_lightbox: None,

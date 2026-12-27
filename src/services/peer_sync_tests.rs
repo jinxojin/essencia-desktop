@@ -1535,3 +1535,130 @@ async fn accept_incoming_pair_request_persists_decoded_public_key() {
     assert!(err.0.contains("must be 32 bytes"), "got: {err}");
     assert_eq!(a.service.list_paired().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn synced_processing_status_resets_to_idle_on_newer_ai_stamp() {
+    // Mobile -> Desktop sync safety (a): a capture left at `processing` is
+    // reset to idle by a newer AI-stamped write on the peer, and the reset
+    // lands on the receiver — the AI stamp group is strict last-writer-wins,
+    // so an idle reset with a newer stamp always beats the older processing
+    // stamp (never the reverse).
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let capture_id = EntityId::new();
+    let (a, b) = pair_of(&vault).await;
+    let seed =
+        SyncEvent::capture_upsert(&vault, &sample_capture(&capture_id, "Title", "body")).unwrap();
+    a.service
+        .apply_peer_batch(std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    b.service.apply_peer_batch(&[seed]).await.unwrap();
+    // B starts processing locally, then stops it: two AI stamps, the reset
+    // newer (kept in distinct wall-clock milliseconds — the AI merge is a
+    // strict `>`, so a same-ms tie would read as stale).
+    b.store
+        .enrich_capture_ai(
+            LOCAL_SOURCE_ID,
+            capture_id.as_str(),
+            "B processing",
+            None,
+            None,
+            "processing",
+            false,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    b.store
+        .enrich_capture_ai(
+            LOCAL_SOURCE_ID,
+            capture_id.as_str(),
+            "B processing",
+            None,
+            None,
+            DEFAULT_AI_STATUS,
+            false,
+        )
+        .await
+        .unwrap();
+    // A never enriches (its AI stamp stays legacy), so both of B's events
+    // carry newer AI stamps and A applies the idle reset.
+    let b_events = export_all(&b, &a.device).await;
+    let outcome = a.service.apply_peer_batch(&b_events).await.unwrap();
+    assert_eq!(
+        outcome.applied, 2,
+        "processing stamp + idle reset both merge"
+    );
+    let row = a
+        .store
+        .database()
+        .get_capture(LOCAL_SOURCE_ID, capture_id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.ai_status, DEFAULT_AI_STATUS,
+        "the newer incoming AI stamp resets processing back to idle"
+    );
+    assert_eq!(row.summary, "B processing");
+}
+
+#[tokio::test]
+async fn incoming_tombstone_wins_over_earlier_inflight_capture_payload() {
+    // Mobile -> Desktop sync safety (b): a delete tombstone authored AFTER
+    // an in-flight capture payload beats it. B receives the tombstone first,
+    // then the earlier payload — the payload is stale on both stamp groups
+    // and must never resurrect the deleted row.
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let capture_id = EntityId::new();
+    let (a, b) = pair_of(&vault).await;
+    let record = CaptureRecord {
+        id: capture_id.as_str().to_owned(),
+        kind: crate::services::ServiceCaptureKind::Note,
+        title: "In flight".to_owned(),
+        summary: "In flight".to_owned(),
+        body: "body".to_owned(),
+        audio_duration: None,
+        image_caption: None,
+        image_asset: None,
+        audio_path: None,
+        transcript: None,
+        ai_status: "processing".to_owned(),
+        ai_discarded_image: false,
+        tags: Vec::new(),
+        links: Vec::new(),
+        collection_ids: Vec::new(),
+        related_ids: Vec::new(),
+        created_label: String::new(),
+        created_at: None,
+        deleted_at: None,
+    };
+    a.store
+        .save_capture(LOCAL_SOURCE_ID, &record)
+        .await
+        .expect("save capture on A");
+    // A deletes right after exporting the in-flight payload: the tombstone
+    // carries a strictly newer user stamp than the payload.
+    a.store
+        .delete_capture(LOCAL_SOURCE_ID, capture_id.as_str())
+        .await
+        .expect("delete on A");
+    let events = export_all(&a, &b.device).await;
+    assert_eq!(events.len(), 2, "in-flight payload + tombstone");
+    assert_eq!(events[0].op, Op::Upsert);
+    assert_eq!(events[1].op, Op::Delete);
+    // Tombstone first, then the earlier in-flight payload.
+    b.service.apply_peer_batch(&events[1..]).await.unwrap();
+    let outcome = b.service.apply_peer_batch(&events[0..1]).await.unwrap();
+    assert_eq!(
+        outcome.applied, 0,
+        "the earlier payload is stale against the newer tombstone"
+    );
+    let stamp = stamp_of(b.store.as_ref(), "capture", capture_id.as_str())
+        .await
+        .expect("capture stamp");
+    assert!(
+        stamp.deleted,
+        "the tombstone wins over the earlier in-flight payload"
+    );
+}

@@ -390,6 +390,7 @@ impl StoreRuntime {
             },
             AppEffect::Ai(effect) => match effect {
                 AiEffect::AiProcessCapture { .. }
+                | AiEffect::AiCancelProcessing { .. }
                 | AiEffect::AiCheckHealth { .. }
                 | AiEffect::AiRefreshManagedStatus { .. }
                 | AiEffect::AiDownloadPreset { .. }
@@ -450,6 +451,22 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save task",
             ),
+            AppEffect::Capture(CaptureEffect::StoreSaveAiResult { capture, tasks }) => {
+                let task_records: Vec<TaskRecord> =
+                    tasks.iter().map(|task| TaskRecord::from(&**task)).collect();
+                quiet(
+                    store
+                        .save_ai_result(
+                            LOCAL_SOURCE_ID,
+                            &CaptureRecord::from(&*capture),
+                            &task_records,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| err.to_string()),
+                    "save AI result",
+                )
+            }
             AppEffect::Capture(CaptureEffect::StoreToggleTask { task_id, status }) => quiet(
                 store
                     .set_task_status(LOCAL_SOURCE_ID, &task_id, ServiceTaskStatus::from(status))

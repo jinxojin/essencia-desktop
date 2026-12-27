@@ -326,6 +326,13 @@ width inside surface panels), so no single-row multi-column cramping:
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
   stay neutral icon buttons — never red.
+- The top action bar leads with the Local AI job button: **Stop**
+  (Secondary, `Close` icon) while the capture is queued/processing,
+  **Process** (Secondary, `Brain` icon) otherwise, then Edit · Copy ·
+  Share · Trash. Stop resets `ai_status` to idle immediately (persisted
+  with a fresh HLC + sealed sync event), cooperatively cancels the worker,
+  and the guarded AI commit discards late output for cancelled/trashed
+  captures.
 
 ## SettingsFormPanel (Settings -> Local AI)
 Surface panel wrapping the Managed/External mode chips, hardware & engine

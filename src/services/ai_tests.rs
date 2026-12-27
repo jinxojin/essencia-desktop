@@ -20,6 +20,8 @@ fn offline_fallback_resolves_a_natural_due_utterance() {
         text: "Remind me to buy coffee tomorrow 14:00".to_owned(),
         image_path: None,
         audio_path: None,
+
+        cancellation: None,
     };
     let output = fallback_process(&input, fixed_now());
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
@@ -41,6 +43,8 @@ fn fallback_without_a_due_phrase_keeps_a_clean_title() {
         text: "remember to water the plants".to_owned(),
         image_path: None,
         audio_path: None,
+
+        cancellation: None,
     };
     let output = fallback_process(&input, fixed_now());
     assert_eq!(output.title, "Water the plants");
@@ -124,6 +128,8 @@ async fn unreachable_local_ai_falls_back_and_keeps_the_screenshot() {
         text: "Remind me to buy coffee tomorrow 14:00".to_owned(),
         image_path: Some(png.to_str().expect("utf-8 path").to_owned()),
         audio_path: None,
+
+        cancellation: None,
     };
     let output = processor.process(input).await;
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
@@ -143,6 +149,8 @@ async fn extraction_tags_propagate_normalized_into_the_output() {
         text: "Wireframe review".to_owned(),
         image_path: None,
         audio_path: None,
+
+        cancellation: None,
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -233,6 +241,8 @@ async fn voice_capture_without_speech_gets_an_honest_label() {
         text: String::new(),
         image_path: None,
         audio_path: Some("/recordings/memo.wav".to_owned()),
+
+        cancellation: None,
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -747,6 +757,8 @@ async fn voice_with_music_transcript_and_no_image_clears_tags_and_tasks() {
         text: String::new(),
         image_path: None,
         audio_path: Some("/tmp/voice.wav".to_owned()),
+
+        cancellation: None,
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -780,6 +792,8 @@ async fn voice_with_music_transcript_and_useful_image_preserves_extraction() {
         text: String::new(),
         image_path: Some("/tmp/useful-shot.png".to_owned()),
         audio_path: Some("/tmp/voice.wav".to_owned()),
+
+        cancellation: None,
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -1118,6 +1132,8 @@ async fn multimodal_useful_content_runs_vision_gate_first_and_seeds_whisper() {
             text: "Buy milk".to_owned(),
             image_path: Some(image.to_str().expect("utf-8").to_owned()),
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+
+            cancellation: None,
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1211,6 +1227,8 @@ async fn multimodal_lockscreen_stays_unseeded_and_user_intent_wins() {
             text: "save this screen".to_owned(),
             image_path: Some(image.to_str().expect("utf-8").to_owned()),
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+
+            cancellation: None,
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1330,6 +1348,8 @@ async fn blank_audio_with_kept_useful_image_sends_clean_image_only_stage2_contex
             text: String::new(),
             image_path: Some(image.to_str().expect("utf-8").to_owned()),
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+
+            cancellation: None,
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1425,6 +1445,8 @@ async fn blank_audio_with_discarded_lockscreen_short_circuits_stage2() {
             text: String::new(),
             image_path: Some(image.to_str().expect("utf-8").to_owned()),
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+
+            cancellation: None,
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1444,5 +1466,59 @@ async fn blank_audio_with_discarded_lockscreen_short_circuits_stage2() {
         output.transcript.as_deref(),
         None,
         "blank audio normalizes to no transcript, never fabricated speech"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_pipeline_never_reaches_the_http_endpoints() {
+    // Cooperative cancellation: a stopped job's shared flag is checked
+    // before every LLM/Whisper call, so the mock endpoints record zero
+    // requests and the pipeline short-circuits to the deterministic
+    // fallback — which the runtime discards instead of committing.
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let url = spawn_mock_endpoint(Arc::new({
+        let requests = Arc::clone(&requests);
+        move |request: String| {
+            requests.lock().expect("requests").push(request);
+            serde_json::json!({ "choices": [{ "message": { "content": "{}" } }] }).to_string()
+        }
+    }));
+    let processor = LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: format!("{url}/v1"),
+            whisper_base_url: format!("{url}/v1"),
+            ..AiConfig::default()
+        },
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    cancel.store(true, Ordering::Release);
+    let output = processor
+        .process(CapturePipelineInput {
+            capture_id: "cap-cancelled".to_owned(),
+            text: "Buy milk tomorrow".to_owned(),
+            image_path: None,
+            audio_path: None,
+            cancellation: Some(cancel),
+        })
+        .await;
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+    assert!(
+        requests.lock().expect("requests").is_empty(),
+        "a cancelled job issues no HTTP request"
+    );
+
+    // Control: the same endpoint IS reached when the job is not cancelled.
+    processor
+        .process(CapturePipelineInput {
+            capture_id: "cap-live".to_owned(),
+            text: "Buy milk tomorrow".to_owned(),
+            image_path: None,
+            audio_path: None,
+            cancellation: None,
+        })
+        .await;
+    assert!(
+        !requests.lock().expect("requests").is_empty(),
+        "an uncancelled job reaches the endpoint"
     );
 }

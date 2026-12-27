@@ -531,6 +531,65 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }));
             debug!("capture restored from trash");
         }
+        CaptureMessage::ProcessCaptureRequested(id) => {
+            let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) else {
+                return effects;
+            };
+            // Never reprocess a trashed capture or double-start an active job.
+            if capture.deleted_at.is_some() || capture.ai_status == AI_STATUS_PROCESSING {
+                return effects;
+            }
+            // Mirror the Quick Capture submit text rule: title + body stacked
+            // when both exist, whichever exists otherwise.
+            let title = capture.title.trim().to_owned();
+            let body = capture.body.trim().to_owned();
+            let text = match (title.is_empty(), body.is_empty()) {
+                (false, false) => format!("{title}\n{body}"),
+                (false, true) => title,
+                (true, false) => body,
+                (true, true) => String::new(),
+            };
+            let image_path = capture.image_asset.clone();
+            let audio_path = capture.audio_path.clone();
+            let config = state.managed_ai.ai_config.clone();
+            let managed = state.managed_ai.config.clone();
+            // A fresh run supersedes any earlier stop for the same capture.
+            state.ai_cancelled_jobs.remove(&id);
+            capture.ai_status = AI_STATUS_PROCESSING.to_owned();
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture.clone()),
+            }));
+            effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
+                capture_id: id.clone(),
+                text,
+                image_path,
+                audio_path,
+                config: Box::new(config),
+                managed: Box::new(managed),
+            }));
+            debug!(capture_id = %id, "capture re-queued for local AI processing");
+        }
+        CaptureMessage::StopAiProcessing(id) => {
+            let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) else {
+                return effects;
+            };
+            if capture.ai_status != AI_STATUS_PROCESSING {
+                return effects;
+            }
+            // Immediate honest reset: the idle status persists (the store tick
+            // bumps the HLC revision and seals the sync event), the worker is
+            // cancelled cooperatively, and the cancelled-job guard drops any
+            // late pipeline output instead of committing it.
+            capture.ai_status = AI_STATUS_IDLE.to_owned();
+            state.ai_cancelled_jobs.insert(id.clone());
+            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+                capture: Box::new(capture.clone()),
+            }));
+            effects.push(AppEffect::Ai(AiEffect::AiCancelProcessing {
+                capture_id: id,
+            }));
+            debug!("local AI processing stopped by user");
+        }
         CaptureMessage::RequestPermanentlyDeleteCapture(id) => {
             let known = state.captures.iter().any(|c| c.id == id)
                 || state.trashed_captures.iter().any(|c| c.id == id);

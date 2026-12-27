@@ -9,6 +9,8 @@
 //! Strict isolation: no `iced`, no UI layer, no application layer.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
@@ -894,7 +896,9 @@ pub fn normalize_capture_tags(tags: &[String]) -> Vec<String> {
 }
 
 /// One capture ready for AI processing, produced by the capture hotkeys.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// No `PartialEq`/`Eq`: the shared cancellation flag is an `Arc<AtomicBool>`,
+/// which is neither — pipeline outputs carry the comparison surface.
+#[derive(Debug, Clone, Default)]
 pub struct CapturePipelineInput {
     /// Capture identifier the output will be written back to.
     pub capture_id: String,
@@ -904,6 +908,10 @@ pub struct CapturePipelineInput {
     pub image_path: Option<String>,
     /// Path of the recorded WAV audio, if a voice note was recorded.
     pub audio_path: Option<String>,
+    /// Shared cooperative-cancellation flag: when set, the pipeline stops
+    /// at the next stage boundary (before any further LLM/Whisper HTTP call)
+    /// and the runtime discards the output instead of committing it.
+    pub cancellation: Option<Arc<AtomicBool>>,
 }
 
 /// A task extracted by the pipeline, with structured due resolution
@@ -965,9 +973,25 @@ pub struct LocalAiProcessor {
     pub config: AiConfig,
 }
 
+/// Cooperative-cancellation check for the shared job flag: `true` once the
+/// user stopped this capture's AI job.
+fn cancelled(input: &CapturePipelineInput) -> bool {
+    input
+        .cancellation
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 impl CaptureProcessor for LocalAiProcessor {
     async fn process(&self, input: CapturePipelineInput) -> CapturePipelineOutput {
         let now = now_local();
+        // Cooperative cancellation: a stopped job never reaches the LLM /
+        // Whisper HTTP path — every stage boundary re-checks the shared flag
+        // first and short-circuits to the deterministic output, which the
+        // runtime discards instead of committing.
+        if cancelled(&input) {
+            return fallback_output(&input, &input.text, None, now);
+        }
         let image = input.image_path.as_deref().map(Path::new);
         let had_image = image.is_some();
         // Vision-first: the Stage 1 gate runs ahead of Whisper whenever an
@@ -985,6 +1009,9 @@ impl CaptureProcessor for LocalAiProcessor {
             }
         };
         let ocr_seed = gate.as_ref().and_then(useful_content_ocr_seed);
+        if cancelled(&input) {
+            return fallback_output(&input, &input.text, None, now);
+        }
         let transcript = match input.audio_path.as_deref() {
             Some(path) => {
                 whisper::transcribe_wav(&self.config, Path::new(path), ocr_seed.as_deref())
@@ -995,6 +1022,9 @@ impl CaptureProcessor for LocalAiProcessor {
         };
         let utterance = utterance_text(&input.text, transcript.as_deref());
         let stage2_utterance = sanitize_stage2_utterance(&input.text, &utterance, had_image);
+        if cancelled(&input) {
+            return fallback_output(&input, &utterance, transcript, now);
+        }
         // The pre-LLM non-speech gate only fires for captures without an
         // attached image; images get the full vision-gated path.
         let extraction_result = match pre_llm_non_speech_extraction(&stage2_utterance, had_image) {
@@ -1003,6 +1033,9 @@ impl CaptureProcessor for LocalAiProcessor {
                 llm::stage2_extraction(&self.config, &stage2_utterance, image, gate.as_ref()).await
             }
         };
+        if cancelled(&input) {
+            return fallback_output(&input, &utterance, transcript, now);
+        }
         match extraction_result {
             Ok(extraction) => {
                 from_extraction(&input, extraction, transcript, &utterance, now).await

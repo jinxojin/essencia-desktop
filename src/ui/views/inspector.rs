@@ -62,6 +62,18 @@ pub fn image_preview_trigger(capture: &Capture) -> Option<AppMessage> {
     }))
 }
 
+/// Pure action-bar gate for the Local AI job button: while the capture is
+/// queued or actively being processed (`ai_status = processing`), the bar
+/// offers Stop (cooperative cancellation + immediate idle reset); otherwise
+/// it offers Process. Testable without widget introspection.
+pub fn inspector_ai_action(capture: &Capture) -> AppMessage {
+    if capture.ai_status == AI_PROCESSING_STATUS {
+        AppMessage::Capture(CaptureMessage::StopAiProcessing(capture.id.clone()))
+    } else {
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(capture.id.clone()))
+    }
+}
+
 /// The inspector body for a selected capture. Settled-form delegation of
 /// [`inspector_with_motion`] — checkbox endpoints render exactly as before.
 pub fn inspector<'a>(state: &'a AppState, capture: &Capture) -> Element<'a, AppMessage> {
@@ -204,9 +216,25 @@ pub fn inspector_with_motion<'a>(
         ),
     );
 
-    // Top action bar: uniform 32x32 Edit · Copy · Share · Trash (hidden mid-edit).
+    // Top action bar: the Local AI job button (Stop while processing,
+    // Process otherwise) followed by uniform 32x32 Edit · Copy · Share ·
+    // Trash (hidden mid-edit).
+    let processing = capture.ai_status == AI_PROCESSING_STATUS;
+    let ai_job_button = icon_label_button(
+        mode,
+        pack,
+        if processing {
+            UiIcon::Close
+        } else {
+            UiIcon::Brain
+        },
+        if processing { "Stop" } else { "Process" },
+        ButtonVariant::Secondary,
+        Some(inspector_ai_action(capture)),
+    );
     let action_bar = container(
         owned_row(vec![
+            ai_job_button.into(),
             button_with_tooltip(
                 mode,
                 svg_icon_button(
