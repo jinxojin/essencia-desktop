@@ -8,8 +8,8 @@ app declares in `Cargo.toml`, mirroring
 `../essencia-mobile/THIRD_PARTY_NOTICES.md`.
 
 Versions and SPDX licenses below were read from the resolved `Cargo.lock` and
-the crates.io manifests on 2026-12-16 via `cargo metadata --format-version 1`
-(813 resolved packages; the full transitive graph is in `Cargo.lock`). Update
+the crates.io manifests on 2026-12-27 via `cargo metadata --format-version 1`
+(815 resolved packages; the full transitive graph is in `Cargo.lock`). Update
 this file whenever a dependency is added, removed, or re-licensed — adding a
 dependency needs an ADR in `docs/decisions/` first (AGENTS.md rules 6 and 10).
 
@@ -45,12 +45,12 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 
 | Crate | Version | SPDX license | MSRV | Notes |
 |---|---|---|---|---|
-| tokio | 1.54.1 | MIT | 1.85 | `rt-multi-thread`, `macros`, `sync`, `net`, `io-util`, `time`, `fs`, `process` |
+| tokio | 1.55.0 | MIT | 1.85 | `rt-multi-thread`, `macros`, `sync`, `net`, `io-util`, `time`, `fs`, `process` |
 | sqlx | 0.9.1 | MIT OR Apache-2.0 | 1.94 | `default-features = false` + `sqlite`, `runtime-tokio`, `migrate` (ADR-0002) |
-| serde | 1.0.229 | MIT OR Apache-2.0 | 1.56 | `derive` |
-| serde_json | 1.0.156 | MIT OR Apache-2.0 | 1.71 | |
-| chrono | 0.4.45 | MIT OR Apache-2.0 | 1.62 | `clock`, `std`, `serde` only (ADR-0004) |
-| uuid | 1.29.3 | Apache-2.0 OR MIT | 1.89 | `v4`, `v7` |
+| serde | 1.0.230 | MIT OR Apache-2.0 | 1.71 | `derive` |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | 1.71 | |
+| chrono | 0.4.46 | MIT OR Apache-2.0 | 1.62 | `clock`, `std`, `serde` only (ADR-0004) |
+| uuid | 1.30.0 | Apache-2.0 OR MIT | 1.89 | `v4`, `v7` |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | 1.48 | Pairing payloads |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | 1.88 | SHA-256 for pairing/hash checks |
 
@@ -60,7 +60,7 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 |---|---|---|---|---|
 | reqwest | 0.13.5 | MIT OR Apache-2.0 | 1.85 | `json`, `form`, `multipart` (local-AI HTTP / model downloads) |
 | iroh | 1.7.0 | MIT OR Apache-2.0 | 1.91 | peer-sync transport (ADR-0009) |
-| mdns-sd | 0.22.1 | Apache-2.0 OR MIT | 1.71 | LAN discovery |
+| mdns-sd | 0.23.1 | Apache-2.0 OR MIT | 1.71 | LAN discovery |
 | keyring | 4.2.0 | MIT OR Apache-2.0 | 1.88 | Secret Service / OS keyring (integrations layer only) |
 
 ### Platform, system & media
@@ -72,8 +72,8 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 | global-hotkey | 0.11.0 | Apache-2.0 OR MIT | 1.77 | X11/Wayland/macOS/Windows global shortcuts (ADR-0007) |
 | ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` + `screenshot` + `file_chooser` (ADR-0007 Tier 2) |
 | qrcode | 0.14.1 | MIT OR Apache-2.0 | 1.67 | `svg` only, `default-features = false` — pairing QR |
-| tracing | 0.1.44 | MIT | 1.65 | instrumentation; no telemetry is sent |
-| tracing-subscriber | 0.3.23 | MIT | 1.65 | `env-filter` only |
+| tracing | 0.1.45 | MIT | 1.71 | instrumentation; no telemetry is sent |
+| tracing-subscriber | 0.3.24 | MIT | 1.71 | `env-filter` only |
 
 ## Notable transitive licenses (`Cargo.lock`)
 
@@ -84,15 +84,15 @@ Only the license-sensitive ones are listed; anything else resolved is in
 |---|---|---|---|
 | wgpu / naga | 27.0.1 / 27.0.3 | MIT OR Apache-2.0 | GPU/text pipeline via iced |
 | tiny-skia | 0.11.4 | BSD-3-Clause | software rasterizer fallback |
-| cosmic-text / ab_glyph | 0.15.0 / 0.2.32 | MIT OR Apache-2.0 / Apache-2.0 | text shaping + rasterization |
+| cosmic-text / ab_glyph | 0.15.0 / 0.2.33 | MIT OR Apache-2.0 / Apache-2.0 | text shaping + rasterization |
 | libsqlite3-sys | 0.40.0 | MIT | SQLite C sources compiled in via sqlx's resolved `sqlite-bundled` feature; the SQLite code itself is public domain |
-| rustls / rustls-webpki / webpki-roots | 0.23.48 / 0.103.17 / 1.0.12 | Apache-2.0 OR ISC OR MIT / ISC / CDLA-Permissive-2.0 | TLS for reqwest; the root-certificate list is under CDLA-Permissive-2.0 |
+| rustls / rustls-webpki / webpki-roots | 0.23.49 / 0.103.17 / 1.0.12 | Apache-2.0 OR ISC OR MIT / ISC / CDLA-Permissive-2.0 | TLS for reqwest; the root-certificate list is under CDLA-Permissive-2.0 |
 | ring | 0.17.14 | Apache-2.0 AND ISC | crypto primitives behind rustls |
-| aws-lc-rs / aws-lc-sys | 1.19.0 / 0.47.0 | ISC AND (Apache-2.0 OR ISC) / ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | TLS/crypto backend built from source (`AWS_LC_SYS_USE_SYSTEM=0`) |
-| curve25519-dalek / x25519-dalek / ed25519-dalek | 5.1.0 / 3.0.0 / 3.0.0 | BSD-3-Clause | iroh + sync identities |
+| aws-lc-rs / aws-lc-sys | 1.20.0 / 0.48.0 | ISC AND (Apache-2.0 OR ISC) / ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | TLS/crypto backend built from source (`AWS_LC_SYS_USE_SYSTEM=0`) |
+| curve25519-dalek / x25519-dalek / ed25519-dalek | 5.1.1 / 3.0.0 / 3.0.0 | BSD-3-Clause | iroh + sync identities |
 | chacha20poly1305 / postcard / zeroize | 0.11.0 / 1.2.0 / 1.9.2 | Apache-2.0 OR MIT (postcard also MIT OR Apache-2.0) | sealed envelopes, wire format, key hygiene |
 | blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | content hashing via `essencia-core` |
-| zbus / zvariant | 5.19.0 & 6.6.0 / 5.15.1 | MIT | D-Bus: ashpd portals, keyring Secret Service |
+| zbus / zvariant | 5.19.0 & 6.9.0 / 5.15.1 | MIT | D-Bus: ashpd portals, keyring Secret Service |
 | alsa / coreaudio-rs / x11rb / wayland-client | 0.9.1 / 0.11.3 / 0.13.2 / 0.31.15 | Apache-2.0 OR MIT / MIT OR Apache-2.0 (mixed per crate) | platform backends for cpal/iced/global-hotkey, built only for the target OS |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | second resolved copy, pulled in transitively (direct dep is 0.22.1) |
 

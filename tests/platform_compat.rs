@@ -51,9 +51,10 @@ use essencia::platform::{
     migrate_legacy_data_dir_at, rename_legacy_db_files, resolve_data_dir,
 };
 use essencia::services::ai_supervisor::{
-    LLAMA_INSTALL_BINARIES, ReleaseAsset, find_extracted_binary,
-    install_llama_from_extract_for_suffix, is_shared_library_name, preset_needs_llama_install,
-    select_llama_release_asset,
+    LLAMA_INSTALL_BINARIES, ReleaseAsset, extract_archive_command, find_extracted_binary,
+    install_llama_from_extract_for_suffix, install_whisper_from_build_for_suffix,
+    is_shared_library_name, preset_needs_llama_install, select_llama_release_asset,
+    select_llama_release_asset_for_target,
 };
 
 /// Unique temp directory per test tag (parallel-safe, removed at the end).
@@ -297,41 +298,203 @@ fn release_asset_selection_and_preset_gate_are_platform_agnostic() {
     let assets = vec![
         ReleaseAsset {
             name: "llama-b9999-bin-ubuntu-x64.tar.gz".to_owned(),
-            download_url: "https://example.test/cpu-x64".to_owned(),
+            download_url: "https://example.test/lin-cpu-x64".to_owned(),
         },
         ReleaseAsset {
             name: "llama-b9999-bin-ubuntu-vulkan-x64.tar.gz".to_owned(),
-            download_url: "https://example.test/vulkan-x64".to_owned(),
+            download_url: "https://example.test/lin-vk-x64".to_owned(),
         },
         ReleaseAsset {
-            name: "llama-b9999-bin-win-x64.zip".to_owned(),
-            download_url: "https://example.test/win-x64".to_owned(),
+            name: "llama-b9999-bin-macos-arm64.tar.gz".to_owned(),
+            download_url: "https://example.test/mac-arm64-tgz".to_owned(),
         },
         ReleaseAsset {
             name: "llama-b9999-bin-macos-arm64.zip".to_owned(),
-            download_url: "https://example.test/mac-arm64".to_owned(),
+            download_url: "https://example.test/mac-arm64-zip".to_owned(),
+        },
+        ReleaseAsset {
+            name: "llama-b9999-bin-macos-x64.zip".to_owned(),
+            download_url: "https://example.test/mac-x64-zip".to_owned(),
+        },
+        ReleaseAsset {
+            name: "llama-b9999-bin-win-vulkan-x64.zip".to_owned(),
+            download_url: "https://example.test/win-vk-x64".to_owned(),
+        },
+        ReleaseAsset {
+            name: "llama-b9999-bin-win-cpu-x64.zip".to_owned(),
+            download_url: "https://example.test/win-cpu-x64".to_owned(),
+        },
+        // Runtime-only CUDA redistributable: the `llama-` prefix requirement
+        // must keep it out of every selection.
+        ReleaseAsset {
+            name: "cudart-llama-bin-win-cpu-x64.zip".to_owned(),
+            download_url: "https://example.test/cudart-x64".to_owned(),
         },
     ];
-    // Linux CPU/Vulkan mapping is unchanged on any host.
+    fn url(asset: Option<&ReleaseAsset>) -> Option<&str> {
+        asset.map(|asset| asset.download_url.as_str())
+    }
+    // Linux mapping is unchanged on any host (asserted through the
+    // target-aware selector, not the host wrapper).
     assert_eq!(
-        select_llama_release_asset(&assets, true, "x86_64")
-            .map(|asset| asset.download_url.as_str()),
-        Some("https://example.test/vulkan-x64")
+        url(select_llama_release_asset_for_target(
+            &assets, "linux", true, "x86_64"
+        )),
+        Some("https://example.test/lin-vk-x64")
     );
     assert_eq!(
-        select_llama_release_asset(&assets, false, "x86_64")
-            .map(|asset| asset.download_url.as_str()),
-        Some("https://example.test/cpu-x64")
+        url(select_llama_release_asset_for_target(
+            &assets, "linux", false, "x86_64"
+        )),
+        Some("https://example.test/lin-cpu-x64")
     );
-    // Windows/macOS `.zip` assets are deliberately not selected yet: the
-    // archive extraction path is Linux `.tar.gz` + `tar` only (see TASKS.md).
-    assert_eq!(select_llama_release_asset(&assets, true, "aarch64"), None);
+    // macOS prefers the `.tar.gz` and falls back to `.zip` for both
+    // Apple Silicon and Intel.
+    assert_eq!(
+        url(select_llama_release_asset_for_target(
+            &assets, "macos", false, "aarch64"
+        )),
+        Some("https://example.test/mac-arm64-tgz")
+    );
+    let zip_only: Vec<ReleaseAsset> = assets
+        .iter()
+        .filter(|asset| !asset.name.ends_with(".tar.gz"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        url(select_llama_release_asset_for_target(
+            &zip_only, "macos", false, "aarch64"
+        )),
+        Some("https://example.test/mac-arm64-zip")
+    );
+    assert_eq!(
+        url(select_llama_release_asset_for_target(
+            &zip_only, "macos", false, "x86_64"
+        )),
+        Some("https://example.test/mac-x64-zip")
+    );
+    // Windows picks the `.zip` Vulkan/CPU builds; the runtime-only
+    // `cudart-*` archive is never selected.
+    assert_eq!(
+        url(select_llama_release_asset_for_target(
+            &assets, "windows", true, "x86_64"
+        )),
+        Some("https://example.test/win-vk-x64")
+    );
+    assert_eq!(
+        url(select_llama_release_asset_for_target(
+            &assets, "windows", false, "x86_64"
+        )),
+        Some("https://example.test/win-cpu-x64")
+    );
+    // The host wrapper defers to the target-aware selector.
+    assert_eq!(
+        select_llama_release_asset(&assets, true, "x86_64"),
+        select_llama_release_asset_for_target(&assets, std::env::consts::OS, true, "x86_64")
+    );
 
     // The managed llama.cpp install only runs for presets that bundle an LLM
     // and only while no engine binary was discovered.
     assert!(preset_needs_llama_install(ModelPreset::Balanced, false));
     assert!(!preset_needs_llama_install(ModelPreset::Balanced, true));
     assert!(!preset_needs_llama_install(ModelPreset::Custom, false));
+}
+
+#[test]
+fn extract_archive_command_covers_all_three_oses() {
+    let tgz = Path::new("/tmp/llama-b9999-bin-ubuntu-x64.tar.gz");
+    let zip = Path::new("/tmp/llama-b9999-bin-win-vulkan-x64.zip");
+    let dir = Path::new("/tmp/llama-extract");
+    // `.tar.gz`: `tar -xzf` on every OS (Windows 10+ bsdtar included).
+    for os in ["linux", "macos", "windows"] {
+        assert_eq!(
+            extract_archive_command(tgz, dir, os).expect("tar.gz extract"),
+            (
+                "tar".to_owned(),
+                vec![
+                    "-xzf".to_owned(),
+                    tgz.display().to_string(),
+                    "-C".to_owned(),
+                    dir.display().to_string()
+                ]
+            )
+        );
+    }
+    // `.zip`: bsdtar `tar -xf` on Windows, `unzip -q -d` on Linux/macOS.
+    assert_eq!(
+        extract_archive_command(zip, dir, "windows").expect("win zip extract"),
+        (
+            "tar".to_owned(),
+            vec![
+                "-xf".to_owned(),
+                zip.display().to_string(),
+                "-C".to_owned(),
+                dir.display().to_string()
+            ]
+        )
+    );
+    for os in ["linux", "macos"] {
+        assert_eq!(
+            extract_archive_command(zip, dir, os).expect("unix zip extract"),
+            (
+                "unzip".to_owned(),
+                vec![
+                    "-q".to_owned(),
+                    zip.display().to_string(),
+                    "-d".to_owned(),
+                    dir.display().to_string()
+                ]
+            )
+        );
+    }
+    // Unsupported extension and unknown-OS `.zip` are actionable errors.
+    assert!(extract_archive_command(Path::new("/tmp/x.7z"), dir, "linux").is_err());
+    assert!(extract_archive_command(Path::new("/tmp/x"), dir, "linux").is_err());
+    assert!(extract_archive_command(zip, dir, "freebsd").is_err());
+}
+
+#[test]
+fn whisper_build_placement_covers_unix_and_msvc_layouts() {
+    let root = temp_dir("whisper-placement");
+
+    // Unix Makefiles/Ninja: flat `build/bin/` with extension-less binaries.
+    let unix_build = root.join("unix").join("build").join("bin");
+    std::fs::create_dir_all(&unix_build).expect("create unix build bin");
+    write_file(&unix_build, "whisper-server");
+    write_file(&unix_build, "whisper-cli");
+    let unix_dest = root.join("unix-dest");
+    std::fs::create_dir_all(&unix_dest).expect("create unix dest");
+    assert_eq!(
+        install_whisper_from_build_for_suffix(&root.join("unix").join("build"), &unix_dest, "")
+            .expect("install unix whisper build"),
+        2
+    );
+    assert!(unix_dest.join("whisper-server").is_file());
+    assert!(unix_dest.join("whisper-cli").is_file());
+
+    // MSVC: `build/bin/Release/` with `.exe` outputs — found by the
+    // recursive suffixed-first search on every runner.
+    let win_build = root.join("win").join("build").join("bin").join("Release");
+    std::fs::create_dir_all(&win_build).expect("create msvc release bin");
+    write_file(&win_build, "whisper-server.exe");
+    write_file(&win_build, "whisper-cli.exe");
+    let win_dest = root.join("win-dest");
+    std::fs::create_dir_all(&win_dest).expect("create win dest");
+    assert_eq!(
+        install_whisper_from_build_for_suffix(&root.join("win").join("build"), &win_dest, ".exe")
+            .expect("install windows whisper build"),
+        2
+    );
+    assert!(win_dest.join("whisper-server.exe").is_file());
+    assert!(win_dest.join("whisper-cli.exe").is_file());
+    assert!(!win_dest.join("whisper-server").exists());
+
+    // A build tree without either binary is an actionable error.
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).expect("create empty build dir");
+    assert!(install_whisper_from_build_for_suffix(&empty, &win_dest, ".exe").is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---------------------------------------------------------------------------

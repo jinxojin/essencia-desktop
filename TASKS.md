@@ -225,14 +225,15 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `services/ai_supervisor.rs::is_shared_library_name` helper; both are
   unit-tested against Linux, macOS and Windows extract layouts (plus
   `#[cfg(windows)]` tests that run on the CI Windows runner).
-  Recorded follow-ups (out of this fix's scope): release asset selection +
-  extraction still assume the Linux `.tar.gz` + `tar` path
-  (`select_llama_release_asset`), and the Whisper build step copies the bare
-  `whisper-server` / `whisper-cli` names out of `build/bin` where cmake
-  produces `.exe` outputs — so the 1-click engine install on Windows/macOS
-  needs `.zip` support and a suffix-aware Whisper install step next.
-- [x] Headless cross-platform compatibility suite (`tests/platform_compat.rs`,
-  30 tests) for the `ubuntu-latest` / `windows-latest` / `macos-15` matrix:
+  Recorded follow-ups (now resolved): release asset selection + extraction
+  are cross-OS via the pure `select_llama_release_asset_for_target` /
+  `extract_archive_command` helpers (Linux `.tar.gz`, macOS `.tar.gz`/`.zip`,
+  Windows `.zip` + PowerShell `Expand-Archive` fallback, `cudart-*`
+  excluded), and the Whisper build step copies through the suffix-aware
+  `install_whisper_from_build_for_suffix` recursive search, so the 1-click
+  engine install works on Windows/macOS too.
+- [x] Headless cross-platform compatibility suite (`tests/platform_compat.rs`)
+  for the `ubuntu-latest` / `windows-latest` / `macos-15` matrix:
   pure cross-OS contracts (engine suffix + shared-library filter, llama.cpp
   install for all three extract layouts, data-dir and legacy-migration
   resolution, IPC socket paths and trigger wire format, desktop-session

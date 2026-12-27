@@ -115,6 +115,21 @@ impl AiRuntime {
         self.supervisor.live_download_progress()
     }
 
+    /// Drop the `capture_id` registry entry only when it is still the exact
+    /// `token` this job inserted: a rapid re-process inserts a fresh
+    /// `Arc<AtomicBool>` under the same id, and an older job finishing must
+    /// never evict the newer token — that would turn the new job's Stop click
+    /// into a silent no-op while its pipeline keeps running.
+    async fn remove_job_if_same(&self, capture_id: &str, token: &Arc<AtomicBool>) {
+        let mut jobs = self.jobs.lock().await;
+        if jobs
+            .get(capture_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, token))
+        {
+            jobs.remove(capture_id);
+        }
+    }
+
     /// Execute one media [`CaptureEffect`] effect (screen capture, clipboard
     /// paste/probe/image capture, voice start/stop, audio playback) or native
     /// backup file picker [`BackupEffect::PickBackupFile`], and map to an
@@ -376,7 +391,12 @@ impl AiRuntime {
                         cancellation: Some(Arc::clone(&cancel)),
                     })
                     .await;
-                self.jobs.lock().await.remove(output.capture_id.as_str());
+                // Only remove the entry when it is still this job's token:
+                // a re-process that started under the same capture id has
+                // already replaced it with a newer flag, and evicting that
+                // would make its Stop click a silent no-op.
+                self.remove_job_if_same(output.capture_id.as_str(), &cancel)
+                    .await;
                 if cancel.load(Ordering::Acquire) {
                     debug!("cancelled AI job produced late output — discarded");
                     return None;
@@ -518,6 +538,55 @@ mod tests {
             }))
             .await;
         assert!(message.is_none());
+    }
+
+    /// The re-process eviction race: while an older job is still running, a
+    /// fresh job for the same capture id replaces the registry entry with a
+    /// newer `Arc<AtomicBool>`. The older job finishing must leave the newer
+    /// token untouched (otherwise its Stop click becomes a silent no-op),
+    /// and only a matching token is removed.
+    #[tokio::test]
+    async fn remove_job_if_same_leaves_a_newer_arc_untouched() {
+        let runtime = AiRuntime::new();
+        let old = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime
+            .jobs
+            .lock()
+            .await
+            .insert("cap-x".to_owned(), Arc::clone(&old));
+        // The re-process overwrites the entry with the newer token.
+        runtime
+            .jobs
+            .lock()
+            .await
+            .insert("cap-x".to_owned(), Arc::clone(&fresh));
+
+        // The stale job finishes first: its token no longer matches.
+        runtime.remove_job_if_same("cap-x", &old).await;
+        assert!(
+            Arc::ptr_eq(
+                runtime
+                    .jobs
+                    .lock()
+                    .await
+                    .get("cap-x")
+                    .expect("newer job stays tracked"),
+                &fresh
+            ),
+            "a stale job must never evict the newer Arc for the same capture id"
+        );
+
+        // The current job finishes: the matching token is removed.
+        runtime.remove_job_if_same("cap-x", &fresh).await;
+        assert!(
+            runtime.jobs.lock().await.is_empty(),
+            "the matching token is removed"
+        );
+
+        // An untracked id stays a no-op.
+        runtime.remove_job_if_same("cap-unknown", &fresh).await;
+        assert!(runtime.jobs.lock().await.is_empty());
     }
 
     /// Toggling `keep_warm` in Settings dispatches `AppEffect::AiSetKeepWarm`;

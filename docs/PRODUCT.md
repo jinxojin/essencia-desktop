@@ -69,9 +69,11 @@ public, documented specifications actually state.
   and labeled `TEXT` / `VISION` / `UNKNOWN`, so a language model and a vision
   projector can never be silently swapped.
 - **Automatic install:** the official prebuilt `ggml-org/llama.cpp` GitHub
-  release (Vulkan build when a GPU is present, CPU build otherwise) and
-  whisper.cpp binaries (official release, cmake fallback build) install
-  with a single **Download** action — cancelable progress, no manual setup.
+  release for the running OS (Linux `.tar.gz`, macOS `.tar.gz`/`.zip`,
+  Windows `.zip`; Vulkan build when a GPU is present, CPU build otherwise)
+  and whisper.cpp binaries (cmake build, suffix-aware binary placement)
+  install with a single **Download** action — cancelable progress, no manual
+  setup.
 - **Managed runtime:** engines run locally on `127.0.0.1` (ports 18080 /
   18178), auto-unload after 120 s idle unless "keep warm", and launch
   failures report exit status + engine stderr in a copyable banner. An

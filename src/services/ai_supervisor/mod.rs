@@ -42,15 +42,16 @@ mod whisper_installer;
 
 pub use llama_installer::{
     GITHUB_USER_AGENT, LLAMA_INSTALL_BINARIES, LLAMA_INSTALL_STEPS, LLAMA_RELEASE_API_URL,
-    ReleaseAsset, find_extracted_binary, install_llama_from_extract,
+    ReleaseAsset, extract_archive_command, find_extracted_binary, install_llama_from_extract,
     install_llama_from_extract_for_suffix, is_shared_library_name, llama_step_label,
     llama_step_progress, parse_github_release_assets, preset_needs_llama_install,
-    select_llama_release_asset,
+    select_llama_release_asset, select_llama_release_asset_for_target,
 };
 pub use whisper_installer::{
-    WHISPER_BUILD_STEPS, WHISPER_CPP_GIT_URL, WHISPER_INSTALL_BINARIES, missing_build_tool_error,
-    preset_needs_whisper_install, whisper_build_args, whisper_clone_args, whisper_configure_args,
-    whisper_source_dir, whisper_step_label, whisper_step_progress,
+    WHISPER_BUILD_STEPS, WHISPER_CPP_GIT_URL, WHISPER_INSTALL_BINARIES,
+    install_whisper_from_build_for_suffix, missing_build_tool_error, preset_needs_whisper_install,
+    whisper_build_args, whisper_clone_args, whisper_configure_args, whisper_source_dir,
+    whisper_step_label, whisper_step_progress,
 };
 
 /// Shared coarse step-progress descriptor for managed engine installs/builds.

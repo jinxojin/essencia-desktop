@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
-use crate::integrations::ai::catalog::{ArtifactKind, ModelPreset, artifacts_for_preset};
+use crate::integrations::ai::catalog::{
+    ArtifactKind, ModelPreset, artifacts_for_preset, with_exe_suffix,
+};
 use crate::integrations::ai::downloader::DownloadProgress;
 use crate::platform::default_bin_dir;
 
@@ -14,7 +16,10 @@ impl AiSupervisor {
     /// 1-click Whisper binary builder (folded into the model package
     /// download flow): shallow-clones [`WHISPER_CPP_GIT_URL`] into the
     /// default binary directory, configures and builds it with cmake, and
-    /// copies `whisper-server` / `whisper-cli` next to it. The three coarse
+    /// copies `whisper-server` / `whisper-cli` next to it via
+    /// [`install_whisper_from_build_for_suffix`] (platform-suffixed name
+    /// first, recursive search under `build/` so the MSVC
+    /// `build/bin/Release/` layout works too). The three coarse
     /// steps (`clone -> configure -> build`) report through the caller's
     /// [`DownloadProgress`] handle — counters reused as step counters and
     /// the live download slot relabelled per step — so the shared progress
@@ -22,8 +27,8 @@ impl AiSupervisor {
     /// Returns an actionable error when `git` or `cmake` are missing.
     /// NEVER invoked from unit tests — only the pure command builders
     /// ([`whisper_clone_args`], [`whisper_configure_args`],
-    /// [`whisper_build_args`]), the step helpers, and the error mapping
-    /// are unit-tested.
+    /// [`whisper_build_args`], [`install_whisper_from_build_for_suffix`]),
+    /// the step helpers, and the error mapping are unit-tested.
     pub async fn install_whisper_binaries(
         &self,
         progress: &DownloadProgress,
@@ -51,27 +56,58 @@ impl AiSupervisor {
         WHISPER_STEP_PROGRESS.cancelled(progress)?;
         run_build_tool("cmake", &whisper_build_args(&src), "cmake build").await?;
         WHISPER_STEP_PROGRESS.cancelled(progress)?;
-        let build_bin = src.join("build").join("bin");
-        let mut installed = 0;
-        for name in WHISPER_INSTALL_BINARIES {
-            let candidate = build_bin.join(name);
-            if candidate.is_file() {
-                std::fs::copy(&candidate, bin_dir.join(name))
-                    .map_err(|err| format!("could not install {name}: {err}"))?;
-                installed += 1;
-            }
-        }
-        if installed == 0 {
-            return Err(
-                "whisper.cpp build produced no whisper-server / whisper-cli binaries".to_owned(),
-            );
-        }
+        install_whisper_from_build_for_suffix(
+            &src.join("build"),
+            &bin_dir,
+            std::env::consts::EXE_SUFFIX,
+        )?;
         let _ = std::fs::remove_dir_all(&src);
         progress
             .downloaded_bytes
             .store(WHISPER_STEP_PROGRESS.len(), Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// Pure installer step (no cmake or network): for each
+/// [`WHISPER_INSTALL_BINARIES`] name, look up the platform-suffixed binary
+/// (`whisper-server.exe` on Windows) first, then the bare name, with a
+/// recursive search under `build_root` — the Unix Makefiles/Ninja generators
+/// place outputs in `build/bin/`, while MSVC nests them under
+/// `build/bin/Release/` — and copy the hit into `bin_dir` (`0o755` on Unix).
+/// Returns the number of binaries installed; `Err` when nothing was found.
+/// Unit-tested against fake Unix `build/bin/` and MSVC `build/bin/Release/`
+/// trees with injected executable suffixes.
+pub fn install_whisper_from_build_for_suffix(
+    build_root: &Path,
+    bin_dir: &Path,
+    exe_suffix: &str,
+) -> Result<usize, String> {
+    let mut installed = 0;
+    for name in WHISPER_INSTALL_BINARIES {
+        let suffixed = with_exe_suffix(name, exe_suffix);
+        let Some(found) = super::llama_installer::find_extracted_binary(build_root, &suffixed)
+            .or_else(|| super::llama_installer::find_extracted_binary(build_root, name))
+        else {
+            continue;
+        };
+        let dest = bin_dir.join(found.file_name().unwrap_or(std::ffi::OsStr::new(name)));
+        std::fs::copy(&found, &dest)
+            .map_err(|err| format!("could not install {}: {err}", dest.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
+                .map_err(|err| format!("could not make {} executable: {err}", dest.display()))?;
+        }
+        installed += 1;
+    }
+    if installed == 0 {
+        return Err(
+            "whisper.cpp build produced no whisper-server / whisper-cli binaries".to_owned(),
+        );
+    }
+    Ok(installed)
 }
 
 /// Upstream whisper.cpp source repository used by the 1-click installer.
@@ -293,5 +329,77 @@ mod tests {
             WHISPER_STEP_PROGRESS.cancelled(&progress),
             Err("Whisper build cancelled".to_owned())
         );
+    }
+
+    #[test]
+    fn install_whisper_from_build_unix_layout_copies_flat_bin_dir() {
+        // Unix Makefiles/Ninja generator: `build/bin/whisper-server` +
+        // `whisper-cli`, extension-less, found by the bare-name search.
+        let root = crate::test_support::unique_temp_dir("whisper-build-unix");
+        let build_bin = root.join("build").join("bin");
+        std::fs::create_dir_all(&build_bin).expect("create unix build bin dir");
+        std::fs::write(build_bin.join("whisper-server"), b"elf").expect("write server");
+        std::fs::write(build_bin.join("whisper-cli"), b"elf").expect("write cli");
+        std::fs::write(build_bin.join("README.md"), b"doc").expect("write doc");
+        let dest = root.join("bin-dir");
+        std::fs::create_dir_all(&dest).expect("create dest dir");
+
+        assert_eq!(
+            install_whisper_from_build_for_suffix(&root.join("build"), &dest, "")
+                .expect("install unix whisper build"),
+            2
+        );
+        assert!(dest.join("whisper-server").is_file());
+        assert!(dest.join("whisper-cli").is_file());
+        assert!(!dest.join("README.md").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = dest
+                .join("whisper-server")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert!(mode & 0o111 > 0, "whisper-server must be executable");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_whisper_from_build_windows_msvc_layout_finds_release_dir() {
+        // MSVC generator: outputs nest under `build/bin/Release/` and carry
+        // the `.exe` suffix — the recursive suffixed-first search must find
+        // them wherever cmake placed the configuration directory.
+        let root = crate::test_support::unique_temp_dir("whisper-build-win");
+        let release_bin = root.join("build").join("bin").join("Release");
+        std::fs::create_dir_all(&release_bin).expect("create msvc release bin dir");
+        std::fs::write(release_bin.join("whisper-server.exe"), b"pe").expect("write server");
+        std::fs::write(release_bin.join("whisper-cli.exe"), b"pe").expect("write cli");
+        std::fs::write(release_bin.join("ggml.dll"), b"lib").expect("write dll");
+        let dest = root.join("bin-dir");
+        std::fs::create_dir_all(&dest).expect("create dest dir");
+
+        assert_eq!(
+            install_whisper_from_build_for_suffix(&root.join("build"), &dest, ".exe")
+                .expect("install windows whisper build"),
+            2
+        );
+        assert!(dest.join("whisper-server.exe").is_file());
+        assert!(dest.join("whisper-cli.exe").is_file());
+        // The suffixed name wins, and non-engine extras stay behind.
+        assert!(!dest.join("whisper-server").exists());
+        assert!(!dest.join("ggml.dll").exists());
+
+        // A build tree without either binary is an actionable error.
+        let empty = root.join("empty-build");
+        std::fs::create_dir_all(&empty).expect("create empty build dir");
+        assert_eq!(
+            install_whisper_from_build_for_suffix(&empty, &dest, ".exe"),
+            Err("whisper.cpp build produced no whisper-server / whisper-cli binaries".to_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

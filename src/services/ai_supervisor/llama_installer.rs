@@ -16,22 +16,27 @@ impl AiSupervisor {
     /// 1-click llama.cpp binary installer (folded into the model package
     /// download flow): fetches the newest official
     /// [`LLAMA_RELEASE_API_URL`] GitHub release, selects the matching
-    /// prebuilt Linux `.tar.gz` asset via [`select_llama_release_asset`]
-    /// (Vulkan build on GPU machines, plain CPU build otherwise, honouring
-    /// `has_gpu`), streams the archive through [`download_file`] with the
-    /// live [`DownloadProgress`] handle, extracts it with `tar -xzf` into a
-    /// temporary directory under the default binary directory, copies
-    /// `llama-server` plus its sibling `*.so` / `*.so.*` shared libraries
-    /// into [`default_bin_dir`], marks `llama-server` executable, and
-    /// removes the archive and extract directory. The three coarse steps
+    /// prebuilt asset for the running OS via
+    /// [`select_llama_release_asset_for_target`] (Linux `.tar.gz`, macOS
+    /// `.tar.gz`/`.zip`, Windows `.zip`; Vulkan build on GPU machines, plain
+    /// CPU build otherwise, honouring `has_gpu`), streams the archive
+    /// through [`download_file`] with the live [`DownloadProgress`] handle,
+    /// extracts it with [`extract_archive_command`] (`tar -xzf` for
+    /// `.tar.gz`, `tar -xf` / `unzip -q` for `.zip`, plus a PowerShell
+    /// `Expand-Archive` fallback on Windows) into a temporary directory
+    /// under the default binary directory, copies `llama-server` plus its
+    /// sibling `*.so` / `*.so.*` / `*.dll` / `*.dylib` shared libraries into
+    /// [`default_bin_dir`], marks `llama-server` executable, and removes the
+    /// archive and extract directory. The three coarse steps
     /// (`release lookup -> download archive -> extract`) report through
     /// the caller's [`DownloadProgress`] handle so the shared progress bar,
     /// label, and cancel button keep working end to end. Returns an
-    /// actionable error when `tar` is missing or no asset matches. NEVER
-    /// invoked from unit tests — only the pure helpers
+    /// actionable error when the extractor tool is missing or no asset
+    /// matches. NEVER invoked from unit tests — only the pure helpers
     /// ([`parse_github_release_assets`], [`select_llama_release_asset`],
-    /// [`find_extracted_binary`], [`install_llama_from_extract`]) and the
-    /// step helpers are unit-tested.
+    /// [`select_llama_release_asset_for_target`], [`extract_archive_command`],
+    /// [`windows_zip_expand_command`], [`find_extracted_binary`],
+    /// [`install_llama_from_extract`]) and the step helpers are unit-tested.
     pub async fn install_llama_binaries(
         &self,
         progress: &DownloadProgress,
@@ -60,9 +65,15 @@ impl AiSupervisor {
             .map_err(|err| format!("llama.cpp release lookup failed: {err}"))?;
         let assets = parse_github_release_assets(&release);
         let arch = std::env::consts::ARCH;
-        let asset = select_llama_release_asset(&assets, has_gpu, arch).ok_or_else(|| {
-            format!("no official llama.cpp release archive matches this machine ({arch})")
-        })?;
+        let asset =
+            select_llama_release_asset_for_target(&assets, std::env::consts::OS, has_gpu, arch)
+                .ok_or_else(|| {
+                    format!(
+                        "no official llama.cpp release archive matches this machine ({} {})",
+                        std::env::consts::OS,
+                        arch
+                    )
+                })?;
         self.report_step(&LLAMA_STEP_PROGRESS, progress, 1);
         LLAMA_STEP_PROGRESS.cancelled(progress)?;
         let bin_dir = default_bin_dir();
@@ -83,30 +94,31 @@ impl AiSupervisor {
             .unwrap_or(0);
         let extract_dir = bin_dir.join(format!(".llama-extract-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&extract_dir).map_err(|err| err.to_string())?;
-        let tar_output = tokio::process::Command::new("tar")
-            .args([
-                "-xzf",
-                &archive.display().to_string(),
-                "-C",
-                &extract_dir.display().to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await;
-        let tar_result = match tar_output {
-            Err(err) => Err(format!(
-                "tar is not installed — install tar and retry the llama.cpp install: {err}"
-            )),
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(format!(
-                "tar extract failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
+        let (program, args) = extract_archive_command(&archive, &extract_dir, std::env::consts::OS)
+            .map_err(|err| format!("llama.cpp extract unsupported: {err}"))?;
+        let extract_result = run_archive_tool(&program, &args).await;
+        // Windows `tar` can be missing on older boxes; PowerShell's built-in
+        // `Expand-Archive` is the always-present fallback for `.zip` there.
+        let extract_result = match extract_result {
+            Err(first)
+                if std::env::consts::OS == "windows"
+                    && archive
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".zip")) =>
+            {
+                let (fallback, fallback_args) = windows_zip_expand_command(&archive, &extract_dir);
+                match run_archive_tool(&fallback, &fallback_args).await {
+                    Ok(()) => Ok(()),
+                    Err(second) => Err(format!(
+                        "{first} — the Expand-Archive fallback failed too: {second}"
+                    )),
+                }
+            }
+            other => other,
         };
         let install_result =
-            tar_result.and_then(|()| install_llama_from_extract(&extract_dir, &bin_dir));
+            extract_result.and_then(|()| install_llama_from_extract(&extract_dir, &bin_dir));
         let _ = std::fs::remove_file(&archive);
         let _ = std::fs::remove_dir_all(&extract_dir);
         install_result?;
@@ -204,14 +216,25 @@ pub fn parse_github_release_assets(release: &serde_json::Value) -> Vec<ReleaseAs
     }
 }
 
-/// Pure selection helper: picks the official llama.cpp Linux `.tar.gz`
-/// release asset for `arch` (`std::env::consts::ARCH`), preferring the
-/// Vulkan build (`bin-ubuntu-vulkan-x64` / `bin-ubuntu-vulkan-arm64`)
-/// when `has_gpu` is true and falling back to the plain CPU build
-/// (`bin-ubuntu-x64` / `bin-ubuntu-arm64`) on CPU-only machines or when a
-/// GPU machine has no matching Vulkan asset.
-pub fn select_llama_release_asset<'a>(
+/// Pure selection helper: picks the official llama.cpp release asset for the
+/// target `os` (`std::env::consts::OS`) and `arch` (`std::env::consts::ARCH`),
+/// honouring `has_gpu`:
+///
+/// - Linux: `.tar.gz` only — Vulkan build (`bin-ubuntu-vulkan-<arch>`) on GPU
+///   machines, plain CPU build (`bin-ubuntu-<arch>`, no vulkan marker)
+///   otherwise or when no Vulkan asset exists;
+/// - macOS: `.tar.gz` preferred, `.zip` fallback — `bin-macos-<arch>` assets,
+///   skipping the disabled KleidiAI-only variant builds;
+/// - Windows: `.zip` only — `bin-win-vulkan-<arch>` on GPU machines,
+///   `bin-win-cpu-<arch>` otherwise or as fallback.
+///
+/// Only `llama-*` assets qualify, so the runtime-only `cudart-*` CUDA
+/// redistributable archives are never selected. Arch tokens normalize
+/// `aarch64` → `arm64`, everything else → `x64`. An unknown OS selects
+/// nothing.
+pub fn select_llama_release_asset_for_target<'a>(
     assets: &'a [ReleaseAsset],
+    os: &str,
     has_gpu: bool,
     arch: &str,
 ) -> Option<&'a ReleaseAsset> {
@@ -219,21 +242,181 @@ pub fn select_llama_release_asset<'a>(
         "aarch64" => "arm64",
         _ => "x64",
     };
-    if has_gpu
-        && let Some(asset) = assets.iter().find(|asset| {
-            asset.name.ends_with(".tar.gz")
-                && asset.name.contains("bin-ubuntu-vulkan-")
-                && asset.name.contains(arch_token)
-        })
-    {
-        return Some(asset);
+    // Official engine archives only: releases also carry runtime-only
+    // `cudart-*` CUDA redistributables that must never be installed.
+    let is_engine = |asset: &ReleaseAsset| asset.name.starts_with("llama-");
+    match os {
+        "linux" => {
+            if has_gpu
+                && let Some(asset) = assets
+                    .iter()
+                    .filter(|asset| is_engine(asset))
+                    .find(|asset| {
+                        asset.name.ends_with(".tar.gz")
+                            && asset.name.contains("bin-ubuntu-vulkan-")
+                            && asset.name.contains(arch_token)
+                    })
+            {
+                return Some(asset);
+            }
+            assets
+                .iter()
+                .filter(|asset| is_engine(asset))
+                .find(|asset| {
+                    asset.name.ends_with(".tar.gz")
+                        && asset.name.contains("bin-ubuntu-")
+                        && asset.name.contains(arch_token)
+                        && !asset.name.contains("vulkan")
+                })
+        }
+        "macos" => {
+            let marker = format!("bin-macos-{arch_token}");
+            // Preferred `.tar.gz`, then `.zip`; KleidiAI-only/disabled
+            // variant builds are skipped in both.
+            for suffix in [".tar.gz", ".zip"] {
+                if let Some(asset) = assets
+                    .iter()
+                    .filter(|asset| is_engine(asset))
+                    .find(|asset| {
+                        asset.name.ends_with(suffix)
+                            && asset.name.contains(marker.as_str())
+                            && !asset.name.contains("kleidiai")
+                    })
+                {
+                    return Some(asset);
+                }
+            }
+            None
+        }
+        "windows" => {
+            if has_gpu
+                && let Some(asset) = assets
+                    .iter()
+                    .filter(|asset| is_engine(asset))
+                    .find(|asset| {
+                        asset.name.ends_with(".zip")
+                            && asset
+                                .name
+                                .contains(format!("bin-win-vulkan-{arch_token}").as_str())
+                    })
+            {
+                return Some(asset);
+            }
+            assets
+                .iter()
+                .filter(|asset| is_engine(asset))
+                .find(|asset| {
+                    asset.name.ends_with(".zip")
+                        && asset
+                            .name
+                            .contains(format!("bin-win-cpu-{arch_token}").as_str())
+                })
+        }
+        _ => None,
     }
-    assets.iter().find(|asset| {
-        asset.name.ends_with(".tar.gz")
-            && asset.name.contains("bin-ubuntu-")
-            && asset.name.contains(arch_token)
-            && !asset.name.contains("vulkan")
-    })
+}
+
+/// Host convenience wrapper: [`select_llama_release_asset_for_target`] with
+/// the running machine's OS (`std::env::consts::OS`) and the caller-supplied
+/// arch.
+pub fn select_llama_release_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    has_gpu: bool,
+    arch: &str,
+) -> Option<&'a ReleaseAsset> {
+    select_llama_release_asset_for_target(assets, std::env::consts::OS, has_gpu, arch)
+}
+
+/// Pure command builder: extracts the downloaded release `archive` into
+/// `extract_dir` on the target `os` (`std::env::consts::OS`) and returns the
+/// `(program, args)` to run:
+///
+/// - `.tar.gz`: `tar -xzf <archive> -C <extract_dir>` on every OS (Windows
+///   10+ ships bsdtar, which reads gzip tarballs natively);
+/// - `.zip`: `tar -xf <archive> -C <extract_dir>` on Windows (same bsdtar),
+///   `unzip -q <archive> -d <extract_dir>` on Linux/macOS;
+/// - anything else (or `.zip` on an unknown OS): `Err` with an actionable
+///   message.
+pub fn extract_archive_command(
+    archive: &Path,
+    extract_dir: &Path,
+    os: &str,
+) -> Result<(String, Vec<String>), String> {
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let archive = archive.display().to_string();
+    let extract_dir = extract_dir.display().to_string();
+    if file_name.ends_with(".tar.gz") {
+        return Ok((
+            "tar".to_owned(),
+            vec!["-xzf".to_owned(), archive, "-C".to_owned(), extract_dir],
+        ));
+    }
+    if file_name.ends_with(".zip") {
+        return match os {
+            "windows" => Ok((
+                "tar".to_owned(),
+                vec!["-xf".to_owned(), archive, "-C".to_owned(), extract_dir],
+            )),
+            "linux" | "macos" => Ok((
+                "unzip".to_owned(),
+                vec!["-q".to_owned(), archive, "-d".to_owned(), extract_dir],
+            )),
+            other => Err(format!(
+                "no .zip extractor known for {other} — install tar or unzip and retry the llama.cpp install"
+            )),
+        };
+    }
+    Err(format!(
+        "unsupported llama.cpp archive {file_name:?} — expected a .tar.gz or .zip release asset"
+    ))
+}
+
+/// Pure builder for the Windows `.zip` extraction fallback: PowerShell's
+/// built-in `Expand-Archive` (present on every Windows 10+ box, unlike a
+/// possibly missing `tar`). Single quotes inside paths are escaped the
+/// PowerShell way (doubled).
+pub fn windows_zip_expand_command(archive: &Path, extract_dir: &Path) -> (String, Vec<String>) {
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
+    (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-WindowStyle".to_owned(),
+            "Hidden".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+                quote(archive),
+                quote(extract_dir)
+            ),
+        ],
+    )
+}
+
+/// Run one extractor command (`tar` / `unzip` / `powershell.exe`), mapping
+/// a missing tool and a failing run to actionable text.
+async fn run_archive_tool(program: &str, args: &[String]) -> Result<(), String> {
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    match output {
+        Err(err) => Err(format!(
+            "{program} is not installed — install {program} and retry the llama.cpp install: {err}"
+        )),
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "{program} extract failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
 }
 
 /// Pure lookup: recursively finds a file named `name` inside an extracted
@@ -403,16 +586,18 @@ mod tests {
     #[test]
     fn select_llama_release_asset_prefers_vulkan_on_gpu_with_cpu_fallback() {
         let assets = parse_github_release_assets(&release_fixture());
+        // The Linux mapping is asserted through the target-aware selector so
+        // it holds on every CI runner, not just Linux hosts.
         // x86_64 + GPU: Vulkan build wins over plain CPU and CUDA builds.
         assert_eq!(
-            select_llama_release_asset(&assets, true, "x86_64")
+            select_llama_release_asset_for_target(&assets, "linux", true, "x86_64")
                 .map(|asset| asset.download_url.as_str()),
             Some("https://example.test/vulkan-x64")
         );
         // x86_64 without GPU: plain Ubuntu CPU build (source archive and
         // CUDA assets are never selected).
         assert_eq!(
-            select_llama_release_asset(&assets, false, "x86_64")
+            select_llama_release_asset_for_target(&assets, "linux", false, "x86_64")
                 .map(|asset| asset.download_url.as_str()),
             Some("https://example.test/cpu-x64")
         );
@@ -423,22 +608,285 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(
-            select_llama_release_asset(&cpu_only, true, "x86_64")
+            select_llama_release_asset_for_target(&cpu_only, "linux", true, "x86_64")
                 .map(|asset| asset.download_url.as_str()),
             Some("https://example.test/cpu-x64")
         );
         // aarch64 mirrors the x86_64 mapping with arm64 assets.
         assert_eq!(
-            select_llama_release_asset(&assets, true, "aarch64")
+            select_llama_release_asset_for_target(&assets, "linux", true, "aarch64")
                 .map(|asset| asset.download_url.as_str()),
             Some("https://example.test/vulkan-arm64")
         );
         assert_eq!(
-            select_llama_release_asset(&assets, false, "aarch64")
+            select_llama_release_asset_for_target(&assets, "linux", false, "aarch64")
                 .map(|asset| asset.download_url.as_str()),
             Some("https://example.test/cpu-arm64")
         );
-        assert!(select_llama_release_asset(&[], true, "x86_64").is_none());
+        assert!(select_llama_release_asset_for_target(&[], "linux", true, "x86_64").is_none());
+        // The wrapper defers to the host OS with the same arguments.
+        assert_eq!(
+            select_llama_release_asset(&assets, true, "x86_64"),
+            select_llama_release_asset_for_target(&assets, std::env::consts::OS, true, "x86_64")
+        );
+    }
+
+    fn cross_os_fixture() -> Vec<ReleaseAsset> {
+        // Mirrors the real llama.cpp release layout: Linux `.tar.gz`, macOS
+        // `.tar.gz`/`.zip` (plus the disabled KleidiAI-only variant), Windows
+        // `.zip` Vulkan/CPU builds, and runtime-only `cudart-*` archives that
+        // must never be selected.
+        [
+            (
+                "llama-b9999-bin-ubuntu-x64.tar.gz",
+                "https://example.test/lin-cpu-x64",
+            ),
+            (
+                "llama-b9999-bin-ubuntu-vulkan-x64.tar.gz",
+                "https://example.test/lin-vk-x64",
+            ),
+            (
+                "llama-b9999-bin-ubuntu-arm64.tar.gz",
+                "https://example.test/lin-cpu-arm64",
+            ),
+            (
+                "llama-b9999-bin-ubuntu-vulkan-arm64.tar.gz",
+                "https://example.test/lin-vk-arm64",
+            ),
+            (
+                "llama-b9999-bin-macos-arm64.tar.gz",
+                "https://example.test/mac-arm64-tgz",
+            ),
+            (
+                "llama-b9999-bin-macos-x64.tar.gz",
+                "https://example.test/mac-x64-tgz",
+            ),
+            (
+                "llama-b9999-bin-macos-arm64.zip",
+                "https://example.test/mac-arm64-zip",
+            ),
+            (
+                "llama-b9999-bin-macos-arm64-kleidiai-disabled.tar.gz",
+                "https://example.test/mac-arm64-kleidiai",
+            ),
+            (
+                "llama-b9999-bin-win-vulkan-x64.zip",
+                "https://example.test/win-vk-x64",
+            ),
+            (
+                "llama-b9999-bin-win-vulkan-arm64.zip",
+                "https://example.test/win-vk-arm64",
+            ),
+            (
+                "llama-b9999-bin-win-cpu-x64.zip",
+                "https://example.test/win-cpu-x64",
+            ),
+            (
+                "llama-b9999-bin-win-cpu-arm64.zip",
+                "https://example.test/win-cpu-arm64",
+            ),
+            // Runtime-only CUDA redistributable, listed first: the `llama-`
+            // prefix requirement must keep it out of every selection.
+            (
+                "cudart-llama-bin-win-cpu-x64.zip",
+                "https://example.test/cudart-x64",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, url)| ReleaseAsset {
+            name: name.to_owned(),
+            download_url: url.to_owned(),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn select_llama_release_asset_for_target_covers_all_three_oses() {
+        fn url(asset: Option<&ReleaseAsset>) -> Option<&str> {
+            asset.map(|asset| asset.download_url.as_str())
+        }
+        let assets = cross_os_fixture();
+        // Linux: Vulkan on GPU, plain CPU otherwise, arm64 via aarch64.
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "linux", true, "x86_64"
+            )),
+            Some("https://example.test/lin-vk-x64")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "linux", false, "x86_64"
+            )),
+            Some("https://example.test/lin-cpu-x64")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "linux", true, "aarch64"
+            )),
+            Some("https://example.test/lin-vk-arm64")
+        );
+        // macOS: `.tar.gz` preferred for both Apple Silicon and Intel; the
+        // disabled KleidiAI-only variant is skipped even when listed.
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "macos", true, "aarch64"
+            )),
+            Some("https://example.test/mac-arm64-tgz")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "macos", false, "x86_64"
+            )),
+            Some("https://example.test/mac-x64-tgz")
+        );
+        // macOS `.zip` fallback when no `.tar.gz` exists, KleidiAI still skipped.
+        let mac_zip_only: Vec<ReleaseAsset> = assets
+            .iter()
+            .filter(|asset| !asset.name.ends_with(".tar.gz"))
+            .filter(|asset| !asset.name.contains("macos"))
+            .cloned()
+            .collect();
+        let mut mac_zip = vec![
+            ReleaseAsset {
+                name: "llama-b9999-bin-macos-arm64.zip".to_owned(),
+                download_url: "https://example.test/mac-arm64-zip".to_owned(),
+            },
+            ReleaseAsset {
+                name: "llama-b9999-bin-macos-arm64-kleidiai.zip".to_owned(),
+                download_url: "https://example.test/mac-arm64-kleidiai-zip".to_owned(),
+            },
+        ];
+        mac_zip.extend(mac_zip_only);
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &mac_zip, "macos", false, "aarch64"
+            )),
+            Some("https://example.test/mac-arm64-zip")
+        );
+        // Windows: Vulkan on GPU, plain CPU otherwise, both architectures.
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "windows", true, "x86_64"
+            )),
+            Some("https://example.test/win-vk-x64")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "windows", false, "x86_64"
+            )),
+            Some("https://example.test/win-cpu-x64")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "windows", true, "aarch64"
+            )),
+            Some("https://example.test/win-vk-arm64")
+        );
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &assets, "windows", false, "aarch64"
+            )),
+            Some("https://example.test/win-cpu-arm64")
+        );
+        // GPU machine without a Vulkan asset falls back to the CPU build.
+        let win_cpu_only: Vec<ReleaseAsset> = assets
+            .iter()
+            .filter(|asset| !asset.name.contains("vulkan"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            url(select_llama_release_asset_for_target(
+                &win_cpu_only,
+                "windows",
+                true,
+                "x86_64"
+            )),
+            Some("https://example.test/win-cpu-x64")
+        );
+        // An unknown OS selects nothing rather than guessing Linux assets.
+        assert!(
+            select_llama_release_asset_for_target(&assets, "freebsd", true, "x86_64").is_none()
+        );
+    }
+
+    #[test]
+    fn extract_archive_command_maps_every_os() {
+        let archive = Path::new("/tmp/llama-b9999.zip");
+        let dir = Path::new("/tmp/llama-extract");
+        // `.tar.gz`: `tar -xzf` on every OS (Windows bsdtar included).
+        let tgz = Path::new("/tmp/llama-b9999-bin-ubuntu-x64.tar.gz");
+        for os in ["linux", "macos", "windows"] {
+            assert_eq!(
+                extract_archive_command(tgz, dir, os).expect("tar.gz extract"),
+                (
+                    "tar".to_owned(),
+                    vec![
+                        "-xzf".to_owned(),
+                        tgz.display().to_string(),
+                        "-C".to_owned(),
+                        dir.display().to_string()
+                    ]
+                )
+            );
+        }
+        // `.zip`: bsdtar `tar -xf` on Windows, `unzip -q -d` on Unix/macOS.
+        assert_eq!(
+            extract_archive_command(archive, dir, "windows").expect("win zip extract"),
+            (
+                "tar".to_owned(),
+                vec![
+                    "-xf".to_owned(),
+                    archive.display().to_string(),
+                    "-C".to_owned(),
+                    dir.display().to_string()
+                ]
+            )
+        );
+        for os in ["linux", "macos"] {
+            assert_eq!(
+                extract_archive_command(archive, dir, os).expect("unix zip extract"),
+                (
+                    "unzip".to_owned(),
+                    vec![
+                        "-q".to_owned(),
+                        archive.display().to_string(),
+                        "-d".to_owned(),
+                        dir.display().to_string()
+                    ]
+                )
+            );
+        }
+        // Unsupported extension and unknown-OS `.zip` are actionable errors.
+        assert!(extract_archive_command(Path::new("/tmp/x.7z"), dir, "linux").is_err());
+        assert!(extract_archive_command(Path::new("/tmp/x"), dir, "linux").is_err());
+        assert!(extract_archive_command(archive, dir, "freebsd").is_err());
+    }
+
+    #[test]
+    fn windows_zip_expand_command_quotes_paths() {
+        let (program, args) =
+            windows_zip_expand_command(Path::new("/tmp/a b.zip"), Path::new("/tmp/out dir"));
+        assert_eq!(program, "powershell.exe");
+        assert!(args.contains(&"-NoProfile".to_owned()));
+        assert!(args.contains(&"-WindowStyle".to_owned()));
+        let command = args.last().expect("command argument");
+        assert!(
+            command.starts_with("Expand-Archive -LiteralPath "),
+            "{command}"
+        );
+        assert!(command.contains("'/tmp/a b.zip'"), "{command}");
+        assert!(command.contains("'/tmp/out dir'"), "{command}");
+        assert!(command.ends_with(" -Force"), "{command}");
+        // Single quotes inside paths are doubled (PowerShell escaping).
+        let (_, quoted) =
+            windows_zip_expand_command(Path::new("/tmp/o'brien.zip"), Path::new("/tmp/out"));
+        assert!(
+            quoted
+                .last()
+                .expect("command argument")
+                .contains("'/tmp/o''brien.zip'"),
+            "{quoted:?}"
+        );
     }
 
     #[test]
