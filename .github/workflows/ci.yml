@@ -62,12 +62,12 @@ jobs:
           swap-storage: true
 
       - name: Check out desktop repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: essencia-desktop
 
       - name: Check out sibling essencia-mobile (path deps, ADR-0008)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia', github.repository_owner) }}
           path: essencia-mobile
