@@ -47,12 +47,6 @@ fn detail_row<'a>(mode: ThemeMode, label: &'static str, value: String) -> Elemen
     adw::property_row(mode, label, value, true, None, None)
 }
 
-/// Settled-form wrapper defaulting `mascot_frame` to `0`.
-#[allow(dead_code)]
-pub(super) fn peer_sync_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
-    peer_sync_section_with_mascot(state, 0)
-}
-
 /// Settings → Sync with animated Pica mascot frame for the empty paired
 /// devices state.
 pub(super) fn peer_sync_section_with_mascot<'a>(

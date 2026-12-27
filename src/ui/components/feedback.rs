@@ -318,15 +318,6 @@ pub fn compact_copy_icon_button<'a, Message: Clone + 'a>(
     )
 }
 
-/// Compact inline copy icon button defaulting to [`IconPack::default`]:
-/// the 1-click affordance for liftable error text and mono values.
-pub fn compact_copy_button<'a, Message: Clone + 'a>(
-    mode: ThemeMode,
-    on_copy: Message,
-) -> Element<'a, Message> {
-    compact_copy_icon_button(mode, IconPack::default(), Some(on_copy))
-}
-
 /// [`error_banner`] plus a pack-aware high-contrast copy icon button on the
 /// red banner (`on_error_ghost_button` + `accent_ink` glyph).
 pub fn copyable_error_banner_with_pack<'a, Message: Clone + 'a>(

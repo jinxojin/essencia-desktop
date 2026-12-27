@@ -23,7 +23,7 @@ iroh = "1.6"
 keyring = "4.2"
 mdns-sd = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-reqwest = { version = "0.13", features = ["json", "form", "multipart"] }
+reqwest = { version = "0.13", features = ["json", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -31,7 +31,7 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runti
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4", "v7"] }
+uuid = { version = "1", features = ["v7"] }
 
 # ADR-0007: Wayland portal global shortcuts (Tier 2). Pure-Rust zbus + tokio,
 # no GTK; only the portal interfaces we actually use are compiled

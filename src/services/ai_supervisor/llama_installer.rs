@@ -343,8 +343,8 @@ pub fn install_llama_from_extract_for_suffix(
 #[cfg(test)]
 mod tests {
     use super::super::missing_build_tool_error;
-    use super::super::temp_test_dir;
     use super::*;
+    use crate::test_support::unique_temp_dir;
 
     #[test]
     fn preset_needs_llama_install_covers_llm_presets_only() {
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn install_llama_from_extract_copies_binary_and_sibling_shared_libs() {
         // Fake extracted release tree — no network, no tar involved.
-        let root = temp_test_dir("llama-extract");
+        let root = unique_temp_dir("llama-extract");
         let bin_root = root.join("llama_b9999").join("bin");
         std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
         std::fs::write(bin_root.join("llama-server"), b"#!/bin/sh\n").expect("write fake binary");
@@ -520,7 +520,7 @@ mod tests {
     fn install_llama_from_extract_for_suffix_installs_windows_exe_and_dlls() {
         // Official `llama-bXXXX-bin-win-cpu-x64.zip` layout: everything flat
         // in `bin/`, binaries carry `.exe`, libraries `.dll`.
-        let root = temp_test_dir("llama-extract-win");
+        let root = unique_temp_dir("llama-extract-win");
         let bin_root = root.join("llama_b9999").join("bin");
         std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
         std::fs::write(bin_root.join("llama-server.exe"), b"pe").expect("write fake exe");
@@ -573,7 +573,7 @@ mod tests {
     fn install_llama_from_extract_for_suffix_installs_macos_dylibs() {
         // macOS release archives nest `llama_<build>/bin/` with extension-less
         // binaries plus sibling `*.dylib` libraries.
-        let root = temp_test_dir("llama-extract-mac");
+        let root = unique_temp_dir("llama-extract-mac");
         let bin_root = root.join("llama_b9999").join("bin");
         std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
         std::fs::write(bin_root.join("llama-server"), b"macho").expect("write fake binary");
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn install_llama_from_extract_uses_exe_suffix_on_windows() {
         // Exercises the real `std::env::consts::EXE_SUFFIX` path.
-        let root = temp_test_dir("llama-extract-host-suffix");
+        let root = unique_temp_dir("llama-extract-host-suffix");
         let bin_root = root.join("llama_b9999").join("bin");
         std::fs::create_dir_all(&bin_root).expect("create extracted bin dir");
         std::fs::write(bin_root.join("llama-server.exe"), b"pe").expect("write fake exe");

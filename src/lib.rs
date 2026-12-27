@@ -15,4 +15,6 @@ pub mod database;
 pub mod integrations;
 pub mod platform;
 pub mod services;
+#[cfg(test)]
+mod test_support;
 pub mod ui;

@@ -4,9 +4,7 @@
 //! zero gradients (design/TOKENS.toml `motion`).
 
 use crate::app::{AppMessage, IconPack, ThemeMode};
-use crate::ui::components::controls::{
-    ButtonVariant, COMPACT_BUTTON_HEIGHT, COMPACT_CLOSE_SIZE, svg_icon,
-};
+use crate::ui::components::controls::{COMPACT_CLOSE_SIZE, svg_icon};
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{self, no_shadow, status_emphasis};
@@ -133,6 +131,7 @@ pub fn sidebar_nav_item<'a, Message: Clone + 'a>(
 /// nav button box: the label sits left, a `Fill` spacer pushes the badge to
 /// the right edge of the same button row, so the badge never escapes the
 /// item's own hit/hover box. Identical chrome to [`sidebar_nav_item`].
+#[cfg(test)]
 pub fn sidebar_nav_item_with_badge<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     label: impl Into<Cow<'a, str>>,
@@ -361,45 +360,6 @@ pub fn modal_header<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
-}
-
-/// Clickable keyboard keycap badge for the click-to-rebind rows in
-/// Settings → Hotkeys: the keycap typography of [`keycap`] driven by the
-/// token [`ButtonVariant`] styles (`Secondary`, or `Execute` while a rebind
-/// is capturing), fixed to the 164px keycap slot the static rows use.
-pub fn keycap_button<'a, Message: Clone + 'a>(
-    mode: ThemeMode,
-    label: impl Into<Cow<'a, str>>,
-    on_press: Option<Message>,
-    active: bool,
-) -> iced::widget::Button<'a, Message> {
-    let label: Cow<'a, str> = label.into();
-    let variant = if active {
-        ButtonVariant::Execute
-    } else {
-        ButtonVariant::Secondary
-    };
-    let button = iced::widget::button(
-        container(
-            text(label)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fixed(164.0))
-    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
-    .padding([0.0, spacing::SM])
-    .style(variant.style_fn(mode));
-    match on_press {
-        Some(message) => button.on_press(message),
-        None => button,
-    }
 }
 
 /// Wide selectable card (`width: Fill`, `MD` padding) driven by

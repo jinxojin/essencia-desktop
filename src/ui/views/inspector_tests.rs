@@ -1,0 +1,395 @@
+use super::*;
+use crate::app::{ThemeMode, boot_with_theme, update};
+
+fn with_selection(mode: ThemeMode, capture_id: &str) -> AppState {
+    let mut state = boot_with_theme(mode);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.to_owned())),
+    );
+    state
+}
+
+#[test]
+fn inspector_constructs_for_every_capture_kind_across_both_themes() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for id in [
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab",
+            "cap-voice-1",
+            "cap-shot-1",
+            "cap-web-1",
+        ] {
+            let state = with_selection(mode, id);
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+    }
+}
+
+#[test]
+fn inspector_preview_trigger_opens_lightbox_only_for_resolvable_assets() {
+    // Slice 2B: the pure gate fires only when the capture's image asset
+    // resolves, and dispatching the trigger raises the lightbox with the
+    // capture's title and caption.
+    let state = with_selection(ThemeMode::Light, "cap-shot-1");
+    let capture = app::selected_capture(&state).expect("screenshot selected");
+    let trigger = image_preview_trigger(capture).expect("preview trigger");
+    let want_path = capture.image_asset.clone().expect("screenshot asset");
+    let want_title = capture.title.clone();
+    let want_caption = capture.image_caption.clone();
+    let mut opened = state;
+    update(&mut opened, trigger);
+    let lightbox = opened
+        .image_lightbox
+        .clone()
+        .expect("clicking the preview raises the lightbox");
+    assert_eq!(lightbox.path, want_path);
+    assert_eq!(lightbox.title, want_title);
+    assert_eq!(lightbox.caption, want_caption);
+    // A capture without an image asset offers no trigger at all.
+    let voice = with_selection(ThemeMode::Light, "cap-voice-1");
+    let voice_capture = app::selected_capture(&voice).unwrap();
+    assert!(image_preview_trigger(voice_capture).is_none());
+    // The clickable preview still constructs in both themes.
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let shot = with_selection(mode, "cap-shot-1");
+        let shot_capture = app::selected_capture(&shot).unwrap();
+        let _element: Element<'_, AppMessage> = inspector(&shot, shot_capture);
+    }
+}
+
+#[test]
+fn inspector_surfaces_processing_discarded_screen_transcript_and_local_memo() {
+    // AI-processing badge + discarded-screen caption + local transcript.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.ai_status = "processing".to_owned();
+        capture.ai_discarded_image = true;
+        capture.transcript = Some("  typed-once transcript line  ".to_owned());
+    }
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut themed = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        if let Some(capture) = themed
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        {
+            capture.ai_status = "processing".to_owned();
+            capture.ai_discarded_image = true;
+            capture.transcript = Some("  typed-once transcript line  ".to_owned());
+        }
+        let capture = app::selected_capture(&themed).unwrap();
+        let _element: Element<'_, AppMessage> = inspector(&themed, capture);
+    }
+    assert!(state.captures.iter().any(|c| c.ai_discarded_image));
+
+    // Whitespace-only transcripts stay hidden (no empty TRANSCRIPT panel).
+    let mut blank = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = blank
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.transcript = Some("   ".to_owned());
+    }
+    let capture = app::selected_capture(&blank).unwrap();
+    let _element: Element<'_, AppMessage> = inspector(&blank, capture);
+
+    // A locally saved memo shows the honest local copy.
+    let mut voice = with_selection(ThemeMode::Light, "cap-voice-1");
+    if let Some(capture) = voice.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+        capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
+        capture.audio_duration = Some("0:12".to_owned());
+    }
+    let capture = app::selected_capture(&voice).unwrap();
+    assert!(capture.audio_path.is_some() && capture.audio_duration.is_some());
+    let _element: Element<'_, AppMessage> = inspector(&voice, capture);
+}
+
+#[test]
+fn inspector_inline_player_constructs_across_idle_playing_and_paused_states() {
+    // Slice 2A: the inline cpal player renders in all three transport
+    // states (idle = nothing loaded, playing = live telemetry, paused =
+    // held cursor, e.g. after EOF auto-pause) in both themes.
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut state = with_selection(mode, "cap-voice-1");
+        if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+            capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
+            capture.audio_duration = Some("0:12".to_owned());
+        }
+        let capture = app::selected_capture(&state).cloned().unwrap();
+
+        // Idle: no take loaded.
+        assert!(!state.audio_playback.is_active());
+        let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+        // Playing: the take is loaded and the frame poll advances it.
+        state.audio_playback = app::AudioPlaybackState {
+            playing: true,
+            capture_id: Some("cap-voice-1".to_owned()),
+            path: Some("/tmp/media/memo.wav".to_owned()),
+            position_ms: 5_000,
+            duration_ms: 12_000,
+        };
+        let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+        // Paused at end of memo (EOF auto-pause keeps the cursor).
+        state.audio_playback.playing = false;
+        state.audio_playback.position_ms = 12_000;
+        let _: Element<'_, AppMessage> = inspector(&state, &capture);
+
+        // A different capture's take loaded: this memo shows idle state.
+        state.audio_playback.capture_id = Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned());
+        let _: Element<'_, AppMessage> = inspector(&state, &capture);
+    }
+}
+
+#[test]
+fn inspector_renders_after_membership_and_task_changes() {
+    let mut state = boot_with_theme(ThemeMode::Dark);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-voice-1".to_owned())),
+    );
+    let collection_id = state.collections[1].id.clone();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleCollectionMembership {
+            capture_id: "cap-voice-1".to_owned(),
+            collection_id,
+        }),
+    );
+    let task_id = state.tasks[0].id.clone();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id)),
+    );
+    let capture = app::selected_capture(&state).unwrap();
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}
+
+#[test]
+fn inspector_with_motion_constructs_while_check_spring_draws_in() {
+    let mut state = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    let mut motion = MotionState::from_state(&state);
+    if let Some(task) =
+        app::tasks_for_capture(&state, "0192f1a2-3b4c-4d5e-8f90-1234567890ab").first()
+    {
+        let task_id = task.id.clone();
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::ToggleTaskComplete(task_id.clone())),
+        );
+        motion.sync_targets(&state);
+        motion.tick_dt(1.0 / 60.0);
+        assert!(
+            motion.task_check_progress(&task_id) > 0.0,
+            "linked-task check must be mid-draw-in"
+        );
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'_, AppMessage> = inspector_with_motion(&state, capture, &motion);
+    }
+    let capture = app::selected_capture(&state).unwrap();
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}
+
+#[test]
+fn inspector_renders_smart_collections_read_only() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        assert!(
+            state.collections.iter().any(|c| c.smart),
+            "sample workspace seeds a smart collection"
+        );
+        let _element: Element<'_, AppMessage> =
+            inspector(&state, app::selected_capture(&state).unwrap());
+    }
+
+    // Untitled captures fall back to "(untitled)" and blank edit drafts
+    // construct cleanly with Save disabled.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.title = "   ".to_owned();
+    }
+    assert_eq!(
+        display_capture_title(&app::selected_capture(&state).unwrap().title),
+        "(untitled)"
+    );
+    let capture = app::selected_capture(&state).unwrap();
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}
+
+#[test]
+fn inspector_linked_task_delete_dispatch_removes_local_task() {
+    let mut state = with_selection(ThemeMode::Dark, "cap-voice-1");
+    let task = app::tasks_for_capture(&state, "cap-voice-1")
+        .first()
+        .expect("cap-voice-1 has a linked task")
+        .id
+        .clone();
+    let capture = app::selected_capture(&state).unwrap();
+    let _: Element<'_, AppMessage> = inspector(&state, capture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeleteTask(task.clone())),
+    );
+    assert!(!state.tasks.iter().any(|t| t.id == task));
+    let capture = app::selected_capture(&state).unwrap();
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}
+
+#[test]
+fn inspector_tag_chips_render_in_every_theme_and_search_by_tag() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        if let Some(capture) = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        {
+            capture.tags = vec!["design".to_owned(), "meeting".to_owned()];
+        }
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
+    }
+    // Untagged captures render without a chip row rather than an empty panel.
+    let state = with_selection(ThemeMode::Light, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    let capture = app::selected_capture(&state).unwrap();
+    assert!(capture.tags.is_empty(), "seeded captures start untagged");
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+    // The chip's click message opens Spotlight prefilled with the tag.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    update(&mut state, AppMessage::SearchByTag("design".to_owned()));
+    assert!(state.search_overlay.search_open);
+    assert_eq!(state.search_overlay.search_query, "design");
+}
+
+#[test]
+fn inspector_inline_edit_mode_constructs_saves_and_cancels() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::StartEditCapture(
+                "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+            )),
+        );
+        assert_eq!(
+            state.inline_edit.editing_capture_id.as_deref(),
+            Some("0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        );
+        let capture = app::selected_capture(&state).unwrap();
+        let _element: Element<'_, AppMessage> = inspector(&state, capture);
+    }
+
+    // Typing edits the drafts; Save applies them to the capture.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    let original_title = state
+        .captures
+        .iter()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        .unwrap()
+        .title
+        .clone();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::EditTitleChanged("Renamed Note".to_owned())),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::EditBodyChanged("edited body".to_owned())),
+    );
+    let capture = app::selected_capture(&state).unwrap();
+    let _: Element<'_, AppMessage> = inspector(&state, capture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SaveCaptureEdit),
+    );
+    assert!(
+        state.inline_edit.editing_capture_id.is_none(),
+        "Save leaves edit mode"
+    );
+    let saved = state
+        .captures
+        .iter()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        .unwrap();
+    assert_eq!(saved.title, "Renamed Note");
+    assert_eq!(saved.body, "edited body");
+    let _element: Element<'_, AppMessage> = inspector(&state, saved);
+
+    // Cancel discards the drafts and exits edit mode untouched.
+    let mut cancel = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    update(
+        &mut cancel,
+        AppMessage::Capture(CaptureMessage::StartEditCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
+    );
+    update(
+        &mut cancel,
+        AppMessage::Capture(CaptureMessage::EditTitleChanged("Discarded".to_owned())),
+    );
+    update(
+        &mut cancel,
+        AppMessage::Capture(CaptureMessage::CancelCaptureEdit),
+    );
+    assert!(cancel.inline_edit.editing_capture_id.is_none());
+    let untouched = cancel
+        .captures
+        .iter()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+        .unwrap();
+    assert_eq!(untouched.title, original_title);
+    let _element: Element<'_, AppMessage> = inspector(&cancel, untouched);
+}
+
+#[test]
+fn inspector_move_to_trash_dispatches_trash_capture() {
+    // The destructive row is the soft delete: Move to Trash -> TrashCapture.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    let capture = app::selected_capture(&state).unwrap();
+    let _: Element<'_, AppMessage> = inspector(&state, capture);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TrashCapture(
+            "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned(),
+        )),
+    );
+    assert!(
+        state
+            .captures
+            .iter()
+            .all(|c| c.id != "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
+    assert!(
+        state
+            .trashed_captures
+            .iter()
+            .any(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    );
+    assert!(
+        state
+            .trashed_captures
+            .iter()
+            .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            .unwrap()
+            .deleted_at
+            .is_some(),
+        "Trash carries a deleted_at stamp for the 30-day countdown"
+    );
+}
