@@ -1129,6 +1129,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             InputExtras {
                 hint: None,
                 mono: true,
+                password: false,
                 id: None,
                 on_submit: None,
             },
@@ -1149,6 +1150,28 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             InputExtras {
                 hint: None,
                 mono: true,
+                password: false,
+                id: None,
+                on_submit: None,
+            },
+        ))
+        .width(Length::Fill)
+        .into(),
+        container(labeled_input_advanced(
+            mode,
+            "API key (optional)",
+            "sk-...",
+            &config.llm_api_key,
+            |value| {
+                AppMessage::Ai(AiMessage::AiConfigChanged(AiConfigData {
+                    llm_api_key: value,
+                    ..config.clone()
+                }))
+            },
+            InputExtras {
+                hint: None,
+                mono: true,
+                password: true,
                 id: None,
                 on_submit: None,
             },
@@ -1169,6 +1192,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             InputExtras {
                 hint: None,
                 mono: true,
+                password: false,
                 id: None,
                 on_submit: None,
             },
@@ -1189,6 +1213,7 @@ fn external_ai_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             InputExtras {
                 hint: None,
                 mono: true,
+                password: false,
                 id: None,
                 on_submit: None,
             },

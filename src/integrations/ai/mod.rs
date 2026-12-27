@@ -22,6 +22,10 @@ pub struct AiConfig {
     pub llm_base_url: String,
     /// Model name sent to the LLM.
     pub llm_model: String,
+    /// Optional OpenAI-compatible API key sent as `Authorization: Bearer
+    /// <key>` on LLM `/chat/completions` and `/models` requests (mobile
+    /// parity); blank means no auth header. Never log or export this value.
+    pub llm_api_key: String,
     /// OpenAI-compatible base URL for the Whisper ASR server (includes `/v1`).
     pub whisper_base_url: String,
     /// Model name sent to the Whisper server.
@@ -39,6 +43,7 @@ impl Default for AiConfig {
         Self {
             llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
             llm_model: "qwen3.5-2b".to_owned(),
+            llm_api_key: String::new(),
             whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
             whisper_model: "whisper-small".to_owned(),
             whisper_cli_path: None,

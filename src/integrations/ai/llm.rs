@@ -23,6 +23,39 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// `Authorization: Bearer <key>` value for a configured (non-blank) API key,
+/// or `None` when no key is set or the key is not a valid header value
+/// (pure, unit-tested). The key is trimmed like the other config strings.
+fn bearer_header_value(api_key: &str) -> Option<reqwest::header::HeaderValue> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).ok()
+}
+
+/// Default request headers for LLM endpoint requests: the Bearer auth header
+/// only when an API key is configured, an empty map otherwise (pure,
+/// unit-tested). Shared by `/chat/completions` and the `/models` probe.
+fn llm_auth_headers(config: &AiConfig) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(value) = bearer_header_value(&config.llm_api_key) {
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    headers
+}
+
+/// Replace every occurrence of the configured API key in an error string so
+/// a server that echoes the Authorization header can never leak it into
+/// logs or toasts (pure, unit-tested). A blank key leaves the text untouched.
+fn redact_secret(text: &str, api_key: &str) -> String {
+    let key = api_key.trim();
+    if key.is_empty() || !text.contains(key) {
+        return text.to_owned();
+    }
+    text.replace(key, "[redacted]")
+}
+
 /// Prompt v9 — exact desktop↔mobile parity text (text-only Stage 2 pass).
 pub const SYSTEM_PROMPT: &str = r#"Extract structured JSON from a personal note. Output ONLY one JSON object with keys: "title", "summary", "tags", "extracted_tasks" (array of {"title", "due_text"}).
 
@@ -228,8 +261,9 @@ async fn request_extraction(
         }
         if !retriable_rejection(status.as_u16()) {
             let err_body = response.text().await.unwrap_or_default();
-            return Err(AiError::Unavailable(format_http_error(
-                url, status, &err_body,
+            return Err(AiError::Unavailable(redact_secret(
+                &format_http_error(url, status, &err_body),
+                &config.llm_api_key,
             )));
         }
         last_status = Some(status);
@@ -291,8 +325,9 @@ async fn request_vision_gate(
         }
         if !retriable_rejection(status.as_u16()) {
             let err_body = response.text().await.unwrap_or_default();
-            return Err(AiError::Unavailable(format_http_error(
-                url, status, &err_body,
+            return Err(AiError::Unavailable(redact_secret(
+                &format_http_error(url, status, &err_body),
+                &config.llm_api_key,
             )));
         }
     }
@@ -512,6 +547,7 @@ pub async fn vision_gate(
     );
     let client = reqwest::Client::builder()
         .timeout(EXTRACT_TIMEOUT)
+        .default_headers(llm_auth_headers(config))
         .build()
         .map_err(AiError::Http)?;
     match request_vision_gate(&client, &url, config, &data_url).await {
@@ -561,6 +597,7 @@ pub async fn stage2_extraction(
     );
     let client = reqwest::Client::builder()
         .timeout(EXTRACT_TIMEOUT)
+        .default_headers(llm_auth_headers(config))
         .build()
         .map_err(AiError::Http)?;
 
@@ -974,9 +1011,21 @@ fn format_llm_health_detail(
 /// with a detail line explaining any failure or loaded-model mismatch.
 pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
     let url = format!("{}/models", config.llm_base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder().timeout(HEALTH_TIMEOUT).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(HEALTH_TIMEOUT)
+        .default_headers(llm_auth_headers(config))
+        .build()
+    {
         Ok(client) => client,
-        Err(err) => return (false, format!("cannot build HTTP client: {err}")),
+        Err(err) => {
+            return (
+                false,
+                redact_secret(
+                    &format!("cannot build HTTP client: {err}"),
+                    &config.llm_api_key,
+                ),
+            );
+        }
     };
     match client.get(&url).send().await {
         Ok(response) if response.status().is_success() => {
@@ -984,11 +1033,23 @@ pub async fn check_llm_health(config: &AiConfig) -> (bool, String) {
             let body = response.text().await.unwrap_or_default();
             (
                 true,
-                format_llm_health_detail(&url, status, &config.llm_model, &body),
+                redact_secret(
+                    &format_llm_health_detail(&url, status, &config.llm_model, &body),
+                    &config.llm_api_key,
+                ),
             )
         }
-        Ok(response) => (false, format!("{url} returned HTTP {}", response.status())),
-        Err(err) => (false, format!("{url} unreachable: {err}")),
+        Ok(response) => (
+            false,
+            redact_secret(
+                &format!("{url} returned HTTP {}", response.status()),
+                &config.llm_api_key,
+            ),
+        ),
+        Err(err) => (
+            false,
+            redact_secret(&format!("{url} unreachable: {err}"), &config.llm_api_key),
+        ),
     }
 }
 

@@ -3,10 +3,11 @@
 
 use super::{
     GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, VISION_GATE_PROMPT, VisionGateResult,
-    apply_vision_gate, capture_extraction_response_format, chat_payload, extract_capture,
-    extract_json_object, format_http_error, format_llm_health_detail,
-    image_only_discarded_extraction, lock_text_only_extraction, parse_llm_json, parse_model_ids,
-    parse_vision_json, retriable_rejection, should_retry_text_only, sniff_image_mime,
+    apply_vision_gate, bearer_header_value, capture_extraction_response_format, chat_payload,
+    check_llm_health, extract_capture, extract_json_object, format_http_error,
+    format_llm_health_detail, image_only_discarded_extraction, llm_auth_headers,
+    lock_text_only_extraction, parse_llm_json, parse_model_ids, parse_vision_json, redact_secret,
+    retriable_rejection, should_retry_text_only, sniff_image_mime, stage2_extraction,
     strip_image_context_labels, user_references_visual, vision_gate_response_format,
     vision_gate_user_content,
 };
@@ -1205,4 +1206,170 @@ fn format_http_error_extracts_openai_message_and_truncates_utf8_safely() {
     let truncated = format_http_error(url, reqwest::StatusCode::NOT_FOUND, &long_utf8);
     assert!(truncated.ends_with("..."));
     assert!(truncated.contains(&"é".repeat(MAX_HTTP_ERROR_DETAIL_CHARS)));
+}
+
+#[test]
+fn bearer_header_value_tracks_configured_api_key() {
+    let keyed = bearer_header_value("sk-test-123").expect("configured key builds a header");
+    assert_eq!(keyed, "Bearer sk-test-123");
+    // Surrounding whitespace is trimmed like the other config strings.
+    let padded = bearer_header_value("  sk-test-123  ").expect("padded key trims");
+    assert_eq!(padded, "Bearer sk-test-123");
+    // Blank keys never produce an auth header.
+    assert_eq!(bearer_header_value(""), None);
+    assert_eq!(bearer_header_value("   "), None);
+    // Characters illegal in a header value drop the header instead of panicking.
+    assert_eq!(bearer_header_value("sk\nbad"), None);
+}
+
+#[test]
+fn llm_auth_headers_present_only_with_api_key() {
+    use crate::integrations::ai::AiConfig;
+
+    let keyed = AiConfig {
+        llm_api_key: "sk-test-123".to_owned(),
+        ..AiConfig::default()
+    };
+    let headers = llm_auth_headers(&keyed);
+    assert_eq!(
+        headers
+            .get(reqwest::header::AUTHORIZATION)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+        Some("Bearer sk-test-123".to_owned())
+    );
+
+    let blank = AiConfig::default();
+    assert!(blank.llm_api_key.is_empty());
+    assert!(llm_auth_headers(&blank).is_empty());
+}
+
+#[test]
+fn legacy_ai_config_json_without_api_key_deserializes_cleanly() {
+    use crate::integrations::ai::AiConfig;
+
+    // Pre-existing persisted configs lack `llm_api_key`; the struct-level
+    // `#[serde(default)]` must fill the empty-string default, not fail.
+    let config: AiConfig = serde_json::from_str(r#"{"llm_base_url":"http://127.0.0.1:1/v1"}"#)
+        .expect("legacy config deserializes");
+    assert!(config.llm_api_key.is_empty());
+    assert_eq!(config.llm_base_url, "http://127.0.0.1:1/v1");
+}
+
+#[test]
+fn redact_secret_strips_api_key_from_error_text() {
+    let leaked = "LLM endpoint returned HTTP 401: invalid token sk-test-123";
+    let redacted = redact_secret(leaked, "sk-test-123");
+    assert_eq!(
+        redacted,
+        "LLM endpoint returned HTTP 401: invalid token [redacted]"
+    );
+    assert!(!redacted.contains("sk-test-123"));
+
+    // A blank key or an absent key leaves the text untouched.
+    assert_eq!(redact_secret(leaked, ""), leaked);
+    assert_eq!(redact_secret(leaked, "sk-other"), leaked);
+
+    // End-to-end: a server echoing the key in `error.message` never leaks it
+    // through the formatted HTTP error either.
+    let url = "http://127.0.0.1:8080/v1/chat/completions";
+    let echoed = r#"{"error":{"message":"Authorization header contains sk-test-123"}}"#;
+    let formatted = redact_secret(
+        &format_http_error(url, reqwest::StatusCode::UNAUTHORIZED, echoed),
+        "sk-test-123",
+    );
+    assert!(formatted.contains("[redacted]"));
+    assert!(!formatted.contains("sk-test-123"));
+}
+
+#[tokio::test]
+async fn bearer_header_sent_only_when_api_key_configured() {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::integrations::ai::AiConfig;
+
+    // Captured `authorization` header value per received request (None = absent).
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let seen_server = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            // Read until the header block terminates so headers are captured
+            // even when the request line and headers split across reads.
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => count,
+                };
+                head.extend_from_slice(&buf[..read]);
+            }
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let path = head_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            let auth = head_text
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .and_then(|line| {
+                    line.split_once(':')
+                        .map(|(_, value)| value.trim().to_owned())
+                });
+            seen_server.lock().expect("capture lock").push(auth);
+            let body = if path.ends_with("/models") {
+                serde_json::json!({ "data": [{ "id": "qwen3.5-2b" }] })
+            } else {
+                serde_json::json!({ "choices": [{ "message": { "content": SAMPLE } }] })
+            };
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let base = format!("http://{addr}/v1");
+    let keyed = AiConfig {
+        llm_base_url: base.clone(),
+        llm_api_key: "sk-test-123".to_owned(),
+        ..AiConfig::default()
+    };
+    let (ok, detail) = check_llm_health(&keyed).await;
+    assert!(ok, "keyed /models probe must succeed: {detail}");
+    let extraction = stage2_extraction(&keyed, "note", None, None)
+        .await
+        .expect("keyed /chat/completions extraction");
+    assert_eq!(extraction.title, "Wireframe review");
+
+    let plain = AiConfig {
+        llm_base_url: base,
+        ..AiConfig::default()
+    };
+    let (ok, detail) = check_llm_health(&plain).await;
+    assert!(ok, "keyless /models probe must succeed: {detail}");
+    let _ = stage2_extraction(&plain, "note", None, None)
+        .await
+        .expect("keyless /chat/completions extraction");
+
+    let seen = seen.lock().expect("capture lock");
+    assert_eq!(seen.len(), 4, "one request per probe/extraction pair");
+    assert_eq!(seen[0].as_deref(), Some("Bearer sk-test-123"));
+    assert_eq!(seen[1].as_deref(), Some("Bearer sk-test-123"));
+    assert_eq!(seen[2], None, "blank key omits the header on /models");
+    assert_eq!(
+        seen[3], None,
+        "blank key omits the header on /chat/completions"
+    );
 }

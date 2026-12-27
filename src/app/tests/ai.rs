@@ -502,6 +502,7 @@ fn ai_config_change_persists_through_store_effect() {
     let config = AiConfigData {
         llm_base_url: "http://127.0.0.1:9999/v1".to_owned(),
         llm_model: "gemma-4-e2b-it".to_owned(),
+        llm_api_key: String::new(),
         whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
         whisper_model: "whisper-large-v3-turbo".to_owned(),
         whisper_cli_path: Some("/usr/local/bin/whisper-cli".to_owned()),

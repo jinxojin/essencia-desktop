@@ -610,6 +610,9 @@ pub struct InputExtras<'a, Message> {
     /// `true` switches the field to the Geist Mono family for identifiers or
     /// codes.
     pub mono: bool,
+    /// `true` renders the field masked (secret input, e.g. an API key);
+    /// `false` keeps the plain visible text field.
+    pub password: bool,
     /// Stable [`iced::widget::Id`] — Iced keys focus and caret state by Id, so
     /// `operation::focus` can target the field across overlay rebuilds.
     pub id: Option<iced::widget::Id>,
@@ -624,6 +627,7 @@ impl<'a, Message> InputExtras<'a, Message> {
         Self {
             hint: None,
             mono: false,
+            password: false,
             id: None,
             on_submit: None,
         }
@@ -634,6 +638,7 @@ impl<'a, Message> InputExtras<'a, Message> {
         Self {
             hint,
             mono,
+            password: false,
             id: None,
             on_submit: None,
         }
@@ -668,9 +673,9 @@ pub fn labeled_input<'a, Message: Clone + 'a>(
 
 /// The full-control form of [`labeled_input`]: identical visuals plus the
 /// optional [`InputExtras`] widget hooks (`id` for stable focus targets,
-/// `on_submit` for Enter-to-submit). With [`InputExtras::plain`] extras it
-/// reproduces [`labeled_input`] exactly, so every existing caller keeps the
-/// same widget tree.
+/// `on_submit` for Enter-to-submit, `password` for a masked secret field).
+/// With [`InputExtras::plain`] extras it reproduces [`labeled_input`] exactly,
+/// so every existing caller keeps the same widget tree.
 pub fn labeled_input_advanced<'a, Message: Clone + 'a>(
     mode: ThemeMode,
     label: impl Into<Cow<'a, str>>,
@@ -683,6 +688,7 @@ pub fn labeled_input_advanced<'a, Message: Clone + 'a>(
     let InputExtras {
         hint,
         mono,
+        password,
         id,
         on_submit,
     } = extras;
@@ -693,6 +699,9 @@ pub fn labeled_input_advanced<'a, Message: Clone + 'a>(
         .size(typography::BODY)
         .padding(spacing::SMD)
         .style(input_style(mode));
+    if password {
+        field = field.secure(true);
+    }
     if let Some(id) = id {
         field = field.id(id);
     }

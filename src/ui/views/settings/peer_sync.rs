@@ -328,6 +328,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                     InputExtras {
                         hint: None,
                         mono: true,
+                        password: false,
                         id: None,
                         on_submit: Some(AppMessage::PeerSync(
                             PeerSyncMessage::PeerSyncPairRequested

@@ -825,6 +825,7 @@ async fn load_preferences_reads_single_settings_snapshot() {
     let ai = AiConfig {
         llm_base_url: "http://127.0.0.1:28080/v1".to_owned(),
         llm_model: "custom-llm".to_owned(),
+        llm_api_key: String::new(),
         whisper_base_url: "http://127.0.0.1:28178/v1".to_owned(),
         whisper_model: "custom-whisper".to_owned(),
         whisper_cli_path: Some("/opt/whisper-cli".to_owned()),
@@ -930,6 +931,7 @@ async fn multi_key_preference_save_rolls_back_atomically() {
     let baseline_ai = AiConfig {
         llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
         llm_model: "qwen3.5-2b".to_owned(),
+        llm_api_key: String::new(),
         whisper_base_url: "http://127.0.0.1:18178/v1".to_owned(),
         whisper_model: "whisper-small".to_owned(),
         whisper_cli_path: Some("/opt/whisper-cli".to_owned()),

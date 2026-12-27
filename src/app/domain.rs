@@ -532,6 +532,10 @@ pub struct AiConfigData {
     pub llm_base_url: String,
     /// Model name sent to the local LLM.
     pub llm_model: String,
+    /// Optional OpenAI-compatible API key sent as `Authorization: Bearer
+    /// <key>` on LLM requests; blank means no auth header. Session-scoped
+    /// only: never persisted to settings, logs, or workspace backups.
+    pub llm_api_key: String,
     /// OpenAI-compatible base URL for the local Whisper ASR server.
     pub whisper_base_url: String,
     /// Model name sent to the Whisper server.
@@ -551,6 +555,7 @@ impl From<&AiConfigData> for AiConfig {
         AiConfig {
             llm_base_url: config.llm_base_url.clone(),
             llm_model: config.llm_model.clone(),
+            llm_api_key: config.llm_api_key.clone(),
             whisper_base_url: config.whisper_base_url.clone(),
             whisper_model: config.whisper_model.clone(),
             whisper_cli_path: config.whisper_cli_path.clone(),
@@ -564,6 +569,7 @@ impl From<AiConfig> for AiConfigData {
         AiConfigData {
             llm_base_url: config.llm_base_url,
             llm_model: config.llm_model,
+            llm_api_key: config.llm_api_key,
             whisper_base_url: config.whisper_base_url,
             whisper_model: config.whisper_model,
             whisper_cli_path: config.whisper_cli_path,
@@ -1496,6 +1502,9 @@ impl LocalWorkspaceData {
             ai_config: AiConfigData {
                 llm_base_url: data.preferences.ai_llm_base_url,
                 llm_model: data.preferences.ai_llm_model,
+                // Session-scoped by design: the API key is never persisted
+                // to settings rows, logs, or workspace backups.
+                llm_api_key: String::new(),
                 whisper_base_url: data.preferences.ai_whisper_base_url,
                 whisper_model: data.preferences.ai_whisper_model,
                 whisper_cli_path: data.preferences.ai_whisper_cli_path,
