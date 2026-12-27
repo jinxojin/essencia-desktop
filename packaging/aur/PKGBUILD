@@ -1,6 +1,6 @@
 # Maintainer: Essencia Contributors <https://github.com/jinxojin/essencia-desktop>
 pkgname=essencia-desktop-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Local-first notes, tasks, and capture workspace with on-device AI and encrypted P2P sync"
 arch=('x86_64')
@@ -20,10 +20,10 @@ provides=('essencia')
 conflicts=('essencia' 'essencia-desktop' 'essencia-desktop-git')
 options=('!strip' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/essencia-${pkgver}-linux-x86_64.tar.gz")
-# SHA-256 checksum from the published GitHub Release v0.1.0 SHA256SUMS.
+# SHA-256 checksum from the published GitHub Release v0.1.1 SHA256SUMS.
 # Update future releases with:
 #   packaging/aur/update-pkgbuild.sh --version "${pkgver}" --checksums-file SHA256SUMS
-sha256sums=('79cfc2fff9ee76c5dbf1d5776d7caa8a063e3fb9ab6b574bb88e5f4198b72ae3')
+sha256sums=('d6301179451ef38d6e5533fa9cac91cafb2cd8d8118872daab9e6f57c7519b0e')
 
 package() {
   local src="${srcdir}/essencia-${pkgver}-linux-x86_64"
