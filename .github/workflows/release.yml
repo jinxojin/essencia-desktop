@@ -63,7 +63,7 @@ jobs:
           swap-storage: true
 
       - name: Check out desktop repo
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: essencia-desktop
 
@@ -72,7 +72,7 @@ jobs:
       # `<github.repository_owner>/essencia`; override with
       # `vars.ESSENCIA_MOBILE_REPO` or `secrets.ESSENCIA_MOBILE_TOKEN`.
       - name: Check out sibling essencia-mobile (path deps, ADR-0008)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.ESSENCIA_MOBILE_REPO || format('{0}/essencia', github.repository_owner) }}
           path: essencia-mobile
@@ -203,7 +203,7 @@ jobs:
             -OutDir dist
 
       - name: Upload platform release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -219,7 +219,7 @@ jobs:
       contents: write
     steps:
       - name: Check out desktop repo
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: essencia-desktop
 
@@ -236,7 +236,7 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download all platform artifacts into dist/
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: essencia-desktop/dist
           merge-multiple: true
@@ -262,7 +262,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload combined release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: essencia-desktop-release-${{ steps.version.outputs.version }}
           path: |
