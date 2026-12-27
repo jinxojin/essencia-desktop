@@ -169,7 +169,7 @@ All five validation gates (`fmt`, `check`, `clippy -D warnings`, `test`, `build 
 
 ## Support
 
-Essencia is free and open source with no ads, accounts, or paid features. If you find it useful and want to support development voluntarily, you can send a Bitcoin tip.
+Essencia is free and open source with no ads, accounts, or paid features. If you find it useful and want to support development voluntarily, you can buy me a coffee on [Ko-fi](https://ko-fi.com/essencia) or send a Bitcoin tip.
 
 > [!TIP]
 > Bitcoin (on-chain) tip jar — copy the address exactly:

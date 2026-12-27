@@ -1,0 +1,22 @@
+# Weekly grouped dependency PRs (aligned with essencia-mobile policy):
+# one PR per ecosystem per week so patch/minor bumps never flood the queue.
+# Engine and crypto/keyring bumps stay manual-review-only — never auto-merge.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-weekly:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions-weekly:
+        patterns: ["*"]

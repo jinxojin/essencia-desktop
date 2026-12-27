@@ -14,6 +14,7 @@ use iced::{Alignment, Element, Length};
 const SOURCE_CODE_URL: &str = "https://github.com/jinxojin/essencia-desktop";
 const NOTICES_URL: &str =
     "https://github.com/jinxojin/essencia-desktop/blob/main/THIRD_PARTY_NOTICES.md";
+const KOFI_URL: &str = "https://ko-fi.com/essencia";
 const BITCOIN_ADDRESS: &str = "bc1qzl5k6fcvt8ddu87gcuz34vhrfs0yzym0mnxhqf";
 
 /// One-line version readout for Settings → About: the desktop app version
@@ -120,22 +121,33 @@ fn support_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         mode,
         "Support Essencia",
         Some(
-            "Essencia is free and open source with no ads or paid features. Voluntary Bitcoin tips help fund development."
+            "Essencia is free and open source with no ads or paid features. Voluntary tips help fund development."
                 .into(),
         ),
         None,
-        vec![adw::property_row(
-            mode,
-            "Bitcoin (on-chain)",
-            BITCOIN_ADDRESS,
-            true,
-            Some(compact_copy_icon_button(
+        vec![
+            adw::property_row_button(
                 mode,
-                pack,
-                Some(AppMessage::CopyToClipboard(BITCOIN_ADDRESS.to_owned())),
-            )),
-            None,
-        )],
+                "Ko-fi",
+                KOFI_URL,
+                true,
+                None,
+                adw::RowCorners::Top,
+                AppMessage::OpenExternalUrl(KOFI_URL.to_owned()),
+            ),
+            adw::property_row(
+                mode,
+                "Bitcoin (on-chain)",
+                BITCOIN_ADDRESS,
+                true,
+                Some(compact_copy_icon_button(
+                    mode,
+                    pack,
+                    Some(AppMessage::CopyToClipboard(BITCOIN_ADDRESS.to_owned())),
+                )),
+                None,
+            ),
+        ],
     )
 }
 

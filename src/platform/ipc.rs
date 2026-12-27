@@ -150,11 +150,23 @@ mod imp {
             if socket_path.exists() {
                 // std::os::unix::fs::PermissionsExt is required for from_mode
                 // wherever permissions are set, not only in the first cfg block.
-                if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
-                    return Err(format!(
-                        "another Essencia instance is listening on '{}'",
-                        socket_path.display()
-                    ));
+                if let Ok(mut probe) = std::os::unix::net::UnixStream::connect(socket_path) {
+                    // On macOS a recently dropped UnixListener can briefly accept a
+                    // probe connect and immediately EOF instead of returning
+                    // ECONNREFUSED. Only treat the socket as live if a non-blocking
+                    // read waits (WouldBlock) or receives bytes.
+                    let mut byte = [0u8; 1];
+                    let live = probe.set_nonblocking(true).is_ok()
+                        && match std::io::Read::read(&mut probe, &mut byte) {
+                            Err(err) => err.kind() == std::io::ErrorKind::WouldBlock,
+                            Ok(n) => n > 0,
+                        };
+                    if live {
+                        return Err(format!(
+                            "another Essencia instance is listening on '{}'",
+                            socket_path.display()
+                        ));
+                    }
                 }
                 std::fs::remove_file(socket_path)
                     .map_err(|err| format!("cannot remove stale IPC socket: {err}"))?;
