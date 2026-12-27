@@ -2,6 +2,25 @@
 
 All notable changes to Essencia Desktop are documented in this file.
 
+## [v0.1.1] — 2026-12-27
+
+Patch release on top of v0.1.0: CI and backup-import fixes, README updates, and an internal cleanup refactor. No dependency changes.
+
+### Fixes
+
+- **Windows CI:** Gated the Linux-only clipboard image-payload helper (`format_png_image_payload` in `src/platform/clipboard.rs`) to Linux and test builds, clearing the dead-code failure that broke the Windows CI job.
+- **Backup merge idempotency:** Merge-importing a `backup.json` now compares tasks against the full task list (including tasks attached to trashed captures), so re-importing a backup containing tasks on trashed captures no longer duplicates task rows; covered by a new regression test.
+- **Test flake:** Made relative-time label assertions in store tests date-aware so they no longer fail when a test runs across local midnight.
+
+### Documentation
+
+- **README:** Embedded an inline playable demo video (with poster image), swapped in a Detail Inspector screenshot, fixed table sizing, and removed stale "shared with mobile" wording on the Standard model pack.
+
+### Internal
+
+- **Refactor:** Completed Tier 1–3 cleanup — dead-code removal, deduplication, and module splits (theme styles split into `src/ui/theme/styles/` modules, `src/ui/views/` and settings module splits, new `src/ui/windows.rs`, `src/app/store_runtime*` split), with test modules moved alongside their implementations. No intended behavior change.
+- **Packaging:** Refreshed AUR recipe checksums against the published v0.1.0 release `SHA256SUMS`.
+
 ## [v0.1.0] — 2026-12-26
 
 First public release of Essencia Desktop — a local-first Rust + Iced workspace companion for [Essencia Mobile](https://github.com/jinxojin/essencia). No account, no cloud, no telemetry. Licensed GPL-3.0-or-later.
