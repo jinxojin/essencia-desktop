@@ -16,10 +16,10 @@ use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, svg_icon,
 };
 use crate::ui::components::feedback::{
-    ai_processing_badge, compact_copy_icon_button, confirmation_banner, copyable_error_banner,
+    ai_processing_badge, compact_copy_icon_button, confirmation_banner,
 };
 use crate::ui::icons::{PicaPose, UiIcon};
-use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::{meta_pair, section_label};
 use iced::widget::{Column, Row, column, container, svg, svg::Handle as SvgHandle, text};
@@ -77,26 +77,10 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     };
 
     // Group 1 — Paired devices (top status group with mascot empty state + CTAs).
+    // Peer-sync failures surface as global error toasts (2026-12-28
+    // handout): the inline copyable banner + Dismiss block is gone —
+    // one honest toast per failed action, no in-tab error chrome.
     let mut paired_rows: Vec<Element<'a, AppMessage>> = Vec::new();
-    if let Some(err) = &peer.error {
-        paired_rows.push(
-            container(
-                column![
-                    copyable_error_banner(mode, err, AppMessage::CopyToClipboard(err.clone())),
-                    action_button(
-                        mode,
-                        ButtonVariant::Ghost,
-                        "Dismiss error",
-                        Some(AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError)),
-                    ),
-                ]
-                .spacing(spacing::SM),
-            )
-            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-            .width(Length::Fill)
-            .into(),
-        );
-    }
 
     if peer.paired_devices.is_empty() {
         paired_rows.push(adw::status_page(
@@ -246,18 +230,28 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         paired_rows.push(adw::property_row(
             mode,
             "Last sync",
-            format!("{} · {}", last.summary, last.at),
+            last.summary.clone(),
             true,
             Some(compact_copy_icon_button(
                 mode,
                 pack,
-                Some(AppMessage::CopyToClipboard(format!(
-                    "{} ({})",
-                    last.summary, last.at
-                ))),
+                Some(AppMessage::CopyToClipboard(last.summary.clone())),
             )),
             None,
         ));
+        // Timestamp on its own muted mono line (2026-12-28 handout):
+        // the summary is the scannable value, the clock is reference.
+        paired_rows.push(
+            container(
+                text(last.at.clone())
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_muted)),
+            )
+            .padding([0.0, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
     }
 
     let paired_group =

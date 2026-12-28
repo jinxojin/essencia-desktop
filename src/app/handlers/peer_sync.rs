@@ -56,6 +56,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     state.peer_sync.error = None;
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Sync info failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -63,6 +64,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
         PeerSyncMessage::PeerSyncCopyCodeRequested => {
             if state.peer_sync.pairing_code.is_empty() {
                 state.peer_sync.error = Some("Pairing code is not loaded yet.".to_owned());
+                show_error_toast(state, "Pairing code is not loaded yet.".to_owned());
             } else {
                 // The clipboard write itself runs in the UI shell
                 // (`crate::ui::update_app` intercepts this message).
@@ -91,6 +93,10 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             if code.is_empty() {
                 state.peer_sync.error =
                     Some("Paste a pairing code starting with ESSA: first.".to_owned());
+                show_error_toast(
+                    state,
+                    "Paste a pairing code starting with ESSA: first.".to_owned(),
+                );
                 return effects;
             }
             if state.peer_sync.pairing_in_progress {
@@ -147,6 +153,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Pairing failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -171,6 +178,10 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             if code.is_empty() {
                 state.peer_sync.error =
                     Some("Paste the pairing code again to merge vaults.".to_owned());
+                show_error_toast(
+                    state,
+                    "Paste the pairing code again to merge vaults.".to_owned(),
+                );
                 return effects;
             }
             state.peer_sync.vault_resolving = true;
@@ -193,6 +204,10 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             if code.is_empty() {
                 state.peer_sync.error =
                     Some("Paste the pairing code again to erase and pair.".to_owned());
+                show_error_toast(
+                    state,
+                    "Paste the pairing code again to erase and pair.".to_owned(),
+                );
                 state.peer_sync.vault_erase_armed = false;
                 return effects;
             }
@@ -261,6 +276,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 Err(err) => {
                     // The conflict stays up (merge aborts untouched);
                     // a failed erase must be re-armed before retrying.
+                    show_error_toast(state, format!("Vault resolution failed: {err}"));
                     state.peer_sync.vault_erase_armed = false;
                     state.peer_sync.error = Some(err);
                 }
@@ -308,6 +324,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
             }
             Err(err) => {
+                show_error_toast(state, format!("Unpair failed: {err}"));
                 state.peer_sync.unpairing_device_id = None;
                 state.peer_sync.pending_unpair_device_id = None;
                 state.peer_sync.error = Some(err);
@@ -381,6 +398,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     };
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Listening failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -408,6 +426,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     }
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Sync session failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -524,6 +543,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 state.peer_sync.allow_relay = allow_relay;
             }
             Err(err) => {
+                show_error_toast(state, format!("Sync settings could not be saved: {err}"));
                 state.peer_sync.error = Some(err);
                 // Reload to the persisted truth (optimistic flips revert).
                 state.peer_sync.loading = true;
@@ -566,6 +586,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     "The firewall command preview is not available yet."
                 };
                 state.peer_sync.error = Some(reason.to_owned());
+                show_error_toast(state, reason.to_owned());
                 state.peer_sync.lan_firewall_feedback = None;
                 return effects;
             }
@@ -593,6 +614,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     state.peer_sync.status = summary;
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("LAN firewall failed: {err}"));
                     state.peer_sync.lan_firewall_feedback = None;
                     state.peer_sync.error = Some(err);
                 }
@@ -614,6 +636,10 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     state.peer_sync.lan_firewall_copied = false;
                     state.peer_sync.error =
                         Some("No firewall command preview is available to copy yet.".to_owned());
+                    show_error_toast(
+                        state,
+                        "No firewall command preview is available to copy yet.".to_owned(),
+                    );
                 }
             }
         }
@@ -631,6 +657,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 state.peer_sync.error = None;
             }
             Err(err) => {
+                show_error_toast(state, format!("Could not choose the save file: {err}"));
                 state.peer_sync.recovery_export_path = None;
                 state.peer_sync.error = Some(err);
             }
@@ -646,28 +673,33 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 return effects;
             }
             let Some(path) = state.peer_sync.recovery_export_path.clone() else {
-                state.peer_sync.error =
-                    Some("Choose where to save the .essencia-key file first.".to_owned());
+                let msg = "Choose where to save the .essencia-key file first.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             };
             let passphrase = state.peer_sync.recovery_passphrase.clone();
             // ADR-0110 invariant 2: the same floor mobile enforces at seal
             // time — shared estimator, shared constants, honest copy.
             if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
-                state.peer_sync.error = Some(format!(
-                    "Passphrase needs at least {MIN_PASSPHRASE_CHARS} characters."
-                ));
+                let msg = format!("Passphrase needs at least {MIN_PASSPHRASE_CHARS} characters.");
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             }
             let bits = estimate_passphrase_entropy_bits(&passphrase);
             if bits < MIN_ENTROPY_BITS {
-                state.peer_sync.error = Some(format!(
+                let msg = format!(
                     "Passphrase estimates {bits} bits — the export floor is {MIN_ENTROPY_BITS} bits."
-                ));
+                );
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             }
             if state.peer_sync.recovery_confirm != passphrase {
-                state.peer_sync.error = Some("Passphrases do not match.".to_owned());
+                let msg = "Passphrases do not match.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             }
             state.peer_sync.recovery_export_in_progress = true;
@@ -692,6 +724,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                         "Recovery key exported — store the file offline.".to_owned();
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Recovery key export failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }
@@ -713,6 +746,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 state.peer_sync.error = None;
             }
             Err(err) => {
+                show_error_toast(state, format!("Could not choose the recovery file: {err}"));
                 state.peer_sync.recovery_restore_path = None;
                 state.peer_sync.error = Some(err);
             }
@@ -722,12 +756,15 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 return effects;
             }
             let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
-                state.peer_sync.error =
-                    Some("Choose the .essencia-key file to restore first.".to_owned());
+                let msg = "Choose the .essencia-key file to restore first.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             };
             if state.peer_sync.recovery_passphrase.is_empty() {
-                state.peer_sync.error = Some("Enter the recovery passphrase first.".to_owned());
+                let msg = "Enter the recovery passphrase first.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             }
             let passphrase = state.peer_sync.recovery_passphrase.clone();
@@ -810,6 +847,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     // One honest text covers wrong passphrase and corrupt file
                     // (no oracle). The choice stays up to retry; a failed
                     // erase must be re-armed before retrying.
+                    show_error_toast(state, format!("Recovery key restore failed: {err}"));
                     state.peer_sync.recovery_choice_armed = false;
                     state.peer_sync.error = Some(err);
                 }
@@ -822,8 +860,9 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 return effects;
             }
             let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
-                state.peer_sync.error =
-                    Some("The recovery file path was lost — pick the file again.".to_owned());
+                let msg = "The recovery file path was lost — pick the file again.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 return effects;
             };
             let passphrase = state.peer_sync.recovery_passphrase.clone();
@@ -850,8 +889,9 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 return effects;
             }
             let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
-                state.peer_sync.error =
-                    Some("The recovery file path was lost — pick the file again.".to_owned());
+                let msg = "The recovery file path was lost — pick the file again.".to_owned();
+                state.peer_sync.error = Some(msg.clone());
+                show_error_toast(state, msg);
                 state.peer_sync.recovery_choice_armed = false;
                 return effects;
             };
@@ -918,6 +958,7 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                     effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
                 }
                 Err(err) => {
+                    show_error_toast(state, format!("Key rotation failed: {err}"));
                     state.peer_sync.error = Some(err);
                 }
             }

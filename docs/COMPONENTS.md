@@ -373,8 +373,10 @@ toggles. It reports **only** direct sync state — never cloud status
 and never `sync_status.mode_label`.
 
 - Header: `PEER SYNC` label + one SMALL explainer ("pairing codes carry this
-  workspace's vault key"). Errors use `copyable_error_banner` + Ghost
-  `Dismiss error`; loading uses the `LOADING` `ai_processing_badge`.
+  workspace's vault key"). Failures surface as global error toasts — one
+  honest toast per failed action (pairing, vault resolution, unpair, sync,
+  recovery, firewall); the panel carries no inline error banner (2026-12-28);
+  loading uses the `LOADING` `ai_processing_badge`.
 - Identity rows: `DEVICE ID` / `FINGERPRINT` / `SEALED EVENTS` as MONO
   `meta_pair`s (`not loaded yet` until the info load settles).
 - `PAIRING CODE`: MONO caption `ESSA2:…` code plus a 200px
@@ -407,8 +409,9 @@ and never `sync_status.mode_label`.
 - `MEDIA SYNC`: `Sync pictures` / `Sync voice memos` toggles bound to the
   vault-synced `SyncPrefs` singleton (changes converge to paired devices and
   schedule a debounced silent auto-sync), plus the last session summary
-  (`PeerSyncLastSync`: applied/sent/blob counts) in SMALL body with a MONO
-  `Last sync: …` caption and a `compact_copy_button`.
+  (`PeerSyncLastSync`: applied/sent/blob counts): the `Last sync` row shows
+  the summary in body with a `compact_copy_icon_button`, and the wall-clock
+  label sits on its own muted MONO SMALL line beneath (2026-12-28).
 - `LAN FIREWALL (LINUX)`: detected backend (UFW / firewalld) + LAN subnet
   `meta_pair`s, the exact `pkexec` command preview in MONO, a Secondary
   `Allow LAN sync in firewall` action (direct-argv `pkexec` on
