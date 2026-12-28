@@ -177,6 +177,32 @@ jobs:
           done
           du -h "dist/$NAME"
 
+      # appimagetool is pinned to a verified release (not `@latest`/PATH) and
+      # verified by SHA-256 before use. The script packs it with
+      # APPIMAGE_EXTRACT_AND_RUN=1, so the FUSE-less Linux runner needs no
+      # libfuse/AppImage mount. Runs after the tarball step because that step
+      # wipes dist/.
+      - name: Package Linux AppImage
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: essencia-desktop
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          APPIMAGETOOL_VERSION="1.9.1"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          TOOL="$RUNNER_TEMP/appimagetool"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+            -o "$TOOL"
+          echo "${APPIMAGETOOL_SHA256}  ${TOOL}" | sha256sum -c -
+          chmod +x "$TOOL"
+          VERSION="$VERSION" APPIMAGETOOL="$TOOL" \
+            ./packaging/appimage/build-appimage.sh --binary target/release/essencia
+          APPIMAGE="dist/essencia-${VERSION}-linux-x86_64.AppImage"
+          test -s "$APPIMAGE"
+          test -x "$APPIMAGE"
+          du -h "$APPIMAGE"
+
       - name: Package macOS .app bundle
         if: matrix.os == 'macos-15'
         working-directory: essencia-desktop
@@ -209,6 +235,7 @@ jobs:
           path: |
             essencia-desktop/dist/*.tar.gz
             essencia-desktop/dist/*.zip
+            essencia-desktop/dist/*.AppImage
           if-no-files-found: error
 
   publish:
@@ -247,14 +274,16 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           LINUX_ARCHIVE="essencia-${VERSION}-linux-x86_64.tar.gz"
+          LINUX_APPIMAGE="essencia-${VERSION}-linux-x86_64.AppImage"
           MACOS_ARCHIVE="essencia-${VERSION}-macos-arm64.tar.gz"
           WINDOWS_ARCHIVE="essencia-${VERSION}-windows-x86_64.zip"
           cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
-          for f in "$LINUX_ARCHIVE" "$MACOS_ARCHIVE" "$WINDOWS_ARCHIVE" THIRD_PARTY_NOTICES.md; do
+          for f in "$LINUX_ARCHIVE" "$LINUX_APPIMAGE" "$MACOS_ARCHIVE" "$WINDOWS_ARCHIVE" THIRD_PARTY_NOTICES.md; do
             test -s "dist/$f" || { echo "Missing release asset dist/$f"; exit 1; }
           done
           (cd dist && sha256sum \
             "$LINUX_ARCHIVE" \
+            "$LINUX_APPIMAGE" \
             "$MACOS_ARCHIVE" \
             "$WINDOWS_ARCHIVE" \
             THIRD_PARTY_NOTICES.md > SHA256SUMS)
@@ -268,6 +297,7 @@ jobs:
           path: |
             essencia-desktop/dist/*.tar.gz
             essencia-desktop/dist/*.zip
+            essencia-desktop/dist/*.AppImage
             essencia-desktop/dist/THIRD_PARTY_NOTICES.md
             essencia-desktop/dist/SHA256SUMS
           if-no-files-found: error
@@ -281,6 +311,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           LINUX_ARCHIVE="essencia-${VERSION}-linux-x86_64.tar.gz"
+          LINUX_APPIMAGE="essencia-${VERSION}-linux-x86_64.AppImage"
           MACOS_ARCHIVE="essencia-${VERSION}-macos-arm64.tar.gz"
           WINDOWS_ARCHIVE="essencia-${VERSION}-windows-x86_64.zip"
           COMMIT="$(git rev-parse --short HEAD)"
@@ -296,9 +327,10 @@ jobs:
 
           Assets:
           - $LINUX_ARCHIVE — FHS tarball (bin/essencia, essencia.desktop, essencia.svg, LICENSE, THIRD_PARTY_NOTICES.md). Install: tar -C /usr/local --strip-components=1 -xzf $LINUX_ARCHIVE
+          - $LINUX_APPIMAGE — portable AppImage (x86_64). Run: chmod +x $LINUX_APPIMAGE && ./$LINUX_APPIMAGE
           - $MACOS_ARCHIVE — ad-hoc signed Essencia.app bundle + LICENSE + THIRD_PARTY_NOTICES.md (macOS 13+, Apple Silicon).
           - $WINDOWS_ARCHIVE — portable essencia.exe + README-WINDOWS.txt + LICENSE + THIRD_PARTY_NOTICES.md (Windows 10/11 x64).
-          - SHA256SUMS — SHA-256 checksums for all three archives and THIRD_PARTY_NOTICES.md.
+          - SHA256SUMS — SHA-256 checksums for all four archives plus THIRD_PARTY_NOTICES.md.
           - THIRD_PARTY_NOTICES.md — standalone third-party license notices.
 
           Built from $COMMIT.
@@ -310,6 +342,7 @@ jobs:
           fi
           ASSETS=(
             "dist/$LINUX_ARCHIVE"
+            "dist/$LINUX_APPIMAGE"
             "dist/$MACOS_ARCHIVE"
             "dist/$WINDOWS_ARCHIVE"
             "dist/SHA256SUMS"

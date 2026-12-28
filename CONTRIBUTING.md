@@ -152,6 +152,8 @@ AWS_LC_SYS_USE_SYSTEM=0 cargo build --release
 On Windows, set `$env:AWS_LC_SYS_USE_SYSTEM="0"` first and omit `cargo fmt
 --check` (CI owns the format gate). New behavior ships with tests;
 `cargo test` runs unit, boundary, sync-vector, and platform-compat suites.
+CI additionally runs the Linux-only AppImage staging smoke check
+(`packaging/appimage/build-appimage.sh --stage-only`) on `ubuntu-latest`.
 
 ## 5. Platform-specific manual checks
 

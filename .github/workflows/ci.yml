@@ -152,3 +152,15 @@ jobs:
       - name: Test
         working-directory: essencia-desktop
         run: cargo test
+
+      # AppImage packaging smoke check, Linux only: `--stage-only` assembles
+      # dist/essencia.AppDir (AppRun, desktop entry, icon, licenses) and exits
+      # before appimagetool runs, so the staging layout stays verified without
+      # packing. `cargo test` alone does not guarantee target/debug/essencia,
+      # so build it if the binary is missing.
+      - name: AppImage staging smoke check (--stage-only)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: essencia-desktop
+        run: |
+          test -x target/debug/essencia || cargo build
+          ./packaging/appimage/build-appimage.sh --stage-only --binary target/debug/essencia

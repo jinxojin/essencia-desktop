@@ -125,6 +125,10 @@ fi
 
 OUT="$DIST_DIR/essencia-${VERSION}-linux-${ARCH}.AppImage"
 rm -f "$OUT"
-APPARCH="$ARCH" "$APPIMAGETOOL_BIN" "$APPDIR" "$OUT"
+# ARCH pins the target arch (a cross-packaged x86_64 AppImage stays x86_64 on
+# any host), and APPIMAGE_EXTRACT_AND_RUN=1 unpacks the tool's runtime instead
+# of mounting it — GitHub's Linux runners have no FUSE, so a plain mount would
+# fail there. Same env contract CI (release.yml) relies on.
+ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" "$APPDIR" "$OUT"
 chmod 755 "$OUT"
 printf 'Wrote %s (%s)\n' "$OUT" "$(du -h "$OUT" | cut -f1)"

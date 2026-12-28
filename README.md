@@ -57,8 +57,9 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin
   ```sh
   tar -C /usr/local --strip-components=1 -xzf essencia-<ver>-linux-x86_64.tar.gz
   ```
-  - **Arch Linux / CachyOS (AUR recipe):** `essencia-desktop-bin` in [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD).
-  - **Follow-up recipes:** AppImage ([`packaging/appimage/`](packaging/appimage/)) and Flatpak ([`packaging/flatpak/`](packaging/flatpak/)).
+  - **Portable AppImage:** `essencia-<ver>-linux-x86_64.AppImage` ships in the same release (pinned, SHA-256-verified `appimagetool`; built by [`packaging/appimage/`](packaging/appimage/)).
+  - **Arch Linux / CachyOS (AUR recipe):** `essencia-desktop-bin` in [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD) — release checklist in [`packaging/aur/README.md`](packaging/aur/README.md).
+  - **Follow-up recipe:** Flatpak ([`packaging/flatpak/`](packaging/flatpak/)).
 - **macOS (Apple Silicon) & Windows (x86_64):** download `essencia-<ver>-macos-arm64.tar.gz` or `essencia-<ver>-windows-x86_64.zip`. **CI-built, hardware testers welcome** — both are untested on real hardware and unsigned/ad-hoc signed; see [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md) for first-launch instructions and 10-minute verification checklists. Homebrew Cask and Winget are planned after hardware verification.
 
 ---

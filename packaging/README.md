@@ -7,7 +7,8 @@ dependency: the scripts wrap external OS tools (`appimagetool`,
 
 ```
 packaging/
-├── aur/       AUR -bin PKGBUILD, .SRCINFO, and update-pkgbuild.sh (Arch / CachyOS)
+├── aur/       AUR -bin PKGBUILD, .SRCINFO, update-pkgbuild.sh + README.md
+│              release checklist (Arch / CachyOS)
 ├── linux/     freedesktop desktop entry (shipped by the Linux tarball)
 ├── appimage/  AppImage build script (classic AppDir + appimagetool)
 ├── flatpak/   Flatpak manifest + AppStream metainfo
@@ -20,9 +21,11 @@ packaging/
 Tag pushes (`v*`) build all three desktop targets in parallel across
 `ubuntu-latest` (`linux-x86_64`), `macos-15` (`macos-arm64`), and
 `windows-latest` (`windows-x86_64`), then combine them in a `publish` job with
-one unified `SHA256SUMS` and standalone `THIRD_PARTY_NOTICES.md`. Stable tags
-publish full GitHub Releases; suffixed tags (e.g. `v0.1.0-rc.1`) publish
-prereleases. Manual `workflow_dispatch` runs build and upload artifacts only.
+one unified `SHA256SUMS` and standalone `THIRD_PARTY_NOTICES.md`. The Linux leg
+additionally packs a portable AppImage (`essencia-<ver>-linux-x86_64.AppImage`)
+with pinned, SHA-256-verified `appimagetool` 1.9.1. Stable tags publish full
+GitHub Releases; suffixed tags (e.g. `v0.1.0-rc.1`) publish prereleases. Manual
+`workflow_dispatch` runs build and upload artifacts only.
 
 ## Linux tarball
 
@@ -39,10 +42,13 @@ Contains a minimal FHS tree (`bin/essencia`,
 
 `packaging/aur/` ships a `-bin` PKGBUILD that installs directly from the
 published `essencia-<version>-linux-x86_64.tar.gz` GitHub Release asset. The
-in-tree `PKGBUILD` intentionally carries `sha256sums=('SKIP')` as a
-placeholder — **never push `SKIP` to the AUR**.
+in-tree `PKGBUILD` must carry the real release digest — **never push
+`sha256sums=('SKIP')` to the AUR**.
 
-After a GitHub Release publishes its unified `SHA256SUMS`:
+[`packaging/aur/README.md`](aur/README.md) is the full release checklist
+(`update-pkgbuild.sh`, `updpkgsums`, `makepkg --printsrcinfo`, `namcap`,
+`git push`). Short version, after a GitHub Release publishes its unified
+`SHA256SUMS`:
 
 ```sh
 # 1. Update pkgver, pkgrel, sha256sums, and regenerate .SRCINFO
@@ -106,7 +112,10 @@ packaging/appimage/build-appimage.sh --binary target/release/essencia
   `dist/essencia-<version>-linux-<arch>.AppImage`.
 - `appimagetool` is not vendored here; put it on `PATH` or set
   `APPIMAGETOOL=/path/to/appimagetool`. Without it, `--stage-only` still
-  validates the staging.
+  validates the staging. `release.yml` downloads pinned `appimagetool` 1.9.1,
+  verifies its SHA-256, and passes it via `APPIMAGETOOL=`; the pack step sets
+  `ARCH` + `APPIMAGE_EXTRACT_AND_RUN=1` so FUSE-less runners work.
+- `ci.yml` runs `--stage-only` on `ubuntu-latest` as a packaging smoke check.
 - `--binary` skips the cargo build (useful in CI where the binary is already
   built); otherwise the script runs `cargo build --release` with the same
   `AWS_LC_SYS_USE_SYSTEM=0` convention as CI.

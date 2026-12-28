@@ -189,8 +189,12 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `Info.plist.template`) and Windows zip packager
   (`packaging/windows/package-windows.ps1` + `README-WINDOWS.txt`) shipped in
   the 3-OS `release.yml` matrix.
-- [ ] First real AppImage + Flatpak builds in CI, pinned/vendored sources
-  once `essencia-mobile` is published (Flathub policy).
+- [x] AppImage build wired into `release.yml` (pinned `appimagetool` 1.9.1 +
+  SHA-256 verification, `APPIMAGE_EXTRACT_AND_RUN=1` for FUSE-less runners) and
+  a `--stage-only` smoke check into `ci.yml`; AUR release checklist added at
+  `packaging/aur/README.md`.
+- [ ] First real Flatpak build in CI with pinned/vendored sources once
+  `essencia-mobile` is published (Flathub policy).
 
 ## Phase 9 — Release hardening — 🔄 in progress (3-OS CI matrix + Linux release shipped 2026-12-16)
 - [x] CI (`ci.yml`) upgraded for the ADR-0008 reality: desktop checked out as
