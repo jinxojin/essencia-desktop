@@ -125,6 +125,29 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
   global info toast, and a test-gated `notify-send` on Linux — zero new
   dependencies, zero migrations.
 
+## Phase 6c — Vault-key recovery & rotation parity (mobile ADR-0110) — ✅ done (2026-12-28)
+
+- [x] `argon2` 0.6.0 (MIT OR Apache-2.0) recorded in `THIRD_PARTY_NOTICES.md`;
+  the `Cargo.lock` delta is limited to `argon2` and its transitive
+  `blake2` / `password-hash` / `phc` (pulled in by `essencia-core`, no direct
+  crate added to `Cargo.toml`).
+- [x] Shared ESSAKEY1 golden-vector parity test
+  (`tests/vault_recovery_vectors.rs`) runs the mobile-committed vectors
+  through `essencia_core::vault_envelope` (ADR-0110 §5 invariant 6 /
+  DESKTOP_HANDOFF D12), with a sibling-gated drift guard that skips cleanly
+  when the mobile checkout is absent.
+- [x] Settings → Peer Sync gains a **Vault-key recovery** group: Export
+  (native save dialog → passphrase sheet with live entropy meter; ≥12 chars /
+  ≥60 bits floor enforced with the shared estimator), Restore (native open
+  dialog → direct adopt on a pristine workspace, or the ADR-0090-style Merge &
+  re-seal / two-step Erase & adopt choice when local data exists), and Rotate
+  (two-step confirm with the honest caveat: fresh 32-byte key, atomic
+  `sync_events` re-seal, keyring persistence, `paired_devices` cleared for
+  re-pairing).
+- [x] Key hygiene: no vault-key material (plaintext or ESSAKEY1) ever enters
+  `backup.json` or any log/copy path; passphrases are redacted in `Debug`,
+  cleared after one use, and zeroized inside the shared core.
+
 ## Cross-repo migration lockstep — `essencia-mobile` cdece8b (Commit A)
 
 Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:

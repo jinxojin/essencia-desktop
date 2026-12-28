@@ -1149,6 +1149,247 @@ async fn erase_and_pair_wipes_workspace_and_adopts_peer_vault() {
     assert_eq!(paired[0].device_id, a.device);
 }
 
+// -- ADR-0110 (mobile) vault-key recovery & rotation ----------------------
+
+fn recovery_passphrase() -> &'static str {
+    "Tr0ub4dor&3-morning"
+}
+
+async fn sealed_recovery_envelope(peer: &Peer) -> String {
+    peer.service
+        .seal_recovery_envelope(recovery_passphrase())
+        .await
+        .unwrap()
+}
+
+async fn seeded_recovery_peer(device_hex: &str, vault: &VaultKey) -> Peer {
+    let peer = peer_of(open_store(test_identity(device_hex, vault)).await);
+    let capture_id = EntityId::new();
+    let seed =
+        SyncEvent::capture_upsert(vault, &sample_capture(&capture_id, "Mine", "body")).unwrap();
+    peer.service
+        .apply_peer_batch(std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    peer
+}
+
+#[tokio::test]
+async fn recovery_export_seals_the_current_vault_and_refuses_weak_passphrases() {
+    let vault = VaultKey::generate();
+    let peer = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault)).await);
+    // The shared core's floors: too short, and long-but-weak (invariant 2).
+    assert!(peer.service.seal_recovery_envelope("short").await.is_err());
+    assert!(
+        peer.service
+            .seal_recovery_envelope("aaaaaaaaaaaa")
+            .await
+            .is_err()
+    );
+
+    let envelope = sealed_recovery_envelope(&peer).await;
+    assert!(envelope.contains("ESSAKEY1"));
+    // No oracle / no leak: the envelope carries neither the passphrase nor
+    // any raw key material — only sealed ciphertext + public parameters.
+    assert!(!envelope.contains(recovery_passphrase()));
+    let recovered = open_vault_recovery(&envelope, recovery_passphrase()).unwrap();
+    assert_eq!(recovered.vault_key.as_bytes(), vault.as_bytes());
+    assert_eq!(recovered.device_id.as_str(), peer.device);
+    assert!(recovered.created_at.ends_with('Z'));
+}
+
+#[tokio::test]
+async fn recovery_export_writes_one_essencia_key_file_at_the_chosen_path() {
+    let vault = VaultKey::generate();
+    let peer = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault)).await);
+    let dir = unique_temp_dir("recovery-export");
+    let path = dir.join(".essencia-key");
+    let summary = peer
+        .service
+        .export_recovery_key(recovery_passphrase(), path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        summary.contains(".essencia-key"),
+        "honest summary: {summary}"
+    );
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("ESSAKEY1"));
+    let recovered = open_vault_recovery(&written, recovery_passphrase()).unwrap();
+    assert_eq!(recovered.vault_key.as_bytes(), vault.as_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recovery_restore_adopts_directly_on_a_pristine_workspace() {
+    let vault_src = VaultKey::generate();
+    let src = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_src)).await);
+    let envelope = sealed_recovery_envelope(&src).await;
+
+    let dst = peer_of(open_store(test_identity("d1d2d3d4d5d6d7d8", &VaultKey::generate())).await);
+    match dst
+        .service
+        .restore_recovery_key(&envelope, recovery_passphrase())
+        .await
+        .unwrap()
+    {
+        RecoveryRestoreProbe::Adopted {
+            source_device,
+            created_at,
+        } => {
+            assert_eq!(source_device, src.device);
+            assert!(created_at.ends_with('Z'));
+        }
+        other => panic!("pristine workspace must adopt directly: {other:?}"),
+    }
+    assert_eq!(
+        dst.service.identity().vault().as_bytes(),
+        vault_src.as_bytes(),
+        "restored key adopted"
+    );
+}
+
+#[tokio::test]
+async fn recovery_restore_with_local_data_raises_the_choice_and_merge_reseals() {
+    let vault_src = VaultKey::generate();
+    let src = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_src)).await);
+    let envelope = sealed_recovery_envelope(&src).await;
+
+    let vault_dst = VaultKey::generate();
+    let dst = seeded_recovery_peer("d1d2d3d4d5d6d7d8", &vault_dst).await;
+
+    match dst
+        .service
+        .restore_recovery_key(&envelope, recovery_passphrase())
+        .await
+        .unwrap()
+    {
+        RecoveryRestoreProbe::NeedsChoice {
+            source_device,
+            sealed_events,
+            ..
+        } => {
+            assert_eq!(source_device, src.device);
+            assert_eq!(sealed_events, 1);
+        }
+        other => panic!("local data must raise the choice: {other:?}"),
+    }
+    // Invariant 5: nothing changed until the user chooses.
+    assert_eq!(
+        dst.service.identity().vault().as_bytes(),
+        vault_dst.as_bytes()
+    );
+
+    let resealed = dst
+        .service
+        .merge_recovery_log(&envelope, recovery_passphrase())
+        .await
+        .unwrap();
+    assert_eq!(resealed, 1);
+    assert_eq!(
+        dst.service.identity().vault().as_bytes(),
+        vault_src.as_bytes(),
+        "restored key adopted after the re-seal"
+    );
+    // Records kept; only envelopes changed and they open under the restored
+    // key (and not the retired one).
+    let rows = dst.store.database().list_all_sync_events().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let events = dst.service.export_batch(0, None, 1024).await.unwrap();
+    let opened: Capture = events[0].open(&vault_src).unwrap();
+    assert_eq!(opened.title, "Mine");
+    assert!(events[0].open::<Capture>(&vault_dst).is_err());
+}
+
+#[tokio::test]
+async fn recovery_restore_erase_wipes_adopts_and_wrong_passphrase_aborts_first() {
+    let vault_src = VaultKey::generate();
+    let src = peer_of(open_store(test_identity("a1a2a3a4a5a6a7a8", &vault_src)).await);
+    let envelope = sealed_recovery_envelope(&src).await;
+
+    let vault_dst = VaultKey::generate();
+    let dst = seeded_recovery_peer("d1d2d3d4d5d6d7d8", &vault_dst).await;
+    // A pre-existing pairing must not survive the erase.
+    dst.service
+        .pair_device(&PairedDeviceRow {
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            label: "Old phone".to_owned(),
+            node_id: None,
+            server_url: None,
+        })
+        .await
+        .unwrap();
+
+    // A wrong passphrase aborts before anything destructive (one honest
+    // `Invalid` text — no oracle).
+    let err = dst
+        .service
+        .erase_and_adopt_recovery_key(&envelope, "Tr0ub4dor&3-night")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not a valid ESSAKEY1 envelope"),
+        "one honest failure: {err}"
+    );
+    assert_eq!(
+        dst.service.identity().vault().as_bytes(),
+        vault_dst.as_bytes()
+    );
+    assert!(!dst.service.list_paired().await.unwrap().is_empty());
+
+    dst.service
+        .erase_and_adopt_recovery_key(&envelope, recovery_passphrase())
+        .await
+        .unwrap();
+    assert_eq!(
+        dst.service.identity().vault().as_bytes(),
+        vault_src.as_bytes(),
+        "restored key adopted"
+    );
+    assert_eq!(dst.service.sealed_event_count().await.unwrap(), 0);
+    assert!(dst.service.list_paired().await.unwrap().is_empty());
+    let data = dst.store.load_workspace().await.unwrap();
+    assert!(data.captures.is_empty(), "workspace empty after erase");
+}
+
+#[tokio::test]
+async fn rotate_reseals_log_issues_fresh_key_and_clears_pairings() {
+    let vault = VaultKey::generate();
+    let dst = seeded_recovery_peer("d1d2d3d4d5d6d7d8", &vault).await;
+    // A pairing under the old vault must be cleared by the rotation.
+    dst.service
+        .pair_device(&PairedDeviceRow {
+            device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+            label: "Old phone".to_owned(),
+            node_id: None,
+            server_url: None,
+        })
+        .await
+        .unwrap();
+
+    let resealed = dst.service.rotate_vault_key().await.unwrap();
+    assert_eq!(resealed, 1);
+    let new_vault = dst.service.identity().vault().clone();
+    assert_ne!(new_vault.as_bytes(), vault.as_bytes(), "fresh 32-byte key");
+    assert_eq!(
+        new_vault.as_bytes().len(),
+        crate::services::core::crypto::KEY_LEN
+    );
+
+    // The log re-sealed atomically under the new key; records kept.
+    let events = dst.service.export_batch(0, None, 1024).await.unwrap();
+    assert_eq!(events.len(), 1);
+    let opened: Capture = events[0].open(&new_vault).unwrap();
+    assert_eq!(opened.title, "Mine");
+    assert!(events[0].open::<Capture>(&vault).is_err());
+    // Peers paired under the old key are cleared: re-pair through the new code.
+    assert!(dst.service.list_paired().await.unwrap().is_empty());
+    // The new pairing code carries the fresh key.
+    let (code, _) = dst.service.local_pairing_code().unwrap();
+    let decoded = PeerSyncService::decode_pairing_code(&code).unwrap();
+    assert_eq!(decoded.vault().unwrap().as_bytes(), new_vault.as_bytes());
+}
+
 async fn bind_live_pair(
     a: &Peer,
     b: &Peer,

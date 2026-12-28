@@ -153,6 +153,22 @@ pub async fn pick_backup_file() -> Result<Option<String>, String> {
         .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
 }
 
+/// Open the native OS file picker to select an ESSAKEY1 recovery key file
+/// (`.essencia-key`, mobile ADR-0110). Returns `Ok(None)` on cancel.
+pub async fn pick_recovery_key_file() -> Result<Option<String>, String> {
+    file_picker::pick_recovery_key_file()
+        .await
+        .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// Open the native OS save dialog for a new `.essencia-key` recovery file
+/// (mobile ADR-0110 export). Returns `Ok(None)` on cancel.
+pub async fn pick_recovery_save_file() -> Result<Option<String>, String> {
+    file_picker::pick_recovery_save_file()
+        .await
+        .map(|opt| opt.map(|path| path.to_string_lossy().into_owned()))
+}
+
 pub use crate::platform::file_picker::CustomPathFilter;
 
 /// Open the native OS file picker to select a custom AI model or engine binary

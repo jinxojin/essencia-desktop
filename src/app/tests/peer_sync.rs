@@ -1216,3 +1216,395 @@ fn workspace_loaded_hydrates_local_mode_and_surfaces_store_errors() {
     assert!(fx.is_empty());
     assert!(state.persistence_error.is_none());
 }
+
+#[test]
+fn peer_sync_recovery_export_floor_confirm_and_effect_chain() {
+    let mut state = boot();
+    // Pick request emits the native save dialog effect.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExportPickRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::PickRecoverySaveFile)]
+    );
+    // Dialog cancel resets the sheet; a pick arms the passphrase sheet.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoverySaveFilePicked(Ok(None))),
+    );
+    assert_eq!(state.peer_sync.recovery_export_path, None);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoverySaveFilePicked(Ok(Some(
+            "/tmp/x/.essencia-key".to_owned(),
+        )))),
+    );
+    assert_eq!(
+        state.peer_sync.recovery_export_path.as_deref(),
+        Some("/tmp/x/.essencia-key")
+    );
+
+    // Too short → honest floor error, no effect (ADR-0110 invariant 2).
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(
+            "short".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExportRequested),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.peer_sync.error.as_deref(),
+        Some("Passphrase needs at least 12 characters.")
+    );
+    // Long but weak → estimated-bits floor error.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(
+            "aaaaaaaaaaaa".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExportRequested),
+    );
+    assert!(fx.is_empty());
+    assert!(state.peer_sync.error.as_deref().unwrap().contains("bits"));
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
+
+    // Strong but unconfirmed → mismatch error.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(
+            "Tr0ub4dor&3-morning".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExportRequested),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.peer_sync.error.as_deref(),
+        Some("Passphrases do not match.")
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
+
+    // Confirmed → seal + write effect carries the draft and the path.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryConfirmChanged(
+            "Tr0ub4dor&3-morning".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExportRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreExportRecoveryKey {
+                passphrase: "Tr0ub4dor&3-morning".to_owned(),
+                path: "/tmp/x/.essencia-key".to_owned(),
+            }
+        )]
+    );
+    assert!(state.peer_sync.recovery_export_in_progress);
+    // Success clears the passphrase drafts and reports honestly.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExported(Ok(
+            "wrote .essencia-key to /tmp/x/.essencia-key".to_owned(),
+        ))),
+    );
+    assert!(!state.peer_sync.recovery_export_in_progress);
+    assert_eq!(state.peer_sync.recovery_passphrase, "");
+    assert_eq!(state.peer_sync.recovery_confirm, "");
+    assert_eq!(state.peer_sync.recovery_export_path, None);
+    assert!(
+        state
+            .peer_sync
+            .recovery_notice
+            .as_ref()
+            .unwrap()
+            .contains(".essencia-key")
+    );
+}
+
+#[test]
+fn peer_sync_recovery_restore_choice_merge_erase_arm_and_cancel() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestorePickRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::PickRecoveryKeyFile)]
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryFilePicked(Ok(Some(
+            "/tmp/k/.essencia-key".to_owned(),
+        )))),
+    );
+    // Empty passphrase rejected before any effect.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreRequested),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.peer_sync.error.as_deref(),
+        Some("Enter the recovery passphrase first.")
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncDismissError),
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(
+            "Tr0ub4dor&3-morning".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreRestoreRecoveryKey {
+                path: "/tmp/k/.essencia-key".to_owned(),
+                passphrase: "Tr0ub4dor&3-morning".to_owned(),
+            }
+        )]
+    );
+    assert!(state.peer_sync.recovery_restore_in_progress);
+
+    // Local data → the choice is raised; nothing changed yet (invariant 5).
+    let choice = PeerSyncRestoreChoice {
+        source_device: "b1b2b3b4b5b6b7b8".to_owned(),
+        created_at: "2026-12-28T00:00:00Z".to_owned(),
+        sealed_events: 4,
+    };
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Ok(
+            Box::new(PeerSyncRestoreOutcomeData::NeedsChoice {
+                source_device: choice.source_device.clone(),
+                created_at: choice.created_at.clone(),
+                sealed_events: choice.sealed_events,
+            }),
+        ))),
+    );
+    assert!(!state.peer_sync.recovery_restore_in_progress);
+    assert_eq!(
+        state.peer_sync.recovery_restore_choice,
+        Some(choice.clone())
+    );
+
+    // Merge emits erase:false; success clears the sheet and reloads.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryMergeRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreRestoreRecoveryChoice {
+                path: "/tmp/k/.essencia-key".to_owned(),
+                passphrase: "Tr0ub4dor&3-morning".to_owned(),
+                erase: false,
+            }
+        )]
+    );
+    assert!(state.peer_sync.recovery_choice_in_progress);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Ok(
+            Box::new(PeerSyncRestoreOutcomeData::Merged { resealed: 4 }),
+        ))),
+    );
+    assert!(!state.peer_sync.recovery_choice_in_progress);
+    assert_eq!(state.peer_sync.recovery_restore_choice, None);
+    assert_eq!(state.peer_sync.recovery_passphrase, "");
+    assert_eq!(state.peer_sync.recovery_restore_path, None);
+    assert!(
+        state
+            .peer_sync
+            .recovery_notice
+            .as_ref()
+            .unwrap()
+            .contains("Re-sealed 4")
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)]
+    );
+
+    // Erase is two-step: first click arms only, second executes. Merged
+    // cleared the sheet, so re-pick the file and re-enter the passphrase
+    // before the choice is raised again.
+    let rearm_choice = |state: &mut AppState| {
+        update(
+            state,
+            AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryFilePicked(Ok(Some(
+                "/tmp/k/.essencia-key".to_owned(),
+            )))),
+        );
+        update(
+            state,
+            AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(
+                "Tr0ub4dor&3-morning".to_owned(),
+            )),
+        );
+        update(
+            state,
+            AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Ok(
+                Box::new(PeerSyncRestoreOutcomeData::NeedsChoice {
+                    source_device: choice.source_device.clone(),
+                    created_at: choice.created_at.clone(),
+                    sealed_events: choice.sealed_events,
+                }),
+            ))),
+        );
+    };
+    rearm_choice(&mut state);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryEraseRequested),
+    );
+    assert!(fx.is_empty(), "first erase click only arms");
+    assert!(state.peer_sync.recovery_choice_armed);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryEraseRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(
+            PeerSyncEffect::StoreRestoreRecoveryChoice {
+                path: "/tmp/k/.essencia-key".to_owned(),
+                passphrase: "Tr0ub4dor&3-morning".to_owned(),
+                erase: true,
+            }
+        )]
+    );
+    // Erase success reloads the workspace + panel.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Ok(
+            Box::new(PeerSyncRestoreOutcomeData::Erased),
+        ))),
+    );
+    assert_eq!(
+        fx,
+        vec![
+            AppEffect::StoreReloadWorkspace,
+            AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo),
+        ]
+    );
+
+    // A failed choice keeps the panel up and re-arms nothing; cancel resets.
+    rearm_choice(&mut state);
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Err(
+            "recovery file is not a valid ESSAKEY1 envelope".to_owned(),
+        ))),
+    );
+    assert!(!state.peer_sync.recovery_choice_armed);
+    assert_eq!(
+        state.peer_sync.recovery_restore_choice,
+        Some(choice.clone())
+    );
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryChoiceCancelled),
+    );
+    assert_eq!(state.peer_sync.recovery_restore_choice, None);
+    assert_eq!(state.peer_sync.recovery_restore_path, None);
+    assert_eq!(state.peer_sync.recovery_passphrase, "");
+}
+
+#[test]
+fn peer_sync_recovery_rotate_two_step_and_pair_clear() {
+    let mut state = boot();
+    state.peer_sync.paired_devices = vec![PairedDeviceSummary {
+        device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+        label: "Pixel".to_owned(),
+        node_id: None,
+        server_url: None,
+    }];
+    // First click only arms the honest-caveat confirm (invariant 3).
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateRequested),
+    );
+    assert!(fx.is_empty());
+    assert!(state.peer_sync.recovery_rotate_armed);
+    // Second click rotates.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateRequested),
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreRotateVaultKey)]
+    );
+    assert!(state.peer_sync.recovery_rotate_in_progress);
+    assert!(!state.peer_sync.recovery_rotate_armed);
+    // Success clears the paired list (peers hold the old key) and reloads
+    // the panel with the fresh pairing code.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotated(Ok(2))),
+    );
+    assert!(!state.peer_sync.recovery_rotate_in_progress);
+    assert!(state.peer_sync.paired_devices.is_empty());
+    assert!(
+        state
+            .peer_sync
+            .recovery_notice
+            .as_ref()
+            .unwrap()
+            .contains("Rotated")
+    );
+    assert_eq!(
+        fx,
+        vec![AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo)]
+    );
+    // Failure keeps the paired list and raises the error banner (re-seed:
+    // the success above legitimately cleared it).
+    state.peer_sync.paired_devices = vec![PairedDeviceSummary {
+        device_id: "b1b2b3b4b5b6b7b8".to_owned(),
+        label: "Pixel".to_owned(),
+        node_id: None,
+        server_url: None,
+    }];
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotated(Err(
+            "vault merge aborted".to_owned(),
+        ))),
+    );
+    assert!(!state.peer_sync.paired_devices.is_empty());
+    assert_eq!(
+        state.peer_sync.error.as_deref(),
+        Some("vault merge aborted")
+    );
+}

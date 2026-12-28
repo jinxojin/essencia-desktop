@@ -78,15 +78,16 @@ pub use export::{
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, ClipboardProbePayload,
     CustomPathFilter, RecordedVoiceData, VoiceRecorderHandle, capture_screen_file,
-    open_external_url, open_voice_player, pick_backup_file, pick_custom_path_file, probe_clipboard,
-    probe_clipboard_text, read_clipboard_media,
+    open_external_url, open_voice_player, pick_backup_file, pick_custom_path_file,
+    pick_recovery_key_file, pick_recovery_save_file, probe_clipboard, probe_clipboard_text,
+    read_clipboard_media,
 };
 pub use peer_sync::{
     AcceptedOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, IncomingPairRequest,
     LanFirewallKind, LanFirewallProbe, PAIRING_QR_DARK_HEX, PAIRING_QR_LIGHT_HEX,
     PairDecisionSender, PairFromCodeOutcome, PairRequestHandler, PeerBatchFailure,
-    PeerBatchOutcome, PeerSyncInfo, PeerSyncService, VaultConflict, apply_lan_firewall,
-    probe_lan_firewall,
+    PeerBatchOutcome, PeerSyncInfo, PeerSyncService, RecoveryRestoreProbe, VaultConflict,
+    apply_lan_firewall, probe_lan_firewall,
 };
 pub use store::{
     LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,

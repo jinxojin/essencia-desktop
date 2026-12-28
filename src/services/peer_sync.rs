@@ -54,6 +54,9 @@ use crate::services::core::hlc::Hlc;
 use crate::services::core::ids::{DeviceId, EntityId};
 use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
+use crate::services::core::vault_envelope::{
+    RecoveredVault, VaultEnvelopeError, open_vault_recovery, seal_vault_recovery,
+};
 use crate::services::store::{
     LOCAL_SOURCE_ID, SYNC_PREFS_HLC_KEY, SYNC_PREFS_JSON_KEY, SpaceStore,
 };
@@ -188,6 +191,37 @@ pub enum PairFromCodeOutcome {
     Paired(PairedDeviceRow),
     /// Both sides hold data under different vaults (ADR-0090).
     VaultConflict(VaultConflict),
+}
+
+/// Outcome of the first ADR-0110 restore step (mobile ADR-0110 §5
+/// invariant 5): a pristine workspace adopts the restored key directly,
+/// while a workspace holding local user data raises the ADR-0090-style
+/// choice instead — nothing is overwritten until the user picks
+/// [`PeerSyncService::merge_recovery_log`] or
+/// [`PeerSyncService::erase_and_adopt_recovery_key`]. Carries only the
+/// export's public metadata — never vault material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryRestoreProbe {
+    /// The restored key was adopted (secret store + live identity).
+    Adopted {
+        /// Exporting device id (16-hex) from the recovery file.
+        source_device: String,
+        /// RFC 3339 UTC export timestamp from the recovery file.
+        created_at: String,
+    },
+    /// Local user data exists — the user must choose merge or erase.
+    NeedsChoice {
+        /// Exporting device id (16-hex) from the recovery file.
+        source_device: String,
+        /// RFC 3339 UTC export timestamp from the recovery file.
+        created_at: String,
+        /// Sealed events a merge would re-seal under the restored key.
+        sealed_events: i64,
+    },
+}
+
+fn recovery_err(err: VaultEnvelopeError) -> PeerSyncError {
+    PeerSyncError(err.to_string())
 }
 
 fn db_err(err: DbError) -> PeerSyncError {
@@ -467,6 +501,42 @@ impl PeerSyncService {
         })
     }
 
+    /// Re-seal every `sync_events` payload from this device's current vault
+    /// to `new_vault` (all-or-nothing, mirroring mobile's `rewrap_vault`):
+    /// every payload is opened/resealed in memory first — one unopenable
+    /// event aborts before any write, leaving the log and the vault
+    /// untouched. Event ids, headers, and seq order are preserved, so peer
+    /// cursors stay valid. Returns the number of resealed events (`0` when
+    /// the target vault already matches).
+    async fn reseal_log_under(&self, new_vault: &VaultKey) -> Result<usize, PeerSyncError> {
+        let old_vault = self.identity().vault().clone();
+        if new_vault.as_bytes() == old_vault.as_bytes() {
+            return Ok(0);
+        }
+        let db = self.store.database();
+        let rows = db.list_all_sync_events().await.map_err(db_err)?;
+        let mut updates: Vec<(String, String)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let event = event_from_log_row(row)?;
+            let resealed = event.reseal(&old_vault, new_vault).map_err(|err| {
+                PeerSyncError(format!(
+                    "vault merge aborted — a sealed event could not be opened \
+                     under this device's vault: {err}"
+                ))
+            })?;
+            let payload_json = serde_json::to_string(&resealed.payload)
+                .map_err(|err| PeerSyncError(format!("sealed payload encode failed: {err}")))?;
+            updates.push((resealed.event_id.as_str().to_owned(), payload_json));
+        }
+        // One transaction: every payload swaps or none does.
+        let mut tx = db.pool().begin().await.map_err(sql_err)?;
+        db.update_sync_event_payloads_tx(&mut tx, &updates)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(sql_err)?;
+        Ok(updates.len())
+    }
+
     /// Decode a pasted pairing code (`ESSA2:...`, or legacy `ESSA1:...`) and register its emitter as a
     /// paired device (public key/node/server persisted). Vault rule
     /// (mobile ADR-0007 §4, desktop ADR-0009 §4, extended by ADR-0090):
@@ -500,40 +570,14 @@ impl PeerSyncService {
     /// device's vault to the peer code's vault (all-or-nothing,
     /// mirroring mobile's `rewrap_vault`), adopt the peer vault
     /// (persisted to the secret store + live identity), and register
-    /// the peer. Every payload is opened/resealed in memory first:
-    /// one unopenable event aborts before any write, leaving the log,
-    /// the vault, and the pairing untouched. Event ids, headers, and
-    /// seq order are preserved, so peer cursors stay valid; plaintext
-    /// entity rows need no migration. A same-vault code simply
-    /// registers the peer.
+    /// the peer. A same-vault code simply registers the peer.
     pub async fn merge_and_pair_from_code(
         &self,
         raw: &str,
     ) -> Result<PairedDeviceRow, PeerSyncError> {
         let (payload, public, peer_vault) = self.validate_pairing_code(raw)?;
-        let old_vault = self.identity().vault().clone();
-        if peer_vault.as_bytes() != old_vault.as_bytes() {
-            let db = self.store.database();
-            let rows = db.list_all_sync_events().await.map_err(db_err)?;
-            let mut updates: Vec<(String, String)> = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let event = event_from_log_row(row)?;
-                let resealed = event.reseal(&old_vault, &peer_vault).map_err(|err| {
-                    PeerSyncError(format!(
-                        "vault merge aborted — a sealed event could not be opened \
-                         under this device's vault: {err}"
-                    ))
-                })?;
-                let payload_json = serde_json::to_string(&resealed.payload)
-                    .map_err(|err| PeerSyncError(format!("sealed payload encode failed: {err}")))?;
-                updates.push((resealed.event_id.as_str().to_owned(), payload_json));
-            }
-            // One transaction: every payload swaps or none does.
-            let mut tx = db.pool().begin().await.map_err(sql_err)?;
-            db.update_sync_event_payloads_tx(&mut tx, &updates)
-                .await
-                .map_err(db_err)?;
-            tx.commit().await.map_err(sql_err)?;
+        if peer_vault.as_bytes() != self.identity().vault().as_bytes() {
+            self.reseal_log_under(&peer_vault).await?;
             // Persist + swap the live identity only once the log opens
             // under the peer vault (adopt saves to the secret store
             // before swapping, so a save failure keeps the old vault).
@@ -559,6 +603,145 @@ impl PeerSyncService {
             .map_err(db_err)?;
         self.store.adopt_vault_key(peer_vault)?;
         self.register_peer(&payload, &public).await
+    }
+
+    // -- ADR-0110 (mobile) vault-key recovery & rotation ------------------
+    //
+    // The ESSAKEY1 envelope codec lives in `essencia-core::vault_envelope`
+    // (shared golden vectors, desktop parity per D12). These methods own the
+    // desktop policy around it: where the sealed text goes (user-chosen file,
+    // never `backup.json`), what adoption does to this workspace, and the
+    // honest rotation caveat. A wrong passphrase, a tampered file, and a
+    // malformed file all surface as the core's single `Invalid` text — the
+    // UI never learns which happened (no oracle).
+
+    /// Open an ESSAKEY1 recovery envelope (Argon2id KDF — CPU-heavy, so off
+    /// the async workers via `spawn_blocking`). The recovered key stays inside
+    /// this layer: callers use the higher-level methods below, and the key
+    /// never crosses into `app`/`ui` messages.
+    async fn open_recovery_blocking(
+        envelope: &str,
+        passphrase: &str,
+    ) -> Result<RecoveredVault, PeerSyncError> {
+        let envelope = envelope.to_owned();
+        let passphrase = passphrase.to_owned();
+        tokio::task::spawn_blocking(move || open_vault_recovery(&envelope, &passphrase))
+            .await
+            .map_err(|err| PeerSyncError(format!("recovery open task failed: {err}")))?
+            .map_err(recovery_err)
+    }
+
+    /// ADR-0110 export step 1: seal this device's vault key under
+    /// `passphrase` into one ESSAKEY1 envelope text. The core enforces the
+    /// floor (≥12 characters, ≥60 estimated bits) and fresh salt/nonce per
+    /// export; the passphrase is never logged or persisted here. The caller
+    /// decides where the text goes — never `backup.json` (invariant 1).
+    pub async fn seal_recovery_envelope(&self, passphrase: &str) -> Result<String, PeerSyncError> {
+        let identity = self.identity();
+        let vault = identity.vault().clone();
+        let device_id = identity.device_id().clone();
+        let passphrase = passphrase.to_owned();
+        tokio::task::spawn_blocking(move || seal_vault_recovery(&vault, &passphrase, &device_id))
+            .await
+            .map_err(|err| PeerSyncError(format!("recovery seal task failed: {err}")))?
+            .map_err(recovery_err)
+    }
+
+    /// ADR-0110 export end-to-end: seal the current vault key, then write the
+    /// envelope to the user-chosen `path` (native save dialog). One
+    /// `.essencia-key` file — nothing else ships (no sidecar), and the
+    /// envelope never joins the backup folder (invariant 1).
+    pub async fn export_recovery_key(
+        &self,
+        passphrase: &str,
+        path: &str,
+    ) -> Result<String, PeerSyncError> {
+        let envelope = self.seal_recovery_envelope(passphrase).await?;
+        tokio::fs::write(path, envelope.as_bytes())
+            .await
+            .map_err(|err| PeerSyncError(format!("recovery file write failed: {err}")))?;
+        Ok(format!("wrote .essencia-key to {path}"))
+    }
+
+    /// ADR-0110 restore, first step: open the envelope and adopt the restored
+    /// key on a pristine workspace. A workspace holding local user data is
+    /// never silently overwritten (invariant 5) — the probe returns
+    /// [`RecoveryRestoreProbe::NeedsChoice`] and the user picks
+    /// [`Self::merge_recovery_log`] (re-seal this log under the restored key)
+    /// or [`Self::erase_and_adopt_recovery_key`] (wipe, then adopt).
+    pub async fn restore_recovery_key(
+        &self,
+        envelope: &str,
+        passphrase: &str,
+    ) -> Result<RecoveryRestoreProbe, PeerSyncError> {
+        let recovered = Self::open_recovery_blocking(envelope, passphrase).await?;
+        let source_device = recovered.device_id.as_str().to_owned();
+        let created_at = recovered.created_at.clone();
+        if self.has_local_user_data().await? {
+            return Ok(RecoveryRestoreProbe::NeedsChoice {
+                source_device,
+                created_at,
+                sealed_events: self.sealed_event_count().await?,
+            });
+        }
+        self.store.adopt_vault_key(recovered.vault_key)?;
+        Ok(RecoveryRestoreProbe::Adopted {
+            source_device,
+            created_at,
+        })
+    }
+
+    /// ADR-0110 restore choice (merge): re-seal every `sync_events` payload
+    /// under the restored key (all-or-nothing — the same atomic path as the
+    /// ADR-0090 merge), adopt it, and keep every local record. Returns the
+    /// number of resealed events.
+    pub async fn merge_recovery_log(
+        &self,
+        envelope: &str,
+        passphrase: &str,
+    ) -> Result<usize, PeerSyncError> {
+        let recovered = Self::open_recovery_blocking(envelope, passphrase).await?;
+        let resealed = self.reseal_log_under(&recovered.vault_key).await?;
+        self.store.adopt_vault_key(recovered.vault_key)?;
+        Ok(resealed)
+    }
+
+    /// ADR-0110 restore choice (erase): validate the envelope first (a wrong
+    /// passphrase aborts before anything destructive), wipe the local
+    /// workspace + pairings (desktop mirror of the ADR-0090 erase), then adopt
+    /// the restored key.
+    pub async fn erase_and_adopt_recovery_key(
+        &self,
+        envelope: &str,
+        passphrase: &str,
+    ) -> Result<(), PeerSyncError> {
+        let recovered = Self::open_recovery_blocking(envelope, passphrase).await?;
+        self.store
+            .clear_workspace_and_pairings()
+            .await
+            .map_err(db_err)?;
+        self.store.adopt_vault_key(recovered.vault_key)?;
+        Ok(())
+    }
+
+    /// ADR-0110 rotation: issue a fresh 32-byte vault key, atomically re-seal
+    /// the whole `sync_events` log under it, persist it through the secret
+    /// store (the OS keyring in production boots), and clear
+    /// `paired_devices` — peers pair under the old key, so they must re-pair
+    /// through the new pairing code. Honest caveat (invariant 3, surfaced by
+    /// the UI before confirmation): events sealed earlier remain readable
+    /// under the old key — rotation limits future exposure, it does not
+    /// retroactively protect old events. Returns the resealed event count.
+    pub async fn rotate_vault_key(&self) -> Result<usize, PeerSyncError> {
+        let new_key = VaultKey::generate();
+        let resealed = self.reseal_log_under(&new_key).await?;
+        self.store.adopt_vault_key(new_key)?;
+        self.store
+            .database()
+            .clear_all_paired_devices()
+            .await
+            .map_err(db_err)?;
+        Ok(resealed)
     }
 
     /// The vault-synced sync preferences (defaults `true`/`true` until a

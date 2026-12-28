@@ -12,8 +12,8 @@ use crate::services::{
     AiConfig, AiHealthStatus, AiRuntimeMode, CapturePipelineOutput, CaptureRecord, ClipboardRecord,
     CollectionRecord, ComputeTarget, EventRecord, ExtractedLinkRecord, ExtractedTaskSpec, GgufKind,
     LanFirewallKind, LanFirewallProbe, ManagedAiConfig, ManagedAiSnapshot, ModelPreset,
-    SearchHitIds, ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode, SyncInfo, TaskRecord,
-    VaultConflict, WorkspaceData,
+    RecoveryRestoreProbe, SearchHitIds, ServiceCaptureKind, ServiceTaskStatus, StoreOpenMode,
+    SyncInfo, TaskRecord, VaultConflict, WorkspaceData,
 };
 
 use super::{SidebarMode, ThemeMode};
@@ -1117,6 +1117,61 @@ impl From<VaultConflict> for VaultConflictData {
     }
 }
 
+/// ADR-0110 (mobile) recovery reply payload: how an ESSAKEY1 restore
+/// resolved. Public export metadata only — never vault material, and the
+/// passphrase never appears in any message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerSyncRestoreOutcomeData {
+    /// A pristine workspace adopted the restored key directly.
+    Adopted {
+        /// Exporting device id (16-hex) from the recovery file.
+        source_device: String,
+        /// RFC 3339 UTC export timestamp from the recovery file.
+        created_at: String,
+    },
+    /// This device holds local user data — the ADR-0090-style choice
+    /// (merge re-seal vs erase & adopt) is raised; nothing changed yet
+    /// (ADR-0110 invariant 5).
+    NeedsChoice {
+        /// Exporting device id (16-hex) from the recovery file.
+        source_device: String,
+        /// RFC 3339 UTC export timestamp from the recovery file.
+        created_at: String,
+        /// Sealed events a merge would re-seal under the restored key.
+        sealed_events: i64,
+    },
+    /// Merge choice: the local log was re-sealed under the restored key.
+    Merged {
+        /// Number of sealed events re-sealed.
+        resealed: usize,
+    },
+    /// Erase choice: the local workspace was wiped and the restored key adopted.
+    Erased,
+}
+
+impl From<RecoveryRestoreProbe> for PeerSyncRestoreOutcomeData {
+    fn from(probe: RecoveryRestoreProbe) -> Self {
+        match probe {
+            RecoveryRestoreProbe::Adopted {
+                source_device,
+                created_at,
+            } => Self::Adopted {
+                source_device,
+                created_at,
+            },
+            RecoveryRestoreProbe::NeedsChoice {
+                source_device,
+                created_at,
+                sealed_events,
+            } => Self::NeedsChoice {
+                source_device,
+                created_at,
+                sealed_events,
+            },
+        }
+    }
+}
+
 /// Backup export reply payload (ADR-0075/0096): exported folder plus
 /// honest media-sidecar counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1277,6 +1332,48 @@ pub struct PeerSyncState {
     pub pair_section_expanded: bool,
     /// `true` while the collapsible Device & network details card is expanded.
     pub details_expanded: bool,
+    /// ADR-0110 export: `.essencia-key` save location picked in the native
+    /// save dialog (`None` = dialog not completed yet).
+    pub recovery_export_path: Option<String>,
+    /// ADR-0110 export/restore passphrase — redacted in `Debug`, never
+    /// persisted, never logged, cleared after use (invariant 2).
+    pub recovery_passphrase: String,
+    /// Confirmation copy of `recovery_passphrase` (redacted in `Debug`).
+    pub recovery_confirm: String,
+    /// `true` while a recovery export seal + file write is in flight.
+    pub recovery_export_in_progress: bool,
+    /// ADR-0110 restore: `.essencia-key` picked in the native open dialog
+    /// (`None` = dialog not completed yet).
+    pub recovery_restore_path: Option<String>,
+    /// `true` while a restore probe is in flight.
+    pub recovery_restore_in_progress: bool,
+    /// ADR-0090-style choice raised when restore finds local user data
+    /// (invariant 5): merge re-seal vs erase & adopt, if raised.
+    pub recovery_restore_choice: Option<PeerSyncRestoreChoice>,
+    /// `true` after the first Erase & adopt click armed the destructive
+    /// confirm; the second click executes.
+    pub recovery_choice_armed: bool,
+    /// `true` while a merge/erase recovery choice is in flight.
+    pub recovery_choice_in_progress: bool,
+    /// `true` after the first Rotate click armed the two-step rotation
+    /// confirm (invariant 3 honest caveat); the second click executes.
+    pub recovery_rotate_armed: bool,
+    /// `true` while a vault rotation is in flight.
+    pub recovery_rotate_in_progress: bool,
+    /// Honest recovery feedback line (export/restore/rotate summary), if any.
+    pub recovery_notice: Option<String>,
+}
+
+/// The pending ADR-0110 restore choice: what the recovery file carried and
+/// how much local data a merge would re-seal. Public metadata only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncRestoreChoice {
+    /// Exporting device id (16-hex) from the recovery file.
+    pub source_device: String,
+    /// RFC 3339 UTC export timestamp from the recovery file.
+    pub created_at: String,
+    /// Sealed events a merge would re-seal under the restored key.
+    pub sealed_events: i64,
 }
 
 impl Default for PeerSyncState {
@@ -1317,6 +1414,18 @@ impl Default for PeerSyncState {
             vault_resolving: false,
             pair_section_expanded: false,
             details_expanded: false,
+            recovery_export_path: None,
+            recovery_passphrase: String::new(),
+            recovery_confirm: String::new(),
+            recovery_export_in_progress: false,
+            recovery_restore_path: None,
+            recovery_restore_in_progress: false,
+            recovery_restore_choice: None,
+            recovery_choice_armed: false,
+            recovery_choice_in_progress: false,
+            recovery_rotate_armed: false,
+            recovery_rotate_in_progress: false,
+            recovery_notice: None,
         }
     }
 }
@@ -1362,6 +1471,30 @@ impl std::fmt::Debug for PeerSyncState {
             .field("vault_resolving", &self.vault_resolving)
             .field("pair_section_expanded", &self.pair_section_expanded)
             .field("details_expanded", &self.details_expanded)
+            .field("recovery_export_path", &self.recovery_export_path)
+            .field("recovery_passphrase", &"[redacted]")
+            .field("recovery_confirm", &"[redacted]")
+            .field(
+                "recovery_export_in_progress",
+                &self.recovery_export_in_progress,
+            )
+            .field("recovery_restore_path", &self.recovery_restore_path)
+            .field(
+                "recovery_restore_in_progress",
+                &self.recovery_restore_in_progress,
+            )
+            .field("recovery_restore_choice", &self.recovery_restore_choice)
+            .field("recovery_choice_armed", &self.recovery_choice_armed)
+            .field(
+                "recovery_choice_in_progress",
+                &self.recovery_choice_in_progress,
+            )
+            .field("recovery_rotate_armed", &self.recovery_rotate_armed)
+            .field(
+                "recovery_rotate_in_progress",
+                &self.recovery_rotate_in_progress,
+            )
+            .field("recovery_notice", &self.recovery_notice)
             .finish()
     }
 }

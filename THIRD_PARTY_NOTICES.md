@@ -9,7 +9,9 @@ app declares in `Cargo.toml`, mirroring
 
 Versions and SPDX licenses below were read from the resolved `Cargo.lock` and
 the crates.io manifests on 2026-12-27 via `cargo metadata --format-version 1`
-(815 resolved packages; the full transitive graph is in `Cargo.lock`). Update
+(819 resolved packages; the full transitive graph is in `Cargo.lock`). The
+2026-12-28 ADR-0110 addition (`argon2` + `blake2` / `password-hash` / `phc`
+pulled in by `essencia-core`) is recorded in the transitive table below. Update
 this file whenever a dependency is added, removed, or re-licensed — adding a
 dependency needs an ADR in `docs/decisions/` first (AGENTS.md rules 6 and 10).
 
@@ -92,6 +94,7 @@ Only the license-sensitive ones are listed; anything else resolved is in
 | curve25519-dalek / x25519-dalek / ed25519-dalek | 5.1.1 / 3.0.0 / 3.0.0 | BSD-3-Clause | iroh + sync identities |
 | chacha20poly1305 / postcard / zeroize | 0.11.0 / 1.2.0 / 1.9.2 | Apache-2.0 OR MIT (postcard also MIT OR Apache-2.0) | sealed envelopes, wire format, key hygiene |
 | blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | content hashing via `essencia-core` |
+| argon2 / blake2 / password-hash / phc | 0.6.0 / 0.11.0 / 0.6.1 / 0.6.1 | MIT OR Apache-2.0 (phc: Apache-2.0 OR MIT) | Argon2id passphrase KDF behind the ESSAKEY1 vault-key recovery envelope, pulled in by `essencia-core` (mobile ADR-0110, desktop parity 2026-12-28); pure Rust, no C toolchain |
 | zbus / zvariant | 5.19.0 & 6.9.0 / 5.15.1 | MIT | D-Bus: ashpd portals, keyring Secret Service |
 | alsa / coreaudio-rs / x11rb / wayland-client | 0.9.1 / 0.11.3 / 0.13.2 / 0.31.15 | Apache-2.0 OR MIT / MIT OR Apache-2.0 (mixed per crate) | platform backends for cpal/iced/global-hotkey, built only for the target OS |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | second resolved copy, pulled in transitively (direct dep is 0.22.1) |

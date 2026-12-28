@@ -3,8 +3,14 @@
 //! 2. Pair a device (shown only when opened via the Pair a device button or conflict)
 //! 3. Sync options (LAN listener, media sync, and opt-in relay switches)
 //! 4. Device & network details (collapsible identity + Linux firewall helper)
+//! 5. Vault-key recovery (ADR-0110 parity: export / restore / rotate —
+//!    progressive disclosure: native file dialog first, then the passphrase
+//!    sheet; nothing sensitive is shown until the user picks a file)
 
-use crate::app::{AppMessage, AppState, PeerSyncMessage, PeerSyncSection, ThemeMode};
+use crate::app::{
+    AppMessage, AppState, MIN_ENTROPY_BITS, MIN_PASSPHRASE_CHARS, PeerSyncMessage, PeerSyncSection,
+    ThemeMode, estimate_passphrase_entropy_bits,
+};
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, InputExtras, action_button, chip, labeled_input_advanced, svg_icon,
@@ -740,7 +746,466 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     ));
     let network_group = adw::preferences_group(mode, "Pairing & network", None, None, network_rows);
 
-    let cards: Vec<Element<'a, AppMessage>> = vec![paired_group, network_group, options_group];
+    // Group 5 — Vault-key recovery (ADR-0110 parity): export / restore /
+    // rotate. Progressive disclosure — each flow shows its next step only
+    // after the previous one completes; the passphrase sheet appears only
+    // after the user picks a file location.
+    let recovery_busy = peer.recovery_export_in_progress
+        || peer.recovery_restore_in_progress
+        || peer.recovery_choice_in_progress
+        || peer.recovery_rotate_in_progress;
+    let mut recovery_rows: Vec<Element<'a, AppMessage>> = vec![
+        container(
+            text(
+                "Export seals this device's vault key under a passphrase into one \
+                 `.essencia-key` file. It never joins `backup.json`, and this app \
+                 never keeps a copy — store the file offline.",
+            )
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill),
+        )
+        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+        .width(Length::Fill)
+        .into(),
+    ];
+    if let Some(notice) = &peer.recovery_notice {
+        recovery_rows.push(
+            container(
+                Row::with_children(vec![
+                    text(notice.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill)
+                        .into(),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Dismiss",
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryDismissNotice,
+                        )),
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    // Export: native save dialog first, then the passphrase sheet.
+    if peer.recovery_export_path.is_none() {
+        recovery_rows.push(
+            container(action_button(
+                mode,
+                ButtonVariant::Execute,
+                if peer.recovery_export_in_progress {
+                    "Sealing…"
+                } else {
+                    "Export recovery key"
+                },
+                if recovery_busy {
+                    None
+                } else {
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncRecoveryExportPickRequested,
+                    ))
+                },
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    } else {
+        let mut export_sheet: Vec<Element<'a, AppMessage>> = vec![
+            adw::property_row(
+                mode,
+                "Save to",
+                peer.recovery_export_path.clone().unwrap_or_default(),
+                true,
+                None,
+                None,
+            ),
+            labeled_input_advanced(
+                mode,
+                "Passphrase",
+                "at least 12 characters",
+                &peer.recovery_passphrase,
+                |draft| {
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(draft))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: false,
+                    password: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ),
+            labeled_input_advanced(
+                mode,
+                "Confirm passphrase",
+                "repeat it exactly",
+                &peer.recovery_confirm,
+                |draft| {
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryConfirmChanged(draft))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: false,
+                    password: true,
+                    id: None,
+                    on_submit: None,
+                },
+            ),
+        ];
+        // Live entropy meter (ADR-0110 invariant 2): the shared estimator
+        // and the export floor, never a private guess.
+        let chars = peer.recovery_passphrase.chars().count();
+        let bits = estimate_passphrase_entropy_bits(&peer.recovery_passphrase);
+        let below_floor = chars < MIN_PASSPHRASE_CHARS || bits < MIN_ENTROPY_BITS;
+        export_sheet.push(
+            container(
+                text(if chars == 0 {
+                    format!("Estimated strength: {bits} bits · floor {MIN_ENTROPY_BITS} bits")
+                } else {
+                    format!("Estimated strength: {bits} bits · floor {MIN_ENTROPY_BITS} bits · {chars} characters")
+                })
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(if below_floor {
+                    tokens.error
+                } else {
+                    tokens.text_secondary
+                }))
+                .width(Length::Fill),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+        export_sheet.push(
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Execute,
+                    if peer.recovery_export_in_progress {
+                        "Sealing…"
+                    } else {
+                        "Seal & save"
+                    },
+                    if recovery_busy
+                        || below_floor
+                        || peer.recovery_confirm != peer.recovery_passphrase
+                    {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryExportRequested,
+                        ))
+                    },
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    if recovery_busy {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoverySaveFilePicked(Ok(None)),
+                        ))
+                    },
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .wrap()
+            .into(),
+        );
+        recovery_rows.push(
+            container(
+                container(Column::with_children(export_sheet).spacing(spacing::SM))
+                    .padding(spacing::MD)
+                    .width(Length::Fill)
+                    .style(styles::adw_inset_panel_style(mode)),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    // Restore: native open dialog → passphrase → (choice when this desktop
+    // holds local data; ADR-0110 invariant 5 — never a silent overwrite).
+    if peer.recovery_restore_path.is_none() && peer.recovery_restore_choice.is_none() {
+        recovery_rows.push(
+            container(action_button(
+                mode,
+                ButtonVariant::Secondary,
+                if peer.recovery_restore_in_progress {
+                    "Opening…"
+                } else {
+                    "Restore recovery key"
+                },
+                if recovery_busy {
+                    None
+                } else {
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncRecoveryRestorePickRequested,
+                    ))
+                },
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    } else if peer.recovery_restore_choice.is_none() {
+        let mut restore_sheet: Vec<Element<'a, AppMessage>> = vec![
+            adw::property_row(
+                mode,
+                "Restore from",
+                peer.recovery_restore_path.clone().unwrap_or_default(),
+                true,
+                None,
+                None,
+            ),
+            labeled_input_advanced(
+                mode,
+                "Passphrase",
+                "the export passphrase",
+                &peer.recovery_passphrase,
+                |draft| {
+                    AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(draft))
+                },
+                InputExtras {
+                    hint: None,
+                    mono: false,
+                    password: true,
+                    id: None,
+                    on_submit: Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncRecoveryRestoreRequested,
+                    )),
+                },
+            ),
+        ];
+        restore_sheet.push(
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Execute,
+                    if peer.recovery_restore_in_progress {
+                        "Opening…"
+                    } else {
+                        "Restore"
+                    },
+                    if recovery_busy || peer.recovery_passphrase.is_empty() {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryRestoreRequested,
+                        ))
+                    },
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    if recovery_busy {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryFilePicked(Ok(None)),
+                        ))
+                    },
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .wrap()
+            .into(),
+        );
+        recovery_rows.push(
+            container(
+                container(Column::with_children(restore_sheet).spacing(spacing::SM))
+                    .padding(spacing::MD)
+                    .width(Length::Fill)
+                    .style(styles::adw_inset_panel_style(mode)),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    } else if let Some(choice) = &peer.recovery_restore_choice {
+        let mut choice_rows: Vec<Element<'a, AppMessage>> = vec![
+            text("Restored key needs a decision")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::BODY)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill)
+                .into(),
+            text(format!(
+                "The file was exported by {} on {}. This desktop holds {} sealed events — the restored key never silently replaces a live vault.",
+                choice.source_device, choice.created_at, choice.sealed_events
+            ))
+            .font(UI_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill)
+            .into(),
+            text("Merge re-seals this desktop's log under the restored key, keeping local records · Erase deletes this workspace first, then adopts the restored key.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill)
+                .into(),
+        ];
+        if peer.recovery_choice_armed {
+            choice_rows.push(
+                text("Erase armed: local captures, tasks, collections, sync log, and pairings are permanently deleted · press erase again to confirm, or Cancel.")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.error))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        choice_rows.push(
+            Row::with_children(vec![
+                action_button(
+                    mode,
+                    ButtonVariant::Execute,
+                    if peer.recovery_choice_in_progress {
+                        "Merging…"
+                    } else {
+                        "Merge & adopt"
+                    },
+                    if peer.recovery_choice_in_progress {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryMergeRequested,
+                        ))
+                    },
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Destructive,
+                    if peer.recovery_choice_armed {
+                        "Erase & adopt — confirm erase"
+                    } else {
+                        "Erase & adopt"
+                    },
+                    if peer.recovery_choice_in_progress {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryEraseRequested,
+                        ))
+                    },
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    if peer.recovery_choice_in_progress {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryChoiceCancelled,
+                        ))
+                    },
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .wrap()
+            .into(),
+        );
+        recovery_rows.push(
+            container(
+                container(Column::with_children(choice_rows).spacing(spacing::SM))
+                    .padding(spacing::MD)
+                    .width(Length::Fill)
+                    .style(styles::adw_inset_panel_style(mode)),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    // Rotate: two-step confirm with the honest caveat (ADR-0110 invariant 3).
+    recovery_rows.push(
+        container(
+            column![
+                text(
+                    "Rotation issues a fresh 32-byte vault key and re-seals this \
+                     device's sync log. Events sealed earlier remain readable under \
+                     the old key — rotation limits future exposure, it does not \
+                     retroactively protect old events. Paired devices are cleared \
+                     and must re-pair."
+                )
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+                action_button(
+                    mode,
+                    if peer.recovery_rotate_armed {
+                        ButtonVariant::Destructive
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    if peer.recovery_rotate_in_progress {
+                        "Rotating…"
+                    } else if peer.recovery_rotate_armed {
+                        "Rotate & re-seal — confirm"
+                    } else {
+                        "Rotate vault key"
+                    },
+                    if recovery_busy {
+                        None
+                    } else {
+                        Some(AppMessage::PeerSync(
+                            PeerSyncMessage::PeerSyncRecoveryRotateRequested,
+                        ))
+                    },
+                ),
+            ]
+            .spacing(spacing::SM),
+        )
+        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+        .width(Length::Fill)
+        .into(),
+    );
+    if peer.recovery_rotate_in_progress {
+        recovery_rows.push(
+            container(busy_line(mode, "Rotating the vault key…"))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    let recovery_group =
+        adw::preferences_group(mode, "Vault-key recovery", None, None, recovery_rows);
+
+    let cards: Vec<Element<'a, AppMessage>> =
+        vec![paired_group, network_group, options_group, recovery_group];
 
     Column::with_children(cards)
         .spacing(spacing::LG)
@@ -805,6 +1270,39 @@ mod tests {
             state.peer_sync.status = crate::app::domain::peer_sync_status_line(1, 7);
             state.peer_sync.pair_section_expanded = true;
             state.peer_sync.details_expanded = true;
+            // ADR-0110 recovery states: export sheet, restore sheet, pending
+            // choice, and rotate confirm — constructed in every theme.
+            state.peer_sync.recovery_export_path = Some("/tmp/x/.essencia-key".to_owned());
+            state.peer_sync.recovery_passphrase = "Tr0ub4dor&3-morning".to_owned();
+            state.peer_sync.recovery_confirm = "Tr0ub4dor&3-morning".to_owned();
+            state.peer_sync.recovery_notice = Some("wrote .essencia-key to /tmp/x".to_owned());
+            let _ = settings(&state);
+            state.peer_sync.recovery_export_in_progress = true;
+            let _ = settings(&state);
+            state.peer_sync.recovery_export_in_progress = false;
+            state.peer_sync.recovery_restore_path = Some("/tmp/k/.essencia-key".to_owned());
+            state.peer_sync.recovery_restore_in_progress = true;
+            let _ = settings(&state);
+            state.peer_sync.recovery_restore_in_progress = false;
+            state.peer_sync.recovery_restore_path = None;
+            state.peer_sync.recovery_restore_choice = Some(crate::app::PeerSyncRestoreChoice {
+                source_device: "b1b2b3b4b5b6b7b8".to_owned(),
+                created_at: "2026-12-28T00:00:00Z".to_owned(),
+                sealed_events: 4,
+            });
+            state.peer_sync.recovery_choice_armed = true;
+            let _ = settings(&state);
+            state.peer_sync.recovery_choice_armed = false;
+            state.peer_sync.recovery_restore_choice = None;
+            state.peer_sync.recovery_rotate_armed = true;
+            state.peer_sync.recovery_rotate_in_progress = true;
+            let _ = settings(&state);
+            state.peer_sync.recovery_rotate_armed = false;
+            state.peer_sync.recovery_rotate_in_progress = false;
+            state.peer_sync.recovery_export_path = None;
+            state.peer_sync.recovery_passphrase = String::new();
+            state.peer_sync.recovery_confirm = String::new();
+            state.peer_sync.recovery_notice = None;
             let _ = settings(&state);
 
             state.peer_sync.error = Some("invalid pairing code: bad".to_owned());

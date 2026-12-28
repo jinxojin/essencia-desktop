@@ -96,6 +96,7 @@ Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface
 
 - **Pairing:** scannable QR + copyable `ESSA2:` code (v1 `ESSA1:` still decodes), paste-to-pair, and a global Accept/Decline banner for inbound pairing requests.
 - **Vault conflicts:** Merge & pair (re-seal this log under the peer vault) or two-step Erase & pair — nothing is silently overwritten.
+- **Vault-key recovery (mobile ADR-0110 parity):** export the vault key as one passphrase-sealed `.essencia-key` file (Argon2id + XChaCha20-Poly1305; shared ESSAKEY1 golden vectors with Mobile), restore it on a fresh desktop (direct adopt) or one with local data (Merge & re-seal vs two-step Erase & adopt), and rotate with an honest caveat — key material never joins `backup.json` and is never logged.
 - **Transport:** `iroh` QUIC on `essencia-sync/v1` with mDNS discovery; LAN-only unless **Allow relay (VPN & 5G)** is explicitly enabled.
 - **Sharing:** sealed, HLC/dual-stamped batches and BLAKE3 `blobs/<hash>` media that travels hash-only and is verified on arrival.
 

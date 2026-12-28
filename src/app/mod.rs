@@ -38,10 +38,18 @@ pub use domain::{
     INFO_TOAST_TTL_MS, IconPack, ImageLightboxState, LanFirewallInfoData, LanFirewallKindData,
     LocalSearchHits, LocalWorkspaceData, ManagedAiConfigData, ManagedAiStatusData, NavDestination,
     NavEntry, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
-    PeerSyncSection, PeerSyncState, PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome,
-    PendingPairRequest, QuickCaptureDraft, RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask,
-    StoreOpenTarget, SyncStatus, TaskStatus, ToastState, ToastTone, VaultConflictData,
-    ViewLoadState, VoiceCaptureMode, WorkspaceCapabilities, WorkspaceView,
+    PeerSyncRestoreChoice, PeerSyncRestoreOutcomeData, PeerSyncSection, PeerSyncState,
+    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft,
+    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
+    ToastState, ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode,
+    WorkspaceCapabilities, WorkspaceView,
+};
+// ADR-0110 (mobile) recovery passphrase policy, re-exported through the
+// Layer-5 gate so Layer 2 reaches the shared estimator/constants without
+// importing `essencia_core` (the same floor mobile enforces in
+// `seal_vault_recovery`).
+pub use crate::services::core::vault_envelope::{
+    MIN_ENTROPY_BITS, MIN_PASSPHRASE_CHARS, estimate_passphrase_entropy_bits,
 };
 pub use for_you::{
     ForYouBucket, ForYouSnapshot, HiddenCaptureIds, completed_tasks, for_you_now, for_you_snapshot,
@@ -571,6 +579,54 @@ pub enum PeerSyncMessage {
     /// are delivered here too and never raise an error banner (the phone
     /// may simply be offline).
     PeerSyncAutoSyncFinished(Result<Box<PeerSyncSyncOutcome>, String>),
+    // -- ADR-0110 (mobile) vault-key recovery & rotation --------------------
+    /// Request the native save dialog for the `.essencia-key` export file
+    /// (executed by [`AiRuntime`]; the user picks the location — the envelope
+    /// never joins `backup.json`, invariant 1).
+    PeerSyncRecoveryExportPickRequested,
+    /// Save-dialog reply for the export: `Ok(Some(path))` arms the passphrase
+    /// sheet, `Ok(None)`/cancel resets it, `Err` raises the error banner.
+    PeerSyncRecoverySaveFilePicked(Result<Option<String>, String>),
+    /// Edit the export passphrase draft (redacted in `Debug`; never persisted).
+    PeerSyncRecoveryPassphraseChanged(String),
+    /// Edit the export passphrase confirmation draft.
+    PeerSyncRecoveryConfirmChanged(String),
+    /// Seal & save: validate the floor (≥ [`MIN_PASSPHRASE_CHARS`] chars, ≥
+    /// [`MIN_ENTROPY_BITS`] estimated bits, confirmation match), then emit the
+    /// seal + write effect. Live entropy feedback lives in the view.
+    PeerSyncRecoveryExportRequested,
+    /// Export reply: honest summary (`wrote .essencia-key to …`) or the
+    /// failure reason (weak passphrase, file write failure).
+    PeerSyncRecoveryExported(Result<String, String>),
+    /// Request the native open dialog for an existing `.essencia-key` file.
+    PeerSyncRecoveryRestorePickRequested,
+    /// Open-dialog reply for the restore: `Ok(Some(path))` arms the passphrase
+    /// input, `Ok(None)`/cancel resets it.
+    PeerSyncRecoveryFilePicked(Result<Option<String>, String>),
+    /// Restore: read the picked file, open the envelope, and adopt on a
+    /// pristine workspace — or raise the ADR-0090-style choice when this
+    /// device holds local user data (invariant 5).
+    PeerSyncRecoveryRestoreRequested,
+    /// Restore probe/choice reply: direct adoption, the pending choice, the
+    /// merge/erase resolution, or the single honest failure text (wrong
+    /// passphrase and corrupt file are indistinguishable — no oracle).
+    PeerSyncRecoveryRestoreFinished(Result<Box<PeerSyncRestoreOutcomeData>, String>),
+    /// Restore choice (merge): re-seal this log under the restored key and adopt it.
+    PeerSyncRecoveryMergeRequested,
+    /// Restore choice (erase): first click arms the destructive confirm,
+    /// second click wipes the workspace and adopts the restored key.
+    PeerSyncRecoveryEraseRequested,
+    /// Cancel the pending restore choice (nothing merged, nothing erased).
+    PeerSyncRecoveryChoiceCancelled,
+    /// Rotate vault key: first click arms the two-step confirm (the honest
+    /// caveat is shown before), second click generates a fresh key, re-seals
+    /// the log, persists it, and clears paired devices (invariant 3).
+    PeerSyncRecoveryRotateRequested,
+    /// Rotation reply: resealed event count, or the failure reason. A success
+    /// clears the paired list and reloads the panel (new pairing code).
+    PeerSyncRecoveryRotated(Result<usize, String>),
+    /// Dismiss the recovery feedback line (export/restore/rotate summary).
+    PeerSyncRecoveryDismissNotice,
     /// Expand or collapse one collapsible card inside Settings → Sync.
     ToggleSection(PeerSyncSection),
 }
@@ -1110,6 +1166,47 @@ pub enum PeerSyncEffect {
         /// Opt-in iroh relay (VPN & 5G); `false` stays LAN-only.
         allow_relay: bool,
     },
+    // -- ADR-0110 (mobile) vault-key recovery & rotation --------------------
+    /// Open the native save dialog for the `.essencia-key` export file
+    /// (executed by [`AiRuntime`] — media family, never [`StoreRuntime`]).
+    PickRecoverySaveFile,
+    /// Open the native open dialog for an existing `.essencia-key` file
+    /// (executed by [`AiRuntime`] — media family).
+    PickRecoveryKeyFile,
+    /// Seal the current vault key under `passphrase` and write the ESSAKEY1
+    /// envelope to the user-chosen `path` (executed by [`StoreRuntime`] via
+    /// `PeerSyncService`; the passphrase never leaves this effect — it is
+    /// not persisted or logged).
+    StoreExportRecoveryKey {
+        /// Passphrase for the Argon2id sealing (≥ floor, validated in-app).
+        passphrase: String,
+        /// User-chosen `.essencia-key` destination.
+        path: String,
+    },
+    /// Read the picked `.essencia-key` file and open it under `passphrase`:
+    /// adopt directly on a pristine workspace, or report the ADR-0090-style
+    /// choice when local user data exists.
+    StoreRestoreRecoveryKey {
+        /// Picked `.essencia-key` file path.
+        path: String,
+        /// Passphrase for the Argon2id opening.
+        passphrase: String,
+    },
+    /// Restore choice: `erase: false` re-seals the local log under the
+    /// restored key and adopts it (merge); `erase: true` wipes the workspace
+    /// first, then adopts (erase — armed two-step in-app).
+    StoreRestoreRecoveryChoice {
+        /// Picked `.essencia-key` file path.
+        path: String,
+        /// Passphrase for the Argon2id opening.
+        passphrase: String,
+        /// `true` = erase & adopt, `false` = merge & adopt.
+        erase: bool,
+    },
+    /// Rotate the vault key: fresh 32-byte key, atomic re-seal of the sync
+    /// log, keyring persistence, and `paired_devices` cleared (executed by
+    /// [`StoreRuntime`] via `PeerSyncService`).
+    StoreRotateVaultKey,
 }
 
 /// Hotkey-domain effect payloads.
@@ -1236,6 +1333,11 @@ impl AppEffect {
     /// `true` when the effect belongs to [`StoreRuntime`] (local SQLite).
     pub fn is_store(&self) -> bool {
         match self {
+            // Recovery file dialogs are media-family (native pickers via
+            // `AiRuntime`), never store effects.
+            Self::PeerSync(
+                PeerSyncEffect::PickRecoverySaveFile | PeerSyncEffect::PickRecoveryKeyFile,
+            ) => false,
             Self::PeerSync(_)
             | Self::Backup(
                 BackupEffect::StoreExportBackup { .. } | BackupEffect::StoreImportBackup { .. },
@@ -1315,6 +1417,9 @@ impl AppEffect {
             self,
             Self::OpenExternalUrl(_)
                 | Self::Backup(BackupEffect::PickBackupFile)
+                | Self::PeerSync(
+                    PeerSyncEffect::PickRecoverySaveFile | PeerSyncEffect::PickRecoveryKeyFile
+                )
                 | Self::Ai(AiEffect::PickCustomModelFile { .. })
                 | Self::Capture(
                     CaptureEffect::MediaCaptureScreen { .. }

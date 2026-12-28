@@ -120,6 +120,16 @@ byte-compatible.
   & pair** (two-step destructive confirm: wipe this desktop first, then pair
   under the peer vault). A pristine desktop still adopts the peer vault
   silently.
+- **Vault-key recovery (mobile ADR-0110 parity):** a **Vault-key recovery**
+  group exports this device's vault key as one passphrase-sealed
+  `.essencia-key` file (ESSAKEY1: Argon2id KDF + XChaCha20-Poly1305, shared
+  golden vectors with Mobile; ≥12-character / ≥60-bit passphrase floor with a
+  live entropy meter), restores it from a file (direct adopt on a pristine
+  workspace; Merge & re-seal vs two-step Erase & adopt when local data
+  exists), and rotates the key behind a two-step honest caveat (fresh
+  32-byte key, atomic log re-seal, keyring persistence, `paired_devices`
+  cleared for re-pairing). Key material never joins `backup.json` and is
+  never logged or copied.
 - **Transport:** `iroh` QUIC on ALPN `essencia-sync/v1` over LAN, with
   `_essencia-sync._tcp.local.` mDNS discovery. **LAN-only by default**;
   `Allow relay (VPN & 5G)` is an explicit opt-in that binds the iroh `N0`

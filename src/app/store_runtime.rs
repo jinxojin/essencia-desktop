@@ -23,8 +23,8 @@ use crate::services::{
 
 use super::domain::{
     BackupExportOutcome, BackupImportOutcome, LocalSearchHits, LocalWorkspaceData,
-    PairedDeviceSummary, PeerSyncInfoData, PeerSyncPairOutcome, PeerSyncSyncOutcome,
-    PeerSyncVaultResolveOutcome, StoreOpenTarget,
+    PairedDeviceSummary, PeerSyncInfoData, PeerSyncPairOutcome, PeerSyncRestoreOutcomeData,
+    PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, StoreOpenTarget,
 };
 use super::lan_listener::{LanCancelToken, PendingPairDecision, is_local_write_effect};
 use super::{
@@ -172,6 +172,10 @@ impl StoreRuntime {
                 | PeerSyncEffect::StoreEraseAndPairFromCode { .. }
                 | PeerSyncEffect::StoreUnpairDevice { .. }
                 | PeerSyncEffect::StoreSaveSyncPrefs { .. }
+                | PeerSyncEffect::StoreExportRecoveryKey { .. }
+                | PeerSyncEffect::StoreRestoreRecoveryKey { .. }
+                | PeerSyncEffect::StoreRestoreRecoveryChoice { .. }
+                | PeerSyncEffect::StoreRotateVaultKey
         );
         let _write_guard = if gated {
             Some(self.write_gate.lock().await)
@@ -206,6 +210,19 @@ impl StoreRuntime {
                     ),
                     PeerSyncEffect::StoreSaveSyncPrefs { .. } => {
                         AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(Err(msg)))
+                    }
+                    PeerSyncEffect::StoreExportRecoveryKey { .. } => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExported(Err(msg)))
+                    }
+                    PeerSyncEffect::StoreRestoreRecoveryKey { .. }
+                    | PeerSyncEffect::StoreRestoreRecoveryChoice { .. } => AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncRecoveryRestoreFinished(Err(msg)),
+                    ),
+                    PeerSyncEffect::StoreRotateVaultKey => {
+                        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotated(Err(msg)))
+                    }
+                    PeerSyncEffect::PickRecoverySaveFile | PeerSyncEffect::PickRecoveryKeyFile => {
+                        return None;
                     }
                     PeerSyncEffect::StoreRespondPairRequest { .. } => return None,
                 });
@@ -311,6 +328,61 @@ impl StoreRuntime {
                     self.schedule_auto_sync().await;
                 }
                 AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncPrefsSaved(result))
+            }
+            // -- ADR-0110 (mobile) recovery & rotation ----------------------
+            PeerSyncEffect::StoreExportRecoveryKey { passphrase, path } => {
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryExported(
+                    service
+                        .export_recovery_key(&passphrase, &path)
+                        .await
+                        .map_err(|err| err.to_string()),
+                ))
+            }
+            PeerSyncEffect::StoreRestoreRecoveryKey { path, passphrase } => {
+                let result = match read_recovery_envelope(&path).await {
+                    Ok(envelope) => service
+                        .restore_recovery_key(&envelope, &passphrase)
+                        .await
+                        .map(PeerSyncRestoreOutcomeData::from)
+                        .map(Box::new)
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err),
+                };
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(result))
+            }
+            PeerSyncEffect::StoreRestoreRecoveryChoice {
+                path,
+                passphrase,
+                erase,
+            } => {
+                let result = match read_recovery_envelope(&path).await {
+                    Ok(envelope) if erase => service
+                        .erase_and_adopt_recovery_key(&envelope, &passphrase)
+                        .await
+                        .map(|_| Box::new(PeerSyncRestoreOutcomeData::Erased))
+                        .map_err(|err| err.to_string()),
+                    Ok(envelope) => service
+                        .merge_recovery_log(&envelope, &passphrase)
+                        .await
+                        .map(|resealed| Box::new(PeerSyncRestoreOutcomeData::Merged { resealed }))
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err),
+                };
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRestoreFinished(result))
+            }
+            PeerSyncEffect::StoreRotateVaultKey => {
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotated(
+                    service
+                        .rotate_vault_key()
+                        .await
+                        .map_err(|err| err.to_string()),
+                ))
+            }
+            // Native file dialogs are owned by `AiRuntime` (media family);
+            // reaching the store runtime for them is a wiring bug, never a
+            // fallback action.
+            PeerSyncEffect::PickRecoverySaveFile | PeerSyncEffect::PickRecoveryKeyFile => {
+                return None;
             }
             PeerSyncEffect::StoreSyncPeersNow => AppMessage::PeerSync(
                 PeerSyncMessage::PeerSyncSyncFinished(sync_peers_now(&service).await.map(Box::new)),
@@ -848,6 +920,15 @@ fn peer_info_data(info: crate::services::PeerSyncInfo) -> PeerSyncInfoData {
         sync_audio: info.sync_audio,
         allow_relay: info.allow_relay,
     }
+}
+
+/// Read a user-picked `.essencia-key` recovery file (ADR-0110). The envelope
+/// text is sealed ciphertext plus public KDF parameters — never log or copy
+/// it, and never persist it anywhere but the user-chosen location.
+async fn read_recovery_envelope(path: &str) -> Result<String, String> {
+    tokio::fs::read_to_string(path)
+        .await
+        .map_err(|err| format!("recovery file could not be read: {err}"))
 }
 
 /// Successful local mutation needs no UI message; failures become

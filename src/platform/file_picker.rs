@@ -88,6 +88,246 @@ pub async fn pick_backup_file() -> Result<Option<PathBuf>, String> {
     .await
 }
 
+/// Open a native file dialog to pick an ESSAKEY1 recovery key file
+/// (`.essencia-key`, mobile ADR-0110). Returns `Ok(None)` on cancel.
+pub async fn pick_recovery_key_file() -> Result<Option<PathBuf>, String> {
+    pick_file(
+        "Select Essencia recovery key",
+        "Essencia recovery key (.essencia-key)",
+        &[".essencia-key", "*"],
+    )
+    .await
+}
+
+/// Open a native save dialog for a new `.essencia-key` recovery file
+/// (mobile ADR-0110 export: one file, user-chosen location — the caller
+/// writes it; nothing else ships). Returns `Ok(None)` on cancel.
+pub async fn pick_recovery_save_file() -> Result<Option<PathBuf>, String> {
+    save_file(
+        "Save Essencia recovery key",
+        "Essencia recovery key (.essencia-key)",
+        ".essencia-key",
+    )
+    .await
+}
+
+/// Open a native save dialog with a suggested file name.
+///
+/// Returns `Ok(None)` when the user cancels the dialog.
+async fn save_file(
+    title: &str,
+    filter_label: &str,
+    suggested: &str,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        save_linux(title, filter_label, suggested).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = filter_label;
+        save_macos(title, suggested).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        save_windows(title, filter_label, suggested).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (title, filter_label, suggested);
+        Err("native file picker is not supported on this platform".to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn save_linux(
+    title: &str,
+    filter_label: &str,
+    suggested: &str,
+) -> Result<Option<PathBuf>, String> {
+    let mut failures: Vec<String> = Vec::new();
+
+    match save_via_xdg_portal(title, suggested).await {
+        PortalOutcome::Selected(path) => return Ok(path),
+        PortalOutcome::Fatal(err) => return Err(err),
+        PortalOutcome::Unavailable(err) => failures.push(format!("xdg-desktop-portal: {err}")),
+    }
+
+    match save_via_zenity(title, filter_label, suggested).await {
+        Ok(path) => return Ok(path),
+        Err(err) => failures.push(format!("zenity: {err}")),
+    }
+
+    match save_via_kdialog(filter_label, suggested).await {
+        Ok(path) => return Ok(path),
+        Err(err) => failures.push(format!("kdialog: {err}")),
+    }
+
+    Err(format!(
+        "no native save dialog backend succeeded ({})",
+        failures.join("; ")
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn save_via_xdg_portal(title: &str, suggested: &str) -> PortalOutcome {
+    use ashpd::desktop::ResponseError;
+    use ashpd::desktop::file_chooser::SelectedFiles;
+
+    let request = match SelectedFiles::save_file()
+        .title(title)
+        .accept_label("Save")
+        .current_name(suggested)
+        .modal(true)
+        .send()
+        .await
+    {
+        Ok(request) => request,
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+            return PortalOutcome::Selected(None);
+        }
+        Err(err) => return PortalOutcome::Unavailable(err.to_string()),
+    };
+
+    match request.response() {
+        Ok(files) => {
+            let Some(uri) = files.uris().first() else {
+                return PortalOutcome::Selected(None);
+            };
+            match file_uri_to_path(uri.as_str()) {
+                Some(path) => PortalOutcome::Selected(Some(path)),
+                None => {
+                    PortalOutcome::Fatal(format!("unsupported file picker URI: {}", uri.as_str()))
+                }
+            }
+        }
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => PortalOutcome::Selected(None),
+        Err(err) => PortalOutcome::Unavailable(err.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn save_via_zenity(
+    title: &str,
+    filter_label: &str,
+    suggested: &str,
+) -> Result<Option<PathBuf>, String> {
+    let title_arg = format!("--title={title}");
+    let filter_arg = format!("--file-filter={filter_label} | {suggested}");
+    let output = tokio::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--filename",
+            suggested,
+            &title_arg,
+            &filter_arg,
+            "--file-filter=All files | *",
+        ])
+        .output()
+        .await
+        .map_err(|err| format!("failed to spawn: {err}"))?;
+
+    if output.status.success() {
+        Ok(parse_dialog_stdout(&output.stdout))
+    } else if output.status.code() == Some(1) {
+        Ok(None)
+    } else {
+        Err(format!(
+            "exited with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn save_via_kdialog(filter_label: &str, suggested: &str) -> Result<Option<PathBuf>, String> {
+    let start_dir = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| ".".to_owned());
+    let filter_arg = format!("{suggested} | {filter_label}");
+    let output = tokio::process::Command::new("kdialog")
+        .args(["--getsavefilename", &start_dir, &filter_arg])
+        .output()
+        .await
+        .map_err(|err| format!("failed to spawn: {err}"))?;
+
+    if output.status.success() {
+        Ok(parse_dialog_stdout(&output.stdout))
+    } else if output.status.code() == Some(1) {
+        Ok(None)
+    } else {
+        Err(format!(
+            "exited with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn save_macos(title: &str, suggested: &str) -> Result<Option<PathBuf>, String> {
+    let safe_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let safe_name = suggested.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"{safe_title}\" default name \"{safe_name}\")"
+    );
+    let output = tokio::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .await
+        .map_err(|err| format!("osascript failed to spawn: {err}"))?;
+
+    if output.status.success() {
+        Ok(parse_dialog_stdout(&output.stdout))
+    } else {
+        let lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if lower.contains("-128")
+            || lower.contains("user canceled")
+            || lower.contains("user cancelled")
+        {
+            Ok(None)
+        } else {
+            Err(format!(
+                "osascript exited with status {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn save_windows(
+    title: &str,
+    filter_label: &str,
+    suggested: &str,
+) -> Result<Option<PathBuf>, String> {
+    let safe_title = title.replace('\'', "''");
+    let safe_label = filter_label.replace('\'', "''");
+    let safe_name = suggested.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{safe_title}'; $d.Filter = '{safe_label} ({safe_name})|{safe_name}|All files (*.*)|*.*'; $d.FileName = '{safe_name}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+    );
+    let output = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .await
+        .map_err(|err| format!("failed to spawn: {err}"))?;
+
+    if output.status.success() {
+        Ok(parse_dialog_stdout(&output.stdout))
+    } else {
+        Err(format!(
+            "powershell exited with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// Filter preset for [`pick_custom_path_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomPathFilter {

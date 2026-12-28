@@ -617,6 +617,314 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
                 }
             }
         }
+        // -- ADR-0110 (mobile) vault-key recovery & rotation -----------------
+        PeerSyncMessage::PeerSyncRecoveryExportPickRequested => {
+            if state.peer_sync.recovery_export_in_progress {
+                return effects;
+            }
+            state.peer_sync.recovery_notice = None;
+            effects.push(AppEffect::PeerSync(PeerSyncEffect::PickRecoverySaveFile));
+        }
+        PeerSyncMessage::PeerSyncRecoverySaveFilePicked(result) => match result {
+            Ok(path) => {
+                state.peer_sync.recovery_export_path = path;
+                state.peer_sync.error = None;
+            }
+            Err(err) => {
+                state.peer_sync.recovery_export_path = None;
+                state.peer_sync.error = Some(err);
+            }
+        },
+        PeerSyncMessage::PeerSyncRecoveryPassphraseChanged(passphrase) => {
+            state.peer_sync.recovery_passphrase = passphrase;
+        }
+        PeerSyncMessage::PeerSyncRecoveryConfirmChanged(confirm) => {
+            state.peer_sync.recovery_confirm = confirm;
+        }
+        PeerSyncMessage::PeerSyncRecoveryExportRequested => {
+            if state.peer_sync.recovery_export_in_progress {
+                return effects;
+            }
+            let Some(path) = state.peer_sync.recovery_export_path.clone() else {
+                state.peer_sync.error =
+                    Some("Choose where to save the .essencia-key file first.".to_owned());
+                return effects;
+            };
+            let passphrase = state.peer_sync.recovery_passphrase.clone();
+            // ADR-0110 invariant 2: the same floor mobile enforces at seal
+            // time — shared estimator, shared constants, honest copy.
+            if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+                state.peer_sync.error = Some(format!(
+                    "Passphrase needs at least {MIN_PASSPHRASE_CHARS} characters."
+                ));
+                return effects;
+            }
+            let bits = estimate_passphrase_entropy_bits(&passphrase);
+            if bits < MIN_ENTROPY_BITS {
+                state.peer_sync.error = Some(format!(
+                    "Passphrase estimates {bits} bits — the export floor is {MIN_ENTROPY_BITS} bits."
+                ));
+                return effects;
+            }
+            if state.peer_sync.recovery_confirm != passphrase {
+                state.peer_sync.error = Some("Passphrases do not match.".to_owned());
+                return effects;
+            }
+            state.peer_sync.recovery_export_in_progress = true;
+            state.peer_sync.error = None;
+            state.peer_sync.recovery_notice = None;
+            state.peer_sync.status = "Sealing the recovery key…".to_owned();
+            effects.push(AppEffect::PeerSync(
+                PeerSyncEffect::StoreExportRecoveryKey { passphrase, path },
+            ));
+        }
+        PeerSyncMessage::PeerSyncRecoveryExported(result) => {
+            state.peer_sync.recovery_export_in_progress = false;
+            // The passphrase never outlives its one use (invariant 2).
+            state.peer_sync.recovery_passphrase = String::new();
+            state.peer_sync.recovery_confirm = String::new();
+            match result {
+                Ok(summary) => {
+                    state.peer_sync.recovery_export_path = None;
+                    state.peer_sync.recovery_notice = Some(summary);
+                    state.peer_sync.error = None;
+                    state.peer_sync.status =
+                        "Recovery key exported — store the file offline.".to_owned();
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        PeerSyncMessage::PeerSyncRecoveryRestorePickRequested => {
+            if state.peer_sync.recovery_restore_in_progress
+                || state.peer_sync.recovery_choice_in_progress
+            {
+                return effects;
+            }
+            state.peer_sync.recovery_notice = None;
+            effects.push(AppEffect::PeerSync(PeerSyncEffect::PickRecoveryKeyFile));
+        }
+        PeerSyncMessage::PeerSyncRecoveryFilePicked(result) => match result {
+            Ok(path) => {
+                state.peer_sync.recovery_restore_path = path;
+                state.peer_sync.recovery_restore_choice = None;
+                state.peer_sync.recovery_choice_armed = false;
+                state.peer_sync.error = None;
+            }
+            Err(err) => {
+                state.peer_sync.recovery_restore_path = None;
+                state.peer_sync.error = Some(err);
+            }
+        },
+        PeerSyncMessage::PeerSyncRecoveryRestoreRequested => {
+            if state.peer_sync.recovery_restore_in_progress {
+                return effects;
+            }
+            let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
+                state.peer_sync.error =
+                    Some("Choose the .essencia-key file to restore first.".to_owned());
+                return effects;
+            };
+            if state.peer_sync.recovery_passphrase.is_empty() {
+                state.peer_sync.error = Some("Enter the recovery passphrase first.".to_owned());
+                return effects;
+            }
+            let passphrase = state.peer_sync.recovery_passphrase.clone();
+            state.peer_sync.recovery_restore_in_progress = true;
+            state.peer_sync.error = None;
+            state.peer_sync.recovery_notice = None;
+            state.peer_sync.status = "Opening the recovery file…".to_owned();
+            effects.push(AppEffect::PeerSync(
+                PeerSyncEffect::StoreRestoreRecoveryKey { path, passphrase },
+            ));
+        }
+        PeerSyncMessage::PeerSyncRecoveryRestoreFinished(result) => {
+            state.peer_sync.recovery_restore_in_progress = false;
+            state.peer_sync.recovery_choice_in_progress = false;
+            match result {
+                Ok(outcome) => match *outcome {
+                    PeerSyncRestoreOutcomeData::Adopted {
+                        source_device,
+                        created_at,
+                    } => {
+                        // Pristine workspace: adopted directly; the pairing
+                        // code now carries the restored key (reload panel).
+                        state.peer_sync.recovery_passphrase = String::new();
+                        state.peer_sync.recovery_confirm = String::new();
+                        state.peer_sync.recovery_restore_path = None;
+                        state.peer_sync.recovery_notice = Some(format!(
+                            "Restored the vault key exported by {source_device} on {created_at} — re-pair devices to sync."
+                        ));
+                        state.peer_sync.error = None;
+                        state.peer_sync.loading = true;
+                        effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
+                    }
+                    PeerSyncRestoreOutcomeData::NeedsChoice {
+                        source_device,
+                        created_at,
+                        sealed_events,
+                    } => {
+                        // Invariant 5: nothing is overwritten until the user
+                        // chooses merge (re-seal) or erase (wipe & adopt).
+                        state.peer_sync.recovery_restore_choice = Some(PeerSyncRestoreChoice {
+                            source_device,
+                            created_at,
+                            sealed_events,
+                        });
+                        state.peer_sync.recovery_choice_armed = false;
+                        state.peer_sync.status =
+                            "This desktop holds local data — choose how the restored key applies."
+                                .to_owned();
+                    }
+                    PeerSyncRestoreOutcomeData::Merged { resealed } => {
+                        state.peer_sync.recovery_passphrase = String::new();
+                        state.peer_sync.recovery_confirm = String::new();
+                        state.peer_sync.recovery_restore_path = None;
+                        state.peer_sync.recovery_restore_choice = None;
+                        state.peer_sync.recovery_choice_armed = false;
+                        state.peer_sync.recovery_notice = Some(format!(
+                            "Re-sealed {resealed} sealed events under the restored key — all local records were kept."
+                        ));
+                        state.peer_sync.error = None;
+                        state.peer_sync.loading = true;
+                        effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
+                    }
+                    PeerSyncRestoreOutcomeData::Erased => {
+                        state.peer_sync.recovery_passphrase = String::new();
+                        state.peer_sync.recovery_confirm = String::new();
+                        state.peer_sync.recovery_restore_path = None;
+                        state.peer_sync.recovery_restore_choice = None;
+                        state.peer_sync.recovery_choice_armed = false;
+                        state.peer_sync.recovery_notice = Some(
+                            "Erased this desktop's workspace and adopted the restored key — re-pair devices to sync."
+                                .to_owned(),
+                        );
+                        state.peer_sync.error = None;
+                        state.peer_sync.loading = true;
+                        effects.push(AppEffect::StoreReloadWorkspace);
+                        effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
+                    }
+                },
+                Err(err) => {
+                    // One honest text covers wrong passphrase and corrupt file
+                    // (no oracle). The choice stays up to retry; a failed
+                    // erase must be re-armed before retrying.
+                    state.peer_sync.recovery_choice_armed = false;
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        PeerSyncMessage::PeerSyncRecoveryMergeRequested => {
+            if state.peer_sync.recovery_restore_choice.is_none()
+                || state.peer_sync.recovery_choice_in_progress
+            {
+                return effects;
+            }
+            let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
+                state.peer_sync.error =
+                    Some("The recovery file path was lost — pick the file again.".to_owned());
+                return effects;
+            };
+            let passphrase = state.peer_sync.recovery_passphrase.clone();
+            state.peer_sync.recovery_choice_in_progress = true;
+            state.peer_sync.error = None;
+            state.peer_sync.status = "Re-sealing this log under the restored key…".to_owned();
+            effects.push(AppEffect::PeerSync(
+                PeerSyncEffect::StoreRestoreRecoveryChoice {
+                    path,
+                    passphrase,
+                    erase: false,
+                },
+            ));
+        }
+        PeerSyncMessage::PeerSyncRecoveryEraseRequested => {
+            if state.peer_sync.recovery_restore_choice.is_none()
+                || state.peer_sync.recovery_choice_in_progress
+            {
+                return effects;
+            }
+            // Two-step arm: the first click only raises the warning.
+            if !state.peer_sync.recovery_choice_armed {
+                state.peer_sync.recovery_choice_armed = true;
+                return effects;
+            }
+            let Some(path) = state.peer_sync.recovery_restore_path.clone() else {
+                state.peer_sync.error =
+                    Some("The recovery file path was lost — pick the file again.".to_owned());
+                state.peer_sync.recovery_choice_armed = false;
+                return effects;
+            };
+            let passphrase = state.peer_sync.recovery_passphrase.clone();
+            state.peer_sync.recovery_choice_in_progress = true;
+            state.peer_sync.recovery_choice_armed = false;
+            state.peer_sync.error = None;
+            state.peer_sync.status =
+                "Erasing this desktop and adopting the restored key…".to_owned();
+            effects.push(AppEffect::PeerSync(
+                PeerSyncEffect::StoreRestoreRecoveryChoice {
+                    path,
+                    passphrase,
+                    erase: true,
+                },
+            ));
+        }
+        PeerSyncMessage::PeerSyncRecoveryChoiceCancelled => {
+            if state.peer_sync.recovery_choice_in_progress {
+                return effects;
+            }
+            state.peer_sync.recovery_restore_choice = None;
+            state.peer_sync.recovery_choice_armed = false;
+            state.peer_sync.recovery_passphrase = String::new();
+            state.peer_sync.recovery_confirm = String::new();
+            state.peer_sync.recovery_restore_path = None;
+            state.peer_sync.status = domain::peer_sync_status_line(
+                state.peer_sync.paired_devices.len(),
+                state.peer_sync.sealed_event_count,
+            );
+        }
+        PeerSyncMessage::PeerSyncRecoveryRotateRequested => {
+            if state.peer_sync.recovery_rotate_in_progress {
+                return effects;
+            }
+            // Two-step arm with the honest caveat (invariant 3): the first
+            // click only raises the warning, the second click executes.
+            if !state.peer_sync.recovery_rotate_armed {
+                state.peer_sync.recovery_rotate_armed = true;
+                state.peer_sync.error = None;
+                return effects;
+            }
+            state.peer_sync.recovery_rotate_armed = false;
+            state.peer_sync.recovery_rotate_in_progress = true;
+            state.peer_sync.error = None;
+            state.peer_sync.recovery_notice = None;
+            state.peer_sync.status = "Rotating the vault key…".to_owned();
+            effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreRotateVaultKey));
+        }
+        PeerSyncMessage::PeerSyncRecoveryRotated(result) => {
+            state.peer_sync.recovery_rotate_in_progress = false;
+            match result {
+                Ok(resealed) => {
+                    // Peers pair under the old key: the list is cleared and
+                    // the panel reloads with the new pairing code.
+                    state.peer_sync.paired_devices.clear();
+                    state.peer_sync.pending_unpair_device_id = None;
+                    state.peer_sync.unpairing_device_id = None;
+                    state.peer_sync.recovery_notice = Some(format!(
+                        "Rotated the vault key — re-sealed {resealed} sealed events under the new key. Paired devices were cleared: re-pair, then export a fresh recovery key."
+                    ));
+                    state.peer_sync.error = None;
+                    state.peer_sync.loading = true;
+                    effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
+                }
+                Err(err) => {
+                    state.peer_sync.error = Some(err);
+                }
+            }
+        }
+        PeerSyncMessage::PeerSyncRecoveryDismissNotice => {
+            state.peer_sync.recovery_notice = None;
+        }
         PeerSyncMessage::ToggleSection(section) => match section {
             PeerSyncSection::PairDevice => {
                 state.peer_sync.pair_section_expanded = !state.peer_sync.pair_section_expanded;

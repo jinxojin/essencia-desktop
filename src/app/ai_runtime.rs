@@ -21,8 +21,8 @@ use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
     CaptureProcessor, ClipboardProbePayload, CustomPathFilter, LocalAiProcessor, ManagedAiConfig,
     VoiceRecorderHandle, capture_screen_file, check_ai_health, open_external_url,
-    open_voice_player, pick_backup_file, pick_custom_path_file, probe_clipboard,
-    read_clipboard_media,
+    open_voice_player, pick_backup_file, pick_custom_path_file, pick_recovery_key_file,
+    pick_recovery_save_file, probe_clipboard, read_clipboard_media,
 };
 use tracing::debug;
 
@@ -32,7 +32,7 @@ use super::domain::{
 };
 use super::{
     AiEffect, AiMessage, AppEffect, AppMessage, BackupEffect, BackupMessage, CaptureEffect,
-    CaptureMessage,
+    CaptureMessage, PeerSyncEffect, PeerSyncMessage,
 };
 
 /// Opaque async handle bridging Media/AI [`AppEffect`]s to the service-layer
@@ -131,9 +131,10 @@ impl AiRuntime {
     }
 
     /// Execute one media [`CaptureEffect`] effect (screen capture, clipboard
-    /// paste/probe/image capture, voice start/stop, audio playback) or native
-    /// backup file picker [`BackupEffect::PickBackupFile`], and map to an
-    /// [`AppMessage`]. Foreign-family effects return `None`.
+    /// paste/probe/image capture, voice start/stop, audio playback), the native
+    /// backup file picker [`BackupEffect::PickBackupFile`], or the ADR-0110
+    /// recovery file dialogs, and map to an [`AppMessage`]. Foreign-family
+    /// effects return `None`.
     pub async fn execute_media(self, effect: AppEffect) -> Option<AppMessage> {
         let effect = match effect {
             AppEffect::Capture(effect) => effect,
@@ -148,6 +149,21 @@ impl AiRuntime {
                 return Some(AppMessage::Backup(BackupMessage::BrowseBackupFileFinished(
                     result,
                 )));
+            }
+            // ADR-0110 recovery file dialogs: native save/open for the
+            // single `.essencia-key` file (the envelope never joins
+            // `backup.json` — the user picks its location).
+            AppEffect::PeerSync(PeerSyncEffect::PickRecoverySaveFile) => {
+                let result = pick_recovery_save_file().await;
+                return Some(AppMessage::PeerSync(
+                    PeerSyncMessage::PeerSyncRecoverySaveFilePicked(result),
+                ));
+            }
+            AppEffect::PeerSync(PeerSyncEffect::PickRecoveryKeyFile) => {
+                let result = pick_recovery_key_file().await;
+                return Some(AppMessage::PeerSync(
+                    PeerSyncMessage::PeerSyncRecoveryFilePicked(result),
+                ));
             }
             AppEffect::Ai(AiEffect::PickCustomModelFile { field }) => {
                 let filter = match field {

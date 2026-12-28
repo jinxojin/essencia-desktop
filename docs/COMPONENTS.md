@@ -391,6 +391,15 @@ and never `sync_status.mode_label`.
   (two-step: first click arms an explicit warning line, second confirms),
   Ghost `Cancel`. At most one Execute fill: `Pair device` demotes to
   Secondary while the conflict block is open.
+- `VAULT-KEY RECOVERY` (mobile ADR-0110 parity): progressive-disclosure rows
+  — Export (native save dialog first, then a masked passphrase + confirm
+  sheet with a live estimated-bits meter under the shared ≥60-bit floor and
+  `Execute` `Seal & save`), Restore (native open dialog → masked passphrase →
+  `Execute` `Restore`; when local data exists an inset choice panel offers
+  `Execute` `Merge & adopt`, two-step `Destructive` `Erase & adopt`, and
+  Ghost `Cancel`), and Rotate (honest-caveat SMALL copy + two-step
+  `Rotate vault key` → `Destructive` `Rotate & re-seal — confirm`). Success
+  summaries land as a dismissible notice row; passphrases are never echoed.
 - `SYNC NOW`: SMALL explainer, Secondary `Sync now` (disabled with zero
   paired devices), `Listen on LAN` toggle + listener status line, and
   `Allow relay (VPN & 5G)` toggle (off = LAN-only; flipping restarts the
