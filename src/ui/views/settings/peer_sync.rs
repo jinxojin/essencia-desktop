@@ -211,6 +211,10 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         .into(),
     );
 
+    // One status row for the group: busy states swap with the last
+    // session line (2026-12-28 handout) — never stack a timestamp row
+    // under a busy line, and never split summary from its clock across
+    // a hairline divider.
     if peer.loading {
         paired_rows.push(
             container(busy_line(mode, "Loading sync info…"))
@@ -225,30 +229,26 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                 .width(Length::Fill)
                 .into(),
         );
-    }
-    if let Some(last) = &peer.last_sync {
-        paired_rows.push(adw::property_row(
-            mode,
-            "Last sync",
-            last.summary.clone(),
-            true,
-            Some(compact_copy_icon_button(
-                mode,
-                pack,
-                Some(AppMessage::CopyToClipboard(last.summary.clone())),
-            )),
-            None,
-        ));
-        // Timestamp on its own muted mono line (2026-12-28 handout):
-        // the summary is the scannable value, the clock is reference.
+    } else if let Some(last) = &peer.last_sync {
         paired_rows.push(
             container(
-                text(last.at.clone())
-                    .font(MONO_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_muted)),
+                Row::with_children(vec![
+                    text(last.summary.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill)
+                        .into(),
+                    text(last.at.clone())
+                        .font(MONO_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_muted))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM),
             )
-            .padding([0.0, adw::ROW_PAD_X])
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
             .width(Length::Fill)
             .into(),
         );

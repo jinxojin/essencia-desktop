@@ -409,9 +409,10 @@ and never `sync_status.mode_label`.
 - `MEDIA SYNC`: `Sync pictures` / `Sync voice memos` toggles bound to the
   vault-synced `SyncPrefs` singleton (changes converge to paired devices and
   schedule a debounced silent auto-sync), plus the last session summary
-  (`PeerSyncLastSync`: applied/sent/blob counts): the `Last sync` row shows
-  the summary in body with a `compact_copy_icon_button`, and the wall-clock
-  label sits on its own muted MONO SMALL line beneath (2026-12-28).
+  (`PeerSyncLastSync`: applied/sent/blob counts): the `Last sync` row is
+  one status row — the summary in SMALL body (`text_secondary`) with the
+  wall-clock label in muted MONO SMALL on the same line, and it swaps
+  with the busy line while loading/syncing (2026-12-28).
 - `LAN FIREWALL (LINUX)`: detected backend (UFW / firewalld) + LAN subnet
   `meta_pair`s, the exact `pkexec` command preview in MONO, a Secondary
   `Allow LAN sync in firewall` action (direct-argv `pkexec` on
