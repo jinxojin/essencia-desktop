@@ -94,7 +94,7 @@ pub async fn pick_recovery_key_file() -> Result<Option<PathBuf>, String> {
     pick_file(
         "Select Essencia recovery key",
         "Essencia recovery key (.essencia-key)",
-        &[".essencia-key", "*"],
+        &[".essencia-key", "*.essencia-key"],
     )
     .await
 }
@@ -503,13 +503,27 @@ async fn pick_via_kdialog(filter_label: &str, globs: &[&str]) -> Result<Option<P
     ))
 }
 
+/// Convert glob filters into AppleScript `of type` extension entries
+/// (`"ext"` quoted). Globs without a dot (e.g. `*`) are skipped; repeated
+/// extensions deduplicate while first-seen order is preserved.
+#[cfg(any(target_os = "macos", test))]
+fn macos_extensions_from_globs(globs: &[&str]) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    for glob in globs {
+        if let Some((_, ext)) = glob.rsplit_once('.') {
+            let entry = format!("\"{ext}\"");
+            if !exts.contains(&entry) {
+                exts.push(entry);
+            }
+        }
+    }
+    exts
+}
+
 #[cfg(target_os = "macos")]
 async fn pick_macos(title: &str, globs: &[&str]) -> Result<Option<PathBuf>, String> {
     let safe_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let exts: Vec<String> = globs
-        .iter()
-        .filter_map(|g| g.rsplit_once('.').map(|(_, ext)| format!("\"{ext}\"")))
-        .collect();
+    let exts = macos_extensions_from_globs(globs);
     let script = if exts.is_empty() {
         format!("POSIX path of (choose file with prompt \"{safe_title}\")")
     } else {
@@ -572,7 +586,7 @@ async fn pick_windows(
 
 #[cfg(test)]
 mod tests {
-    use super::file_uri_to_path;
+    use super::{file_uri_to_path, macos_extensions_from_globs};
     use std::path::PathBuf;
 
     #[test]
@@ -605,5 +619,29 @@ mod tests {
         assert_eq!(file_uri_to_path("file:///bad%2Gescape.json"), None);
         assert_eq!(file_uri_to_path("file:///truncated%2"), None);
         assert_eq!(file_uri_to_path("file:///invalid%FFutf8.json"), None);
+    }
+
+    #[test]
+    fn macos_extensions_from_globs_dedups_recovery_key_filter() {
+        assert_eq!(
+            macos_extensions_from_globs(&[".essencia-key", "*.essencia-key"]),
+            vec!["\"essencia-key\""]
+        );
+    }
+
+    #[test]
+    fn macos_extensions_from_globs_dedups_backup_json_filter() {
+        assert_eq!(
+            macos_extensions_from_globs(&["backup.json", "*.json"]),
+            vec!["\"json\""]
+        );
+    }
+
+    #[test]
+    fn macos_extensions_from_globs_preserves_first_seen_order() {
+        assert_eq!(
+            macos_extensions_from_globs(&["notes.md", "photo.png", "*.txt", "archive.md"]),
+            vec!["\"md\"", "\"png\"", "\"txt\""]
+        );
     }
 }

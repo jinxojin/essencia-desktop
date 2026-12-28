@@ -1903,3 +1903,75 @@ async fn incoming_tombstone_wins_over_earlier_inflight_capture_payload() {
         "the tombstone wins over the earlier in-flight payload"
     );
 }
+
+#[tokio::test]
+async fn peer_batch_apply_indexes_synced_transcript_and_tags_for_fts() {
+    // ADR-0109 Phase 1 end-to-end: a capture saved on A carrying its own
+    // tags and later enriched with a transcript exports as two events.
+    // Applying that batch on B must make both the synced tag and the
+    // synced transcript searchable immediately through the FTS5 index
+    // (Rust-owned row rebuilds, no background job).
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let capture_id = EntityId::new();
+    let (a, b) = pair_of(&vault).await;
+    let record = CaptureRecord {
+        id: capture_id.as_str().to_owned(),
+        kind: crate::services::ServiceCaptureKind::Note,
+        title: "Sync search".to_owned(),
+        summary: "Sync search".to_owned(),
+        body: "body".to_owned(),
+        audio_duration: None,
+        image_caption: None,
+        image_asset: None,
+        audio_path: None,
+        transcript: None,
+        ai_status: DEFAULT_AI_STATUS.to_owned(),
+        ai_discarded_image: false,
+        tags: vec!["synctag".to_owned()],
+        links: Vec::new(),
+        collection_ids: Vec::new(),
+        related_ids: Vec::new(),
+        created_label: String::new(),
+        created_at: None,
+        deleted_at: None,
+    };
+    a.store
+        .save_capture(LOCAL_SOURCE_ID, &record)
+        .await
+        .expect("save capture on A");
+    a.store
+        .enrich_capture_ai(
+            LOCAL_SOURCE_ID,
+            capture_id.as_str(),
+            "AI summary",
+            Some("nebula spoken transcript"),
+            None,
+            "done",
+            false,
+        )
+        .await
+        .expect("enrich capture on A");
+    let events = export_all(&a, &b.device).await;
+    assert_eq!(events.len(), 2, "save + AI enrichment both export");
+    b.service.apply_peer_batch(&events).await.unwrap();
+    let ids = b
+        .store
+        .database()
+        .search_capture_ids(LOCAL_SOURCE_ID, "synctag", 16)
+        .await
+        .unwrap();
+    assert!(
+        ids.iter().any(|id| id == capture_id.as_str()),
+        "the synced tag is searchable on B immediately"
+    );
+    let ids = b
+        .store
+        .database()
+        .search_capture_ids(LOCAL_SOURCE_ID, "nebula", 16)
+        .await
+        .unwrap();
+    assert!(
+        ids.iter().any(|id| id == capture_id.as_str()),
+        "the synced transcript is searchable on B immediately"
+    );
+}

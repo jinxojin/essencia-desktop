@@ -55,7 +55,7 @@ use crate::services::core::ids::{DeviceId, EntityId};
 use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
 use crate::services::core::vault_envelope::{
-    RecoveredVault, VaultEnvelopeError, open_vault_recovery, seal_vault_recovery,
+    RecoveredVault, VaultEnvelopeError, Zeroizing, open_vault_recovery, seal_vault_recovery,
 };
 use crate::services::store::{
     LOCAL_SOURCE_ID, SYNC_PREFS_HLC_KEY, SYNC_PREFS_JSON_KEY, SpaceStore,
@@ -624,7 +624,7 @@ impl PeerSyncService {
         passphrase: &str,
     ) -> Result<RecoveredVault, PeerSyncError> {
         let envelope = envelope.to_owned();
-        let passphrase = passphrase.to_owned();
+        let passphrase = Zeroizing::new(passphrase.to_owned());
         tokio::task::spawn_blocking(move || open_vault_recovery(&envelope, &passphrase))
             .await
             .map_err(|err| PeerSyncError(format!("recovery open task failed: {err}")))?
@@ -640,7 +640,7 @@ impl PeerSyncService {
         let identity = self.identity();
         let vault = identity.vault().clone();
         let device_id = identity.device_id().clone();
-        let passphrase = passphrase.to_owned();
+        let passphrase = Zeroizing::new(passphrase.to_owned());
         tokio::task::spawn_blocking(move || seal_vault_recovery(&vault, &passphrase, &device_id))
             .await
             .map_err(|err| PeerSyncError(format!("recovery seal task failed: {err}")))?

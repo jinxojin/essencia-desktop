@@ -78,7 +78,7 @@ Phases run in order; each phase gates on `cargo fmt --check`, `cargo check`,
   `--overlay <quick-capture|search>`, `--query <text>` (prefills Spotlight),
   `--select <capture-id>` (opens the inspector on boot).
 - [x] Updated `docs/PRODUCT.md` and `tests/boundaries.rs`.
-- [ ] serde/serde_json adoption — pending (paired with persistence in Phase 5).
+- [x] serde/serde_json adoption — completed in Phase 5.
 
 ## Phase 5 — Persistence (SQLite + FTS5) — ✅ done (2026-12-07)
 - [x] Adopted `sqlx 0.9.1` + `tokio 1.54.1` + `serde`/`serde_json` + `iced/tokio` (`rust-version = 1.94`, ADR-0002).
@@ -152,20 +152,22 @@ Shipped through commit `8217833`; details in `docs/PRODUCT.md`,
 
 Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
 
-- `migrations/0001`–`0008` are **byte-identical** to
-  `essencia-mobile/crates/essencia-core/migrations/0001`–`0008` (verified with
-  `diff`), so schema, sync columns and trash columns stay in lockstep.
-- **`0009_local_search_index.sql` is deliberately NOT adopted.** Mobile's 0009
-  (ADR-0109 Phase 1) drops and rebuilds `captures_fts` as
-  `(capture_id, title, summary, body, transcript, image_caption, tags, links)`,
-  removing the `kind`, `links_text` and `source_id` columns that shared
-  migration 0001 creates. Desktop search still binds them —
-  `src/database/fts.rs::CAPTURE_SEARCH_SQL` filters on `captures_fts.source_id`
-  and indexes `kind`/`links_text` — so copying 0009 verbatim would break every
-  capture search with `no such column: source_id`. Desktop therefore stays on
-  0001's trigger-maintained FTS shape and has **no 0009**; adopting mobile's
-  expanded index needs a desktop-side FTS rewrite first (tracked below), not a
-  migration copy.
+- `migrations/0001`–`0009` are **byte-identical** to
+  `essencia-mobile/crates/essencia-core/migrations/0001`–`0009` (verified with
+  `diff`), so schema, sync columns, trash columns and the expanded search
+  index stay in lockstep.
+- `0009_local_search_index.sql` (ADR-0109 Phase 1) was adopted 2026-12-28 in
+  `a8e829e`: `captures_fts` rebuilt as
+  `(capture_id, title, summary, body, transcript, image_caption, tags, links)`
+  with `JOIN captures` visibility filtering in
+  `src/database/fts.rs::CAPTURE_SEARCH_SQL`, plus the local-only
+  `capture_embeddings` table. Every `src/database/queries.rs` write path
+  (`insert_capture_tx`, `update_capture[_full_tx]`, tag/link replacement,
+  trash/restore, purge, AI-field updates, `upsert_peer_capture_tx`) maintains
+  the index transactionally via `refresh_capture_fts_tx` /
+  `delete_capture_fts_tx`, and `PeerSyncService::apply_peer_batch` indexes
+  synced payloads on arrival (verified end-to-end in
+  `src/services/peer_sync_tests.rs`).
 - Frozen wire constants are pinned by test, not by trust:
   `src/integrations/peer_transport.rs` cross-checks `ALPN` and
   `MDNS_SERVICE_TYPE` against the sibling `essencia-transport` sources
@@ -174,11 +176,11 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `default-features = false`, leaving `store`/`iroh`/`lan-discovery` off per
   ADR-0008.
 
-- [ ] Port mobile ADR-0109 Phase 1 (expanded `captures_fts` + local-only
-      `capture_embeddings`) *after* reworking `src/database/fts.rs` to the
-      mobile column set, then adopt 0009 as a shared migration.
-- [ ] Mirror this lockstep note into `../essencia-mobile/docs/DESIGN_SYNC.md`
-      and its `TASKS.md` (out of scope for this task: sibling repo untouched).
+- [x] Port mobile ADR-0109 Phase 1 (expanded `captures_fts` + local-only
+      `capture_embeddings`): `src/database/fts.rs` reworked to the mobile
+      column set and 0009 adopted as a shared migration (`a8e829e`).
+- [x] Mirror this lockstep note into `../essencia-mobile/docs/DESIGN_SYNC.md`
+      and its `TASKS.md` (the sibling records the 2026-12-28 adoption).
 
 ## Phase 7 — Accessibility & input polish — ✅ done (2026-12-16)
 - [x] Keyboard-only navigation audit: `Tab`/`Shift+Tab` now fall back to
@@ -286,5 +288,5 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   from `README.md`.
 - [ ] Release notes automation + 0.1 tag once `essencia-mobile` is published
   (until then CI/release need `ESSENCIA_MOBILE_REPO` pointed at a reachable sibling).
-- [ ] License audit refresh (`THIRD_PARTY_NOTICES.md`) covering the
+- [x] License audit refresh (`THIRD_PARTY_NOTICES.md`) covering the
   Windows/macOS-native crates the matrix now pulls in.
