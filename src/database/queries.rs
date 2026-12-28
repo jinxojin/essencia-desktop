@@ -1051,6 +1051,9 @@ impl Database {
                 .await?;
         }
         replace_tags_conn(conn, &capture.capture_id, &capture.tags).await?;
+        // ADR-0109 Phase 1: rebuild the expanded FTS row once tags/links are
+        // final, inside this same transaction (0009 dropped the triggers).
+        self.refresh_capture_fts_tx(tx, &capture.capture_id).await?;
         Ok(())
     }
 
@@ -1082,7 +1085,8 @@ impl Database {
         Ok(captures)
     }
 
-    /// Update capture text; the FTS trigger rebuilds the search row.
+    /// Update capture text; the expanded FTS row (ADR-0109 Phase 1) is
+    /// rebuilt transactionally in the same commit.
     pub async fn update_capture(
         &self,
         source_id: &str,
@@ -1091,6 +1095,7 @@ impl Database {
         summary: &str,
         body: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "UPDATE captures SET title = ?, summary = ?, body = ? \
              WHERE source_id = ? AND capture_id = ?",
@@ -1100,15 +1105,21 @@ impl Database {
         .bind(body)
         .bind(source_id)
         .bind(capture_id)
-        .execute(&self.pool)
+        .execute(tx.as_mut())
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        if changed {
+            self.refresh_capture_fts_tx(&mut tx, capture_id).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Update capture text AND media fields (`audio_duration`,
     /// `image_caption`, `image_asset`) and replace the capture's links, all
-    /// inside an open transaction. The FTS trigger rebuilds the search row
-    /// from the new text. Returns `false` when the row is absent or foreign.
+    /// inside an open transaction. The expanded FTS row (ADR-0109 Phase 1)
+    /// is rebuilt from the new state in the same transaction. Returns `false`
+    /// when the row is absent or foreign.
     pub async fn update_capture_full_tx(
         &self,
         tx: &mut SqliteTransaction<'_>,
@@ -1155,18 +1166,24 @@ impl Database {
             .await?;
         }
         replace_tags_conn(conn, &capture.capture_id, &capture.tags).await?;
+        // ADR-0109 Phase 1: the expanded FTS row mirrors the final
+        // text/media/tags/links state inside this same transaction.
+        self.refresh_capture_fts_tx(tx, &capture.capture_id).await?;
         Ok(true)
     }
 
     /// Replace every tag row of one capture inside an open transaction,
-    /// normalizing `tags` (see [`normalize_tags`]) before writing.
+    /// normalizing `tags` (see [`normalize_tags`]) before writing, then
+    /// refresh the capture's expanded FTS row (tags are indexed; ADR-0109
+    /// Phase 1).
     pub async fn replace_capture_tags_tx(
         &self,
         tx: &mut SqliteTransaction<'_>,
         capture_id: &str,
         tags: &[String],
     ) -> Result<(), DbError> {
-        replace_tags_conn(tx.as_mut(), capture_id, tags).await
+        replace_tags_conn(tx.as_mut(), capture_id, tags).await?;
+        self.refresh_capture_fts_tx(tx, capture_id).await
     }
 
     /// Same as [`Self::replace_capture_tags_tx`] in its own transaction.
@@ -1177,6 +1194,7 @@ impl Database {
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
         replace_tags_conn(tx.as_mut(), capture_id, tags).await?;
+        self.refresh_capture_fts_tx(&mut tx, capture_id).await?;
         Ok(tx.commit().await?)
     }
 
@@ -1420,8 +1438,9 @@ impl Database {
     }
 
     /// Delete one capture within `source_id` along with any linked tasks
-    /// (links/relations cascade; FTS triggers remove both capture and task
-    /// search rows).
+    /// (links/relations cascade). The expanded FTS row (ADR-0109 Phase 1) is
+    /// removed in the same transaction — the migration's AFTER DELETE trigger
+    /// covers the same cleanup for any foreign key cascade.
     pub async fn delete_capture(&self, source_id: &str, capture_id: &str) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM tasks WHERE source_id = ? AND capture_id = ?")
@@ -1434,6 +1453,7 @@ impl Database {
             .bind(capture_id)
             .execute(tx.as_mut())
             .await?;
+        self.delete_capture_fts_tx(&mut tx, capture_id).await?;
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1456,43 +1476,45 @@ impl Database {
 
     /// Soft-delete one active capture within `source_id` by stamping
     /// `deleted_at` (`YYYY-MM-DDTHH:MM:SS`); hides it and every task linked
-    /// to it from the active lists and search. `false` when the row is
-    /// absent, foreign-sourced, or already trashed.
+    /// to it from the active lists and search. The capture's expanded FTS row
+    /// (ADR-0109 Phase 1) is removed in the same transaction. `false` when
+    /// the row is absent, foreign-sourced, or already trashed.
     pub async fn trash_capture(
         &self,
         source_id: &str,
         capture_id: &str,
         deleted_at: &str,
     ) -> Result<bool, DbError> {
-        let result = sqlx::query(
-            "UPDATE captures SET deleted_at = ? WHERE source_id = ? AND capture_id = ? \
-             AND deleted_at IS NULL",
-        )
-        .bind(deleted_at)
-        .bind(source_id)
-        .bind(capture_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let changed = self
+            .trash_capture_tx(&mut tx, source_id, capture_id, deleted_at)
+            .await?;
+        if changed {
+            self.delete_capture_fts_tx(&mut tx, capture_id).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Clear the soft-delete stamp of one trashed capture within
     /// `source_id`, bringing it and its linked tasks back into the active
-    /// lists and search. `false` when the row is absent or not trashed.
+    /// lists and search. The capture's expanded FTS row (ADR-0109 Phase 1)
+    /// is rebuilt in the same transaction. `false` when the row is absent or
+    /// not trashed.
     pub async fn restore_capture(
         &self,
         source_id: &str,
         capture_id: &str,
     ) -> Result<bool, DbError> {
-        let result = sqlx::query(
-            "UPDATE captures SET deleted_at = NULL WHERE source_id = ? AND capture_id = ? \
-             AND deleted_at IS NOT NULL",
-        )
-        .bind(source_id)
-        .bind(capture_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let changed = self
+            .restore_capture_tx(&mut tx, source_id, capture_id)
+            .await?;
+        if changed {
+            self.refresh_capture_fts_tx(&mut tx, capture_id).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Permanently remove one capture (trashed or not) within `source_id`
@@ -1524,9 +1546,9 @@ impl Database {
         Ok(rows)
     }
 
-    /// Update a capture's title and body within `source_id`; the FTS
-    /// trigger rebuilds the search row from the new text. `false` when the
-    /// row is absent or foreign-sourced.
+    /// Update a capture's title and body within `source_id`; the expanded FTS
+    /// row (ADR-0109 Phase 1) is rebuilt in the same transaction. `false` when
+    /// the row is absent or foreign-sourced.
     pub async fn update_capture_content(
         &self,
         source_id: &str,
@@ -1534,16 +1556,15 @@ impl Database {
         title: &str,
         body: &str,
     ) -> Result<bool, DbError> {
-        let result = sqlx::query(
-            "UPDATE captures SET title = ?, body = ? WHERE source_id = ? AND capture_id = ?",
-        )
-        .bind(title)
-        .bind(body)
-        .bind(source_id)
-        .bind(capture_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let changed = self
+            .update_capture_content_tx(&mut tx, source_id, capture_id, title, body)
+            .await?;
+        if changed {
+            self.refresh_capture_fts_tx(&mut tx, capture_id).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     // -- tasks ---------------------------------------------------------------
@@ -2064,13 +2085,21 @@ impl Database {
     // -- source cleanup --------------------------------------------------------
 
     /// Delete every entity row and queued change belonging to `source_id`
-    /// (FTS rows go via triggers; settings and workspace sources stay).
-    /// When clearing the local workspace, also wipe the peer-sync event log
-    /// and per-peer resume cursors (`sync.cursor.*`) so a subsequent sync
-    /// re-applies peer history instead of skipping everything as duplicates
-    /// (`device_id` and `hlc.last` stay intact).
+    /// (expanded FTS rows are cleared explicitly for the source, then again
+    /// by the migration's AFTER DELETE trigger; settings and workspace
+    /// sources stay). When clearing the local workspace, also wipe the
+    /// peer-sync event log and per-peer resume cursors (`sync.cursor.*`) so a
+    /// subsequent sync re-applies peer history instead of skipping everything
+    /// as duplicates (`device_id` and `hlc.last` stay intact).
     pub async fn clear_source_data(&self, source_id: &str) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM captures_fts WHERE capture_id IN \
+             (SELECT capture_id FROM captures WHERE source_id = ?)",
+        )
+        .bind(source_id)
+        .execute(tx.as_mut())
+        .await?;
         for sql in [
             "DELETE FROM captures WHERE source_id = ?",
             "DELETE FROM tasks WHERE source_id = ?",
@@ -2375,8 +2404,8 @@ impl Database {
     }
 
     /// Transaction-scoped variant of [`Self::trash_capture`], so the Trash
-    /// stamp, the sync stamp, the HLC meta write, and the log event can
-    /// commit atomically.
+    /// stamp, the sync stamp, the HLC meta write, the log event, and the
+    /// expanded FTS row removal (ADR-0109 Phase 1) commit atomically.
     pub async fn trash_capture_tx(
         &self,
         tx: &mut SqliteTransaction<'_>,
@@ -2393,10 +2422,15 @@ impl Database {
         .bind(capture_id)
         .execute(tx.as_mut())
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        if changed {
+            self.delete_capture_fts_tx(tx, capture_id).await?;
+        }
+        Ok(changed)
     }
 
-    /// Transaction-scoped variant of [`Self::restore_capture`].
+    /// Transaction-scoped variant of [`Self::restore_capture`]; rebuilds the
+    /// capture's expanded FTS row (ADR-0109 Phase 1) in the same transaction.
     pub async fn restore_capture_tx(
         &self,
         tx: &mut SqliteTransaction<'_>,
@@ -2411,10 +2445,16 @@ impl Database {
         .bind(capture_id)
         .execute(tx.as_mut())
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        if changed {
+            self.refresh_capture_fts_tx(tx, capture_id).await?;
+        }
+        Ok(changed)
     }
 
-    /// Transaction-scoped variant of [`Self::update_capture_content`].
+    /// Transaction-scoped variant of [`Self::update_capture_content`];
+    /// rebuilds the capture's expanded FTS row (ADR-0109 Phase 1) in the
+    /// same transaction.
     pub async fn update_capture_content_tx(
         &self,
         tx: &mut SqliteTransaction<'_>,
@@ -2432,7 +2472,11 @@ impl Database {
         .bind(capture_id)
         .execute(tx.as_mut())
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        if changed {
+            self.refresh_capture_fts_tx(tx, capture_id).await?;
+        }
+        Ok(changed)
     }
 
     /// Transaction-scoped variant of [`Self::update_task`].
@@ -2547,7 +2591,8 @@ impl Database {
 
     /// Mark a row as a D8 tombstone stub (payload columns stay, matching
     /// mobile tombstones). `false` when the row is missing or already a
-    /// tombstone, so purge paths are idempotent.
+    /// tombstone, so purge paths are idempotent. Capture tombstones also
+    /// drop the expanded FTS row (ADR-0109 Phase 1) in the same transaction.
     pub async fn mark_tombstone_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
@@ -2572,12 +2617,19 @@ impl Database {
             .bind(entity_id)
             .execute(tx.as_mut())
             .await?;
-        Ok(result.rows_affected() > 0)
+        let marked = result.rows_affected() > 0;
+        if marked && kind == "capture" {
+            self.delete_capture_fts_tx(tx, entity_id).await?;
+        }
+        Ok(marked)
     }
 
     /// D7 (ADR-0005): write ONLY the AI-owned field group plus the fresh AI
     /// stamp. The USER stamp columns (`hlc`, `origin_device`) and all USER
-    /// fields stay untouched. `false` for missing or tombstoned rows.
+    /// fields stay untouched. The indexed AI fields (`summary`, `transcript`,
+    /// `image_caption`) refresh the capture's expanded FTS row (ADR-0109
+    /// Phase 1) in the same transaction. `false` for missing or tombstoned
+    /// rows.
     pub async fn update_capture_ai_fields_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
@@ -2599,7 +2651,11 @@ impl Database {
         .bind(capture_id)
         .execute(tx.as_mut())
         .await?;
-        Ok(result.rows_affected() > 0)
+        let updated = result.rows_affected() > 0;
+        if updated {
+            self.refresh_capture_fts_tx(tx, capture_id).await?;
+        }
+        Ok(updated)
     }
 
     /// Apply a peer-merged capture row (Phase B2/D6, ADR-0005 groups).
@@ -2611,6 +2667,8 @@ impl Database {
     /// image_caption, ai_status, ai_discarded_image, and the AI stamp
     /// columns) so a stale AI enrichment can never clobber a newer one (and
     /// vice versa). When a group loses, the local columns survive untouched.
+    /// The expanded FTS row (ADR-0109 Phase 1) is rebuilt in the same
+    /// transaction, so inbound peer applies are searchable immediately.
     pub async fn upsert_peer_capture_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
@@ -2695,6 +2753,10 @@ impl Database {
                 .await?;
             }
         }
+        // ADR-0109 Phase 1: the peer row (user OR AI group, trash/tombstone
+        // state included) lands in the expanded FTS index in the same
+        // transaction, so inbound PeerSync updates are searchable immediately.
+        self.refresh_capture_fts_tx(tx, spec.capture_id).await?;
         Ok(())
     }
 
@@ -2834,7 +2896,10 @@ impl Database {
     }
 
     /// Hard-remove one tombstone-stub row after its GC quorum is complete
-    /// (Phase B2/D8). Membership/link/relation children cascade via FK.
+    /// (Phase B2/D8). Membership/link/relation children cascade via FK. The
+    /// expanded FTS row (ADR-0109 Phase 1) is removed in the same
+    /// transaction for captures; the migration's AFTER DELETE trigger covers
+    /// the same cleanup.
     pub async fn delete_purged_tx(
         &self,
         tx: &mut sqlx::sqlite::SqliteTransaction<'_>,
@@ -2854,7 +2919,11 @@ impl Database {
             .bind(entity_id)
             .execute(tx.as_mut())
             .await?;
-        Ok(result.rows_affected() > 0)
+        let purged = result.rows_affected() > 0;
+        if purged && kind == "capture" {
+            self.delete_capture_fts_tx(tx, entity_id).await?;
+        }
+        Ok(purged)
     }
 
     /// Register or refresh one paired peer (public material only).

@@ -83,6 +83,16 @@ const MIGRATION_0007_SQL: sqlx::SqlStr = sqlx::SqlStr::from_static(include_str!(
 const MIGRATION_0008_SQL: sqlx::SqlStr =
     sqlx::SqlStr::from_static(include_str!("../../migrations/0008_sync_columns.sql"));
 
+/// Migration 0009 SQL — adopted verbatim (ADR-0109 Phase 1) from the mobile
+/// core's `0009_local_search_index.sql`: expanded `captures_fts` (transcript,
+/// image_caption, aggregated tags/links) with a single AFTER DELETE cleanup
+/// trigger replacing the old six-trigger set, plus the local-only
+/// `capture_embeddings` table (never synced, never in `backup.json`).
+/// Byte-parity against the sibling source is asserted by
+/// `migration_0009_matches_mobile_sibling_byte_for_byte` below.
+const MIGRATION_0009_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0009_local_search_index.sql"));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
@@ -143,6 +153,13 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0008_sync_columns"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0008_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                9,
+                std::borrow::Cow::Borrowed("0009_local_search_index"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0009_SQL.clone(),
                 false,
             ),
         ])
@@ -353,16 +370,21 @@ mod migration_tests {
     }
 
     #[tokio::test]
-    async fn fresh_database_migrates_through_0008() {
+    async fn fresh_database_migrates_through_0009() {
         let db = Database::connect_in_memory().await.unwrap();
         let pool = db.pool();
         assert_eq!(
             migration_versions(pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-            "fresh DB runs migrations 0001..0008"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "fresh DB runs migrations 0001..0009"
         );
 
-        for table in ["sync_events", "paired_devices", "vault_meta"] {
+        for table in [
+            "sync_events",
+            "paired_devices",
+            "vault_meta",
+            "capture_embeddings",
+        ] {
             assert!(has_table(pool, table).await, "missing table: {table}");
         }
         let capture_cols = column_names(pool, "captures").await;
@@ -423,12 +445,12 @@ mod migration_tests {
             .unwrap();
 
         // The embedded full migrator sees 0001..0007 already applied and adds
-        // only 0008 — the real desktop upgrade path.
+        // only 0008/0009 — the real desktop upgrade path.
         embedded_migrations().run(&pool).await.unwrap();
         assert_eq!(
             migration_versions(&pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-            "upgrade lands migration version 8"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "upgrade lands migration version 9"
         );
 
         let kept: Option<String> =
@@ -484,5 +506,155 @@ mod migration_tests {
             raw.as_bytes(),
             "desktop migrations/0008_sync_columns.sql drifted from the mobile core source"
         );
+    }
+
+    #[test]
+    fn migration_0009_matches_mobile_sibling_byte_for_byte() {
+        // ADR-0109 Phase 1: 0009 is adopted verbatim from the mobile core;
+        // this is the desktop-side tripwire for the shared FTS schema.
+        let sibling = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../essencia-mobile/crates/essencia-core/migrations/0009_local_search_index.sql");
+        let Ok(raw) = std::fs::read_to_string(&sibling) else {
+            eprintln!("skipping 0009 byte-parity: sibling migration not found at {sibling:?}");
+            return;
+        };
+        let embedded = include_str!("../../migrations/0009_local_search_index.sql");
+        assert_eq!(
+            embedded.as_bytes(),
+            raw.as_bytes(),
+            "desktop migrations/0009_local_search_index.sql drifted from the mobile core source"
+        );
+    }
+
+    /// Migrations 0001..0008 only — the pre-0009 state an upgraded desktop DB
+    /// would be in before this adoption lands.
+    fn pre_0009_migrator() -> sqlx::migrate::Migrator {
+        sqlx::migrate::Migrator::with_migrations(vec![
+            migration(1, "0001_initial", MIGRATION_0001_SQL.clone()),
+            migration(2, "0002_timestamps", MIGRATION_0002_SQL.clone()),
+            migration(3, "0003_capture_media_and_ai", MIGRATION_0003_SQL.clone()),
+            migration(4, "0004_capture_tags", MIGRATION_0004_SQL.clone()),
+            migration(
+                5,
+                "0005_drop_seeded_demo_events",
+                MIGRATION_0005_SQL.clone(),
+            ),
+            migration(6, "0006_capture_trash", MIGRATION_0006_SQL.clone()),
+            migration(
+                7,
+                "0007_drop_seeded_smart_collections",
+                MIGRATION_0007_SQL.clone(),
+            ),
+            migration(8, "0008_sync_columns", MIGRATION_0008_SQL.clone()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_0008_to_0009_backfills_expanded_fts() {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        pre_0009_migrator().run(&pool).await.unwrap();
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            "pre-upgrade DB sits at migration 0008"
+        );
+
+        // One active capture carrying every searchable field, one trashed,
+        // one tombstoned — only the active row may enter the new index.
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             transcript, image_caption) \
+             VALUES ('cap-full', 'local', 'note', 'Full row', 'sum line', 'body text', \
+             'spoken words', 'a caption')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO capture_tags (capture_id, tag) VALUES ('cap-full', 'alpha')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO capture_links (capture_id, url, title, domain, position) \
+             VALUES ('cap-full', 'https://example.com/p', 'Post', 'example.com', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             deleted_at) VALUES ('cap-trash', 'local', 'note', 'Trashed row', '', '', \
+             '2026-12-01T10:00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO captures (capture_id, source_id, kind, title, summary, body, \
+             deleted) VALUES ('cap-tomb', 'local', 'note', 'Tomb row', '', '', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The embedded full migrator sees 0001..0008 already applied and adds
+        // only 0009 — the real desktop upgrade path.
+        embedded_migrations().run(&pool).await.unwrap();
+        assert_eq!(
+            migration_versions(&pool).await,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "upgrade lands migration version 9"
+        );
+
+        let indexed: Vec<String> = sqlx::query_scalar::<_, String>(
+            "SELECT capture_id FROM captures_fts ORDER BY capture_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexed,
+            vec!["cap-full".to_owned()],
+            "0009 backfills active captures only"
+        );
+
+        let row = sqlx::query(
+            "SELECT title, summary, body, transcript, image_caption, tags, links \
+             FROM captures_fts WHERE capture_id = 'cap-full'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("title"), "Full row");
+        assert_eq!(row.get::<String, _>("summary"), "sum line");
+        assert_eq!(row.get::<String, _>("body"), "body text");
+        assert_eq!(row.get::<String, _>("transcript"), "spoken words");
+        assert_eq!(row.get::<String, _>("image_caption"), "a caption");
+        assert_eq!(row.get::<String, _>("tags"), "alpha");
+        assert_eq!(
+            row.get::<String, _>("links"),
+            "https://example.com/p Post example.com"
+        );
+
+        // The old six-trigger set is gone; only the AFTER DELETE cleanup
+        // trigger and the local-only embeddings table remain.
+        let triggers: Vec<String> = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'captures_fts%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(triggers, vec!["captures_fts_after_delete".to_owned()]);
+        assert!(has_table(&pool, "capture_embeddings").await);
+        pool.close().await;
     }
 }

@@ -1,5 +1,8 @@
-//! FTS5 search for the persistence layer: a pure query sanitizer/builder
-//! plus source-scoped BM25 search over `captures_fts` and `tasks_fts`.
+//! FTS5 search for the persistence layer: a pure query sanitizer/builder,
+//! source-scoped BM25 search over `captures_fts` and `tasks_fts`, and the
+//! transactional FTS maintenance helpers ([`Database::refresh_capture_fts_tx`]
+//! / [`Database::delete_capture_fts_tx`]) that own the expanded capture index
+//! since migration 0009 (ADR-0109 Phase 1) dropped the old trigger set.
 //!
 //! The sanitizer strips every non-alphanumeric character (quotes, FTS
 //! operators such as `AND`/`OR`/`NOT`/`NEAR`, `*`, `^`, `:`, `-`, brackets)
@@ -11,6 +14,7 @@
 
 use super::{Database, DbError};
 use sqlx::Row;
+use sqlx::sqlite::SqliteTransaction;
 
 /// MATCH query for `captures_fts`: prefix words joined by implicit AND, or
 /// `None` when the raw query contains no searchable words.
@@ -44,15 +48,16 @@ pub fn build_match_query(raw: &str) -> Option<String> {
     )
 }
 
-/// Source-scoped BM25 search over capture FTS rows; `capture_id` is an
-/// UNINDEXED column filtered directly, and best matches come first because
-/// bm25() scores are inverted (more negative is better). Trashed captures
-/// (`deleted_at` set) are excluded via the live `captures` row.
-pub const CAPTURE_SEARCH_SQL: &str = "SELECT capture_id FROM captures_fts \
-     WHERE captures_fts MATCH ? AND source_id = ? \
-     AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.source_id = captures_fts.source_id \
-     AND c.capture_id = captures_fts.capture_id \
-     AND (c.deleted_at IS NOT NULL OR c.deleted = 1)) \
+/// Source-scoped BM25 search over capture FTS rows. The expanded `captures_fts`
+/// (migration 0009, ADR-0109 Phase 1) carries no synced columns, so the live
+/// `captures` row is joined for `source_id` scoping and visibility: trashed
+/// (`deleted_at` set) and tombstoned (`deleted = 1`) captures are excluded.
+/// Best matches come first because bm25() scores are inverted (more negative
+/// is better).
+pub const CAPTURE_SEARCH_SQL: &str = "SELECT c.capture_id FROM captures_fts \
+     JOIN captures c ON c.capture_id = captures_fts.capture_id \
+     WHERE captures_fts MATCH ? AND c.source_id = ? \
+     AND c.deleted_at IS NULL AND c.deleted = 0 \
      ORDER BY bm25(captures_fts) ASC LIMIT ?";
 
 /// Source-scoped BM25 search over task FTS rows. Tasks whose linked capture
@@ -68,6 +73,60 @@ pub const TASK_SEARCH_SQL: &str = "SELECT task_id FROM tasks_fts \
      ORDER BY bm25(tasks_fts) ASC LIMIT ?";
 
 impl Database {
+    /// Rebuild one capture's expanded FTS5 row inside the caller's open
+    /// transaction (ADR-0109 Phase 1; migration 0009 dropped the old
+    /// six-trigger set, so ordinary writes are Rust-owned). The indexed row
+    /// always mirrors the final `captures` + `capture_tags` + `capture_links`
+    /// state, so callers must invoke it only after those rows are rewritten.
+    /// Tombstoned (`deleted = 1`) and trashed (`deleted_at` set) captures get
+    /// their row removed — matching the [`CAPTURE_SEARCH_SQL`] visibility
+    /// rule — and a restore/edit re-inserts it. Idempotent.
+    pub async fn refresh_capture_fts_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM captures_fts WHERE capture_id = ?")
+            .bind(capture_id)
+            .execute(tx.as_mut())
+            .await?;
+        // Mirrors the migration 0009 backfill: aggregate tags and links with
+        // the same grouping, fold NULLs, and index active rows only.
+        sqlx::query(
+            "INSERT INTO captures_fts (capture_id, title, summary, body, transcript, \
+             image_caption, tags, links) \
+             SELECT c.capture_id, c.title, c.summary, c.body, \
+                    COALESCE(c.transcript, ''), COALESCE(c.image_caption, ''), \
+                    (SELECT COALESCE(group_concat(tag, ' '), '') \
+                       FROM capture_tags WHERE capture_id = c.capture_id), \
+                    (SELECT COALESCE(group_concat(url || ' ' || title || ' ' || domain, ' '), '') \
+                       FROM capture_links WHERE capture_id = c.capture_id) \
+             FROM captures c \
+             WHERE c.capture_id = ? AND c.deleted = 0 AND c.deleted_at IS NULL",
+        )
+        .bind(capture_id)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(())
+    }
+
+    /// Remove one capture's FTS5 row inside the caller's open transaction
+    /// (ADR-0109 Phase 1). Used by trash/tombstone/purge paths that must
+    /// drop the capture from search immediately; the migration's AFTER
+    /// DELETE trigger already covers hard deletes, so this is belt-and-
+    /// braces and idempotent.
+    pub async fn delete_capture_fts_tx(
+        &self,
+        tx: &mut SqliteTransaction<'_>,
+        capture_id: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM captures_fts WHERE capture_id = ?")
+            .bind(capture_id)
+            .execute(tx.as_mut())
+            .await?;
+        Ok(())
+    }
+
     /// Search capture ids in `source_id` matching `query` (prefix words,
     /// BM25-ranked, best first). An unsanitable query returns no ids.
     pub async fn search_capture_ids(

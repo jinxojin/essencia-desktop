@@ -70,7 +70,7 @@ platform (cross-cutting, imported by services only)
      `#tag` chip row; clicking a chip opens Spotlight Search prefilled
      with that tag (`AppMessage::SearchByTag`).
 3. **`src/database` — persistence (Layer 3).** Local-first SQLite + FTS5
-   (`sqlx 0.9` + embedded migrations `0001`–`0008`, WAL mode, source-scoped
+   (`sqlx 0.9` + embedded migrations `0001`–`0009`, WAL mode, source-scoped
    workspace metadata). No UI, app, services, or integrations imports.
    Migration additions:
    - **`migrations/0004_capture_tags.sql`** — `capture_tags (capture_id,
@@ -86,6 +86,17 @@ platform (cross-cutting, imported by services only)
      `vault_meta` cursors, `paired_devices`, and the sealed `sync_events`
      log. Byte-identical to mobile's copy of the shared schema; `0001`–`0007`
      are never edited (additive only).
+    - **`migrations/0009_local_search_index.sql`** — ADR-0109 Phase 1, adopted
+     verbatim from the mobile core: `captures_fts` rebuilt with the full
+     searchable capture surface (transcript, image_caption, aggregated
+     tags/links, diacritic folding), the old six `captures_fts_after_*`
+     triggers replaced by a single AFTER DELETE cleanup trigger, and the
+     local-only `capture_embeddings` table (never synced, never in
+     `backup.json`). Expanded FTS rows are maintained transactionally by
+     `Database::refresh_capture_fts_tx` / `delete_capture_fts_tx` inside
+     `src/database` on every capture/tag/link/AI/peer/trash/restore/delete
+     write path. Byte-parity with the mobile source is asserted by
+     `migration_0009_matches_mobile_sibling_byte_for_byte`.
 4. **`src/integrations` — external world (Layer 4).** The `keyring 4.2` OS
    credential store for peer-sync identity, the offline synthetic `mock`
    provider, the managed-AI support modules, and the peer-sync transport.

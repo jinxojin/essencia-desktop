@@ -56,12 +56,10 @@ async fn migrations_create_expected_schema_and_seed_local_source() {
         "idx_tasks_remote",
         "idx_events_remote",
         "idx_collections_remote",
-        "captures_fts_after_insert",
-        "captures_fts_after_update",
+        // Migration 0009 (ADR-0109 Phase 1) replaced the old six
+        // captures_fts_after_* triggers with this single hard-delete cleanup.
         "captures_fts_after_delete",
-        "captures_fts_after_link_insert",
-        "captures_fts_after_link_delete",
-        "captures_fts_after_link_update",
+        "capture_embeddings",
         "tasks_fts_after_insert",
         "tasks_fts_after_update",
         "tasks_fts_after_delete",
@@ -255,7 +253,7 @@ async fn duplicate_remote_id_rejected_within_source_but_allowed_across() {
 }
 
 #[tokio::test]
-async fn fts_triggers_keep_captures_fts_in_sync_throughout_lifecycle() {
+async fn transactional_fts_maintenance_keeps_captures_fts_in_sync_throughout_lifecycle() {
     let db = mem_db().await;
     let mut capture = NewCapture::new("cap-live", LOCAL_SOURCE_ID, "note", "kaleidoscope alpha");
     capture.links = vec![NewLink {
@@ -273,7 +271,7 @@ async fn fts_triggers_keep_captures_fts_in_sync_throughout_lifecycle() {
     );
     assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 1);
 
-    // Links feed links_text: searchable via sanitized words.
+    // Links feed the indexed links column: searchable via sanitized words.
     assert_eq!(
         db.search_capture_ids(LOCAL_SOURCE_ID, "github", 10)
             .await
@@ -314,13 +312,15 @@ async fn fts_triggers_keep_captures_fts_in_sync_throughout_lifecycle() {
     );
     assert_eq!(fts_row_count(&db, "captures_fts", "cap-live").await, 1);
 
-    // Direct link delete rebuilds links_text.
-    sqlx::query("DELETE FROM capture_links WHERE capture_id = ? AND url = ?")
-        .bind("cap-live")
-        .bind("https://github.com/essencia")
-        .execute(db.pool())
+    // Link-set rewrite through the store write path rebuilds the indexed
+    // links column (migration 0009: ordinary writes are Rust-owned, the old
+    // capture_links triggers are gone).
+    let rewritten = NewCapture::new("cap-live", LOCAL_SOURCE_ID, "note", "heliotrope beta");
+    let mut tx = db.pool().begin().await.expect("begin");
+    db.update_capture_full_tx(&mut tx, &rewritten)
         .await
-        .expect("delete link");
+        .expect("rewrite links");
+    tx.commit().await.expect("commit");
     assert!(
         db.search_capture_ids(LOCAL_SOURCE_ID, "github", 10)
             .await
@@ -808,7 +808,7 @@ async fn restart_persistence_wal_and_busy_timeout() {
 }
 
 #[tokio::test]
-async fn fts_field_parity_covers_image_caption_kind_and_due_label() {
+async fn fts_field_parity_covers_image_caption_body_and_due_label() {
     let db = mem_db().await;
     db.upsert_workspace_source(&WorkspaceSource::for_mcp("p7", "MCP seven"))
         .await
@@ -843,9 +843,11 @@ async fn fts_field_parity_covers_image_caption_kind_and_due_label() {
         1
     );
 
-    // kind is searchable ('voice' matches only the voice capture's kind column).
+    // Body words are searchable and source-scoped (migration 0009 dropped
+    // the old indexed `kind` column from captures_fts).
     db.insert_capture(&NewCapture {
         audio_duration: Some("1:30".to_owned()),
+        body: "standup voice memo".to_owned(),
         ..NewCapture::new("cap-voice", LOCAL_SOURCE_ID, "voice", "Standup memo")
     })
     .await
@@ -853,24 +855,32 @@ async fn fts_field_parity_covers_image_caption_kind_and_due_label() {
     let voice_hits = db
         .search_capture_ids(LOCAL_SOURCE_ID, "voice", 10)
         .await
-        .expect("kind");
+        .expect("body");
     assert_eq!(voice_hits, vec!["cap-voice"]);
     assert!(
         db.search_capture_ids(mcp, "voice", 10)
             .await
-            .expect("kind mcp")
+            .expect("body mcp")
             .is_empty()
     );
 
-    // Capture UPDATE rebuilds the kind/image_caption columns (row stays searchable).
+    // Capture UPDATE rebuilds the indexed text columns (row stays searchable
+    // by its new title; the replaced body word leaves the index).
     db.update_capture(LOCAL_SOURCE_ID, "cap-voice", "Standup memo", "sum", "body")
         .await
         .expect("update");
     assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "standup", 10)
+            .await
+            .expect("title after update")
+            .len(),
+        1
+    );
+    assert!(
         db.search_capture_ids(LOCAL_SOURCE_ID, "voice", 10)
             .await
-            .expect("kind after update"),
-        vec!["cap-voice"]
+            .expect("stale body word gone")
+            .is_empty()
     );
 
     // Task due_label is searchable and re-indexed on update, scoped by source.
@@ -1105,7 +1115,7 @@ async fn migration_0007_drops_seeded_smart_collections_only() {
         .expect("0007 upgrades a database that already ran 0006");
     assert_eq!(
         migration_versions(&pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
 
     let survivors = sqlx::query_scalar::<_, String>(
@@ -1130,7 +1140,7 @@ async fn migration_0002_applies_on_fresh_database() {
     let db = mem_db().await;
     assert_eq!(
         migration_versions(db.pool()).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
     for (table, column) in [
         ("captures", "created_at"),
@@ -1199,7 +1209,7 @@ async fn migration_0002_upgrades_a_database_that_only_ran_0001() {
         .expect("0002 upgrades an already-migrated 0001 database");
     assert_eq!(
         migration_versions(&pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
 
     let db = crate::database::Database {
@@ -1743,5 +1753,310 @@ async fn update_capture_content_reindexes_fts_and_scopes_by_source() {
             .len(),
         1,
         "FTS row rebuilt: new title/body words are found"
+    );
+}
+
+// -- ADR-0109 Phase 1: expanded captures_fts (migration 0009) --------------
+
+#[tokio::test]
+async fn expanded_fts_indexes_transcript_caption_tags_and_links() {
+    let db = mem_db().await;
+    let mut capture = NewCapture::new("cap-expanded", LOCAL_SOURCE_ID, "note", "Base title");
+    capture.summary = "a summary".to_owned();
+    capture.body = "body content".to_owned();
+    capture.transcript = Some("quantum transcript".to_owned());
+    capture.image_caption = Some("screenshot blurb".to_owned());
+    capture.tags = vec!["telemetry".to_owned()];
+    capture.links = vec![NewLink {
+        url: "https://arxiv.org/abs/1".to_owned(),
+        title: "Preprint".to_owned(),
+        domain: "arxiv.org".to_owned(),
+    }];
+    db.insert_capture(&capture).await.expect("insert");
+    for word in ["quantum", "blurb", "telemetry", "arxiv", "preprint"] {
+        assert_eq!(
+            db.search_capture_ids(LOCAL_SOURCE_ID, word, 10)
+                .await
+                .expect("search"),
+            vec!["cap-expanded".to_owned()],
+            "word '{word}' must match the expanded FTS row"
+        );
+    }
+    // Column parity with the mobile 0009 schema.
+    let cols: Vec<String> = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM pragma_table_info('captures_fts') ORDER BY cid",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("fts columns");
+    assert_eq!(
+        cols,
+        vec![
+            "capture_id",
+            "title",
+            "summary",
+            "body",
+            "transcript",
+            "image_caption",
+            "tags",
+            "links"
+        ],
+        "captures_fts schema must mirror mobile 0009"
+    );
+}
+
+#[tokio::test]
+async fn expanded_fts_is_scoped_per_source() {
+    let db = mem_db().await;
+    db.upsert_workspace_source(&WorkspaceSource::for_mcp("iso", "Iso source"))
+        .await
+        .expect("mcp source");
+    for (id, source) in [
+        ("cap-iso-local", LOCAL_SOURCE_ID),
+        ("cap-iso-mcp", "mcp:iso"),
+    ] {
+        let mut capture = NewCapture::new(id, source, "note", "sharedword title");
+        capture.body = "sharedword body".to_owned();
+        db.insert_capture(&capture).await.expect("insert");
+    }
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "sharedword", 10)
+            .await
+            .expect("search"),
+        vec!["cap-iso-local".to_owned()]
+    );
+    assert_eq!(
+        db.search_capture_ids("mcp:iso", "sharedword", 10)
+            .await
+            .expect("search"),
+        vec!["cap-iso-mcp".to_owned()]
+    );
+    assert!(
+        db.search_capture_ids("mcp:none", "sharedword", 10)
+            .await
+            .expect("search")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn tag_replacement_refreshes_indexed_tags() {
+    let db = mem_db().await;
+    let mut capture = NewCapture::new("cap-tagx", LOCAL_SOURCE_ID, "note", "tagged quark");
+    capture.tags = vec!["oldtag".to_owned()];
+    db.insert_capture(&capture).await.expect("insert");
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "oldtag", 10)
+            .await
+            .expect("search"),
+        vec!["cap-tagx".to_owned()]
+    );
+    db.replace_capture_tags("cap-tagx", &["newtag".to_owned()])
+        .await
+        .expect("replace");
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "oldtag", 10)
+            .await
+            .expect("search")
+            .is_empty(),
+        "removed tag word is gone from the index"
+    );
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "newtag", 10)
+            .await
+            .expect("search"),
+        vec!["cap-tagx".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn trash_and_restore_toggle_fts_visibility() {
+    let db = mem_db().await;
+    let mut capture = NewCapture::new("cap-trx", LOCAL_SOURCE_ID, "note", "reversible quark");
+    capture.transcript = Some("spoken quark".to_owned());
+    db.insert_capture(&capture).await.expect("insert");
+    assert!(
+        db.trash_capture(LOCAL_SOURCE_ID, "cap-trx", "2026-12-27T10:00:00")
+            .await
+            .expect("trash")
+    );
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-trx").await, 0);
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "quark", 10)
+            .await
+            .expect("search")
+            .is_empty(),
+        "trashed capture leaves search"
+    );
+    assert!(
+        db.restore_capture(LOCAL_SOURCE_ID, "cap-trx")
+            .await
+            .expect("restore")
+    );
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-trx").await, 1);
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "quark", 10)
+            .await
+            .expect("search"),
+        vec!["cap-trx".to_owned()],
+        "restored capture is re-indexed"
+    );
+}
+
+#[tokio::test]
+async fn tombstone_purge_and_source_clear_drop_fts_rows() {
+    let db = mem_db().await;
+    db.insert_capture(&NewCapture::new(
+        "cap-tomb-x",
+        LOCAL_SOURCE_ID,
+        "note",
+        "tombstone quark",
+    ))
+    .await
+    .expect("insert");
+    let mut tx = db.pool().begin().await.expect("tx");
+    assert!(
+        db.mark_tombstone_tx(
+            &mut tx,
+            "capture",
+            LOCAL_SOURCE_ID,
+            "cap-tomb-x",
+            "h1",
+            "dev"
+        )
+        .await
+        .expect("tombstone")
+    );
+    tx.commit().await.expect("commit");
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-tomb-x").await, 0);
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "quark", 10)
+            .await
+            .expect("search")
+            .is_empty(),
+        "tombstoned capture leaves search"
+    );
+    let mut tx = db.pool().begin().await.expect("tx");
+    assert!(
+        db.delete_purged_tx(&mut tx, "capture", LOCAL_SOURCE_ID, "cap-tomb-x")
+            .await
+            .expect("purge")
+    );
+    tx.commit().await.expect("commit");
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-tomb-x").await, 0);
+
+    db.insert_capture(&NewCapture::new(
+        "cap-clear-x",
+        LOCAL_SOURCE_ID,
+        "note",
+        "clearable quark",
+    ))
+    .await
+    .expect("insert");
+    db.clear_source_data(LOCAL_SOURCE_ID).await.expect("clear");
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-clear-x").await, 0);
+}
+
+#[tokio::test]
+async fn peer_capture_apply_updates_fts_immediately() {
+    let db = mem_db().await;
+    let tags: Vec<String> = vec!["peertag".to_owned()];
+    let links: Vec<(String, String, String)> = vec![(
+        "https://peer.example/doc".to_owned(),
+        "Peer doc".to_owned(),
+        "peer.example".to_owned(),
+    )];
+    let mut spec = PeerCaptureRow {
+        capture_id: "cap-peer-x",
+        kind: "note",
+        title: "peer quark",
+        summary: "peer summary",
+        body: "peer body",
+        created_at: None,
+        audio_duration: None,
+        image_caption: None,
+        image_asset: None,
+        audio_asset: None,
+        transcript: Some("zeta transcript quark"),
+        ai_status: "done",
+        ai_discarded_image: false,
+        trashed_at: None,
+        hlc: "h-peer",
+        origin_device: "dev-peer",
+        ai_hlc: None,
+        ai_origin_device: None,
+        deleted: false,
+        tags: &tags,
+        links: &links,
+        collection_ids: &[],
+    };
+    let mut tx = db.pool().begin().await.expect("tx");
+    db.upsert_peer_capture_tx(&mut tx, &spec, true, true)
+        .await
+        .expect("peer apply");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "quark", 10)
+            .await
+            .expect("search"),
+        vec!["cap-peer-x".to_owned()]
+    );
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "peertag", 10)
+            .await
+            .expect("search"),
+        vec!["cap-peer-x".to_owned()]
+    );
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "peer.example", 10)
+            .await
+            .expect("search"),
+        vec!["cap-peer-x".to_owned()]
+    );
+    assert_eq!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "zeta", 10)
+            .await
+            .expect("search"),
+        vec!["cap-peer-x".to_owned()],
+        "transcript is indexed on first apply"
+    );
+
+    // AI-only arrival (user_wins = false): the indexed transcript group
+    // refreshes in the same apply.
+    spec.transcript = Some("gluon transcript");
+    spec.summary = "ai summary";
+    let mut tx = db.pool().begin().await.expect("tx");
+    db.upsert_peer_capture_tx(&mut tx, &spec, false, true)
+        .await
+        .expect("ai apply");
+    tx.commit().await.expect("commit");
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "gluon", 10)
+            .await
+            .expect("search")
+            .contains(&"cap-peer-x".to_owned()),
+        "AI-enriched transcript is searchable immediately"
+    );
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "zeta", 10)
+            .await
+            .expect("search")
+            .is_empty(),
+        "stale transcript words are replaced, not appended"
+    );
+
+    // Trash arrival: the row leaves the index in the same apply.
+    spec.trashed_at = Some("2026-12-27T11:00:00");
+    let mut tx = db.pool().begin().await.expect("tx");
+    db.upsert_peer_capture_tx(&mut tx, &spec, true, false)
+        .await
+        .expect("trash apply");
+    tx.commit().await.expect("commit");
+    assert_eq!(fts_row_count(&db, "captures_fts", "cap-peer-x").await, 0);
+    assert!(
+        db.search_capture_ids(LOCAL_SOURCE_ID, "gluon", 10)
+            .await
+            .expect("search")
+            .is_empty()
     );
 }
