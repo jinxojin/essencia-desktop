@@ -12,6 +12,7 @@ pub mod for_you;
 pub mod handlers;
 pub mod ipc_runtime;
 pub mod lan_listener;
+pub mod meeting;
 pub mod queries;
 pub mod reminders;
 pub mod store_runtime;
@@ -61,7 +62,7 @@ pub use queries::{
     ScheduleEntry, ShareFormat, captures_in_collection, filtered_captures,
     format_capture_share_text, format_collection_share_text, library_filtered_captures,
     library_source_counts, open_task_count, related_captures, search_captures, search_tasks,
-    selected_capture, task_hidden_by_trash, tasks_for_capture, todays_schedule,
+    selected_capture, tape_capture_count, task_hidden_by_trash, tasks_for_capture, todays_schedule,
     todays_schedule_for_state, trash_days_remaining, visible_tasks,
 };
 pub use reminders::{
@@ -70,6 +71,8 @@ pub use reminders::{
     task_reminders_toast_text,
 };
 pub use store_runtime::StoreRuntime;
+
+pub use meeting::{MeetingPhase, MeetingState};
 // Managed-AI vocabulary re-exported for Layer 2: the Settings Hardware &
 // Model Manager (Milestone C3) dispatches preset/download messages whose
 // payloads are these service enums, without importing `crate::services`.
@@ -298,7 +301,13 @@ pub enum CaptureMessage {
     /// when unknown).
     DeleteCollection(String),
     /// Narrow the Library grid to a capture kind (`None` = All kinds).
+    /// Mutually exclusive with the Tape filter: picking a kind disarms it.
     SelectLibraryFilter(Option<CaptureKind>),
+    /// Toggle the Library Tape filter (Tape Mode slice 4): keeps only
+    /// captures carrying the invariant tape tag (canonical `tape` or the
+    /// legacy `meeting` read-compat spelling). Mutually exclusive with the
+    /// kind filter: arming it clears the kind selection.
+    ToggleLibraryTapeFilter,
     /// Open or close the Quick Capture modal dialog.
     ToggleQuickCapture,
     /// Cycle the focused Quick Capture input field (Tab forward, Shift+Tab
@@ -407,6 +416,51 @@ pub enum CaptureMessage {
     /// Result of `MediaAudioPlay`: the opened WAV's length in ms, or a
     /// failure reason that clears playback state honestly.
     AudioPlaybackReady(Result<u64, String>),
+    /// Open the Tape Mode overlay and start the streaming recorder
+    /// immediately (emits `MediaMeetingStart`).
+    OpenMeetingRecorder,
+    /// Close the Tape overlay: an active recording past 5 s is never
+    /// silently discarded (the close is ignored), a shorter take drops its
+    /// draft; an idle session just unmounts the overlay.
+    CloseMeetingRecorder,
+    /// Toggle pause/resume of the active tape recording (`MediaMeetingPause`
+    /// / `MediaMeetingResume`).
+    ToggleMeetingPause,
+    /// Append a bare `[MM:SS]` marker line at the current elapsed position
+    /// to the tape body draft (M / Ctrl+M hotkeys).
+    AddMeetingMarker,
+    /// Replace the tape title draft.
+    MeetingTitleChanged(String),
+    /// Replace the tape body draft (marker lines included; legacy free text
+    /// still parses through the marker helpers).
+    MeetingBodyChanged(String),
+    /// Stop the tape recording, keep the draft, and create the tape
+    /// capture queued for Map-Reduce AI processing.
+    SaveMeetingRecording,
+    /// Stop the tape recording and delete the draft (nothing is kept).
+    /// Takes longer than 5 s arm a two-step confirmation first: the first
+    /// press only sets `MeetingState::confirm_discard`; a second press
+    /// (Confirm discard) executes the drop.
+    DiscardMeetingRecording,
+    /// Cancel the armed two-step discard confirmation (inline Cancel next
+    /// to Confirm discard): the draft and the live recording are untouched.
+    CancelMeetingDiscard,
+    /// Result of `MediaMeetingStart`.
+    MeetingRecordingStarted(Result<(), String>),
+    /// Result of `MediaMeetingStop`: a kept draft starts AI processing.
+    MeetingRecordingStopped {
+        result: Result<Box<RecordedVoiceClip>, String>,
+        discard: bool,
+    },
+    /// Jump the active voice memo playback to an absolute position — the
+    /// clickable `[MM:SS]` marker path (emits `MediaAudioSeekMs` when a
+    /// player is loaded, else `MediaAudioPlayAt`).
+    AudioSeekToMs {
+        /// Capture the memo belongs to (state bookkeeping).
+        capture_id: String,
+        /// Target position in ms from the start of the memo.
+        position_ms: u64,
+    },
 }
 
 /// Ai-domain message payloads.
@@ -1001,6 +1055,34 @@ pub enum CaptureEffect {
     MediaAudioSeek { fraction: f32 },
     /// Stop and release the inline voice memo player (output device freed).
     MediaAudioStop,
+    /// Start the streaming Tape recorder writing `<media dir>/{stem}.wav`
+    /// (mobile ADR-0111 parity: pause/resume, crash-safe header).
+    MediaMeetingStart {
+        /// File stem for the produced WAV draft.
+        stem: String,
+    },
+    /// Pause the active tape recording (header flushes, clock freezes).
+    MediaMeetingPause,
+    /// Resume the paused tape recording.
+    MediaMeetingResume,
+    /// Stop the tape recording; `discard` deletes the draft.
+    MediaMeetingStop {
+        /// `true` drops the draft instead of keeping it.
+        discard: bool,
+    },
+    /// Open a saved WAV memo and start playback from `start_position_ms` —
+    /// the marker-seek path that survives the open-race worker seed.
+    MediaAudioPlayAt {
+        /// WAV path to open.
+        path: String,
+        /// Playback start position in ms.
+        start_position_ms: u64,
+    },
+    /// Jump the active memo player to an absolute position in ms.
+    MediaAudioSeekMs {
+        /// Target position in ms from the start of the memo.
+        position_ms: u64,
+    },
 }
 
 /// Ai-domain effect payloads.
@@ -1030,6 +1112,9 @@ pub enum AiEffect {
         config: Box<AiConfigData>,
         /// Managed runtime configuration snapshot at emit time (C2).
         managed: Box<ManagedAiConfigData>,
+        /// Tape Mode capture (mobile ADR-0111 parity): forces the chunked
+        /// Map-Reduce pipeline even for a short transcript.
+        is_meeting: bool,
     },
     /// Cooperatively cancel the tracked Local AI job for one capture: the
     /// runtime flips the job's shared `Arc<AtomicBool>` cancellation flag so
@@ -1357,7 +1442,13 @@ impl AppEffect {
                 | CaptureEffect::MediaAudioPause
                 | CaptureEffect::MediaAudioResume
                 | CaptureEffect::MediaAudioSeek { .. }
-                | CaptureEffect::MediaAudioStop,
+                | CaptureEffect::MediaAudioStop
+                | CaptureEffect::MediaMeetingStart { .. }
+                | CaptureEffect::MediaMeetingPause
+                | CaptureEffect::MediaMeetingResume
+                | CaptureEffect::MediaMeetingStop { .. }
+                | CaptureEffect::MediaAudioPlayAt { .. }
+                | CaptureEffect::MediaAudioSeekMs { .. },
             )
             | Self::Ai(
                 AiEffect::AiProcessCapture { .. }
@@ -1433,6 +1524,12 @@ impl AppEffect {
                         | CaptureEffect::MediaAudioResume
                         | CaptureEffect::MediaAudioSeek { .. }
                         | CaptureEffect::MediaAudioStop
+                        | CaptureEffect::MediaMeetingStart { .. }
+                        | CaptureEffect::MediaMeetingPause
+                        | CaptureEffect::MediaMeetingResume
+                        | CaptureEffect::MediaMeetingStop { .. }
+                        | CaptureEffect::MediaAudioPlayAt { .. }
+                        | CaptureEffect::MediaAudioSeekMs { .. }
                 )
         )
     }
@@ -1729,8 +1826,13 @@ pub struct AppState {
     pub quick_capture_field: QuickCaptureField,
     /// Grouped SearchOverlayState state.
     pub search_overlay: SearchOverlayState,
-    /// Library kind-filter chip (`None` shows every kind).
+    /// Library kind-filter chip (`None` shows every kind). Mutually
+    /// exclusive with `library_tape_filter`.
     pub library_filter: Option<CaptureKind>,
+    /// Library Tape filter armed (Tape Mode slice 4): the grid keeps only
+    /// captures whose tags match the invariant tape tag (`is_tape_tag` —
+    /// canonical `tape` or the legacy `meeting` read-compat spelling).
+    pub library_tape_filter: bool,
     /// For You filter pill (`None` = the full partitioned home: Overdue,
     /// Today, Upcoming). A selected bucket shows only that bucket's section.
     pub for_you_bucket: Option<ForYouBucket>,
@@ -1776,6 +1878,11 @@ pub struct AppState {
     /// Opened image lightbox modal (Slice 2B), if any — rendered above
     /// every other overlay and dismissed by Esc/backdrop/`×`.
     pub image_lightbox: Option<ImageLightboxState>,
+    /// Tape Mode overlay session (mobile ADR-0111 parity).
+    pub meeting: MeetingState,
+    /// Live Local AI stage progress `(stage, completed, total)` mirrored
+    /// from [`AiRuntime`] per frame while a job runs (inspector badge).
+    pub live_ai_progress: Option<(String, u64, u64)>,
     /// Trash captures (`deleted_at` set), newest trashed first — never part
     /// of [`AppState::captures`] (Slice 2).
     pub trashed_captures: Vec<Capture>,
@@ -1854,6 +1961,9 @@ pub const AI_STATUS_IDLE: &str = crate::services::DEFAULT_AI_STATUS;
 
 /// Fallback title for a voice capture recorded without a typed title.
 pub const VOICE_CAPTURE_TITLE: &str = "Voice memo";
+/// Fallback title for a Tape Mode capture saved without a typed title
+/// (Tape Mode slice 4 rebrand: the saved title reads "Tape").
+pub const TAPE_CAPTURE_TITLE: &str = "Tape";
 
 /// Honest status line once the real SQLite workspace has been loaded.
 pub fn store_status(db_location: &str) -> String {
@@ -1921,6 +2031,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         quick_capture_field: QuickCaptureField::Title,
         search_overlay: SearchOverlayState::default(),
         library_filter: None,
+        library_tape_filter: false,
         for_you_bucket: None,
         quick_capture_open: false,
         sidebar_mode: SidebarMode::Docked,
@@ -1939,6 +2050,8 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         backup: BackupState::default(),
         audio_playback: AudioPlaybackState::default(),
         image_lightbox: None,
+        meeting: MeetingState::default(),
+        live_ai_progress: None,
         trashed_captures: Vec::new(),
         confirming_empty_trash: false,
         confirming_permanent_delete_id: None,

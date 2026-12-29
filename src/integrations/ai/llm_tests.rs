@@ -2,14 +2,20 @@
 //! (Tier 3 split; `use super::*` resolves against the parent module).
 
 use super::{
-    GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, VISION_GATE_PROMPT, VisionGateResult,
-    apply_vision_gate, bearer_header_value, capture_extraction_response_format, chat_payload,
-    check_llm_health, extract_capture, extract_json_object, format_http_error,
-    format_llm_health_detail, image_only_discarded_extraction, llm_auth_headers,
-    lock_text_only_extraction, parse_llm_json, parse_model_ids, parse_vision_json, redact_secret,
-    retriable_rejection, should_retry_text_only, sniff_image_mime, stage2_extraction,
-    strip_image_context_labels, user_references_visual, vision_gate_response_format,
-    vision_gate_user_content,
+    EXTRACTION_JSON_SCHEMA, MEETING_MAP_JSON_SCHEMA, MEETING_MAP_PROMPT,
+    MEETING_REDUCE_JSON_SCHEMA, MEETING_REDUCE_PROMPT, TAPE_CLASSIFY_JSON_SCHEMA,
+    TAPE_CLASSIFY_PROMPT, TapeKind, json_schema_for_system_prompt, meeting_map_response_format,
+    meeting_reduce_response_format, tape_map_prompt, tape_reduce_prompt,
+};
+use super::{
+    GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, VISION_GATE_JSON_SCHEMA,
+    VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate, bearer_header_value,
+    capture_extraction_response_format, chat_payload, check_llm_health, extract_capture,
+    extract_json_object, format_http_error, format_llm_health_detail,
+    image_only_discarded_extraction, llm_auth_headers, lock_text_only_extraction, parse_llm_json,
+    parse_model_ids, parse_vision_json, redact_secret, retriable_rejection, should_retry_text_only,
+    sniff_image_mime, stage2_extraction, strip_image_context_labels, user_references_visual,
+    vision_gate_response_format, vision_gate_user_content,
 };
 use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -1372,4 +1378,115 @@ async fn bearer_header_sent_only_when_api_key_configured() {
         seen[3], None,
         "blank key omits the header on /chat/completions"
     );
+}
+
+#[test]
+fn llm_json_schemas_parse_as_valid_json() {
+    // Every schema constant must be valid JSON (contract gate): parse each
+    // one and spot-check the Tape Mode slice 1 unified key_points keys.
+    for schema in [
+        EXTRACTION_JSON_SCHEMA,
+        VISION_GATE_JSON_SCHEMA,
+        TAPE_CLASSIFY_JSON_SCHEMA,
+        MEETING_MAP_JSON_SCHEMA,
+        MEETING_REDUCE_JSON_SCHEMA,
+    ] {
+        let parsed: serde_json::Value = serde_json::from_str(schema).expect("schema JSON");
+        assert_eq!(parsed["type"], "object");
+        assert_eq!(parsed["additionalProperties"], false);
+    }
+    // Unified key_points schemas: no legacy decisions/key_decisions keys.
+    for schema in [MEETING_MAP_JSON_SCHEMA, MEETING_REDUCE_JSON_SCHEMA] {
+        let parsed: serde_json::Value = serde_json::from_str(schema).expect("schema JSON");
+        let required = parsed["required"].as_array().expect("required");
+        assert!(required.iter().any(|key| key == "key_points"));
+        assert!(
+            !required
+                .iter()
+                .any(|key| key == "decisions" || key == "key_decisions")
+        );
+    }
+    // The strict response formats mirror the shared schema strings.
+    let map: serde_json::Value = serde_json::from_str(MEETING_MAP_JSON_SCHEMA).expect("map schema");
+    assert_eq!(
+        meeting_map_response_format()["json_schema"]["schema"],
+        map,
+        "map response format must mirror MEETING_MAP_JSON_SCHEMA"
+    );
+    let reduce: serde_json::Value =
+        serde_json::from_str(MEETING_REDUCE_JSON_SCHEMA).expect("reduce schema");
+    assert_eq!(
+        meeting_reduce_response_format()["json_schema"]["schema"],
+        reduce,
+        "reduce response format must mirror MEETING_REDUCE_JSON_SCHEMA"
+    );
+}
+
+#[test]
+fn tape_prompts_and_schemas_cover_all_four_kinds() {
+    // Classifier schema: strict single-key object with the four kinds.
+    let classify: serde_json::Value =
+        serde_json::from_str(TAPE_CLASSIFY_JSON_SCHEMA).expect("classify schema JSON");
+    assert_eq!(classify["additionalProperties"], false);
+    let kinds = classify["properties"]["kind"]["enum"]
+        .as_array()
+        .expect("enum");
+    assert_eq!(
+        kinds,
+        &vec![
+            serde_json::json!("meeting"),
+            serde_json::json!("lecture"),
+            serde_json::json!("interview"),
+            serde_json::json!("general"),
+        ]
+    );
+
+    // Every prompt selects its schema, and every variant carries the
+    // Marked moments emphasis rule.
+    for kind in [
+        TapeKind::Meeting,
+        TapeKind::Lecture,
+        TapeKind::Interview,
+        TapeKind::General,
+    ] {
+        assert_eq!(
+            json_schema_for_system_prompt(&tape_map_prompt(kind)),
+            Some(MEETING_MAP_JSON_SCHEMA),
+            "map {kind:?}"
+        );
+        assert_eq!(
+            json_schema_for_system_prompt(&tape_reduce_prompt(kind)),
+            Some(MEETING_REDUCE_JSON_SCHEMA),
+            "reduce {kind:?}"
+        );
+        assert!(tape_map_prompt(kind).contains("Marked moments:"));
+        assert!(tape_reduce_prompt(kind).contains("Marked moments:"));
+        assert!(tape_map_prompt(kind).contains("key_points"));
+        assert!(tape_reduce_prompt(kind).contains("key_points"));
+    }
+    assert_eq!(
+        json_schema_for_system_prompt(TAPE_CLASSIFY_PROMPT),
+        Some(TAPE_CLASSIFY_JSON_SCHEMA)
+    );
+    // The Meeting variants stay byte-identical to the legacy aliases.
+    assert_eq!(tape_map_prompt(TapeKind::Meeting), MEETING_MAP_PROMPT);
+    assert_eq!(tape_reduce_prompt(TapeKind::Meeting), MEETING_REDUCE_PROMPT);
+    // The kinds differ where it matters.
+    assert!(tape_map_prompt(TapeKind::Lecture).contains("lecture transcript"));
+    assert!(tape_map_prompt(TapeKind::Interview).contains("interview transcript"));
+    assert!(tape_map_prompt(TapeKind::General).contains("recording transcript"));
+    assert!(
+        tape_reduce_prompt(TapeKind::Lecture).contains("Key concepts")
+            || tape_reduce_prompt(TapeKind::Lecture).contains("lecture")
+    );
+    // Pre-existing routing stays intact.
+    assert_eq!(
+        json_schema_for_system_prompt(VISION_GATE_PROMPT),
+        Some(VISION_GATE_JSON_SCHEMA)
+    );
+    assert_eq!(
+        json_schema_for_system_prompt(SYSTEM_PROMPT),
+        Some(EXTRACTION_JSON_SCHEMA)
+    );
+    assert_eq!(json_schema_for_system_prompt("custom"), None);
 }

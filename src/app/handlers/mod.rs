@@ -6,6 +6,7 @@ mod ai;
 mod backup;
 mod captures;
 mod hotkeys;
+mod meeting;
 mod peer_sync;
 
 const MAX_NAV_HISTORY: usize = 64;
@@ -100,7 +101,12 @@ fn clear_pending_confirmations(state: &mut AppState) {
 pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     match message {
-        AppMessage::Capture(message) => return captures::update(state, message),
+        AppMessage::Capture(message) => {
+            if meeting::is_meeting_message(&message) {
+                return meeting::update(state, message);
+            }
+            return captures::update(state, message);
+        }
         AppMessage::Ai(message) => return ai::update(state, message),
         AppMessage::PeerSync(message) => return peer_sync::update(state, message),
         AppMessage::Hotkey(message) => return hotkeys::update(state, message),
@@ -266,7 +272,23 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
             state.search_overlay.search_selected_index = 0;
             state.quick_capture_field = QuickCaptureField::Title;
-            if state.context_menu.is_some() {
+            if state.meeting.open {
+                // Top Esc tier: the Meeting overlay floats above every
+                // other overlay. An active recording past the 5 s
+                // threshold is never silently discarded — the close is
+                // ignored and the user must Save or Discard explicitly.
+                if state.meeting.recording_active() {
+                    if state.meeting.elapsed_ms > meeting::MEETING_ESC_DISCARD_THRESHOLD_MS {
+                        debug!("meeting close ignored: active recording protected");
+                        return effects;
+                    }
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStop {
+                        discard: true,
+                    }));
+                }
+                state.meeting.reset();
+                debug!("meeting overlay closed via Esc");
+            } else if state.context_menu.is_some() {
                 // Top Esc tier: a right-click context menu floats above every
                 // other overlay, so the first Esc closes only the menu.
                 state.context_menu = None;

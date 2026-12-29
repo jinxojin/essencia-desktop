@@ -186,6 +186,27 @@ byte-compatible.
 - **Quick Capture** — Essential Key modal (`Ctrl/Cmd+N` tap = screen grab +
   note bar; hold = voice; `Ctrl+Shift+R` = long voice), with relevance-aware
   screen discard and local AI processing.
+- **Tape Mode** (mobile ADR-0111 §9 parity) — the Library `Tape` filter
+  pill (superscript count matches the canonical `tape` tag and the legacy
+  `meeting` read-compat spelling) and the `Record tape` chip — the latter
+  opens the recorder overlay: a phase-gated status pill (Signal Red only while
+  recording, muted for idle READY / PAUSED), `MM:SS` clock, and segmented
+  RMS meter fed by a streaming 16 kHz WAV writer (header patched every 5 s,
+  so a killed process loses at most 5 s). Pause/Resume freezes the take;
+  the `Add marker` button or `M`/`Ctrl+M` drop bare `[MM:SS]` marker lines
+  shown in the overlay's read-only stamp strip. Save keeps a canonical
+  `tape`-tagged capture and routes it through chunked Whisper
+  transcription, a marker-agnostic `TapeKind` classifier (meeting /
+  lecture / interview / general, fail-open to general) that picks one of
+  four Map-Reduce prompt variants on one `key_points` schema, and an
+  honest fallback that never drops the transcript or markers (the
+  inspector badge shows live `AI <stage> n/m` progress). `Esc` never
+  silently discards a take older than 5 s, and Discard on such a take asks
+  a two-step inline confirm (Cancel / Confirm discard) first — only Save,
+  the confirmed Discard, or the guarded close ends it. In the inspector,
+  the take's markers ride above the plain body as clickable seek pills
+  (raw marker lines stripped from the display, saved verbatim) and
+  transcript stamps stay clickable seek buttons.
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.

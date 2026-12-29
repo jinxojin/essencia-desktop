@@ -22,6 +22,8 @@ fn offline_fallback_resolves_a_natural_due_utterance() {
         audio_path: None,
 
         cancellation: None,
+
+        ..Default::default()
     };
     let output = fallback_process(&input, fixed_now());
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
@@ -45,6 +47,8 @@ fn fallback_without_a_due_phrase_keeps_a_clean_title() {
         audio_path: None,
 
         cancellation: None,
+
+        ..Default::default()
     };
     let output = fallback_process(&input, fixed_now());
     assert_eq!(output.title, "Water the plants");
@@ -130,6 +134,8 @@ async fn unreachable_local_ai_falls_back_and_keeps_the_screenshot() {
         audio_path: None,
 
         cancellation: None,
+
+        ..Default::default()
     };
     let output = processor.process(input).await;
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
@@ -151,6 +157,8 @@ async fn extraction_tags_propagate_normalized_into_the_output() {
         audio_path: None,
 
         cancellation: None,
+
+        ..Default::default()
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -243,6 +251,8 @@ async fn voice_capture_without_speech_gets_an_honest_label() {
         audio_path: Some("/recordings/memo.wav".to_owned()),
 
         cancellation: None,
+
+        ..Default::default()
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -759,6 +769,8 @@ async fn voice_with_music_transcript_and_no_image_clears_tags_and_tasks() {
         audio_path: Some("/tmp/voice.wav".to_owned()),
 
         cancellation: None,
+
+        ..Default::default()
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -794,6 +806,8 @@ async fn voice_with_music_transcript_and_useful_image_preserves_extraction() {
         audio_path: Some("/tmp/voice.wav".to_owned()),
 
         cancellation: None,
+
+        ..Default::default()
     };
     let extraction = LlmExtraction {
         keep_image: true,
@@ -1134,6 +1148,8 @@ async fn multimodal_useful_content_runs_vision_gate_first_and_seeds_whisper() {
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
 
             cancellation: None,
+
+            ..Default::default()
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1229,6 +1245,8 @@ async fn multimodal_lockscreen_stays_unseeded_and_user_intent_wins() {
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
 
             cancellation: None,
+
+            ..Default::default()
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1350,6 +1368,8 @@ async fn blank_audio_with_kept_useful_image_sends_clean_image_only_stage2_contex
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
 
             cancellation: None,
+
+            ..Default::default()
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1447,6 +1467,8 @@ async fn blank_audio_with_discarded_lockscreen_short_circuits_stage2() {
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
 
             cancellation: None,
+
+            ..Default::default()
         })
         .await;
     let _ = std::fs::remove_file(&image);
@@ -1499,6 +1521,7 @@ async fn cancelled_pipeline_never_reaches_the_http_endpoints() {
             image_path: None,
             audio_path: None,
             cancellation: Some(cancel),
+            ..Default::default()
         })
         .await;
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
@@ -1515,10 +1538,300 @@ async fn cancelled_pipeline_never_reaches_the_http_endpoints() {
             image_path: None,
             audio_path: None,
             cancellation: None,
+            ..Default::default()
         })
         .await;
     assert!(
         !requests.lock().expect("requests").is_empty(),
         "an uncancelled job reaches the endpoint"
     );
+}
+
+// ---- Tape Mode slice 1: scripted classifier + Map-Reduce runs ----
+
+/// Scripted tape endpoint: classify → (map)* → reduce, recording every raw
+/// request so tests can assert prompt variants, marker injection, and the
+/// fail-open classifier path.
+fn spawn_tape_endpoint(
+    requests: Arc<Mutex<Vec<String>>>,
+    classify: &str,
+    map: &str,
+    reduce: &str,
+) -> String {
+    let classify = classify.to_owned();
+    let map = map.to_owned();
+    let reduce = reduce.to_owned();
+    spawn_mock_endpoint(Arc::new(move |request: String| {
+        requests.lock().expect("requests").push(request.clone());
+        let reply = if request.contains("Classify one recording transcript") {
+            classify.clone()
+        } else if request.contains("Summarize one chunk") {
+            map.clone()
+        } else {
+            reduce.clone()
+        };
+        chat_body(&reply)
+    }))
+}
+
+fn write_tape_wav(tag: &str) -> std::path::PathBuf {
+    let audio =
+        std::env::temp_dir().join(format!("essencia-tape-{tag}-{}.wav", std::process::id()));
+    std::fs::write(&audio, whisper_speech_wav()).expect("wav fixture");
+    audio
+}
+
+fn tape_processor(llm_url: String, whisper_url: String) -> LocalAiProcessor {
+    LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: format!("{llm_url}/v1"),
+            whisper_base_url: format!("{whisper_url}/v1"),
+            ..AiConfig::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        r#"{"kind":"lecture"}"#,
+        r#"{"summary":"unused","key_points":[],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "Photosynthesis basics",
+            "overview": "A lecture on photosynthesis.",
+            "key_points": ["Light drives the light reactions"],
+            "highlights": ["The Calvin cycle fixes carbon"],
+            "open_items": [],
+            "tags": ["meeting", "biology"],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({
+            "text": "[00:41] Today we cover photosynthesis. Plants convert light into energy."
+        })
+        .to_string()
+    }));
+    let audio = write_tape_wav("lecture");
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-lecture".to_owned(),
+            text: "[00:41] lecture note".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 2, "classify + reduce; one chunk skips Map");
+    assert!(requests[0].contains("Classify one recording transcript"));
+    assert!(
+        !requests[0].contains("[00:41]"),
+        "classifier input is marker-agnostic"
+    );
+    assert!(
+        requests[1].contains("one long lecture"),
+        "lecture Reduce variant"
+    );
+    assert!(
+        requests[1].contains("Marked moments: [00:41]"),
+        "single-chunk Reduce carries the marker header"
+    );
+    assert_eq!(output.title, "Photosynthesis basics");
+    assert!(
+        output
+            .summary
+            .contains("Key concepts:\n- Light drives the light reactions")
+    );
+    assert!(
+        !output.summary.contains("[00:41]"),
+        "no raw markers in the summary"
+    );
+    // The legacy `meeting` model tag is dropped; the canonical tag leads.
+    assert_eq!(output.tags, vec!["tape".to_owned(), "biology".to_owned()]);
+    assert_eq!(output.body, "[00:41] lecture note", "body stays untouched");
+}
+
+#[tokio::test]
+async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto_route() {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        "not json at all",
+        r#"{"summary":"unused","key_points":[],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "",
+            "overview": "The release shipped today.",
+            "key_points": ["Release shipped"],
+            "highlights": [],
+            "open_items": [],
+            "tags": [],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    // Over MEETING_SINGLE_PASS_CHARS: routes to Map-Reduce without the
+    // shell's is_meeting flag.
+    let transcript = "The release shipped today. ".repeat(120);
+    let whisper_url = spawn_mock_endpoint(Arc::new(move |_request: String| {
+        serde_json::json!({ "text": transcript.clone() }).to_string()
+    }));
+    let audio = write_tape_wav("failopen");
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-failopen".to_owned(),
+            text: String::new(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: false,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(
+        requests.len(),
+        2,
+        "long transcript auto-routes: classify + reduce"
+    );
+    assert!(
+        requests[1].contains("one long recording"),
+        "fail-open General Reduce variant"
+    );
+    assert!(output.summary.contains("Key points:\n- Release shipped"));
+    // Empty model title: the first transcript sentence names the capture.
+    assert_eq!(output.title, "The release shipped today");
+    assert_eq!(output.tags, vec!["tape".to_owned()]);
+}
+
+#[tokio::test]
+async fn tape_markers_inject_per_chunk_and_never_duplicate_into_reduce_or_summary() {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        r#"{"kind":"meeting"}"#,
+        r#"{"summary":"Chunk covered the budget.","key_points":["Budget approved"],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "Budget sync",
+            "overview": "The team approved the budget.",
+            "key_points": ["Budget approved"],
+            "highlights": ["Legal signed off"],
+            "open_items": [],
+            "tags": ["finance"],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    // ~12.8k chars: two chunks at the 9000-char Map budget; only chunk 0
+    // carries an inline stamp, so both body markers land there.
+    let mut transcript = String::from("[00:00] kickoff words. ");
+    for index in 0..400 {
+        transcript.push_str(&format!("sentence number {index} follows here. "));
+    }
+    let whisper_url = spawn_mock_endpoint(Arc::new(move |_request: String| {
+        serde_json::json!({ "text": transcript.clone() }).to_string()
+    }));
+    let audio = write_tape_wav("markers");
+    let body = "[00:41] budget decision\n[01:15] legal signed\nplain note".to_owned();
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-markers".to_owned(),
+            text: body.clone(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 4, "classify + two Map chunks + reduce");
+    let map_requests: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.contains("Summarize one chunk"))
+        .collect();
+    assert_eq!(map_requests.len(), 2);
+    assert!(
+        map_requests[0].contains("Marked moments: [00:41], [01:15]"),
+        "chunk 0 carries both user markers as the emphasis header"
+    );
+    assert!(
+        !map_requests[1].contains("Marked moments: ["),
+        "the unstamped chunk gets no header"
+    );
+    let reduce_request = requests
+        .iter()
+        .find(|request| request.contains("Merge the per-chunk notes"))
+        .expect("reduce request");
+    assert!(
+        !reduce_request.contains("User markers:"),
+        "multi-chunk Reduce never sees the marker block"
+    );
+    assert!(
+        !reduce_request.contains("[00:41]"),
+        "raw markers never re-enter the Reduce input"
+    );
+    assert!(output.summary.contains("Key decisions:\n- Budget approved"));
+    assert!(output.summary.contains("Highlights:\n- Legal signed off"));
+    assert!(
+        !output.summary.contains("[00:41]") && !output.summary.contains("[01:15]"),
+        "Highlights stay clean prose"
+    );
+    assert_eq!(output.title, "Budget sync");
+    assert_eq!(output.tags, vec!["tape".to_owned(), "finance".to_owned()]);
+    assert_eq!(output.body, body, "body keeps the user's markers verbatim");
+}
+
+#[tokio::test]
+async fn tape_fallback_title_uses_first_sentence_not_a_bare_marker() {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        r#"{"kind":"general"}"#,
+        r#"{"summary":"unused","key_points":[],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "   ",
+            "overview": "Roadmap talk.",
+            "key_points": [],
+            "highlights": [],
+            "open_items": [],
+            "tags": [],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({ "text": "We discussed the roadmap and shipped." }).to_string()
+    }));
+    let audio = write_tape_wav("title");
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-title".to_owned(),
+            text: "[03:20]".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    // Blank model title: the transcript's first sentence names the capture,
+    // never the user's bare `[MM:SS]` marker line.
+    assert_eq!(output.title, "We discussed the roadmap and shipped");
+    assert_ne!(output.title, "[03:20]");
+    assert_eq!(output.body, "[03:20]", "the bare marker stays in the body");
+    assert!(!requests.lock().expect("requests").is_empty());
 }

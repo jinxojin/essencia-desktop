@@ -888,6 +888,38 @@ fn new_wave_styles_are_token_derived_and_shadowless() {
         assert_eq!(rec.border.radius, radius::PILL.into());
         assert_ne!(rec.background, ai_badge_style(mode)(&theme).background);
 
+        let muted = muted_pill_style(mode)(&theme);
+        assert_eq!(
+            muted.background,
+            Some(Background::Color(surface_elevated(mode)))
+        );
+        assert_eq!(muted.text_color, Some(hex(tokens.text_secondary)));
+        assert_eq!(muted.border.radius, radius::PILL.into());
+        assert_ne!(muted.background, rec.background, "red stays recording-only");
+
+        // Read-only Tape marker stamp pill (slice 4): the recessed inset
+        // tier — never the raised interactive chip, never the red accent.
+        let stamp = marker_stamp_style(mode)(&theme);
+        assert_eq!(
+            stamp.background,
+            Some(Background::Color(surface_inset(mode)))
+        );
+        assert_eq!(stamp.text_color, Some(hex(tokens.text_secondary)));
+        assert_eq!(stamp.border.color, card_border(mode));
+        assert_eq!(stamp.border.radius, radius::PILL.into());
+        assert_eq!(stamp.shadow, no_shadow());
+        if mode == ThemeMode::Light {
+            assert_ne!(
+                stamp.background,
+                chip_style(mode)(&theme).background,
+                "read-only strip stays distinct from interactive chips on Light"
+            );
+        }
+        assert_ne!(
+            stamp.background,
+            Some(Background::Color(hex(tokens.accent)))
+        );
+
         let mascot = mascot_container_style(mode)(&theme);
         assert_eq!(mascot.background, None);
         assert_eq!(mascot.border.width, 0.0);

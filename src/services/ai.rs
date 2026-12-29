@@ -17,6 +17,15 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
+use crate::services::ai_meeting::{
+    DEFAULT_CTX_SIZE, MEETING_SINGLE_PASS_CHARS, MeetingMapNotes, TAPE_TAG, TapeKind,
+    assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
+    dedupe_highlights, dedupe_task_candidates, first_transcript_sentence,
+    format_chunk_with_markers, format_timestamp_ms, map_chunk_char_budget, markers_for_chunks,
+    meeting_reduce_user_text, merge_map_notes, parse_map_notes, parse_reduce_notes,
+    parse_tape_kind, split_transcript_chunks, tape_tags, user_body_markers,
+    user_marker_timestamps_ms,
+};
 use crate::services::datetime::{
     format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
 };
@@ -571,7 +580,7 @@ fn has_temporal_cue(text: &str) -> bool {
 /// True when a task title is pure capture bookkeeping ("Save this …",
 /// "Keep this …", "Bookmark this …", "Check this out") with no separate
 /// action clause, so it should not become an extracted task.
-fn is_capture_meta_task(title: &str) -> bool {
+pub(crate) fn is_capture_meta_task(title: &str) -> bool {
     let lower = title.trim().to_lowercase();
     let meta = [
         "save this ",
@@ -898,7 +907,7 @@ pub fn normalize_capture_tags(tags: &[String]) -> Vec<String> {
 /// One capture ready for AI processing, produced by the capture hotkeys.
 /// No `PartialEq`/`Eq`: the shared cancellation flag is an `Arc<AtomicBool>`,
 /// which is neither — pipeline outputs carry the comparison surface.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CapturePipelineInput {
     /// Capture identifier the output will be written back to.
     pub capture_id: String,
@@ -912,7 +921,20 @@ pub struct CapturePipelineInput {
     /// at the next stage boundary (before any further LLM/Whisper HTTP call)
     /// and the runtime discards the output instead of committing it.
     pub cancellation: Option<Arc<AtomicBool>>,
+    /// Meeting/Tape Mode (mobile ADR-0111 parity, Tape Mode slice 1): force
+    /// the classifier + chunked Map-Reduce pipeline even for a short
+    /// transcript. Set by the shell from a capture tagged `tape`
+    /// (canonical) or `meeting` (legacy spelling); transcripts longer than
+    /// [`MEETING_SINGLE_PASS_CHARS`] route there automatically.
+    pub is_meeting: bool,
+    /// Live stage-progress observer (`"transcribe"`/`"map"`/`"reduce"`,
+    /// completed, total) — the runtime mirrors it into the inspector badge.
+    pub progress: Option<AiProgressObserver>,
 }
+
+/// Live pipeline progress callback: `(stage, completed, total)` ticks the
+/// runtime mirrors into the inspector badge per poll.
+pub type AiProgressObserver = Arc<dyn Fn(&'static str, u64, u64) + Send + Sync>;
 
 /// A task extracted by the pipeline, with structured due resolution
 /// already applied via the shared datetime helpers.
@@ -1014,13 +1036,51 @@ impl CaptureProcessor for LocalAiProcessor {
         }
         let transcript = match input.audio_path.as_deref() {
             Some(path) => {
-                whisper::transcribe_wav(&self.config, Path::new(path), ocr_seed.as_deref())
-                    .await
-                    .ok()
+                // Meeting Mode (ADR-0111 parity): long recordings decode
+                // window-by-window through the chunked facade so only one
+                // window is ever resident; every window reports progress.
+                let cancel = input.cancellation.clone().unwrap_or_default();
+                let progress = input.progress.clone();
+                let mut callback = move |done: u64, total: u64| {
+                    if let Some(progress) = &progress {
+                        progress("transcribe", done, total);
+                    }
+                };
+                whisper::transcribe_wav_chunked(
+                    &self.config,
+                    Path::new(path),
+                    ocr_seed.as_deref(),
+                    &cancel,
+                    Some(&mut callback),
+                )
+                .await
+                .ok()
             }
             None => None,
         };
         let utterance = utterance_text(&input.text, transcript.as_deref());
+        // Meeting/Tape Mode (ADR-0111 Phase 1, Tape Mode slice 1): a long
+        // recording cannot fit one Stage 2 prompt, and captures tagged
+        // `tape` (canonical) or `meeting` (legacy) route here via the
+        // shell-set `is_meeting` flag. The user's body markers stay
+        // untouched and the full transcript travels in its own field.
+        let meeting = input.is_meeting
+            || transcript
+                .as_deref()
+                .is_some_and(|text| text.chars().count() > MEETING_SINGLE_PASS_CHARS);
+        if meeting {
+            if cancelled(&input) {
+                return meeting_fallback(&input, transcript, now);
+            }
+            if let Some(out) =
+                run_meeting_map_reduce(&input, &self.config, transcript.clone(), now).await
+            {
+                return out;
+            }
+            // Cancelled or every stage failed: keep the honest deterministic
+            // result rather than dropping the transcript or the markers.
+            return meeting_fallback(&input, transcript, now);
+        }
         let stage2_utterance = sanitize_stage2_utterance(&input.text, &utterance, had_image);
         if cancelled(&input) {
             return fallback_output(&input, &utterance, transcript, now);
@@ -1201,6 +1261,229 @@ pub async fn discard_unneeded_image(
         Err(err) => tracing::debug!(%err, path, "ai: screenshot removal failed"),
     }
     (None, true)
+}
+
+/// Report one Meeting Mode stage-progress tick through the input's observer
+/// (a no-op when the caller has no observer attached).
+fn report_progress(input: &CapturePipelineInput, stage: &'static str, completed: u64, total: u64) {
+    if let Some(progress) = &input.progress {
+        progress(stage, completed, total);
+    }
+}
+
+/// Meeting/Tape Mode Map-Reduce (mobile ADR-0111 Phase 1, Tape Mode slice
+/// 1): classify the transcript, chunk it, condense each chunk with the Map
+/// stage (user markers injected as a "Marked moments:" header), merge the
+/// notes, and finish with one Reduce call. Returns `None` when the run was
+/// cancelled or Reduce produced nothing usable, so the caller falls back
+/// honestly instead of dropping the transcript. Map replies that fail to
+/// parse degrade to a raw chunk excerpt individually; Reduce earns exactly
+/// one retry.
+async fn run_meeting_map_reduce(
+    input: &CapturePipelineInput,
+    config: &AiConfig,
+    transcript: Option<String>,
+    now: NaiveDateTime,
+) -> Option<CapturePipelineOutput> {
+    let transcript = transcript?;
+    if cancelled(input) {
+        return None;
+    }
+    let budget = map_chunk_char_budget(DEFAULT_CTX_SIZE);
+    let chunks = split_transcript_chunks(&transcript, budget);
+    if chunks.is_empty() {
+        return None;
+    }
+
+    // Classify before Map (Tape Mode slice 1): the kind picks the Map/
+    // Reduce prompt variant and the summary heading. Marker-agnostic
+    // input; fail-open to General on any error.
+    report_progress(input, "classify", 0, 1);
+    let kind = run_tape_classify(config, &transcript).await;
+    report_progress(input, "classify", 1, 1);
+
+    // Marker emphasis: the user's `[MM:SS]` body markers are injected
+    // per chunk as a "Marked moments:" header — never into the Reduce
+    // input for multi-chunk runs and never prepended to Highlights.
+    let marker_ms = user_marker_timestamps_ms(&input.text);
+    let chunk_markers = markers_for_chunks(&marker_ms, &chunks);
+    let chunk_marker_headers: Vec<Vec<String>> = chunk_markers
+        .iter()
+        .map(|markers| {
+            markers
+                .iter()
+                .map(|&moment| format_timestamp_ms(moment))
+                .collect()
+        })
+        .collect();
+
+    // Map: one condensed note per chunk. A single chunk short-circuits
+    // straight to Reduce — summarizing a chunk that already fits is waste.
+    let mut notes: Vec<MeetingMapNotes> = Vec::new();
+    if chunks.len() > 1 {
+        for (index, chunk) in chunks.iter().enumerate() {
+            if cancelled(input) {
+                return None;
+            }
+            report_progress(
+                input,
+                "map",
+                u64::try_from(index).unwrap_or(0),
+                chunks.len() as u64,
+            );
+            let chunk_input = format_chunk_with_markers(chunk, &chunk_marker_headers[index]);
+            let reply = llm::complete_structured_json(
+                config,
+                &llm::tape_map_prompt(kind),
+                &llm::meeting_map_response_format(),
+                &chunk_input,
+            )
+            .await;
+            notes.push(match reply {
+                Ok(value) => {
+                    parse_map_notes(value).unwrap_or_else(|_| chunk_excerpt_fallback(chunk))
+                }
+                // An unreadable chunk keeps its own text as the note.
+                Err(err) => {
+                    tracing::warn!(%err, "ai: meeting map chunk failed — keeping the excerpt");
+                    chunk_excerpt_fallback(chunk)
+                }
+            });
+        }
+    }
+    report_progress(input, "map", chunks.len() as u64, chunks.len() as u64);
+
+    // Reduce: merge the notes (or the single chunk itself) into one record.
+    if cancelled(input) {
+        return None;
+    }
+    report_progress(input, "reduce", 0, 1);
+    let merged = merge_map_notes(&notes);
+    // Single-chunk short-circuit: hand the chunk — with its marker header
+    // — straight to Reduce. Multi-chunk Reduce sees only the merged
+    // notes; raw markers never re-enter its input.
+    let reduce_source = if chunks.len() == 1 {
+        format_chunk_with_markers(&chunks[0], &chunk_marker_headers[0])
+    } else {
+        merged.overview.clone()
+    };
+    let user_text = meeting_reduce_user_text(&reduce_source, &merged);
+    let reduce = match llm::complete_structured_json(
+        config,
+        &llm::tape_reduce_prompt(kind),
+        &llm::meeting_reduce_response_format(),
+        &user_text,
+    )
+    .await
+    .and_then(parse_reduce_notes)
+    {
+        Ok(reduce) => reduce,
+        Err(first_err) => {
+            // Reduce is the one call whose parse failure sinks the whole run
+            // (Map chunks degrade individually), so it earns exactly one
+            // retry before the honest fallback.
+            if cancelled(input) {
+                return None;
+            }
+            tracing::warn!(%first_err, "ai: meeting reduce failed — retrying once");
+            llm::complete_structured_json(
+                config,
+                &llm::tape_reduce_prompt(kind),
+                &llm::meeting_reduce_response_format(),
+                &user_text,
+            )
+            .await
+            .and_then(parse_reduce_notes)
+            .ok()?
+        }
+    };
+    report_progress(input, "reduce", 1, 1);
+
+    let title = if reduce.title.trim().is_empty() {
+        // Transcript-backed title: the first spoken sentence, never the
+        // user's bare `[MM:SS]` marker line (Tape Mode slice 1).
+        let sentence = first_transcript_sentence(&transcript);
+        let sentence = sentence.trim();
+        if sentence.is_empty() {
+            fallback_title(&transcript)
+        } else {
+            truncate_label(sentence, 80)
+        }
+    } else {
+        strip_narrator_prefix(reduce.title.trim())
+    };
+    // Highlights stay clean prose: no raw marker prepending.
+    let highlights = dedupe_highlights(&reduce.highlights);
+    let summary = assemble_meeting_summary(
+        kind,
+        &reduce.overview,
+        &reduce.key_points,
+        &reduce.open_items,
+        &highlights,
+    );
+    let summary = if summary.trim().is_empty() {
+        title.clone()
+    } else {
+        ensure_trailing_period(&summary)
+    };
+    let extracted_tasks = tasks_from_candidates(&dedupe_task_candidates(&reduce.tasks), now);
+    Some(CapturePipelineOutput {
+        capture_id: input.capture_id.clone(),
+        title,
+        summary,
+        // Markers only: the transcript never overwrites the user's body.
+        body: input.text.trim().to_owned(),
+        transcript: Some(transcript),
+        image_asset: input.image_path.clone(),
+        ai_status: AI_STATUS_COMPLETED.to_owned(),
+        ai_discarded_image: false,
+        tags: tape_tags(&reduce.tags),
+        extracted_tasks,
+    })
+}
+
+/// Tape Mode classifier (slice 1): one cheap call over the marker-agnostic
+/// transcript excerpt (temperature 0.0 and a 24-token cap inside the LLM
+/// call). Any backend/parse failure degrades honestly to
+/// [`TapeKind::General`] (fail-open) — a classifier hiccup never sinks a
+/// meeting run.
+async fn run_tape_classify(config: &AiConfig, transcript: &str) -> TapeKind {
+    let excerpt = classifier_transcript_excerpt(transcript);
+    match llm::complete_tape_classify(config, &excerpt).await {
+        Ok(kind) => parse_tape_kind(&kind),
+        Err(err) => {
+            tracing::warn!(%err, "ai: tape classify failed — defaulting to general");
+            TapeKind::General
+        }
+    }
+}
+
+/// Honest Meeting/Tape Mode result when Map-Reduce was cancelled or produced
+/// nothing usable: the full transcript and the user's markers are kept, and
+/// the canonical `tape` tag is applied. Never fabricated model output. The
+/// title derives from the user's first marker when present, else the first
+/// transcript sentence.
+fn meeting_fallback(
+    input: &CapturePipelineInput,
+    transcript: Option<String>,
+    now: NaiveDateTime,
+) -> CapturePipelineOutput {
+    let markers = user_body_markers(&input.text);
+    let utterance = markers.first().map_or_else(
+        || {
+            transcript
+                .as_deref()
+                .map(first_transcript_sentence)
+                .unwrap_or_default()
+        },
+        String::clone,
+    );
+    let mut out = fallback_output(input, &utterance, transcript, now);
+    // Markers only: the fallback never pastes the transcript over the
+    // user's body either — it travels in `transcript`.
+    out.body = input.text.trim().to_owned();
+    out.tags = vec![TAPE_TAG.to_owned()];
+    out
 }
 
 /// Resolve model-extracted task candidates into structured specs using

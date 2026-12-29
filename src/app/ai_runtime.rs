@@ -20,9 +20,10 @@ use tokio::sync::Mutex;
 use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
     CaptureProcessor, ClipboardProbePayload, CustomPathFilter, LocalAiProcessor, ManagedAiConfig,
-    VoiceRecorderHandle, capture_screen_file, check_ai_health, open_external_url,
-    open_voice_player, pick_backup_file, pick_custom_path_file, pick_recovery_key_file,
-    pick_recovery_save_file, probe_clipboard, read_clipboard_media,
+    MeetingRecorderHandle, VoiceRecorderHandle, capture_screen_file, check_ai_health,
+    open_external_url, open_voice_player, open_voice_player_at, pick_backup_file,
+    pick_custom_path_file, pick_recovery_key_file, pick_recovery_save_file, probe_clipboard,
+    read_clipboard_media,
 };
 use tracing::debug;
 
@@ -42,6 +43,9 @@ use super::{
 #[derive(Clone)]
 pub struct AiRuntime {
     recorder: Arc<Mutex<Option<VoiceRecorderHandle>>>,
+    /// Streaming Meeting Mode recorder (mobile ADR-0111 parity): one draft
+    /// at a time, polled synchronously by [`AiRuntime::live_meeting_telemetry`].
+    meeting_recorder: Arc<Mutex<Option<MeetingRecorderHandle>>>,
     player: Arc<Mutex<Option<AudioPlayerHandle>>>,
     supervisor: crate::services::AiSupervisor,
     /// Cooperative-cancellation registry for in-flight Local AI jobs, keyed
@@ -49,7 +53,16 @@ pub struct AiRuntime {
     /// `Arc<AtomicBool>` checked at stage boundaries, and a Stop click flips
     /// it so late output is discarded before it can be committed.
     jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Live stage-progress registry for in-flight jobs, keyed by capture id:
+    /// `(stage, completed, total)` written by the pipeline's progress hook
+    /// and polled by the inspector badge; entries die with the job token.
+    progress: Arc<Mutex<LiveAiProgressMap>>,
 }
+
+/// Per-capture live AI progress tick: `(stage, completed, total)`.
+pub type LiveAiProgress = (String, u64, u64);
+/// Progress registry keyed by capture id (see [`AiRuntime::progress`]).
+pub type LiveAiProgressMap = HashMap<String, LiveAiProgress>;
 
 impl std::fmt::Debug for AiRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,10 +95,29 @@ impl AiRuntime {
     pub fn new() -> Self {
         Self {
             recorder: Arc::new(Mutex::new(None)),
+            meeting_recorder: Arc::new(Mutex::new(None)),
             player: Arc::new(Mutex::new(None)),
             supervisor: crate::services::AiSupervisor::new(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            progress: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Synchronous live Meeting Mode telemetry `(rms, elapsed_ms, paused)`
+    /// for the recorder overlay's meter/clock polling; `None` while nothing
+    /// is recording or the slot lock is momentarily held.
+    pub fn live_meeting_telemetry(&self) -> Option<(f32, u64, bool)> {
+        let guard = self.meeting_recorder.try_lock().ok()?;
+        let handle = guard.as_ref()?;
+        Some((handle.rms_level(), handle.elapsed_ms(), handle.is_paused()))
+    }
+
+    /// Synchronous live Local AI stage progress `(stage, completed, total)`
+    /// of any in-flight job for the inspector badge; `None` while no job is
+    /// reporting.
+    pub fn live_ai_progress(&self) -> Option<(String, u64, u64)> {
+        let guard = self.progress.try_lock().ok()?;
+        guard.values().next().cloned()
     }
 
     /// Synchronous live telemetry `(rms, elapsed_ms)` of the active
@@ -347,6 +379,120 @@ impl AiRuntime {
                 }
                 None
             }
+            CaptureEffect::MediaMeetingStart { stem } => {
+                let mut slot = self.meeting_recorder.lock().await;
+                if slot.is_some() {
+                    return Some(AppMessage::Capture(
+                        CaptureMessage::MeetingRecordingStarted(Err(
+                            "meeting recording already active".to_owned(),
+                        )),
+                    ));
+                }
+                let started =
+                    tokio::task::spawn_blocking(move || MeetingRecorderHandle::start(&stem)).await;
+                match started {
+                    Ok(Ok(handle)) => {
+                        *slot = Some(handle);
+                        debug!("meeting recorder started");
+                        Some(AppMessage::Capture(
+                            CaptureMessage::MeetingRecordingStarted(Ok(())),
+                        ))
+                    }
+                    Ok(Err(err)) => Some(AppMessage::Capture(
+                        CaptureMessage::MeetingRecordingStarted(Err(err)),
+                    )),
+                    Err(_) => Some(AppMessage::Capture(
+                        CaptureMessage::MeetingRecordingStarted(Err(
+                            "meeting recorder task failed".to_owned(),
+                        )),
+                    )),
+                }
+            }
+            CaptureEffect::MediaMeetingPause => {
+                if let Some(handle) = self.meeting_recorder.lock().await.as_ref() {
+                    handle.pause();
+                }
+                None
+            }
+            CaptureEffect::MediaMeetingResume => {
+                if let Some(handle) = self.meeting_recorder.lock().await.as_ref() {
+                    handle.resume();
+                }
+                None
+            }
+            CaptureEffect::MediaMeetingStop { discard } => {
+                let handle = self.meeting_recorder.lock().await.take();
+                let Some(handle) = handle else {
+                    return Some(AppMessage::Capture(
+                        CaptureMessage::MeetingRecordingStopped {
+                            result: Err("no active meeting recording".to_owned()),
+                            discard,
+                        },
+                    ));
+                };
+                let stopped = tokio::task::spawn_blocking(move || {
+                    if discard {
+                        handle.discard();
+                        Err("meeting recording discarded".to_owned())
+                    } else {
+                        handle.stop()
+                    }
+                })
+                .await;
+                let result = match stopped {
+                    Ok(Ok(data)) => Ok(Box::new(RecordedVoiceClip {
+                        path: data.path,
+                        duration_ms: data.duration_ms,
+                    })),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err("meeting recorder task failed".to_owned()),
+                };
+                debug!(discard, "meeting recording stopped");
+                Some(AppMessage::Capture(
+                    CaptureMessage::MeetingRecordingStopped { result, discard },
+                ))
+            }
+            CaptureEffect::MediaAudioPlayAt {
+                path,
+                start_position_ms,
+            } => {
+                // Marker-seek open: the worker seeds the cursor at
+                // `start_position_ms` (the seek-on-open race fix).
+                if let Some(previous) = self.player.lock().await.take() {
+                    previous.stop();
+                }
+                let opened = tokio::task::spawn_blocking(move || {
+                    open_voice_player_at(&path, start_position_ms)
+                })
+                .await;
+                match opened {
+                    Ok(Ok(handle)) => {
+                        let duration_ms = handle.duration_ms();
+                        handle.play_or_resume();
+                        *self.player.lock().await = Some(handle);
+                        debug!("voice memo playback started at {start_position_ms}ms");
+                        Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(Ok(
+                            duration_ms,
+                        ))))
+                    }
+                    Ok(Err(err)) => {
+                        debug!("voice memo playback failed");
+                        Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(
+                            Err(err),
+                        )))
+                    }
+                    Err(_) => Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(
+                        Err("audio player task failed".to_owned()),
+                    ))),
+                }
+            }
+            CaptureEffect::MediaAudioSeekMs { position_ms } => {
+                let slot = self.player.lock().await;
+                if let Some(handle) = slot.as_ref() {
+                    handle.seek_ms(position_ms);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -366,6 +512,7 @@ impl AiRuntime {
                 audio_path,
                 config,
                 managed,
+                is_meeting,
             } => {
                 let base = AiConfig::from(&*config);
                 // Managed mode launches engines on demand before the
@@ -398,6 +545,18 @@ impl AiRuntime {
                     .lock()
                     .await
                     .insert(capture_id.clone(), Arc::clone(&cancel));
+                // Live stage progress: the pipeline reports `(stage, done,
+                // total)` per transcription window and Map/Reduce step, and
+                // the inspector badge polls it per frame. The entry dies with
+                // the job token below.
+                let progress_sink = Arc::clone(&self.progress);
+                let progress_id = capture_id.clone();
+                let progress: Arc<dyn Fn(&'static str, u64, u64) + Send + Sync> =
+                    Arc::new(move |stage, completed, total| {
+                        if let Ok(mut guard) = progress_sink.try_lock() {
+                            guard.insert(progress_id.clone(), (stage.to_owned(), completed, total));
+                        }
+                    });
                 let output = pipeline
                     .process(CapturePipelineInput {
                         capture_id,
@@ -405,6 +564,8 @@ impl AiRuntime {
                         image_path,
                         audio_path,
                         cancellation: Some(Arc::clone(&cancel)),
+                        is_meeting,
+                        progress: Some(progress),
                     })
                     .await;
                 // Only remove the entry when it is still this job's token:
@@ -413,6 +574,10 @@ impl AiRuntime {
                 // would make its Stop click a silent no-op.
                 self.remove_job_if_same(output.capture_id.as_str(), &cancel)
                     .await;
+                self.progress
+                    .lock()
+                    .await
+                    .remove(output.capture_id.as_str());
                 if cancel.load(Ordering::Acquire) {
                     debug!("cancelled AI job produced late output — discarded");
                     return None;
@@ -429,6 +594,7 @@ impl AiRuntime {
                 // no-op — the handler already reset the persisted status.
                 if let Some(cancel) = self.jobs.lock().await.remove(&capture_id) {
                     cancel.store(true, Ordering::Release);
+                    self.progress.lock().await.remove(&capture_id);
                     debug!(capture_id = %capture_id, "AI processing cancellation requested");
                 }
                 None

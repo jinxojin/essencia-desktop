@@ -5,6 +5,7 @@ use chrono::{Duration, NaiveDateTime};
 
 mod ai;
 mod captures;
+mod meeting;
 mod peer_sync;
 mod settings;
 

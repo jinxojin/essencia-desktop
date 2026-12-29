@@ -488,3 +488,56 @@ pub fn niri_apply_followup(encoded: &str) -> AppMessage {
 pub fn should_request_frames(shell: &ShellState) -> bool {
     (shell.motion.is_animating() || is_active_pulse(&shell.app)) && !shell.app.reduced_motion
 }
+
+/// True exactly while a reduced-motion shell still needs a slow live poll:
+/// an active Meeting recording (meter/clock) or an in-flight Local AI job
+/// (inspector badge). The shell subscribes a single 200 ms timer instead of
+/// the frame stream, so reduced motion keeps its snap-instant rendering
+/// while live telemetry stays honest (ADR-0111 parity).
+pub fn should_poll_live_timer(shell: &ShellState) -> bool {
+    shell.app.reduced_motion
+        && (shell.app.meeting.recording_active() || shell.app.live_ai_progress.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::MeetingPhase;
+    use crate::ui::LaunchOptions;
+
+    /// Reduced motion + no live telemetry → the slow 200 ms timer stays
+    /// subscribed to nothing (0% idle CPU).
+    #[test]
+    fn live_timer_is_dark_when_reduced_motion_has_nothing_live() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.app.reduced_motion = true;
+        assert!(!should_poll_live_timer(&shell));
+
+        // Full motion: the frame stream drives telemetry instead.
+        let mut full = ShellState::new(LaunchOptions::default().boot());
+        full.app.meeting.phase = MeetingPhase::Recording;
+        assert!(!should_poll_live_timer(&full));
+    }
+
+    /// An active (non-paused) meeting recording or an in-flight AI progress
+    /// tick both arm the slow timer even under reduced motion.
+    #[test]
+    fn live_timer_arms_for_meeting_and_ai_telemetry() {
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        shell.app.reduced_motion = true;
+
+        shell.app.meeting.phase = MeetingPhase::Recording;
+        assert!(should_poll_live_timer(&shell));
+
+        // Paused sessions still gate the Esc guard as active, so the slow
+        // timer stays armed (the pill shows frozen telemetry).
+        shell.app.meeting.phase = MeetingPhase::Paused;
+        assert!(should_poll_live_timer(&shell));
+
+        shell.app.meeting.phase = MeetingPhase::Idle;
+        assert!(!should_poll_live_timer(&shell));
+
+        shell.app.live_ai_progress = Some(("map".to_owned(), 2, 5));
+        assert!(should_poll_live_timer(&shell));
+    }
+}

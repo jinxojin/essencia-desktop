@@ -290,3 +290,90 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   (until then CI/release need `ESSENCIA_MOBILE_REPO` pointed at a reachable sibling).
 - [x] License audit refresh (`THIRD_PARTY_NOTICES.md`) covering the
   Windows/macOS-native crates the matrix now pulls in.
+
+## Meeting Mode Phase 1 — Slice C desktop mirror (mobile ADR-0111) — ✅ done (2026-12-28)
+
+- [x] Streaming pause/resume WAV recorder: `src/platform/audio.rs`
+  `StreamingWavFile` (periodic header size patch, `Send+Sync` handle)
+  + `StreamingAudioRecorder` (appends PCM per cpal callback; bounded
+  peak RAM).
+- [x] Chunked Whisper: `src/integrations/ai/whisper.rs::transcribe_wav_chunked`
+  (single pass ≤45 s, 60 s windows / 2 s overlap).
+- [x] `src/integrations/ai/llm.rs::complete_structured_json` +
+  Map-Reduce mirror in `src/services/ai_meeting.rs` (chunk split,
+  overlap stitch, summary/highlights assembly, task dedupe).
+- [x] `src/ui/views/meeting_recorder.rs::meeting_overlay` recorder card
+  + Library `Meeting` entry; `M`/`Ctrl+M` markers; guarded `Esc` (takes
+  older than 5 s ignore `CloseOverlay`).
+- [x] Clickable `[MM:SS]`/`[H:MM:SS]` seek chips in the inspector
+  (`AudioSeekToMs`); `AudioPlayerHandle::open_at`/`seek_ms` seek math.
+- [x] `AiRuntime` live stage progress `(stage, done, total)` + honest
+  200 ms reduced-motion live poll (`src/ui/windows.rs`).
+- [x] Parity recorded in `essencia-mobile/docs/DESIGN_SYNC.md` (Slice D
+  docs sync, 2026-12-28; no shared wire-format/token/migration change).
+  Phase 2 deferrals per mobile ADR-0111: Flip-to-Record, mid-meeting
+  photos, speaker diarization, live captions.
+- [ ] On-device phone↔desktop smoke test — pending device attachment.
+
+## Meeting Mode fast-entry polish — Slice 7b desktop (2026-12-28) — ✅ done
+
+- [x] Clickable `Add marker` Secondary button beside the muted `M` /
+  `Ctrl+M` hint in `src/ui/views/meeting_recorder.rs` (inert while no take
+  is live; dispatches `AddMeetingMarker`).
+- [x] Signal Red pill restricted strictly to `MeetingPhase::Recording`;
+  idle READY / PAUSED render the new `styles::muted_pill_style`
+  (`surface_elevated` fill + `text_secondary` ink).
+- [x] Two-step inline Discard confirm for takes > 5 s
+  (`MeetingState::confirm_discard` + `CancelMeetingDiscard`; armed confirm
+  cleared by Save, Resume, Cancel, and every reset) + unit tests in
+  `src/app/tests/meeting.rs`.
+- [x] Mobile parity follow-up — recorded in
+  `../essencia-mobile/docs/DESIGN_SYNC.md` (Meeting Mode row + Log,
+  2026-12-28), `../essencia-mobile/TASKS.md`, and
+  `../essencia-mobile/docs/DEVICE_VERIFICATION.md` (on-device rows
+  pending).
+
+## Tape Mode (Slices 2 & 4) — canonical tape tag, classifier, prompts, pure markers — ✅ done (2026-12-29)
+
+- [x] Canonical `tape` tag with `meeting` read-compat: `TAPE_TAG = "tape"`
+  is the invariant tag (`src/services/ai_meeting.rs`), written at index 0
+  by `tape_tags` (alias `meeting_tags`) — the legacy spelling is dropped
+  as a duplicate and the normalization cap tail-trims, never at the
+  invariant; `is_tape_tag` is the single case-insensitive matcher for both
+  spellings. Save stamps `[tape]` (`src/app/handlers/meeting.rs`), the
+  deterministic fallback re-asserts it, and the Library `Tape` filter pill
+  + `tape_capture_count` badge match both spellings
+  (`src/app/queries.rs`, `src/ui/views/library.rs`).
+- [x] Marker-agnostic `TapeKind` classifier: one cheap fail-open call
+  (`TAPE_CLASSIFY_PROMPT` + single-`kind` JSON schema, temperature 0.0,
+  24-token cap, no retry ladder; `src/integrations/ai/llm.rs`) over a
+  marker-agnostic excerpt (`classifier_transcript_excerpt`: inline stamps
+  stripped, ≤1800 chars whole, else ~1200 head + `\n...\n` + ~600 midpoint
+  tail on word boundaries) picks the Map/Reduce prompt variant and summary
+  heading; any backend/parse/grammar failure degrades to
+  `TapeKind::General`.
+- [x] 4-way Map/Reduce prompts on one `key_points` schema:
+  `tape_map_prompt` / `tape_reduce_prompt` pick meeting/lecture/interview/
+  general variants (the Meeting pair stays byte-identical to
+  `MEETING_MAP_PROMPT` / `MEETING_REDUCE_PROMPT`); Map `decisions` and
+  Reduce `key_decisions` both became `key_points`, with the legacy
+  spellings still parsing through serde aliases; the summary heading
+  follows the kind (Key decisions / Key concepts / Key answers / Key
+  points).
+- [x] Pure timestamp markers: the recorder overlay drops its free-text
+  NOTES field for a read-only grouped `[MM:SS]` stamp strip (recessed
+  `styles::marker_stamp_style` pills, "No markers yet" caption) — markers
+  open bare `[MM:SS]` lines (`src/app/meeting.rs`) — and the inspector
+  renders the take's markers as a clickable `Markers` seek-pill row
+  (`body_marker_pills` → `AudioSeekToMs`) with raw marker lines stripped
+  from the plain body display (`body_without_marker_lines`); saved data
+  keeps the invariant marker block verbatim (ADR-0111 invariant 1).
+- [x] Copy reads **Tape** on every user-facing surface (overlay title,
+  Library pill/empty state, status lines) while internal `Meeting*` names
+  stay, mirroring mobile ADR-0111 §9.5's upgrade-safe naming.
+- [ ] Follow-up: record the desktop Tape mirror in
+  `../essencia-mobile/docs/DESIGN_SYNC.md` (Meeting Mode row + Log still
+  carry the "desktop says Meeting" open gap) — this task was
+  workspace-only, so the mobile repo was not touched.
+- [ ] On-device phone↔desktop smoke test for tape tags, classifier, and
+  marker seek — pending device attachment.

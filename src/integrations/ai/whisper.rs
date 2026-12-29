@@ -7,6 +7,7 @@
 //! service, or persistence-layer imports.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
@@ -17,6 +18,28 @@ use crate::integrations::ai::{AiConfig, AiError};
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Probe budget for health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Meeting Mode (mobile ADR-0111 Phase 1): audio at or below this length is
+/// transcribed in one whole-file pass; longer recordings are sliced into
+/// overlapping windows so only one window is ever resident.
+const CHUNKED_THRESHOLD_MS: u64 = 45_000;
+/// One transcription window for long recordings: 60 s of audio.
+const CHUNK_WINDOW_MS: u64 = 60_000;
+/// Audio overlap shared between adjacent windows: whisper repeats the seam
+/// phrase, and [`strip_overlap_prefix`] absorbs the repeat at the join.
+const CHUNK_OVERLAP_MS: u64 = 2_000;
+/// Last characters of a window kept as the next window's whisper hint, so
+/// vocabulary carries across the overlap without dragging the whole
+/// previous transcript into every decode.
+const CHUNK_HINT_TAIL_CHARS: usize = 80;
+/// Re-stamp a transcript block at least this often, even when no silence
+/// was skipped, so a reader can always locate a moment in the recording.
+const CHUNK_TIMESTAMP_INTERVAL_MS: u64 = 60_000;
+/// Longest owner/action overlap considered when stitching two windows.
+const STITCH_MAX_WORDS: usize = 6;
+/// Shortest owner/action overlap accepted when stitching two windows — a
+/// single shared word is usually coincidence, not a repeated phrase.
+const STITCH_MIN_WORDS: usize = 2;
 
 /// Minimum RMS over normalized samples (`-1.0..=1.0`) that counts as
 /// speech energy; below it a recording is treated as near-silent.
@@ -49,11 +72,16 @@ pub async fn transcribe_wav(
     }
 }
 
-async fn transcribe_via_http(
+/// POST one WAV to the OpenAI-compatible `/audio/transcriptions` endpoint
+/// and return the raw response: transport-level failures (and the file
+/// read) surface as `Err`, HTTP status failures as
+/// [`AiError::Unavailable`]. Shared by the whole-file pass and every
+/// Meeting Mode window.
+async fn post_transcription(
     config: &AiConfig,
     wav_path: &Path,
     initial_prompt: Option<&str>,
-) -> Result<String, AiError> {
+) -> Result<reqwest::Response, AiError> {
     let bytes = tokio::fs::read(wav_path).await.map_err(AiError::Io)?;
     let hint = effective_initial_prompt(initial_prompt, &bytes);
     let part = Part::bytes(bytes)
@@ -73,13 +101,20 @@ async fn transcribe_via_http(
         .timeout(TRANSCRIBE_TIMEOUT)
         .build()
         .map_err(AiError::Http)?;
-    let response = client
-        .post(&url)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(AiError::Http)?;
+    Ok(client.post(&url).multipart(form).send().await?)
+}
+
+async fn transcribe_via_http(
+    config: &AiConfig,
+    wav_path: &Path,
+    initial_prompt: Option<&str>,
+) -> Result<String, AiError> {
+    let response = post_transcription(config, wav_path, initial_prompt).await?;
     if !response.status().is_success() {
+        let url = format!(
+            "{}/audio/transcriptions",
+            config.whisper_base_url.trim_end_matches('/')
+        );
         return Err(AiError::Unavailable(format!(
             "Whisper endpoint {url} returned HTTP {}",
             response.status()
@@ -135,10 +170,16 @@ pub fn audio_has_speech_energy(samples: &[f32]) -> bool {
 /// wrappers (the real codec hides in the subformat GUID). `None` when the
 /// container, `fmt `/`data` chunks, or codec cannot be inspected as PCM.
 fn wav_pcm_samples(bytes: &[u8]) -> Option<Vec<f32>> {
+    wav_pcm_samples_with_rate(bytes).map(|(samples, _rate)| samples)
+}
+
+/// Like [`wav_pcm_samples`], but also reports the container sample rate —
+/// the chunked Meeting Mode path needs it to slice absolute time windows.
+fn wav_pcm_samples_with_rate(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }
-    let mut fmt: Option<(u16, u16)> = None;
+    let mut fmt: Option<(u16, u16, u32)> = None;
     let mut data: Option<&[u8]> = None;
     let mut cursor = 12;
     while cursor + 8 <= bytes.len() {
@@ -149,20 +190,21 @@ fn wav_pcm_samples(bytes: &[u8]) -> Option<Vec<f32>> {
         match id {
             b"fmt " if fmt.is_none() && end - start >= 16 => {
                 let code = read_u16_le(&bytes[start..start + 2])?;
+                let rate = read_u32_le(&bytes[start + 4..start + 8])?;
                 let bits = read_u16_le(&bytes[start + 14..start + 16])?;
                 let code = if code == 0xFFFE && end - start >= 26 {
                     read_u16_le(&bytes[start + 24..start + 26])?
                 } else {
                     code
                 };
-                fmt = Some((code, bits));
+                fmt = Some((code, bits, rate));
             }
             b"data" if data.is_none() => data = Some(&bytes[start..end]),
             _ => {}
         }
         cursor = end + (size & 1); // chunks are word-aligned
     }
-    let (code, bits) = fmt?;
+    let (code, bits, rate) = fmt?;
     let data = data?;
     let mut samples = Vec::new();
     match code {
@@ -207,7 +249,7 @@ fn wav_pcm_samples(bytes: &[u8]) -> Option<Vec<f32>> {
         // Compressed containers (ADPCM, A-law, ...) are not PCM.
         _ => return None,
     }
-    Some(samples)
+    Some((samples, rate))
 }
 
 fn read_u16_le(bytes: &[u8]) -> Option<u16> {
@@ -280,6 +322,297 @@ fn cli_model_argument(model: &str) -> Option<&str> {
     (model.ends_with(".bin") || model.contains('/')).then_some(model)
 }
 
+/// One decoded transcript window with its absolute position in the meeting
+/// timeline (mirror of the pure `essencia-inference` meeting block).
+struct TranscriptBlock {
+    /// Position of the window's first sample, in milliseconds.
+    start_ms: u64,
+    /// Decoded text (already trimmed; empty blocks are never pushed).
+    text: String,
+    /// True when silent windows were skipped immediately before this one:
+    /// the timeline jumped, so the block is re-stamped even inside
+    /// [`CHUNK_TIMESTAMP_INTERVAL_MS`].
+    after_silence: bool,
+}
+
+/// `[MM:SS]` for a meeting under an hour, `[H:MM:SS]` past it — the same
+/// shape as the recorder's duration label, so body markers and transcript
+/// stamps read identically (mirror of the pure meeting formatter).
+fn format_timestamp_ms(duration_ms: u64) -> String {
+    let total_seconds = duration_ms / 1000;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds / 60) % 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("[{hours}:{minutes:02}:{seconds:02}]")
+    } else {
+        format!("[{minutes:02}:{seconds:02}]")
+    }
+}
+
+/// Case- and punctuation-insensitive word key: lowercased letters and
+/// digits only, so "Decisions." and "decisions" stitch as the same word.
+fn word_key(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Strips the seam words whisper repeats between two adjacent windows: the
+/// 2 s audio overlap makes the tail of `previous` reappear at the front of
+/// `next`. Compares the last [`STITCH_MAX_WORDS`] words of `previous`
+/// against the first [`STITCH_MAX_WORDS`] words of `next` (case- and
+/// punctuation-insensitive) and drops the longest run of at least
+/// [`STITCH_MIN_WORDS`] matching words from the front of `next`. Returns
+/// the remaining tail of `next` (empty when `next` is all seam repeat).
+fn strip_overlap_prefix(previous: &str, next: &str) -> String {
+    let next = next.trim();
+    if previous.trim().is_empty() || next.is_empty() {
+        return next.to_owned();
+    }
+    let prev_words: Vec<&str> = previous.split_whitespace().collect();
+    let next_words: Vec<&str> = next.split_whitespace().collect();
+    let limit = STITCH_MAX_WORDS.min(prev_words.len()).min(next_words.len());
+    let mut matched = 0usize;
+    for count in (STITCH_MIN_WORDS..=limit).rev() {
+        let head: Vec<String> = prev_words[prev_words.len() - count..]
+            .iter()
+            .map(|word| word_key(word))
+            .collect();
+        let tail: Vec<String> = next_words[..count]
+            .iter()
+            .map(|word| word_key(word))
+            .collect();
+        if head == tail {
+            matched = count;
+            break;
+        }
+    }
+    next_words[matched..].join(" ")
+}
+
+/// Renders decoded windows as one timestamped transcript. A block is
+/// stamped when it is first, when [`CHUNK_TIMESTAMP_INTERVAL_MS`] have
+/// passed since the last stamp, or when skipped silence moved the
+/// timeline. Adjacent windows share 2 s of audio, so
+/// [`strip_overlap_prefix`] removes the repeated seam words between
+/// consecutive blocks a silence skip did not separate; a block that is pure
+/// seam repeat is skipped entirely.
+fn format_chunked_transcript(blocks: &[TranscriptBlock]) -> String {
+    let mut out = String::new();
+    let mut last_stamped_ms: Option<u64> = None;
+    let mut previous_raw = String::new();
+    for block in blocks {
+        let raw = block.text.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        // A silence skip breaks contiguity, so its block keeps every word.
+        let text = if previous_raw.is_empty() || block.after_silence {
+            raw.to_owned()
+        } else {
+            strip_overlap_prefix(&previous_raw, raw)
+        };
+        previous_raw = raw.to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        let stamp = out.is_empty()
+            || block.after_silence
+            || last_stamped_ms.is_none_or(|last| {
+                block.start_ms.saturating_sub(last) >= CHUNK_TIMESTAMP_INTERVAL_MS
+            });
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if stamp {
+            out.push_str(&format_timestamp_ms(block.start_ms));
+            out.push(' ');
+            last_stamped_ms = Some(block.start_ms);
+        }
+        out.push_str(&text);
+    }
+    out
+}
+
+/// Write one window of normalized f32 samples as a standard 44-byte-header
+/// 16-bit PCM WAV at `sample_rate` (the source container rate — the server
+/// resamples on its side).
+fn write_chunk_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), AiError> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &sample in samples {
+        let clamped = sample.clamp(-1.0, 1.0) * 32_767.0;
+        out.extend_from_slice(&(clamped as i16).to_le_bytes());
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Transcribe one window leniently: `Ok(None)` for blank/silent windows
+/// (skip and advance the timeline), `Err` for endpoint or transport
+/// failures (the run aborts honestly). HTTP multipart first, then the
+/// configured `whisper-cli` fallback on transport failure — the same
+/// composition as [`transcribe_wav`].
+async fn transcribe_window(
+    config: &AiConfig,
+    wav_path: &Path,
+    hint: Option<&str>,
+) -> Result<Option<String>, AiError> {
+    let response = match post_transcription(config, wav_path, hint).await {
+        Ok(response) => response,
+        // Transport-level failure: try the CLI fallback when configured.
+        Err(err) => {
+            let Some(cli) = config.whisper_cli_path.as_deref() else {
+                return Err(err);
+            };
+            let model = cli_model_argument(&config.whisper_model);
+            let text = transcribe_via_cli(cli, model, wav_path)
+                .await
+                .map_err(|cli_err| {
+                    AiError::Unavailable(format!(
+                        "Whisper HTTP failed ({err}); whisper-cli fallback failed ({cli_err})"
+                    ))
+                })?;
+            return Ok(normalize_transcript(&text));
+        }
+    };
+    if !response.status().is_success() {
+        return Err(AiError::Unavailable(format!(
+            "Whisper endpoint returned HTTP {} for a meeting window",
+            response.status()
+        )));
+    }
+    let body = response.text().await.map_err(AiError::Http)?;
+    // Tolerant read: the JSON `text` field when present, else the raw body.
+    let text = serde_json::from_str::<serde_json::Value>(body.trim())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or(body);
+    Ok(normalize_transcript(text.trim()))
+}
+
+/// Meeting Mode (mobile ADR-0111 Phase 1): transcribes a long recording one
+/// 60 s window at a time with a 2 s overlap, so only one window of samples
+/// is ever resident in a request. Audio at or below [`CHUNKED_THRESHOLD_MS`]
+/// delegates to the single whole-file [`transcribe_wav`] pass. Checks
+/// `cancel` before every window (Stop lands between windows, never
+/// mid-request), skips windows with no speech energy, stitches the seam
+/// repeats, and stamps the joined transcript with absolute meeting time via
+/// [`format_chunked_transcript`]. Each window is seeded with the tail of the
+/// previous window's text so the seam vocabulary survives. `on_window`
+/// (optional) reports `(windows_finished, total_windows)` after every
+/// window — silent windows included, they cost a window too.
+pub async fn transcribe_wav_chunked(
+    config: &AiConfig,
+    wav_path: &Path,
+    initial_prompt: Option<&str>,
+    cancel: &AtomicBool,
+    mut on_window: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+) -> Result<String, AiError> {
+    let bytes = tokio::fs::read(wav_path).await.map_err(AiError::Io)?;
+    let Some((samples, sample_rate)) = wav_pcm_samples_with_rate(&bytes) else {
+        // Uninspectable container: fall back to the single whole-file pass
+        // and let the server/CLI judge it (honest error surface).
+        return transcribe_wav(config, wav_path, initial_prompt).await;
+    };
+    let rate = u64::from(sample_rate.max(1));
+    let duration_ms = samples.len() as u64 * 1_000 / rate;
+    if duration_ms <= CHUNKED_THRESHOLD_MS {
+        return transcribe_wav(config, wav_path, initial_prompt).await;
+    }
+    let window_samples = usize::try_from(CHUNK_WINDOW_MS * rate / 1_000).unwrap_or(usize::MAX);
+    let overlap_samples = usize::try_from(CHUNK_OVERLAP_MS * rate / 1_000).unwrap_or(usize::MAX);
+    let step_samples = window_samples.saturating_sub(overlap_samples).max(1);
+    let total_windows =
+        u64::try_from(samples.len().saturating_sub(1) / step_samples + 1).unwrap_or(u64::MAX);
+    let mut blocks: Vec<TranscriptBlock> = Vec::new();
+    // Tail of the previous non-empty window: whisper's continuity hint.
+    let mut previous_tail = String::new();
+    // True when the previous window was silent (or decoded blank), so the
+    // next block re-stamps its absolute position even inside the window.
+    let mut prev_skipped = false;
+    let mut windows_done: u64 = 0;
+    let mut start_sample = 0usize;
+    while start_sample < samples.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled("transcription cancelled".to_owned()));
+        }
+        windows_done = windows_done.saturating_add(1);
+        if let Some(report) = on_window.as_mut() {
+            report(windows_done, total_windows);
+        }
+        let end_sample = (start_sample + window_samples).min(samples.len());
+        let start_ms = start_sample as u64 * 1_000 / rate;
+        let window = &samples[start_sample..end_sample];
+        if !audio_has_speech_energy(window) {
+            prev_skipped = true;
+        } else {
+            let hint = if previous_tail.is_empty() {
+                initial_prompt
+            } else {
+                Some(previous_tail.as_str())
+            };
+            let chunk_path = std::env::temp_dir().join(format!(
+                "essencia-meeting-chunk-{}-{}.wav",
+                uuid::Uuid::now_v7(),
+                windows_done
+            ));
+            let decoded = match write_chunk_wav(&chunk_path, window, sample_rate.max(1)) {
+                Ok(()) => transcribe_window(config, &chunk_path, hint).await,
+                Err(err) => Err(err),
+            };
+            let _ = std::fs::remove_file(&chunk_path);
+            match decoded {
+                Ok(Some(text)) => {
+                    let text = text.trim().to_owned();
+                    blocks.push(TranscriptBlock {
+                        start_ms,
+                        text: text.clone(),
+                        after_silence: prev_skipped,
+                    });
+                    prev_skipped = false;
+                    previous_tail = text
+                        .chars()
+                        .rev()
+                        .take(CHUNK_HINT_TAIL_CHARS)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                }
+                // Blank window (or seam-only repeat): skip, re-stamp next.
+                Ok(None) => prev_skipped = true,
+                Err(err) => return Err(err),
+            }
+        }
+        if end_sample >= samples.len() {
+            break;
+        }
+        start_sample += step_samples;
+    }
+    Ok(format_chunked_transcript(&blocks))
+}
+
 /// Whisper emits bracket/paren sentinel tokens (`[BLANK_AUDIO]`,
 /// `(silence)`, `[Silence]`, ...) on silent or non-speech audio. Drop
 /// those tokens; `None` when nothing real remains, so blank recordings
@@ -336,6 +669,8 @@ pub async fn check_whisper_health(config: &AiConfig) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn json_transcript_body_is_unwrapped() {
@@ -517,9 +852,6 @@ mod tests {
     async fn multipart_prompt_field_is_attached_only_for_a_usable_hint() {
         use std::sync::{Arc, Mutex};
 
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
         let ok_body = r#"{"text": "buy milk"}"#.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -601,5 +933,234 @@ mod tests {
             [true, false],
             "prompt field rides only when the hint passes the RMS guard"
         );
+    }
+
+    /// Spawn a mock `/audio/transcriptions` server that answers each request
+    /// with the next canned body (the last one repeats) and records the
+    /// request count. Mirrors the prompt-field test's TcpListener harness —
+    /// no new test dependencies.
+    async fn spawn_transcript_server(
+        responses: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let responses = std::sync::Arc::new(std::sync::Mutex::new(responses));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let requests_for_server = std::sync::Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let headers_end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|pos| pos + 4);
+                    let Some(headers_end) = headers_end else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let body_len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= headers_end + body_len {
+                        break;
+                    }
+                }
+                {
+                    let response = {
+                        let mut count = requests_for_server.lock().expect("request count");
+                        *count += 1;
+                        let index =
+                            (*count - 1).min(responses.lock().expect("responses").len() - 1);
+                        let body = responses.lock().expect("responses")[index].clone();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), requests)
+    }
+
+    /// A loud (or silent) 16 kHz mono PCM16 WAV of `seconds` length.
+    fn meeting_wav(seconds: u64, loud: bool) -> Vec<u8> {
+        let samples: Vec<i16> = (0..seconds * 16_000)
+            .map(|i| {
+                if loud {
+                    (((i % 500) as i16) - 250) * 32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        wav_16bit_pcm(&samples)
+    }
+
+    async fn write_temp_wav(bytes: &[u8], tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("essencia-chunk-test-{tag}.wav"));
+        tokio::fs::write(&path, bytes)
+            .await
+            .expect("write fixture wav");
+        path
+    }
+
+    #[tokio::test]
+    async fn chunked_transcribe_splits_long_wav_into_overlapping_stitched_windows() {
+        // 150 s at 16 kHz = 2 400 000 samples; 60 s windows with a 2 s
+        // overlap step 58 s → three windows.
+        let path = write_temp_wav(&meeting_wav(150, true), "multi").await;
+        let (base, requests) = spawn_transcript_server(vec![
+            r#"{"text": "alpha beta gamma delta"}"#.to_owned(),
+            r#"{"text": "gamma delta epsilon"}"#.to_owned(),
+            r#"{"text": "zeta eta"}"#.to_owned(),
+        ])
+        .await;
+        let config = AiConfig {
+            whisper_base_url: base,
+            ..AiConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let transcript = transcribe_wav_chunked(
+            &config,
+            &path,
+            None,
+            &cancel,
+            Some(&mut |done, total| seen.push((done, total))),
+        )
+        .await
+        .expect("chunked transcription");
+        let _ = tokio::fs::remove_file(&path).await;
+        assert_eq!(
+            *requests.lock().expect("count"),
+            3,
+            "one request per window"
+        );
+        assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)], "progress per window");
+        // Window 2 starts at 58 s (< 60 s past the first stamp): it continues
+        // unstamped, and the seam repeat "gamma delta" is stitched away.
+        assert_eq!(
+            transcript,
+            "[00:00] alpha beta gamma delta\nepsilon\n[01:56] zeta eta"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_transcribe_skips_silent_windows_without_requests() {
+        let path = write_temp_wav(&meeting_wav(100, false), "silent").await;
+        let (base, requests) =
+            spawn_transcript_server(vec![r#"{"text": "never reached"}"#.to_owned()]).await;
+        let config = AiConfig {
+            whisper_base_url: base,
+            ..AiConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let transcript = transcribe_wav_chunked(&config, &path, None, &cancel, None)
+            .await
+            .expect("silent recording transcribes to empty");
+        let _ = tokio::fs::remove_file(&path).await;
+        assert_eq!(
+            *requests.lock().expect("count"),
+            0,
+            "silence is never decoded"
+        );
+        assert_eq!(transcript, "");
+    }
+
+    #[tokio::test]
+    async fn chunked_transcribe_checks_cancel_before_every_window() {
+        let path = write_temp_wav(&meeting_wav(150, true), "cancel").await;
+        let (base, requests) =
+            spawn_transcript_server(vec![r#"{"text": "never reached"}"#.to_owned()]).await;
+        let config = AiConfig {
+            whisper_base_url: base,
+            ..AiConfig::default()
+        };
+        let cancel = AtomicBool::new(true);
+        let err = transcribe_wav_chunked(&config, &path, None, &cancel, None)
+            .await
+            .expect_err("cancelled run must not transcribe");
+        let _ = tokio::fs::remove_file(&path).await;
+        assert!(matches!(err, AiError::Cancelled(_)));
+        assert_eq!(*requests.lock().expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn short_wav_delegates_to_the_single_whole_file_pass() {
+        let path = write_temp_wav(&meeting_wav(10, true), "short").await;
+        let (base, requests) =
+            spawn_transcript_server(vec![r#"{"text": "hello world"}"#.to_owned()]).await;
+        let config = AiConfig {
+            whisper_base_url: base,
+            ..AiConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let transcript = transcribe_wav_chunked(&config, &path, None, &cancel, None)
+            .await
+            .expect("single pass");
+        let _ = tokio::fs::remove_file(&path).await;
+        assert_eq!(*requests.lock().expect("count"), 1, "no window slicing");
+        assert_eq!(transcript, "hello world");
+    }
+
+    #[test]
+    fn chunked_helpers_mirror_the_pure_meeting_math() {
+        assert_eq!(format_timestamp_ms(5_000), "[00:05]");
+        assert_eq!(format_timestamp_ms(65_000), "[01:05]");
+        assert_eq!(format_timestamp_ms(3_725_000), "[1:02:05]");
+        assert_eq!(
+            strip_overlap_prefix("alpha beta gamma delta", "gamma delta epsilon"),
+            "epsilon"
+        );
+        assert_eq!(
+            strip_overlap_prefix("one two", "totally different"),
+            "totally different"
+        );
+        let blocks = vec![
+            TranscriptBlock {
+                start_ms: 0,
+                text: "alpha beta gamma delta".to_owned(),
+                after_silence: false,
+            },
+            TranscriptBlock {
+                start_ms: 58_000,
+                text: "gamma delta".to_owned(),
+                after_silence: false,
+            },
+            TranscriptBlock {
+                start_ms: 130_000,
+                text: "epsilon".to_owned(),
+                after_silence: true,
+            },
+        ];
+        assert_eq!(
+            format_chunked_transcript(&blocks),
+            "[00:00] alpha beta gamma delta\n[02:10] epsilon"
+        );
+    }
+
+    #[test]
+    fn wav_rate_is_read_for_window_slicing() {
+        let (samples, rate) = wav_pcm_samples_with_rate(&wav_16bit_pcm(&[1, 2, 3])).expect("rate");
+        assert_eq!(rate, 16_000);
+        assert_eq!(samples.len(), 3);
+        assert!(wav_pcm_samples_with_rate(b"nope").is_none());
     }
 }

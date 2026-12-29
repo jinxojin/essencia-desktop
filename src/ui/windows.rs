@@ -6,12 +6,12 @@ use crate::ui::keyboard::keyboard_event_to_message;
 use crate::ui::theme;
 use iced::window::{self, Id as WindowId, Settings as WindowSettings};
 use iced::{Element, Size, Task};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::launch::LaunchOptions;
 use super::shell::{
-    ShellState, UiMessage, should_poll_task_reminders, should_request_frames,
-    should_track_sidebar_hover,
+    ShellState, UiMessage, should_poll_live_timer, should_poll_task_reminders,
+    should_request_frames, should_track_sidebar_hover,
 };
 use super::update::update_shell;
 use crate::ui::motion;
@@ -227,6 +227,14 @@ pub(super) fn subscription(shell: &ShellState) -> iced::Subscription<UiMessage> 
     }
     if should_request_frames(shell) {
         subscriptions.push(iced::window::frames().map(UiMessage::Frame));
+    }
+    // Reduced-motion live poll (ADR-0111 parity): frames() is gated off,
+    // but an active meeting recording or in-flight AI job still needs its
+    // meter/clock/badge to advance — one honest 200 ms timer, nothing more.
+    if should_poll_live_timer(shell) {
+        subscriptions.push(
+            iced::time::every(Duration::from_millis(200)).map(|_| UiMessage::Frame(Instant::now())),
+        );
     }
     if !shell.app.reduced_motion && shell.window_focused && shell.mascot_visible() {
         subscriptions.push(

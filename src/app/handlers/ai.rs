@@ -7,6 +7,8 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
     match message {
         AiMessage::AiCaptureProcessed(processed) => {
             let processed = *processed;
+            // The job's live stage-progress tick dies with it.
+            state.live_ai_progress = None;
             // Cooperative-cancellation guard: a stopped job's late output is
             // discarded here (and again inside the runtime before it is ever
             // emitted), so cancelled results never reach the store.

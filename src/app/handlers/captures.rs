@@ -285,6 +285,17 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
         CaptureMessage::SelectLibraryFilter(kind) => {
             state.library_filter = kind;
+            // Kind chips and the Tape filter are mutually exclusive
+            // (mobile LibraryScreen parity): picking a kind disarms it.
+            state.library_tape_filter = false;
+        }
+        CaptureMessage::ToggleLibraryTapeFilter => {
+            state.library_tape_filter = !state.library_tape_filter;
+            if state.library_tape_filter {
+                // Arming the Tape filter clears any kind selection so the
+                // grid never shows a kind∩tape intersection by surprise.
+                state.library_filter = None;
+            }
         }
         CaptureMessage::ToggleQuickCapture => {
             state.quick_capture_open = !state.quick_capture_open;
@@ -393,6 +404,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     audio_path: None,
                     config: Box::new(state.managed_ai.ai_config.clone()),
                     managed: Box::new(state.managed_ai.config.clone()),
+                    is_meeting: false,
                 }));
                 debug!("clipboard image captured and queued for AI");
             }
@@ -566,6 +578,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 audio_path,
                 config: Box::new(config),
                 managed: Box::new(managed),
+                is_meeting: false,
             }));
             debug!(capture_id = %id, "capture re-queued for local AI processing");
         }
@@ -999,6 +1012,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 audio_path: Some(clip.path),
                 config: Box::new(state.managed_ai.ai_config.clone()),
                 managed: Box::new(state.managed_ai.config.clone()),
+                is_meeting: false,
             }));
             debug!("voice recording stopped: capture queued for AI");
         }
@@ -1135,9 +1149,25 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 audio_path: None,
                 config: Box::new(state.managed_ai.ai_config.clone()),
                 managed: Box::new(state.managed_ai.config.clone()),
+                is_meeting: false,
             }));
             debug!("quick capture submitted: capture queued for AI");
         }
+        // Tape session messages are routed to `super::meeting` before
+        // they ever reach this handler; the arm only keeps the match
+        // exhaustive.
+        CaptureMessage::OpenMeetingRecorder
+        | CaptureMessage::CloseMeetingRecorder
+        | CaptureMessage::ToggleMeetingPause
+        | CaptureMessage::AddMeetingMarker
+        | CaptureMessage::MeetingTitleChanged(_)
+        | CaptureMessage::MeetingBodyChanged(_)
+        | CaptureMessage::SaveMeetingRecording
+        | CaptureMessage::DiscardMeetingRecording
+        | CaptureMessage::CancelMeetingDiscard
+        | CaptureMessage::MeetingRecordingStarted(_)
+        | CaptureMessage::MeetingRecordingStopped { .. }
+        | CaptureMessage::AudioSeekToMs { .. } => {}
     }
     effects
 }

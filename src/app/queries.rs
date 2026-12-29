@@ -8,6 +8,7 @@ use chrono::{NaiveDateTime, Timelike};
 use essencia_core::derive;
 
 use super::{AppState, Capture, CaptureKind, Collection, SpaceEvent, SpaceTask, TaskStatus};
+use crate::services::ai_meeting::is_tape_tag;
 use crate::services::{now_local, parse_local_iso};
 
 /// Number of tasks that are upcoming or overdue.
@@ -126,12 +127,28 @@ pub fn library_source_counts(state: &AppState) -> Vec<(CaptureKind, usize)> {
 }
 
 /// Captures shown in the Library grid: search-filtered, then narrowed by the
-/// selected kind chip (`None` keeps every kind).
+/// selected kind chip (`None` keeps every kind) and the Tape filter (Tape
+/// Mode slice 4: keeps only captures whose tags match the invariant tape tag
+/// — canonical `tape` or the legacy `meeting` read-compat spelling).
 pub fn library_filtered_captures(state: &AppState) -> Vec<&Capture> {
     filtered_captures(state)
         .into_iter()
         .filter(|capture| state.library_filter.is_none_or(|kind| capture.kind == kind))
+        .filter(|capture| {
+            !state.library_tape_filter || capture.tags.iter().any(|tag| is_tape_tag(tag))
+        })
         .collect()
+}
+
+/// Captures carrying the invariant tape tag (canonical `tape` or the legacy
+/// `meeting` read-compat spelling, case-insensitive): the Tape filter pill's
+/// superscript count (Tape Mode slice 4, mobile `meetingNoteCount` parity).
+pub fn tape_capture_count(state: &AppState) -> usize {
+    state
+        .captures
+        .iter()
+        .filter(|capture| capture.tags.iter().any(|tag| is_tape_tag(tag)))
+        .count()
 }
 
 /// Library captures matching the current search query (empty query = all).

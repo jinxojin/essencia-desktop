@@ -296,6 +296,33 @@ honest EmptyState, never fabricated pixels. Footer: caption small
 `text_muted`. Close via scrim click outside the card, ×, or `Esc`
 (`AppMessage::CloseImageLightbox` / app-layer `CloseOverlay`).
 
+## TapeRecorderOverlay (Tape Mode)
+
+`views::meeting_recorder::meeting_overlay` (the file keeps its Phase 1
+`Meeting*` name; user-facing copy reads **Tape**) floats above the modal
+layer while `AppState::meeting.open` (`stack![modal_layer, meeting_overlay]`);
+the scrim never closes on backdrop click — an active take ends only via
+Save, the confirmed Discard, or the guarded `Esc` path (app layer: takes
+older than 5 s ignore `CloseOverlay`). Card: `UI_FONT_SEMIBOLD` md "Tape"
+title + Ghost × close, telemetry row reusing the Quick Capture recording
+language — phase-gated status pill (Signal Red `styles::recording_pill_style`
+strictly while recording; `styles::muted_pill_style` `surface_elevated` +
+`text_secondary` for idle READY / PAUSED) with a Microphone glyph,
+`MONO_FONT` `MM:SS` clock, and the same segmented RMS meter
+(`segment_cell_style` + `rms_active_segments`) — over a TITLE input and the
+read-only MARKERS stamp strip (one recessed
+`styles::marker_stamp_style` `[MM:SS]` pill per marker — display-only, the
+saved body keeps every line verbatim — with a "No markers yet" caption
+while empty), the compact `Add marker` Secondary button beside the
+`MONO_FONT` hint "Mark the current moment with M or Ctrl+M" (inert while no
+take is live), and the action row Discard (Ghost) / Pause-Resume
+(Secondary, `UiIcon::Pause`/`Play`) / Save & process (Execute,
+`UiIcon::Check`) at fixed widths. Discard on a take older than 5 s swaps
+its slot to the inline two-step confirm (Cancel Ghost + Confirm discard
+Destructive) until resolved — `MeetingState::confirm_discard`, cleared by
+Save, Resume, Cancel, and every reset. All styling from `theme::styles`;
+zero inline closures or literals.
+
 ## QuickCaptureStrip (Essential tap bar)
 
 `modals::quick_capture_panel`: the header carries only `ESSENTIAL CAPTURE`
@@ -322,6 +349,13 @@ width inside surface panels), so no single-row multi-column cramping:
   below the collection name instead of sharing one row.
 - The voice player is two rows: Play/Pause + `MM:SS / MM:SS` readout on
   Row 1, full-width seek slider on Row 2.
+- Tape captures render their body `[MM:SS]` markers as a `Markers`
+  seek-pill row (`body_marker_pills` → `AudioSeekToMs`) above the plain
+  body, with raw marker lines stripped from the plain display
+  (`body_without_marker_lines`) — the saved data keeps them verbatim;
+  audio-less captures keep every line plain, never a dead seek pill.
+  Transcript blocks keep per-line seek chips (`marker_button_lines` →
+  `AudioSeekToMs`) only when the capture has local audio.
 - Footer states the persistence truth (`local SQLite · …` or session-only
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash

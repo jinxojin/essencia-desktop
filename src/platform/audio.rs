@@ -274,29 +274,436 @@ fn clamp_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32_767.0) as i16
 }
 
+/// Bytes of PCM the streaming writer buffers before patching the RIFF/data
+/// header sizes on disk: every 5 s of 16 kHz mono 16-bit PCM (mobile
+/// ADR-0111 Slice B parity — a killed process leaves at most 5 s of
+/// un-patched header, and the draft stays playable).
+pub const HEADER_FLUSH_BYTES: u64 = 5 * (TARGET_SAMPLE_RATE as u64) * 2;
+
+/// Bytes of the canonical 44-byte RIFF/WAVE header a streaming file opens
+/// with (PCM, mono, [`TARGET_SAMPLE_RATE`], 16-bit).
+pub const WAV_HEADER_BYTES: usize = 44;
+
+/// Build the standard 44-byte RIFF/WAVE header for `data_bytes` of PCM —
+/// the single source of truth shared by [`write_wav`] and
+/// [`StreamingWavFile`]'s periodic size patches.
+fn wav_header(data_bytes: u64) -> [u8; WAV_HEADER_BYTES] {
+    let data_len = data_bytes as u32;
+    let mut out = [0u8; WAV_HEADER_BYTES];
+    out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    out[8..12].copy_from_slice(b"WAVE");
+    out[12..16].copy_from_slice(b"fmt ");
+    out[16..20].copy_from_slice(&16u32.to_le_bytes());
+    out[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    out[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    out[24..28].copy_from_slice(&TARGET_SAMPLE_RATE.to_le_bytes());
+    out[28..32].copy_from_slice(&(TARGET_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    out[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align
+    out[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out[36..40].copy_from_slice(b"data");
+    out[40..44].copy_from_slice(&data_len.to_le_bytes());
+    out
+}
+
 /// Write a standard RIFF/WAVE file: 44-byte header + little-endian 16-bit
 /// PCM samples at [`TARGET_SAMPLE_RATE`], mono.
 pub fn write_wav(path: &Path, samples: &[i16]) -> Result<(), AudioError> {
     let data_len = samples.len() * 2;
-    let mut out: Vec<u8> = Vec::with_capacity(44 + data_len);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&TARGET_SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(TARGET_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(WAV_HEADER_BYTES + data_len);
+    out.extend_from_slice(&wav_header(data_len as u64));
     for sample in samples {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     std::fs::write(path, out)?;
     Ok(())
+}
+
+/// Crash-safe streaming WAV writer for meeting drafts (mobile ADR-0111
+/// Slice B parity): opens a 44-byte placeholder header, appends PCM bytes,
+/// and patches the RIFF (offset 4) / data (offset 40) sizes every
+/// [`HEADER_FLUSH_BYTES`] and on every explicit [`Self::flush_header`]
+/// (pause edge, stop), so a killed process leaves a draft whose header
+/// under-reports by at most 5 s. Byte-accurate: `elapsed_ms` counts written
+/// bytes only, so paused time never counts.
+pub struct StreamingWavFile {
+    file: std::fs::File,
+    data_bytes: u64,
+    next_flush_bytes: u64,
+}
+
+impl StreamingWavFile {
+    /// Create (truncate) `path` with a zero-length placeholder header.
+    pub fn create(path: &Path) -> Result<Self, AudioError> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&wav_header(0))?;
+        Ok(Self {
+            file,
+            data_bytes: 0,
+            next_flush_bytes: HEADER_FLUSH_BYTES,
+        })
+    }
+
+    /// Append little-endian PCM16 samples, patching the header once the
+    /// 5 s flush threshold is crossed. A write failure surfaces honestly
+    /// (the caller stops the recorder).
+    pub fn append_pcm16(&mut self, samples: &[i16]) -> Result<(), AudioError> {
+        use std::io::Write;
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.file.write_all(&buf)?;
+        self.data_bytes += buf.len() as u64;
+        if self.data_bytes >= self.next_flush_bytes {
+            self.flush_header()?;
+            self.next_flush_bytes = self.data_bytes + HEADER_FLUSH_BYTES;
+        }
+        Ok(())
+    }
+
+    /// Patch the RIFF/data sizes for the bytes on disk so far. Idempotent;
+    /// called on the pause edge, at every 5 s threshold, and on stop.
+    pub fn flush_header(&mut self) -> Result<(), AudioError> {
+        use std::io::{Seek, SeekFrom, Write};
+        let header = wav_header(self.data_bytes);
+        self.file.seek(SeekFrom::Start(4))?;
+        self.file.write_all(&header[4..8])?;
+        self.file.seek(SeekFrom::Start(40))?;
+        self.file.write_all(&header[40..44])?;
+        Ok(())
+    }
+
+    /// PCM bytes written so far.
+    pub fn data_bytes(&self) -> u64 {
+        self.data_bytes
+    }
+
+    /// Byte-accurate recorded duration: written bytes only.
+    pub fn elapsed_ms(&self) -> u64 {
+        (self.data_bytes * 1_000) / (u64::from(TARGET_SAMPLE_RATE) * 2)
+    }
+}
+
+/// Chunked linear resampler with a one-sample carry tail: each push
+/// resamples `tail + input` through [`resample_linear`] and drops the first
+/// output (the tail position, already emitted by the previous push), so the
+/// seam stays continuous within one sample. Same-rate audio passes through
+/// untouched. Meeting recordings resample the device rate down to
+/// [`TARGET_SAMPLE_RATE`] per callback instead of holding the whole
+/// recording in RAM.
+pub struct StreamingResampler {
+    from_hz: u32,
+    to_hz: u32,
+    tail: Vec<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(from_hz: u32, to_hz: u32) -> Self {
+        Self {
+            from_hz,
+            to_hz,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Resample one mono chunk, carrying the seam sample across pushes.
+    pub fn push(&mut self, mono: &[f32]) -> Vec<f32> {
+        if self.from_hz == self.to_hz || mono.is_empty() {
+            return mono.to_vec();
+        }
+        let mut chunk = std::mem::take(&mut self.tail);
+        chunk.extend_from_slice(mono);
+        let resampled = resample_linear(&chunk, self.from_hz, self.to_hz);
+        if resampled.is_empty() {
+            self.tail = chunk;
+            return Vec::new();
+        }
+        // Drop the first output sample: it re-covers the carried tail
+        // position the previous push already emitted.
+        self.tail = chunk[chunk.len() - 1..].to_vec();
+        resampled[1..].to_vec()
+    }
+}
+
+/// Recorder command: keep the draft (Stop → Save) or delete it (Discard).
+#[derive(PartialEq, Eq)]
+enum RecorderCommand {
+    Stop,
+    Discard,
+}
+
+/// Streaming microphone recorder for Meeting Mode (mobile ADR-0111 parity):
+/// the cpal callback downmixes, resamples to [`TARGET_SAMPLE_RATE`], and
+/// appends PCM straight to a [`StreamingWavFile`] per callback, so peak
+/// memory stays at one callback buffer. The handle is `Send + Sync`
+/// (atomics + `mpsc` command channel only; the `!Send` `cpal::Stream` lives
+/// on the worker thread).
+pub struct StreamingAudioRecorder {
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    rms: Arc<AtomicU32>,
+    samples_written: Arc<AtomicU64>,
+    command_tx: Sender<RecorderCommand>,
+    worker: Option<thread::JoinHandle<Result<RecordedAudio, AudioError>>>,
+}
+
+impl StreamingAudioRecorder {
+    /// Open the cpal default input device and stream immediately into the
+    /// WAV draft at `dest`.
+    pub fn start(dest: PathBuf) -> Result<Self, AudioError> {
+        if cpal::default_host().default_input_device().is_none() {
+            return Err(AudioError::NoInputDevice);
+        }
+        let paused = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let rms = Arc::new(AtomicU32::new(0));
+        let samples_written = Arc::new(AtomicU64::new(0));
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<RecorderCommand>();
+        // Clone the shared handles for the worker *before* the move closure
+        // captures the originals for the `Self` handle.
+        let worker_paused = Arc::clone(&paused);
+        let worker_stopped = Arc::clone(&stopped);
+        let worker_rms = Arc::clone(&rms);
+        let worker_written = Arc::clone(&samples_written);
+        let worker = thread::spawn(move || {
+            run_streaming_recording(
+                dest,
+                command_rx,
+                worker_paused,
+                worker_stopped,
+                worker_rms,
+                worker_written,
+            )
+        });
+        Ok(Self {
+            paused,
+            stopped,
+            rms,
+            samples_written,
+            command_tx,
+            worker: Some(worker),
+        })
+    }
+
+    /// `true` while recording is paused (samples are read and discarded).
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Pause capture: the next callback flushes the header on disk and the
+    /// meter goes dark; appended samples stop until [`Self::resume`].
+    /// Idempotent.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    /// Resume capture after [`Self::pause`]. Idempotent.
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    /// Live input RMS level in `0.0..=1.0` (`0.0` while paused).
+    pub fn rms_level(&self) -> f32 {
+        f32::from_bits(self.rms.load(Ordering::Relaxed))
+    }
+
+    /// Sample-counted recording duration: written samples only, so paused
+    /// time never counts.
+    pub fn elapsed_ms(&self) -> u64 {
+        (self.samples_written.load(Ordering::Relaxed) * 1_000) / u64::from(TARGET_SAMPLE_RATE)
+    }
+
+    /// Stop capturing, patch the final header, and return the draft. With
+    /// `discard = true` the draft file is deleted and the call reports
+    /// [`AudioError::Cancelled`] (nothing is kept).
+    pub fn stop(mut self, discard: bool) -> Result<RecordedAudio, AudioError> {
+        self.stopped.store(true, Ordering::Relaxed);
+        let _ = self.command_tx.send(if discard {
+            RecorderCommand::Discard
+        } else {
+            RecorderCommand::Stop
+        });
+        let Some(worker) = self.worker.take() else {
+            return Err(AudioError::Cancelled);
+        };
+        match worker.join() {
+            Ok(result) => result,
+            Err(_panic) => Err(AudioError::WorkerPanic),
+        }
+    }
+}
+
+/// Per-callback streaming sink: the draft writer plus the chunked
+/// resampler, shared with the cpal callback behind a `Mutex` (uncontended —
+/// only the audio callback and the post-loop flush ever touch it) so the
+/// `'static + Send` callback owns an `Arc` instead of raw pointers.
+struct StreamSink {
+    wav: StreamingWavFile,
+    resampler: StreamingResampler,
+}
+
+/// Worker thread body: build the input stream, capture until the stop flag
+/// fires, flush the final header, then keep or delete the draft per the
+/// command. Paused samples are read and discarded (the pause edge flushes
+/// the header once); the elapsed clock counts written samples only.
+fn run_streaming_recording(
+    dest: PathBuf,
+    command_rx: Receiver<RecorderCommand>,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    rms: Arc<AtomicU32>,
+    samples_written: Arc<AtomicU64>,
+) -> Result<RecordedAudio, AudioError> {
+    let host = cpal::default_host();
+    let Some(device) = host.default_input_device() else {
+        return Err(AudioError::NoInputDevice);
+    };
+    let config = device
+        .default_input_config()
+        .map_err(|_| AudioError::NoInputDevice)?;
+    let channels = config.channels() as usize;
+    let source_rate = config.sample_rate().0;
+    let stream_config = config.config();
+    let err_fn = |_err: cpal::StreamError| {};
+    let wav = StreamingWavFile::create(&dest)?;
+    let sink: Arc<Mutex<StreamSink>> = Arc::new(Mutex::new(StreamSink {
+        wav,
+        resampler: StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE),
+    }));
+
+    let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
+        match sample_format {
+            cpal::SampleFormat::F32 => device
+                .build_input_stream(
+                    &stream_config,
+                    streaming_input_callback(
+                        Arc::clone(&sink),
+                        Arc::clone(&paused),
+                        Arc::clone(&stopped),
+                        Arc::clone(&rms),
+                        Arc::clone(&samples_written),
+                        channels,
+                        |s: f32| s,
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| AudioError::StreamBuild(err.to_string())),
+            cpal::SampleFormat::I16 => device
+                .build_input_stream(
+                    &stream_config,
+                    streaming_input_callback(
+                        Arc::clone(&sink),
+                        Arc::clone(&paused),
+                        Arc::clone(&stopped),
+                        Arc::clone(&rms),
+                        Arc::clone(&samples_written),
+                        channels,
+                        |s: i16| s as f32 / 32_768.0,
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| AudioError::StreamBuild(err.to_string())),
+            cpal::SampleFormat::U16 => device
+                .build_input_stream(
+                    &stream_config,
+                    streaming_input_callback(
+                        Arc::clone(&sink),
+                        Arc::clone(&paused),
+                        Arc::clone(&stopped),
+                        Arc::clone(&rms),
+                        Arc::clone(&samples_written),
+                        channels,
+                        |s: u16| (s as f32 - 32_768.0) / 32_768.0,
+                    ),
+                    err_fn,
+                    None,
+                )
+                .map_err(|err| AudioError::StreamBuild(err.to_string())),
+            other => Err(AudioError::StreamBuild(format!(
+                "unsupported input sample format {other:?}"
+            ))),
+        }
+    };
+
+    let stream = build(config.sample_format())?;
+    while !stopped.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Dropping the stream on the owning thread stops capture; the callback
+    // thread may still push a final chunk, which lands before the flush.
+    drop(stream);
+    let command = command_rx.recv().unwrap_or(RecorderCommand::Stop);
+    let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    sink.wav.flush_header()?;
+    drop(sink);
+    if command == RecorderCommand::Discard {
+        let _ = std::fs::remove_file(&dest);
+        return Err(AudioError::Cancelled);
+    }
+    let written = samples_written.load(Ordering::Relaxed);
+    Ok(RecordedAudio {
+        path: dest,
+        duration_ms: (written * 1_000) / u64::from(TARGET_SAMPLE_RATE),
+        sample_count: written as usize,
+    })
+}
+
+/// Build the streaming cpal data callback: convert to f32, downmix to mono,
+/// resample, append PCM to the draft, and update the RMS/sample atomics.
+/// The pause edge flushes the header once and darkens the meter; paused
+/// samples are discarded so the elapsed clock counts written samples only.
+fn streaming_input_callback<T: Copy + 'static>(
+    sink: Arc<Mutex<StreamSink>>,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    rms: Arc<AtomicU32>,
+    samples_written: Arc<AtomicU64>,
+    channels: usize,
+    to_f32: fn(T) -> f32,
+) -> impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static {
+    let mut was_paused = false;
+    move |data: &[T], _info| {
+        if data.is_empty() {
+            return;
+        }
+        if paused.load(Ordering::Relaxed) {
+            if !was_paused {
+                // Pause edge: persist what is on disk, then light nothing.
+                let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = guard.wav.flush_header();
+            }
+            was_paused = true;
+            rms.store(0, Ordering::Relaxed);
+            return;
+        }
+        was_paused = false;
+        let converted: Vec<f32> = data.iter().map(|sample| to_f32(*sample)).collect();
+        let mono = downmix_to_mono(&converted, channels);
+        rms.store(
+            frame_rms(&mono).clamp(0.0, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let resampled = guard.resampler.push(&mono);
+        let pcm: Vec<i16> = resampled
+            .iter()
+            .map(|&sample| clamp_to_i16(sample))
+            .collect();
+        let count = pcm.len() as u64;
+        if guard.wav.append_pcm16(&pcm).is_err() {
+            // A disk fault ends the recording honestly instead of spinning.
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        samples_written.fetch_add(count, Ordering::Relaxed);
+    }
 }
 
 /// A decoded WAV file: interleaved 16-bit PCM samples plus format info.
@@ -482,6 +889,25 @@ struct PlaybackShared {
     cursor_frames: AtomicU64,
     total_frames: AtomicU64,
     sample_rate: AtomicU32,
+    /// Latest requested start/seek position in milliseconds. The playback
+    /// worker seeds the cursor from this AFTER resampling (the old
+    /// unconditional reset-to-zero clobbered a seek issued between
+    /// [`AudioPlayerHandle::open_at`] and the worker's device setup), and
+    /// every [`AudioPlayerHandle::seek_ms`] overwrites it so the newest
+    /// request always wins.
+    seek_request_ms: AtomicU64,
+}
+
+/// Pure seek math shared by [`AudioPlayerHandle::seek_ms`] and the playback
+/// worker's post-resample cursor seed: the frame index of `position_ms` at
+/// `sample_rate`, clamped to the available frame count. Rate-safe because
+/// callers always convert against the rate the cursor domain lives in.
+fn cursor_frame_for_ms(position_ms: u64, sample_rate: u32, frame_count: u64) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let frame = position_ms.saturating_mul(u64::from(sample_rate)) / 1_000;
+    frame.min(frame_count)
 }
 
 /// Inline WAV player bound to the cpal default output device.
@@ -502,9 +928,21 @@ pub struct AudioPlayerHandle {
 
 impl AudioPlayerHandle {
     /// Decode `path` (16-bit PCM WAV, mono or stereo) and spin up the
-    /// playback worker. Errors are honest strings (`no output device`,
-    /// parse failures); nothing plays until [`Self::play_or_resume`].
+    /// playback worker from the very start. Errors are honest strings
+    /// (`no output device`, parse failures); nothing plays until
+    /// [`Self::play_or_resume`].
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_at(path, 0)
+    }
+
+    /// Like [`Self::open`], but the worker seeds the cursor at
+    /// `start_position_ms` instead of zero. This closes the seek-on-open
+    /// race: the old worker reset `cursor_frames` to 0 *after* resampling,
+    /// clobbering any seek issued between `open` and the device setup. The
+    /// requested position travels through [`PlaybackShared::seek_request_ms`]
+    /// so the worker always lands on the newest request, and
+    /// [`Self::seek_ms`] keeps overwriting it for later seeks.
+    pub fn open_at(path: PathBuf, start_position_ms: u64) -> Result<Self, String> {
         let wav = read_wav_pcm16(&path)?;
         if wav.samples.is_empty() {
             return Err("audio file contains no samples".to_owned());
@@ -518,6 +956,7 @@ impl AudioPlayerHandle {
             cursor_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(total_frames),
             sample_rate: AtomicU32::new(wav.sample_rate),
+            seek_request_ms: AtomicU64::new(start_position_ms),
         });
         let mono = wav.to_mono_f32();
         let worker_shared = Arc::clone(&shared);
@@ -556,6 +995,29 @@ impl AudioPlayerHandle {
     pub fn seek_fraction(&self, fraction: f32) {
         let total = self.shared.total_frames.load(Ordering::Relaxed);
         let frame = frame_for_fraction(fraction, total);
+        // Keep the worker's post-resample seed in sync so a scrub issued
+        // before the device setup survives the cursor seeding. The ms value
+        // is derived from the rate-independent total length, so it converts
+        // correctly at whatever rate the worker settles on.
+        let position_ms = (fraction.clamp(0.0, 1.0) * self.duration_ms as f32) as u64;
+        self.shared
+            .seek_request_ms
+            .store(position_ms, Ordering::Relaxed);
+        self.shared.cursor_frames.store(frame, Ordering::Relaxed);
+    }
+
+    /// Move the cursor to an absolute `position_ms` in the memo. The request
+    /// is recorded so the playback worker (which seeds the cursor AFTER
+    /// resampling to the device rate) lands on it even when the seek races
+    /// the device setup, and the cursor is moved immediately for the
+    /// already-running case.
+    pub fn seek_ms(&self, position_ms: u64) {
+        self.shared
+            .seek_request_ms
+            .store(position_ms, Ordering::Relaxed);
+        let rate = self.shared.sample_rate.load(Ordering::Relaxed);
+        let total = self.shared.total_frames.load(Ordering::Relaxed);
+        let frame = cursor_frame_for_ms(position_ms, rate, total);
         self.shared.cursor_frames.store(frame, Ordering::Relaxed);
     }
 
@@ -620,7 +1082,13 @@ fn run_playback(shared: Arc<PlaybackShared>, mono: Vec<f32>) {
     shared
         .total_frames
         .store(frames.len() as u64, Ordering::Relaxed);
-    shared.cursor_frames.store(0, Ordering::Relaxed);
+    // Seed the cursor from the newest requested position (open_at start or
+    // any seek_ms issued while the device was being set up) — never an
+    // unconditional reset, which is exactly the seek-on-open race this
+    // seeding replaces.
+    let requested_ms = shared.seek_request_ms.load(Ordering::Relaxed);
+    let start_frame = cursor_frame_for_ms(requested_ms, device_rate, frames.len() as u64);
+    shared.cursor_frames.store(start_frame, Ordering::Relaxed);
     let frames = Arc::new(frames);
     let stream_config = config.config();
     // Output errors only mean the device vanished mid-take; the telemetry
@@ -734,8 +1202,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioPlaybackTelemetry, AudioPlayerHandle, AudioRecorder, TARGET_SAMPLE_RATE,
-        advance_cursor, downmix_to_mono, duration_ms, fraction_for_frame, frame_for_fraction,
+        AudioPlaybackTelemetry, AudioPlayerHandle, AudioRecorder, StreamingAudioRecorder,
+        StreamingResampler, StreamingWavFile, TARGET_SAMPLE_RATE, WAV_HEADER_BYTES, advance_cursor,
+        cursor_frame_for_ms, downmix_to_mono, duration_ms, fraction_for_frame, frame_for_fraction,
         frame_rms, parse_wav_pcm16, read_wav_pcm16, resample_linear, write_wav,
     };
 
@@ -932,5 +1401,100 @@ mod tests {
     #[test]
     fn player_handle_is_send_and_sync_without_touching_devices() {
         assert_send_sync::<AudioPlayerHandle>();
+    }
+
+    #[test]
+    fn streaming_recorder_handle_is_send_and_sync() {
+        assert_send_sync::<StreamingAudioRecorder>();
+    }
+
+    #[test]
+    fn streaming_wav_file_flushes_header_on_pause_and_stop_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "essencia-stream-wav-test-{}.wav",
+            std::process::id()
+        ));
+        let mut wav = StreamingWavFile::create(&path).expect("create draft");
+        // Zero-length placeholder header on disk.
+        let bytes = std::fs::read(&path).expect("read header");
+        assert_eq!(bytes.len(), WAV_HEADER_BYTES);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 0);
+        wav.append_pcm16(&[1, 2, 3]).expect("append");
+        // Below the 5 s threshold: the header still under-reports.
+        assert_eq!(
+            u32::from_le_bytes(
+                std::fs::read(&path).expect("read")[40..44]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        wav.flush_header().expect("pause-edge flush");
+        let wav = read_wav_pcm16(&path).expect("parse after pause flush");
+        assert_eq!(wav.samples, vec![1, 2, 3]);
+        // Resume appending past the flush and stop-flush again.
+        let mut wav = StreamingWavFile::create(&path).expect("recreate");
+        wav.append_pcm16(&[4; 1_600]).expect("append");
+        wav.flush_header().expect("stop flush");
+        let wav = read_wav_pcm16(&path).expect("parse after stop flush");
+        assert_eq!(wav.samples.len(), 1_600);
+        assert_eq!(wav.duration_ms(), 100);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_wav_file_elapsed_counts_written_bytes_only() {
+        let path = std::env::temp_dir().join(format!(
+            "essencia-stream-elapsed-{}.wav",
+            std::process::id()
+        ));
+        let mut wav = StreamingWavFile::create(&path).expect("create draft");
+        assert_eq!(wav.elapsed_ms(), 0);
+        // 16 000 samples = exactly one second at the target rate.
+        wav.append_pcm16(&[7; 16_000]).expect("append second");
+        assert_eq!(wav.elapsed_ms(), 1_000);
+        assert_eq!(wav.data_bytes(), 32_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_resampler_matches_one_shot_and_passes_through_same_rate() {
+        let mut same = StreamingResampler::new(16_000, 16_000);
+        assert_eq!(same.push(&[1.0, 2.0]), vec![1.0, 2.0]);
+        let mut half = StreamingResampler::new(32_000, 16_000);
+        // First push: the one-shot output is `[0, 2]`, and the streaming
+        // push drops its first sample (the carry tail re-covers it).
+        assert_eq!(half.push(&[0.0, 1.0, 2.0, 3.0]), vec![2.0]);
+        // Second push starts from the carried tail (sample 3): chunk
+        // `[3, 4, 5]` one-shot resamples to indices 0, 2 → `[3, 5]`, and
+        // the streaming push drops its first (already-emitted) sample.
+        assert_eq!(half.push(&[4.0, 5.0]), vec![5.0]);
+        // Chunked pushes stay within the one-shot envelope: every push
+        // resamples `tail + chunk` and drops its first sample, so exact
+        // index alignment holds only per seam-free stretch. Check the
+        // count envelope and per-sample amplitude bounds instead.
+        let mut chunked = StreamingResampler::new(48_000, 16_000);
+        let ramp: Vec<f32> = (0..48_000).map(|i| (i % 1_000) as f32 / 1_000.0).collect();
+        let mut out: Vec<f32> = Vec::new();
+        for chunk in ramp.chunks(960) {
+            out.extend_from_slice(&chunked.push(chunk));
+        }
+        let expected = resample_linear(&ramp, 48_000, 16_000);
+        assert!(out.len() + 64 >= expected.len(), "chunk count envelope");
+        for sample in &out {
+            assert!(
+                (0.0..1.0).contains(sample),
+                "chunked output stays in the source amplitude range"
+            );
+        }
+    }
+
+    #[test]
+    fn player_seek_math_is_rate_safe_and_clamped() {
+        // 30 s at 48 kHz device rate = frame 1_440_000; clamped to length.
+        assert_eq!(cursor_frame_for_ms(30_000, 48_000, 9_999_999), 1_440_000);
+        assert_eq!(cursor_frame_for_ms(600_000, 16_000, 1_000), 1_000);
+        assert_eq!(cursor_frame_for_ms(5_000, 0, 1_000), 0);
+        assert_eq!(cursor_frame_for_ms(u64::MAX, 48_000, 100), 100);
     }
 }

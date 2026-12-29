@@ -63,6 +63,10 @@ pub enum AiError {
     Parse(String),
     /// No local endpoint answered or no usable result was produced.
     Unavailable(String),
+    /// The user stopped the job (cooperative cancellation, mobile
+    /// ADR-0111): the run ends between stages and any late output is
+    /// discarded, never committed.
+    Cancelled(String),
 }
 
 impl std::fmt::Display for AiError {
@@ -72,6 +76,7 @@ impl std::fmt::Display for AiError {
             Self::Io(err) => write!(f, "local AI file I/O failure: {err}"),
             Self::Parse(msg) => write!(f, "local AI response parse failure: {msg}"),
             Self::Unavailable(msg) => write!(f, "local AI unavailable: {msg}"),
+            Self::Cancelled(msg) => write!(f, "local AI job cancelled: {msg}"),
         }
     }
 }

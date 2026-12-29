@@ -69,6 +69,7 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin
 | Feature | What it does |
 | --- | --- |
 | **Quick Capture** | Screen grabs, voice memos, typed notes, and saved links via `Ctrl+N` (tap) / hold, with clipboard detection and a floating clipboard quick-capture card. |
+| **Tape Mode** | Streaming recorder overlay ("Tape") with live meter/clock, Pause/Resume, bare `[MM:SS]` markers via the Add marker button or `M`/`Ctrl+M` shown in a read-only stamp strip, two-step Discard confirm for long takes; saved tapes are `tape`-tagged (legacy `meeting` read-compatible) and run chunked Whisper + a marker-agnostic kind classifier through Map-Reduce notes on one `key_points` schema. Inspector shows clickable marker seek pills (raw lines stripped from the plain body) and transcript stamp seek buttons. |
 | **Essential Key** | A compositor hotkey sends triggers to the single-instance app over single-instance IPC (Unix socket on Linux/macOS, named pipe on Windows): capture, voice, search, focus. |
 | **On-device AI** | Extracts titles, summaries, tags, and dated tasks completely offline with managed `llama.cpp` + `whisper.cpp` engines and a deterministic fallback parser. |
 | **Search & Collections** | FTS5 BM25 full-text search across captures and tasks, tags, smart collections, and auto-related captures. |

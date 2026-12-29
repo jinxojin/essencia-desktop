@@ -578,8 +578,9 @@ pub const AI_DOT_SIZE: f32 = 6.0;
 /// radius `PILL`.
 pub fn ai_processing_badge<'a, Message: Clone + 'a>(
     mode: ThemeMode,
-    label: &'a str,
+    label: impl Into<std::borrow::Cow<'a, str>>,
 ) -> Element<'a, Message> {
+    let label = label.into();
     container(
         row![
             container(Space::new().width(AI_DOT_SIZE).height(AI_DOT_SIZE))

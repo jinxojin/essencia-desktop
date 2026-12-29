@@ -233,6 +233,14 @@ pub(super) fn keyboard_event_to_message(
         return Some(UiMessage::App(AppMessage::CloseOverlay));
     }
     if !repeat {
+        // Ctrl+M adds a meeting marker from anywhere (a hotkey candidate
+        // bypasses the text-focus gate; the handler gates on an active
+        // meeting recording).
+        if modifiers.control()
+            && let Some(message) = meeting_marker_message(key.as_ref(), modifiers)
+        {
+            return Some(UiMessage::App(message));
+        }
         // Command/Alt/Logo hotkey candidates bypass the focus gate (gated in
         // update_shell against the persisted binding table).
         if let Some(message) = hotkey_candidate_message(key.as_ref(), modifiers, false) {
@@ -244,8 +252,35 @@ pub(super) fn keyboard_event_to_message(
     }
     let key = key.as_ref();
     let routed = search_nav_message(key.clone())
-        .or_else(|| quick_capture_tab_message(key.clone(), modifiers));
+        .or_else(|| quick_capture_tab_message(key.clone(), modifiers))
+        // Plain `m` in an unfocused field adds a meeting marker (the
+        // handler ignores it unless a meeting recording is active).
+        .or_else(|| meeting_marker_message(key, modifiers));
     routed.map(UiMessage::App)
+}
+
+/// `M` (plain) and `Ctrl+M` map to [`CaptureMessage::AddMeetingMarker`]:
+/// the app handler gates on an active meeting recording, so the mapping is
+/// always safe to emit. Modifier-free presses only pass when no other
+/// modifier is held; the `Ctrl+M` form requires Control exactly.
+fn meeting_marker_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
+    let Key::Character(char) = key else {
+        return None;
+    };
+    if !char.eq_ignore_ascii_case("m") {
+        return None;
+    }
+    let bare = !modifiers.control()
+        && !modifiers.command()
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && !modifiers.logo();
+    let ctrl_only = modifiers.control()
+        && !modifiers.command()
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && !modifiers.logo();
+    (bare || ctrl_only).then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker))
 }
 
 #[cfg(test)]

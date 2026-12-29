@@ -494,6 +494,62 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
 }
 
 #[test]
+fn ai_processed_tape_tags_land_on_the_capture_with_tape_leading() {
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "[00:41] tape note".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let capture_id = state.captures.last().unwrap().id.clone();
+    let processed = AiProcessedCapture {
+        capture_id: capture_id.clone(),
+        title: "Tape note".to_owned(),
+        summary: "Tape note.".to_owned(),
+        body: "[00:41] tape note".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        // Tape Mode slice 1: the canonical tag leads; the legacy spelling
+        // never rides along.
+        tags: vec!["tape".to_owned(), "roadmap".to_owned()],
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    let capture = state
+        .captures
+        .iter()
+        .find(|c| c.id == capture_id)
+        .expect("processed capture");
+    assert_eq!(
+        capture.tags,
+        vec!["tape".to_owned(), "roadmap".to_owned()],
+        "the canonical tape tag survives into the capture"
+    );
+    assert_eq!(
+        capture.body, "[00:41] tape note",
+        "markers stay in the body"
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { .. })
+    )));
+}
+
+#[test]
 fn ai_config_change_persists_through_store_effect() {
     let mut state = boot();
     let config = AiConfigData {
@@ -1010,6 +1066,7 @@ fn effect_predicates_route_media_and_ai_effects() {
             audio_path: None,
             config: Box::new(AiConfigData::default()),
             managed: Box::new(ManagedAiConfigData::default()),
+            is_meeting: false,
         })
         .is_ai()
     );

@@ -108,11 +108,85 @@ pub async fn capture_screen_file(stem: &str) -> Result<String, String> {
         .map_err(|err| err.to_string())
 }
 
+/// Streaming Meeting Mode recorder (mobile ADR-0111 parity): opens the
+/// default input device and streams a pause/resume-able WAV draft straight
+/// into the media directory, so a long meeting never buffers in RAM and a
+/// crash leaves a playable draft. Start with [`Self::start`], poll
+/// [`Self::rms_level`] / [`Self::elapsed_ms`] for the live meter, then
+/// finish with [`Self::stop`] (keep + final header flush) or
+/// [`Self::discard`] (delete the draft).
+pub struct MeetingRecorderHandle {
+    recorder: audio::StreamingAudioRecorder,
+}
+
+impl MeetingRecorderHandle {
+    /// Open the default input device; the WAV draft is written to
+    /// `<media dir>/{stem}.wav` immediately (header sizes flush every 5 s).
+    pub fn start(stem: &str) -> Result<Self, String> {
+        let dir = platform::default_media_dir();
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let recorder = audio::StreamingAudioRecorder::start(dir.join(format!("{stem}.wav")))
+            .map_err(|err| err.to_string())?;
+        Ok(Self { recorder })
+    }
+
+    /// Live input RMS level in `0.0..=1.0` (`0.0` while paused).
+    pub fn rms_level(&self) -> f32 {
+        self.recorder.rms_level()
+    }
+
+    /// Sample-counted recording duration: written samples only, so paused
+    /// time never counts.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.recorder.elapsed_ms()
+    }
+
+    /// `true` while the recording is paused.
+    pub fn is_paused(&self) -> bool {
+        self.recorder.is_paused()
+    }
+
+    /// Pause capture (the draft header flushes on the pause edge).
+    pub fn pause(&self) {
+        self.recorder.pause();
+    }
+
+    /// Resume capture after [`Self::pause`].
+    pub fn resume(&self) {
+        self.recorder.resume();
+    }
+
+    /// Stop capturing, patch the final header, and keep the draft; returns
+    /// its path and recorded length.
+    pub fn stop(self) -> Result<RecordedVoiceData, String> {
+        let audio = self.recorder.stop(false).map_err(|err| err.to_string())?;
+        Ok(RecordedVoiceData {
+            path: audio.path.to_string_lossy().into_owned(),
+            duration_ms: audio.duration_ms,
+        })
+    }
+
+    /// Stop capturing and delete the draft (nothing is kept).
+    pub fn discard(self) {
+        let _ = self.recorder.stop(true);
+    }
+}
+
 /// Open a saved WAV memo for inline playback through the cpal default
 /// output device. Errors are honest strings ("no output device", parse
 /// failures) that travel back to the UI through `AppMessage`.
 pub fn open_voice_player(path: &str) -> Result<AudioPlayerHandle, String> {
     AudioPlayerHandle::open(PathBuf::from(path))
+}
+
+/// Like [`open_voice_player`], but playback starts at `start_position_ms` —
+/// the marker-seek path ([`AudioPlayerHandle::open_at`]) that survives the
+/// seek-on-open worker race.
+pub fn open_voice_player_at(
+    path: &str,
+    start_position_ms: u64,
+) -> Result<AudioPlayerHandle, String> {
+    AudioPlayerHandle::open_at(PathBuf::from(path), start_position_ms)
 }
 
 /// Read the system clipboard as media: an image normalised into

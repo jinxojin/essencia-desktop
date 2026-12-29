@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai;
 pub mod ai_catalog;
+pub mod ai_meeting;
 pub mod ai_supervisor;
 pub mod backup;
 pub mod blobs;
@@ -77,10 +78,10 @@ pub use export::{
 };
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, ClipboardProbePayload,
-    CustomPathFilter, RecordedVoiceData, VoiceRecorderHandle, capture_screen_file,
-    open_external_url, open_voice_player, pick_backup_file, pick_custom_path_file,
-    pick_recovery_key_file, pick_recovery_save_file, probe_clipboard, probe_clipboard_text,
-    read_clipboard_media,
+    CustomPathFilter, MeetingRecorderHandle, RecordedVoiceData, VoiceRecorderHandle,
+    capture_screen_file, open_external_url, open_voice_player, open_voice_player_at,
+    pick_backup_file, pick_custom_path_file, pick_recovery_key_file, pick_recovery_save_file,
+    probe_clipboard, probe_clipboard_text, read_clipboard_media,
 };
 pub use peer_sync::{
     AcceptedOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_DEVICE_LABEL, IncomingPairRequest,

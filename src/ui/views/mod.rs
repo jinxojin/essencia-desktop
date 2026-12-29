@@ -7,6 +7,7 @@ pub mod for_you;
 pub mod inspector;
 pub mod library;
 pub mod media;
+pub mod meeting_recorder;
 pub mod modals;
 pub mod settings;
 pub mod sidebar;
@@ -344,17 +345,26 @@ pub fn root_main_window_with_mascot<'a>(
         base
     };
 
+    // Meeting Mode (ADR-0111 parity): the recorder overlay floats above
+    // the modal layer while open. Its scrim never closes on backdrop
+    // click — only Save, Discard, or the guarded Esc path ends a take.
+    let top: Element<'_, AppMessage> = if state.meeting.open {
+        stack![modal_layer, meeting_recorder::meeting_overlay(state)].into()
+    } else {
+        modal_layer
+    };
+
     // Slice 2B: the image lightbox floats above EVERYTHING else — modal
     // overlays included — while open. Its scrim closes on backdrop click,
     // and Esc reaches it via the app-layer `CloseOverlay` top tier.
     let top: Element<'_, AppMessage> = if let Some(lightbox) = &state.image_lightbox {
         stack![
-            modal_layer,
+            top,
             modals::image_lightbox_modal_with_mascot(state, lightbox, mascot_frame)
         ]
         .into()
     } else {
-        modal_layer
+        top
     };
 
     // Global floating toast (§0): one pill pinned bottom-right above every

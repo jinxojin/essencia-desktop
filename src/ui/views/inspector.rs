@@ -172,6 +172,158 @@ fn voice_memo_player(
         )
 }
 
+/// Parse a `[MM:SS]` / `[H:MM:SS]` marker line into `(stamp, remainder,
+/// position_ms)`. `None` for any line that is not a pure-digit stamp head —
+/// the same grammar as the app-layer `body_marker_stamps`.
+fn parse_marker_line(line: &str) -> Option<(String, String, u64)> {
+    let rest = line.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let stamp = &rest[..close];
+    if stamp.is_empty() || !stamp.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        return None;
+    }
+    let parts: Vec<&str> = stamp.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut position_ms: u64 = 0;
+    for part in &parts {
+        position_ms = position_ms
+            .saturating_mul(60)
+            .saturating_add(part.parse::<u64>().ok()?);
+    }
+    Some((
+        format!("[{stamp}]"),
+        rest[close + 1..].trim().to_owned(),
+        position_ms * 1000,
+    ))
+}
+
+/// Render one body/transcript block: lines headed by a `[MM:SS]` stamp
+/// become a clickable seek chip (emitting `AudioSeekToMs`) plus the rest of
+/// the line; every other line renders as plain text. Captures without audio
+/// keep every line plain — a seek chip with nowhere to seek would lie.
+/// Used for the transcript block; the capture body renders through
+/// [`body_marker_pills`] + [`body_without_marker_lines`] instead (slice 4).
+fn marker_button_lines(
+    mode: ThemeMode,
+    capture: &Capture,
+    body: &str,
+    size: f32,
+) -> Column<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let seekable = capture.audio_path.is_some();
+    let mut column = Column::new().spacing(spacing::XS).width(Length::Fill);
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let marker = seekable.then(|| parse_marker_line(line)).flatten();
+        match marker {
+            Some((stamp, rest, position_ms)) => {
+                column = column.push(
+                    Row::with_children(vec![
+                        clickable_chip(
+                            mode,
+                            stamp,
+                            false,
+                            AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+                                capture_id: capture.id.clone(),
+                                position_ms,
+                            }),
+                        ),
+                        text(rest)
+                            .font(UI_FONT)
+                            .size(size)
+                            .color(parse_hex(tokens.text_primary))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::XS),
+                )
+            }
+            None => {
+                column = column.push(
+                    text(line.to_owned())
+                        .font(UI_FONT)
+                        .size(size)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                )
+            }
+        }
+    }
+    column
+}
+
+/// The body's `[MM:SS]` seek pills (Tape Mode slice 4, mobile inspector
+/// parity): `Some` only when the capture is seekable (audio present — a
+/// seek chip with nowhere to seek would lie) and its body carries at least
+/// one marker line. Bare `[MM:SS]` stamps and legacy `[MM:SS] label` lines
+/// both ride as time-only pills; tapping one seeks the loaded memo or
+/// opens it at the marker position.
+fn body_marker_pills(
+    mode: ThemeMode,
+    capture: &Capture,
+    body: &str,
+) -> Option<Element<'static, AppMessage>> {
+    capture.audio_path.as_ref()?;
+    let pills: Vec<Element<'static, AppMessage>> = body
+        .lines()
+        .filter_map(|line| {
+            let (stamp, _, position_ms) = parse_marker_line(line.trim())?;
+            Some(clickable_chip(
+                mode,
+                stamp,
+                false,
+                AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+                    capture_id: capture.id.clone(),
+                    position_ms,
+                }),
+            ))
+        })
+        .collect();
+    if pills.is_empty() {
+        return None;
+    }
+    Some(Row::with_children(pills).spacing(spacing::XS).wrap().into())
+}
+
+/// The body with its marker lines removed (mobile `bodyWithoutMarkerLines`
+/// parity): the pill row shows those takes as tappable time pills, so the
+/// plain render skips the redundant marker lines while the saved data keeps
+/// the invariant block verbatim (ADR-0111 invariant 1). Bare `[MM:SS]` and
+/// legacy `[MM:SS] label` lines both strip; non-marker lines survive
+/// trimmed-in-order.
+fn body_without_marker_lines(body: &str) -> String {
+    body.lines()
+        .filter(|line| parse_marker_line(line.trim()).is_none())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Plain body lines: blank lines drop, every other line renders as text at
+/// `size`.
+fn plain_body_lines(mode: ThemeMode, body: &str, size: f32) -> Column<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut column = Column::new().spacing(spacing::XS).width(Length::Fill);
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        column = column.push(
+            text(line.to_owned())
+                .font(UI_FONT)
+                .size(size)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        )
+    }
+    column
+}
+
 /// The inspector body with spring-animated linked-task checkboxes driven by
 /// `MotionState::task_check_progress`. All sections use uniform
 /// `surface_panel` cards with `card_header`s.
@@ -187,9 +339,18 @@ pub fn inspector_with_motion<'a>(
     let title_text = display_capture_title(&capture.title);
 
     // Pinned `52px` header bar matching the shell header grammar.
-    let mut trailing_items: Vec<Element<'static, AppMessage>> = Vec::new();
+    let mut trailing_items: Vec<Element<'a, AppMessage>> = Vec::new();
     if capture.ai_status == AI_PROCESSING_STATUS {
-        trailing_items.push(ai_processing_badge(mode, "AI PROCESSING"));
+        // Live stage-progress badge (ADR-0111 parity): the runtime's
+        // `(stage, completed, total)` tick reads as `AI MAP 2/5`; a
+        // not-yet-polled job keeps the honest generic label.
+        let label = match state.live_ai_progress.as_ref() {
+            Some((stage, completed, total)) if *total > 0 => {
+                format!("AI {} {}/{}", stage.to_uppercase(), completed, total)
+            }
+            _ => "AI PROCESSING".to_owned(),
+        };
+        trailing_items.push(ai_processing_badge(mode, label));
     }
     trailing_items.push(button_with_tooltip(
         mode,
@@ -409,14 +570,31 @@ pub fn inspector_with_motion<'a>(
         let mut original_body: Column<'static, AppMessage> =
             Column::new().spacing(spacing::SM).width(Length::Fill);
 
-        if !capture.body.trim().is_empty() {
-            original_body = original_body.push(
-                text(capture.body.clone())
-                    .font(UI_FONT)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill),
-            );
+        let body_text = capture.body.trim();
+        if !body_text.is_empty() {
+            // Tape Mode slice 4: the take's `[MM:SS]` markers ride above
+            // the plain body as clickable seek pills, and the raw marker
+            // lines strip out of the plain display (saved data keeps them
+            // verbatim). Marker-less or audio-less captures keep every
+            // line plain — no dead seek affordance.
+            if let Some(pills) = body_marker_pills(mode, capture, body_text) {
+                original_body = original_body.push(
+                    text("Markers")
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill),
+                );
+                original_body = original_body.push(pills);
+                let plain = body_without_marker_lines(body_text);
+                if !plain.trim().is_empty() {
+                    original_body =
+                        original_body.push(plain_body_lines(mode, &plain, typography::BODY));
+                }
+            } else {
+                original_body =
+                    original_body.push(plain_body_lines(mode, body_text, typography::BODY));
+            }
         }
         if capture.ai_discarded_image {
             original_body = original_body.push(
@@ -437,13 +615,12 @@ pub fn inspector_with_motion<'a>(
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary)),
             );
-            original_body = original_body.push(
-                text(transcript.to_owned())
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
-                    .width(Length::Fill),
-            );
+            original_body = original_body.push(marker_button_lines(
+                mode,
+                capture,
+                transcript.trim(),
+                typography::SMALL,
+            ));
         }
         if let Some(duration) = &capture.audio_duration {
             let cue = if capture.audio_path.is_some() {

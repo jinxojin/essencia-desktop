@@ -383,6 +383,27 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 shell.app.quick_capture.voice_rms = rms;
                 shell.app.quick_capture.voice_elapsed_ms = elapsed_ms;
             }
+            // Poll the streaming Meeting recorder while a take is live so
+            // the overlay meter/clock advance (ADR-0111 parity); the paused
+            // flag mirrors the recorder honestly (a runtime miss keeps the
+            // last known values).
+            if shell.app.meeting.recording_active()
+                && let Some((rms, elapsed_ms, paused)) = shell.ai_runtime.live_meeting_telemetry()
+            {
+                shell.app.meeting.rms = rms;
+                shell.app.meeting.elapsed_ms = elapsed_ms;
+                shell.app.meeting.phase = if paused {
+                    crate::app::MeetingPhase::Paused
+                } else {
+                    crate::app::MeetingPhase::Recording
+                };
+            }
+            // Mirror the in-flight Local AI stage progress into the state
+            // so the inspector badge animates (a miss keeps the last known
+            // tick; the entry is dropped by the runtime when the job ends).
+            if let Some(progress) = shell.ai_runtime.live_ai_progress() {
+                shell.app.live_ai_progress = Some(progress);
+            }
             // Poll the live managed-model download while one is active so the
             // Essential Yellow progress bar animates smoothly every frame
             // (`live_download_progress` is `None` while the supervisor lock

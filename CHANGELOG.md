@@ -2,6 +2,33 @@
 
 All notable changes to Essencia Desktop are documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- **Tape Mode (Slices 2 & 4, mobile ADR-0111 §9 parity):** canonical
+  `tape` capture tag with `meeting` read-compat everywhere (save stamp,
+  fallback re-assert, Library `Tape` filter pill + count); a marker-
+  agnostic `TapeKind` classifier (meeting / lecture / interview / general,
+  fail-open to general) picks one of four Map-Reduce prompt variants on a
+  unified `key_points` schema (legacy `decisions` / `key_decisions` still
+  parse); pure `[MM:SS]` timestamp markers — the recorder overlay's
+  free-text NOTES field is replaced by a read-only stamp strip, and the
+  inspector shows clickable marker seek pills with raw marker lines
+  stripped from the plain body display (saved verbatim).
+- **Meeting Mode Phase 1 mirror (Slice C + Slice 7b polish):** streaming
+  pause/resume WAV recorder overlay, chunked Whisper transcription,
+  Map-Reduce meeting notes, clickable `[MM:SS]` seek chips, live AI stage
+  progress badge, two-step Discard confirm for takes past 5 s, and the
+  `Add marker` button with muted idle/paused status pills.
+
+### Documentation
+
+- **Tape Mode docs sync:** `TASKS.md`, `docs/COMPONENTS.md`,
+  `docs/PRODUCT.md`, and `README.md` updated to the Tape Mode user-facing
+  copy and pipeline; mobile `DESIGN_SYNC.md` mirror follow-up recorded in
+  `TASKS.md`.
+
 ## [v0.1.1] — 2026-12-27
 
 Patch release on top of v0.1.0: CI and backup-import fixes, README updates, and an internal cleanup refactor. No dependency changes.

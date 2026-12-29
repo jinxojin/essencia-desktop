@@ -1,8 +1,8 @@
-//! Library view: kind-filter chips and the capture grid narrowed by the pure
-//! `library_filtered_captures` helper. Cards flow in a true 2-column masonry
-//! (`Row` of two independent `Fill`-width columns) so a tall screenshot card
-//! never leaves an empty vertical gap beside a short one, matching the mobile
-//! app's independent vertical alignment.
+//! Library view: kind-filter and Tape-filter chips and the capture grid
+//! narrowed by the pure `library_filtered_captures` helper. Cards flow in a
+//! true 2-column masonry (`Row` of two independent `Fill`-width columns) so
+//! a tall screenshot card never leaves an empty vertical gap beside a short
+//! one, matching the mobile app's independent vertical alignment.
 
 use iced::widget::{Column, Row, Space, button, column, container, image, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
@@ -12,7 +12,7 @@ use crate::app::{
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, chip, clickable_pill_with_count, svg_icon,
+    ButtonVariant, action_button, chip, clickable_chip, clickable_pill_with_count, svg_icon,
 };
 use crate::ui::components::surfaces::adw_media_frame;
 use crate::ui::icons::{PicaPose, UiIcon};
@@ -275,7 +275,7 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
         std::iter::once(filter_btn(
             "All",
             state.captures.len(),
-            state.library_filter.is_none(),
+            state.library_filter.is_none() && !state.library_tape_filter,
             None,
         ))
         .chain(counts.iter().map(|(kind, count)| {
@@ -286,6 +286,25 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
                 Some(*kind),
             )
         }))
+        // Tape filter (Tape Mode slice 4, mobile LibraryScreen parity):
+        // narrows the grid to the invariant tape tag — canonical `tape` or
+        // the legacy `meeting` read-compat spelling — matched by the
+        // app-layer `is_tape_tag` projection; the superscript count rides
+        // every tagged capture.
+        .chain(std::iter::once(clickable_pill_with_count(
+            mode,
+            "Tape",
+            app::tape_capture_count(state),
+            state.library_tape_filter,
+            AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
+        )))
+        // Record tape entry (ADR-0111 parity): opens the recorder overlay.
+        .chain(std::iter::once(clickable_chip(
+            mode,
+            "Record tape",
+            false,
+            AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
+        )))
         .collect::<Vec<Element<AppMessage>>>(),
     )
     .align_y(Alignment::Center)
@@ -310,7 +329,19 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
 
     let filtered = app::library_filtered_captures(state);
     if filtered.is_empty() {
-        let (title, hint, cta) = if state.library_filter.is_none() {
+        let (title, hint, cta) = if state.library_tape_filter {
+            (
+                "No tape captures",
+                "Record a tape and mark moments as you go.",
+                action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Record tape",
+                    Some(AppMessage::Capture(CaptureMessage::OpenMeetingRecorder)),
+                )
+                .into(),
+            )
+        } else if state.library_filter.is_none() {
             (
                 "No captures yet",
                 "Capture a note, screenshot, or voice memo to start your library.",
@@ -422,6 +453,37 @@ mod tests {
 
     fn boot_state(mode: ThemeMode) -> AppState {
         boot_with_theme(mode)
+    }
+
+    #[test]
+    fn tape_filter_pill_toggles_the_grid_and_the_empty_state() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = boot_state(mode);
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
+            );
+            assert!(state.library_tape_filter);
+            // No tape-tagged capture in the seed workspace: the empty tape
+            // state renders (pills + status page construct cleanly).
+            let _element: Element<'static, AppMessage> = library(&state);
+            // Tagged captures (both spellings) populate the filtered grid.
+            for (index, tag) in ["tape", "MEETING"].iter().enumerate() {
+                state.captures.push(Capture {
+                    id: format!("cap-tape-{index}"),
+                    tags: vec![(*tag).to_owned()],
+                    ..boot_state(mode).captures[0].clone()
+                });
+            }
+            let _element: Element<'static, AppMessage> = library(&state);
+            // Toggling again disarms the filter and restores the grid.
+            update(
+                &mut state,
+                AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
+            );
+            assert!(!state.library_tape_filter);
+            let _element: Element<'static, AppMessage> = library(&state);
+        }
     }
 
     #[test]

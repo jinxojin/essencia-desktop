@@ -18,7 +18,8 @@ use iced::{Background, Border, Color, Theme};
 
 use crate::app::ThemeMode;
 use crate::ui::theme::{
-    card_border, grey_strong, motion, parse_hex, radius, surface_inset, tokens_for,
+    card_border, grey_strong, motion, parse_hex, radius, surface_elevated, surface_inset,
+    tokens_for,
 };
 
 use super::{
@@ -189,6 +190,8 @@ pub fn model_selector_box_style(
 /// Red signal live-recording pill strip (deliberately distinct from
 /// [`ai_badge_style`]'s Essential Yellow processing badge). Solid `accent`
 /// fill with `accent_ink` guarantees WCAG AA body contrast across all modes.
+/// Strictly for the live recording signal — idle/paused status pills use
+/// [`muted_pill_style`] so red never decorates a non-recording state.
 pub fn recording_pill_style(
     mode: ThemeMode,
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
@@ -196,6 +199,31 @@ pub fn recording_pill_style(
     let bg = parse_hex(tokens.accent);
     let ink = parse_hex(tokens.accent_ink);
     move |_| flat_container(Some(ink), Some(bg), bg, 1.0, radius::PILL)
+}
+
+/// Muted counterpart of [`recording_pill_style`]: `surface_elevated` fill
+/// with `text_secondary` ink and a `card_border` hairline at `PILL` radius —
+/// status pills carrying no live signal (idle READY / PAUSED) never borrow
+/// the red recording accent.
+pub fn muted_pill_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let bg = surface_elevated(mode);
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.text_secondary);
+    let border = card_border(mode);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::PILL)
+}
+
+/// Read-only Tape marker timestamp pill (Tape Mode slice 4): a recessed
+/// [`surface_inset`] well with `text_secondary` ink and a `card_border`
+/// hairline at `PILL` radius. The inset tier — versus the raised
+/// [`chip_style`]'s interactive chips — keeps the recorder's `[MM:SS]`
+/// strip visibly non-pressable; no accent, never red.
+pub fn marker_stamp_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let bg = surface_inset(mode);
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.text_secondary);
+    let border = card_border(mode);
+    move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::PILL)
 }
 
 /// Clean transparent container wrapping Pica mascot SVGs (no fill, border,
