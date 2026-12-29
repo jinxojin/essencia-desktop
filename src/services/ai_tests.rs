@@ -1948,3 +1948,155 @@ async fn tape_fallback_title_uses_first_sentence_not_a_bare_marker() {
     assert_eq!(output.body, "[03:20]", "the bare marker stays in the body");
     assert!(!requests.lock().expect("requests").is_empty());
 }
+
+#[tokio::test]
+async fn tape_reduce_parse_failure_retries_once_with_a_formatting_nudge() {
+    // A Reduce reply with no JSON object at all earns exactly one retry,
+    // carrying the formatting nudge; the retried reply commits normally.
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let llm_url = {
+        let requests = Arc::clone(&requests);
+        let attempts = Arc::clone(&attempts);
+        spawn_mock_endpoint(Arc::new(move |request: String| {
+            requests.lock().expect("requests").push(request.clone());
+            if request.contains("Classify one recording transcript") {
+                return chat_body(r#"{"kind":"general"}"#);
+            }
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                chat_body("Sorry, I cannot summarize that.")
+            } else {
+                chat_body(
+                    &serde_json::json!({
+                        "title": "Roadmap sync",
+                        "overview": "Shipped.",
+                        "key_points": [],
+                        "highlights": [],
+                        "open_items": [],
+                        "tags": [],
+                        "tasks": []
+                    })
+                    .to_string(),
+                )
+            }
+        }))
+    };
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({ "text": "We discussed the roadmap and shipped." }).to_string()
+    }));
+    let audio = write_tape_wav("retry");
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-retry".to_owned(),
+            text: "quick sync".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: None,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    // classify + the parse-failed Reduce + exactly one retry.
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3, "classify + reduce + one parse retry");
+    let reduce_requests: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.contains("Merge the per-chunk notes"))
+        .collect();
+    assert_eq!(reduce_requests.len(), 2);
+    assert!(
+        reduce_requests[1]
+            .contains("Return ONLY a single valid JSON object matching the required keys."),
+        "the retry carries the formatting nudge"
+    );
+    assert_eq!(output.ai_status, AI_STATUS_COMPLETED);
+    assert_eq!(output.title, "Roadmap sync");
+}
+
+#[tokio::test]
+async fn tape_reduce_http_failure_never_retries() {
+    // An HTTP 500 Reduce exhausts the internal extended→plain ladder and
+    // stops: the parse-only retry gate never fires, and the run falls back
+    // honestly instead of hammering the endpoint.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failing endpoint");
+    let addr = listener.local_addr().expect("failing addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let mut expected: Option<usize> = None;
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if expected.is_none()
+                    && let Some(headers_end) =
+                        buf.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let body_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected = Some(headers_end + 4 + body_len);
+                }
+                if expected.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if attempt == 0 {
+                ("200 OK", chat_body(r#"{"kind":"general"}"#))
+            } else {
+                ("500 Internal Server Error", "{}".to_owned())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({ "text": "We discussed the roadmap and shipped." }).to_string()
+    }));
+    let audio = write_tape_wav("no-retry");
+    let output = tape_processor(format!("http://{addr}/v1"), whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-no-retry".to_owned(),
+            text: "quick sync".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: None,
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        3,
+        "classify + the extended→plain ladder — the parse-only retry never fires"
+    );
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+}

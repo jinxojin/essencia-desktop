@@ -512,6 +512,117 @@ async fn tape_map_reduce_payloads_force_thinking_off_even_when_config_enables_it
     );
 }
 
+#[tokio::test]
+async fn structured_reply_with_trailing_commas_still_parses() {
+    // Grammar-less engines emit trailing commas before `}` / `]`: the scrub
+    // repairs them outside strings so the reply still parses.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::integrations::ai::AiConfig;
+
+    let ok_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"key_points": ["Ship Friday", "Legal signed",], "tasks": [],}"#
+            },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let _ = n;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let config = AiConfig {
+        llm_base_url: format!("http://{addr}/v1"),
+        ..AiConfig::default()
+    };
+    let value = complete_structured_json(
+        &config,
+        "map prompt",
+        &meeting_map_response_format(),
+        "chunk text",
+        false,
+    )
+    .await
+    .expect("scrubbed trailing commas parse");
+    assert_eq!(
+        value["key_points"],
+        serde_json::json!(["Ship Friday", "Legal signed"])
+    );
+}
+
+#[tokio::test]
+async fn structured_reply_truncation_surfaces_len_and_finish_reason() {
+    // A truncated reply (finish_reason=length, no JSON object) reports the
+    // metadata — never the reply text itself — in the Parse error.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::integrations::ai::AiConfig;
+
+    let ok_body = serde_json::json!({
+        "choices": [{
+            "message": { "content": "a partial note that never closes its JSON" },
+            "finish_reason": "length"
+        }]
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let _ = n;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let config = AiConfig {
+        llm_base_url: format!("http://{addr}/v1"),
+        ..AiConfig::default()
+    };
+    let err = complete_structured_json(
+        &config,
+        "map prompt",
+        &meeting_map_response_format(),
+        "chunk text",
+        false,
+    )
+    .await
+    .expect_err("a reply with no JSON object is a Parse error");
+    let AiError::Parse(message) = &err else {
+        panic!("expected a Parse error, got {err:?}");
+    };
+    assert!(message.contains("len="), "{message}");
+    assert!(message.contains("finish_reason=length"), "{message}");
+    assert!(
+        !message.contains("partial note"),
+        "the reply text never rides in the error"
+    );
+}
+
 #[test]
 fn vision_gate_schema_is_strict_and_uses_thinking_off_payload() {
     let response_format = vision_gate_response_format();

@@ -22,6 +22,8 @@
 //!
 //! Strict isolation: no `iced`, no UI layer, no application layer.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 
 pub use crate::integrations::ai::llm::TapeKind;
@@ -57,10 +59,13 @@ const CLASSIFIER_TAIL_CHARS: usize = 600;
 /// marker placement just inside a chunk edge).
 pub const MARKER_CHUNK_TOLERANCE_MS: u64 = 15_000;
 /// Longest owner/action overlap considered when stitching two chunks.
-const STITCH_MAX_WORDS: usize = 6;
+const STITCH_MAX_WORDS: usize = 14;
 /// Shortest owner/action overlap accepted when stitching two chunks — a
 /// single shared word is usually coincidence, not a repeated phrase.
 const STITCH_MIN_WORDS: usize = 2;
+/// Shortest overlap accepted once the previous tail is skipped (1-2 words)
+/// to line up: the skip loosens the match, so it demands more words.
+const STITCH_MIN_WORDS_FUZZY: usize = 4;
 
 /// True when `tag` identifies a Tape/Meeting Mode capture: a
 /// case-insensitive match on the canonical `tape` or the legacy `meeting`
@@ -106,11 +111,13 @@ fn word_key(word: &str) -> String {
 
 /// Strips the seam words whisper repeats between two adjacent texts: the
 /// 2 s audio overlap makes the tail of `previous` reappear at the front of
-/// `next`. Compares the last [`STITCH_MAX_WORDS`] words of `previous`
-/// against the first [`STITCH_MAX_WORDS`] words of `next` (case- and
-/// punctuation-insensitive) and drops the longest run of at least
-/// [`STITCH_MIN_WORDS`] matching words from the front of `next`. Returns
-/// the remaining tail of `next` (empty when `next` is all seam repeat).
+/// `next`. Exact seam first — the last [`STITCH_MAX_WORDS`] words of
+/// `previous` must equal the first words of `next` verbatim (case- and
+/// punctuation-insensitive). When that misses, whisper re-words 1-2 words
+/// around the overlap: skip that many trailing words of `previous` and
+/// demand a longer run of at least [`STITCH_MIN_WORDS_FUZZY`] fully-keyed
+/// words. Drops `next_words[..count]`; returns the remaining tail of `next`
+/// (empty when `next` is all seam repeat).
 pub fn strip_overlap_prefix(previous: &str, next: &str) -> String {
     let next = next.trim();
     if previous.trim().is_empty() || next.is_empty() {
@@ -118,23 +125,37 @@ pub fn strip_overlap_prefix(previous: &str, next: &str) -> String {
     }
     let prev_words: Vec<&str> = previous.split_whitespace().collect();
     let next_words: Vec<&str> = next.split_whitespace().collect();
+    let prev_keys: Vec<String> = prev_words.iter().map(|word| word_key(word)).collect();
+    let next_keys: Vec<String> = next_words.iter().map(|word| word_key(word)).collect();
     let limit = STITCH_MAX_WORDS.min(prev_words.len()).min(next_words.len());
-    let mut matched = 0usize;
     for count in (STITCH_MIN_WORDS..=limit).rev() {
-        let head: Vec<String> = prev_words[prev_words.len() - count..]
-            .iter()
-            .map(|word| word_key(word))
-            .collect();
-        let tail: Vec<String> = next_words[..count]
-            .iter()
-            .map(|word| word_key(word))
-            .collect();
-        if head == tail {
-            matched = count;
-            break;
+        if prev_keys[prev_keys.len() - count..] == next_keys[..count] {
+            return next_words[count..].join(" ");
         }
     }
-    next_words[matched..].join(" ")
+    for skip_tail in 1..=2 {
+        let prev_len = prev_words.len();
+        if prev_len < skip_tail + STITCH_MIN_WORDS_FUZZY {
+            continue;
+        }
+        let fuzzy_limit = STITCH_MAX_WORDS
+            .min(prev_len - skip_tail)
+            .min(next_words.len());
+        for count in (STITCH_MIN_WORDS_FUZZY..=fuzzy_limit).rev() {
+            let window = &prev_keys[prev_len - skip_tail - count..prev_len - skip_tail];
+            if window
+                .iter()
+                .chain(next_keys[..count].iter())
+                .any(|key| key.is_empty())
+            {
+                continue;
+            }
+            if *window == next_keys[..count] {
+                return next_words[count..].join(" ");
+            }
+        }
+    }
+    next_words.join(" ")
 }
 
 /// Joins two chunks whose 2 s audio overlap made whisper repeat a phrase
@@ -315,20 +336,162 @@ fn split_oversized(piece: &str, budget: usize) -> Vec<String> {
     parts
 }
 
+/// Deserializes a JSON string, `null` (→ empty), or an array of strings
+/// (joined with `" "`) into a `String`: grammar-less engines wrap prose in
+/// arrays more often than the schema promises.
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(text) => Ok(text),
+        serde_json::Value::Array(items) => Ok(items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a string, null, or array of strings, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes a JSON array of strings, `null` (→ empty), or a bare string
+/// into `Vec<String>` tolerantly: bare strings become one element, `null`
+/// items drop, and object items contribute their first present text field
+/// (`text`/`point`/`item`/`summary`/`title`). Empty/whitespace entries and
+/// the literal `none`/`n/a` placeholders drop (case-insensitive).
+fn deserialize_null_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(text) => Ok(filter_text_items(vec![text])),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    serde_json::Value::String(text) => {
+                        out.extend(filter_text_items(vec![text.to_owned()]));
+                    }
+                    serde_json::Value::Null => {}
+                    other => {
+                        if let Some(text) = ["text", "point", "item", "summary", "title"]
+                            .iter()
+                            .find_map(|key| other.get(*key).and_then(|value| value.as_str()))
+                        {
+                            out.extend(filter_text_items(vec![text.to_owned()]));
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "expected an array of strings, null, or a bare string, got {other}"
+        ))),
+    }
+}
+
+/// Trims entries and drops empty/whitespace plus the `none`/`n/a`
+/// placeholders grammar-less engines emit for "no value".
+fn filter_text_items(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|item| item.trim().to_owned())
+        .filter(|item| !item.is_empty())
+        .filter(|item| !item.eq_ignore_ascii_case("none") && !item.eq_ignore_ascii_case("n/a"))
+        .collect()
+}
+
+/// Deserializes Tape Map/Reduce tasks tolerantly for grammar-less engines
+/// (LiteRT-LM / Gemma / Custom Endpoints): accepts `null` → empty, bare
+/// strings, or objects with extra unknown keys (`owner`, `assignee`,
+/// `priority`, …). When an `owner` string is present and not already
+/// prefixed onto `title`, formats `"{owner}: {title}"`.
+fn deserialize_tape_tasks<'de, D>(deserializer: D) -> Result<Vec<ExtractedTaskCandidate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<Vec<serde_json::Value>> = Option::deserialize(deserializer)?;
+    let Some(items) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            serde_json::Value::String(text) => {
+                let title = text.trim();
+                if !title.is_empty() {
+                    out.push(ExtractedTaskCandidate {
+                        title: title.to_owned(),
+                        due_text: None,
+                    });
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let raw_title = ["title", "task", "action"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(|value| value.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw_title.is_empty() {
+                    continue;
+                }
+                let owner = map
+                    .get("owner")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|owner| !owner.is_empty());
+                let title = match owner {
+                    Some(owner) => {
+                        let prefix = format!("{owner}:");
+                        if raw_title
+                            .get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                        {
+                            raw_title.to_owned()
+                        } else {
+                            format!("{owner}: {raw_title}")
+                        }
+                    }
+                    None => raw_title.to_owned(),
+                };
+                let due_text = ["due_text", "due"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(|value| value.as_str()))
+                    .map(str::trim)
+                    .filter(|due| !due.is_empty())
+                    .map(str::to_owned);
+                out.push(ExtractedTaskCandidate { title, due_text });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// One Map stage result: the condensed notes for a single chunk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MeetingMapNotes {
     /// What this chunk covered.
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub summary: String,
     /// Unified key points for this chunk (concrete choices in a meeting,
     /// key concepts in a lecture, …). `decisions` is accepted as a legacy
     /// alias so pre-slice replies still parse.
-    #[serde(alias = "decisions")]
+    #[serde(alias = "decisions", deserialize_with = "deserialize_null_string_vec")]
     pub key_points: Vec<String>,
     /// Unresolved questions, blockers, and follow-ups.
+    #[serde(deserialize_with = "deserialize_null_string_vec")]
     pub open_items: Vec<String>,
     /// Explicit personal actions named in this chunk.
+    #[serde(deserialize_with = "deserialize_tape_tasks")]
     pub tasks: Vec<ExtractedTaskCandidate>,
 }
 
@@ -337,20 +500,29 @@ pub struct MeetingMapNotes {
 #[serde(default)]
 pub struct MeetingReduceNotes {
     /// Short name for the meeting.
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub title: String,
     /// Whole-meeting overview prose.
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub overview: String,
     /// Deduplicated unified key points. `key_decisions` is accepted as a
     /// legacy alias so pre-slice replies still parse.
-    #[serde(alias = "key_decisions")]
+    #[serde(
+        alias = "key_decisions",
+        deserialize_with = "deserialize_null_string_vec"
+    )]
     pub key_points: Vec<String>,
     /// Notable quotes, numbers, and outcomes.
+    #[serde(deserialize_with = "deserialize_null_string_vec")]
     pub highlights: Vec<String>,
     /// Unresolved questions, blockers, and follow-ups.
+    #[serde(deserialize_with = "deserialize_null_string_vec")]
     pub open_items: Vec<String>,
     /// Model topical tags (the `tape` tag is added by assembly).
+    #[serde(deserialize_with = "deserialize_null_string_vec")]
     pub tags: Vec<String>,
     /// Deduplicated personal actions.
+    #[serde(deserialize_with = "deserialize_tape_tasks")]
     pub tasks: Vec<ExtractedTaskCandidate>,
 }
 
@@ -387,12 +559,155 @@ pub fn meeting_tags(model_tags: &[String]) -> Vec<String> {
     tape_tags(model_tags)
 }
 
+/// Hard cap on Tape Mode extracted tasks after sanitization and dedup.
+pub const MAX_TAPE_TASKS: usize = 8;
+/// Per-section bullet caps inside [`assemble_meeting_summary`].
+const MAX_SUMMARY_KEY_POINTS: usize = 8;
+const MAX_SUMMARY_OPEN_ITEMS: usize = 5;
+const MAX_SUMMARY_HIGHLIGHTS: usize = 5;
+/// Common English stopwords ignored during near-duplicate bullet overlap.
+const CONTENT_TOKEN_STOPWORDS: &[&str] = &[
+    "the", "a", "an", "to", "of", "in", "on", "for", "is", "are", "was", "were", "be", "and", "or",
+    "that", "this", "with", "from", "by", "as", "at", "it", "its", "will", "should", "can",
+    "could", "would", "has", "have", "had",
+];
+/// Field labels that small models sometimes leak into `overview`.
+const LEAKED_OVERVIEW_LABELS: &[&str] = &[
+    "key points:",
+    "highlights:",
+    "open items:",
+    "tags:",
+    "tasks:",
+    "key_points:",
+    "open_items:",
+];
+
+/// Cuts `overview` at the earliest leaked field label preceded by
+/// whitespace or sentence punctuation (Guard B).
+fn strip_leaked_overview_labels(text: &str) -> &str {
+    let mut prev: Option<char> = None;
+    for (idx, ch) in text.char_indices() {
+        if idx > 0
+            && let Some(p) = prev
+            && (p.is_whitespace() || matches!(p, '.' | '!' | '?' | ';'))
+        {
+            let rest = &text[idx..];
+            if LEAKED_OVERVIEW_LABELS.iter().any(|label| {
+                rest.len() >= label.len()
+                    && rest.is_char_boundary(label.len())
+                    && rest[..label.len()].eq_ignore_ascii_case(label)
+            }) {
+                return text[..idx].trim();
+            }
+        }
+        prev = Some(ch);
+    }
+    text.trim()
+}
+
+/// Removes any case-insensitive `"marked moments:"` phrase safely without
+/// byte-offset slicing on lowercased UTF-8 strings (Guard A).
+fn strip_marked_moments_phrase(text: &str) -> String {
+    const NEEDLE: &str = "marked moments:";
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.len() >= NEEDLE.len()
+            && rest.is_char_boundary(NEEDLE.len())
+            && rest[..NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
+            out.push(' ');
+            i += NEEDLE.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Scrubs inline `[MM:SS]` / `[H:MM:SS]` stamps, collapses whitespace, and
+/// trims empty wrappers or dangling punctuation left behind (Guard A).
+fn clean_summary_text(text: &str) -> String {
+    let mut s = strip_inline_timestamps(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    loop {
+        let next = s
+            .replace("( )", "")
+            .replace("()", "")
+            .replace("[ ]", "")
+            .replace("[]", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    loop {
+        let next = s
+            .replace(" .", ".")
+            .replace(" ,", ",")
+            .replace(" ;", ";")
+            .replace(" :", ":")
+            .replace(" !", "!")
+            .replace(" ?", "?")
+            .replace(" )", ")")
+            .replace("( ", "(");
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    let trimmed = s
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '/' | '|')
+        })
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '/' | '|')
+        });
+    let trimmed = trimmed.strip_prefix(". ").unwrap_or(trimmed).trim();
+    if !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+/// Normalized exact-dedup key: lowercased alphanumeric words joined by single space.
+fn normalize_for_dedup(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Lowercased alphanumeric content tokens (`len >= 2`, stopwords removed)
+/// for soft near-duplicate suppression across summary sections (Guard B).
+fn content_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 2 && !CONTENT_TOKEN_STOPWORDS.contains(tok))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Deterministic summary body: Overview, then the kind-specific key
 /// points section, then Open items, then Highlights. Empty sections are
-/// omitted so a short recording never renders empty headers. The heading
-/// follows the classifier verdict (Tape Mode slice 1); raw `[MM:SS]`
-/// markers are never prepended here — marker emphasis travels through the
-/// per-chunk "Marked moments:" header, not the summary.
+/// omitted so a short recording never renders empty headers. Applies
+/// Guards A (marker/`Marked moments:` scrub) and B (exact + >=80%
+/// content-token near-duplicate suppression, section caps 8/5/5, leaked
+/// overview label trim). The heading follows the classifier verdict (Tape
+/// Mode slice 1); raw `[MM:SS]` markers never appear here.
 pub fn assemble_meeting_summary(
     kind: TapeKind,
     overview: &str,
@@ -406,31 +721,63 @@ pub fn assemble_meeting_summary(
         TapeKind::Interview => "Key answers",
         TapeKind::General => "Key points",
     };
-    let mut out = String::new();
-    let overview = overview.trim();
-    if !overview.is_empty() {
-        out.push_str(overview);
-    }
-    for (heading, items) in [
-        (key_heading, key_points),
-        ("Open items", open_items),
-        ("Highlights", highlights),
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut kept_token_sets: Vec<HashSet<String>> = Vec::new();
+    let mut sections: Vec<(&str, Vec<String>)> = Vec::new();
+    for (heading, items, cap) in [
+        (key_heading, key_points, MAX_SUMMARY_KEY_POINTS),
+        ("Open items", open_items, MAX_SUMMARY_OPEN_ITEMS),
+        ("Highlights", highlights, MAX_SUMMARY_HIGHLIGHTS),
     ] {
-        if items.is_empty() {
-            continue;
+        let mut kept: Vec<String> = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || trimmed.to_lowercase().contains("marked moments:") {
+                continue;
+            }
+            let cleaned = clean_summary_text(trimmed);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let normalized = normalize_for_dedup(&cleaned);
+            if normalized.is_empty() || seen.contains(&normalized) {
+                continue;
+            }
+            let tokens = content_tokens(&cleaned);
+            if tokens.len() >= 4
+                && kept_token_sets
+                    .iter()
+                    .any(|prev| tokens.intersection(prev).count() * 5 >= tokens.len() * 4)
+            {
+                continue;
+            }
+            seen.insert(normalized);
+            kept_token_sets.push(tokens);
+            kept.push(cleaned);
+            if kept.len() >= cap {
+                break;
+            }
         }
+        if !kept.is_empty() {
+            sections.push((heading, kept));
+        }
+    }
+    let mut out = String::new();
+    let overview = clean_summary_text(&strip_marked_moments_phrase(strip_leaked_overview_labels(
+        overview,
+    )));
+    if !overview.is_empty() {
+        out.push_str(&overview);
+    }
+    for (heading, items) in sections {
         if !out.is_empty() {
-            out.push('\n');
+            out.push_str("\n\n");
         }
         out.push_str(heading);
         out.push(':');
         for item in items {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
             out.push_str("\n- ");
-            out.push_str(item);
+            out.push_str(&item);
         }
     }
     out
@@ -739,6 +1086,154 @@ pub fn dedupe_task_candidates(
     out
 }
 
+fn strip_due_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 4
+        && trimmed.is_char_boundary(4)
+        && (trimmed[..4].eq_ignore_ascii_case("due:") || trimmed[..4].eq_ignore_ascii_case("due "))
+    {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn is_pure_digits_colon(s: &str) -> bool {
+    !s.is_empty() && s.contains(':') && s.chars().all(|c| c.is_ascii_digit() || c == ':')
+}
+
+fn is_zero_recording_stamp(s: &str) -> bool {
+    if !is_pure_digits_colon(s) {
+        return false;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            !mm.is_empty()
+                && !ss.is_empty()
+                && mm.parse::<u64>().ok() == Some(0)
+                && ss.parse::<u64>().is_ok_and(|sec| sec < 60)
+        }
+        [hh, mm, ss] => {
+            !hh.is_empty()
+                && !mm.is_empty()
+                && !ss.is_empty()
+                && hh.parse::<u64>().ok() == Some(0)
+                && mm.parse::<u64>().ok() == Some(0)
+                && ss.parse::<u64>().is_ok_and(|sec| sec < 60)
+        }
+        _ => false,
+    }
+}
+
+fn contains_standalone_digits_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut search_start = 0;
+    while let Some(rel) = haystack[search_start..].find(needle) {
+        let start = search_start + rel;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_digit() && c != ':');
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit() && c != ':');
+        if before_ok && after_ok {
+            return true;
+        }
+        search_start = end;
+    }
+    false
+}
+
+fn has_hallucinated_year(due: &str, transcript: &str) -> bool {
+    let bytes = due.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 4 {
+                let year = &due[start..i];
+                if (year.starts_with("19") || year.starts_with("20")) && !transcript.contains(year)
+                {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Tape Mode Guard C: deduplicates candidates, strips leading `"due:"` /
+/// `"due "`, drops prose/marker/recording-timestamp/hallucinated-year
+/// `due_text` values to `None`, and caps the list at [`MAX_TAPE_TASKS`].
+pub fn sanitize_tape_tasks(
+    candidates: &[ExtractedTaskCandidate],
+    transcript: &str,
+    marker_timestamps_ms: &[u64],
+) -> Vec<ExtractedTaskCandidate> {
+    let mut out = dedupe_task_candidates(candidates);
+    let stripped_transcript = strip_inline_timestamps(transcript);
+    let mut marker_stamps: HashSet<String> = HashSet::new();
+    for &ms in marker_timestamps_ms {
+        let formatted = format_timestamp_ms(ms);
+        let inner = formatted
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(&formatted)
+            .to_owned();
+        marker_stamps.insert(formatted);
+        marker_stamps.insert(inner);
+    }
+
+    for task in &mut out {
+        task.due_text = task.due_text.as_deref().and_then(|raw| {
+            let due = strip_due_prefix(raw);
+            if due.is_empty() || due.chars().count() > 60 || due.split_whitespace().count() > 8 {
+                return None;
+            }
+            let is_bracketed = due.starts_with('[') && due.ends_with(']');
+            let unbracketed = if is_bracketed {
+                due[1..due.len() - 1].trim()
+            } else {
+                due
+            };
+            if is_bracketed && parse_timestamp_ms(unbracketed).is_some() {
+                return None;
+            }
+            if marker_stamps.contains(due) || marker_stamps.contains(unbracketed) {
+                return None;
+            }
+            if is_pure_digits_colon(unbracketed)
+                && parse_timestamp_ms(unbracketed)
+                    .is_some_and(|ms| marker_timestamps_ms.contains(&ms))
+            {
+                return None;
+            }
+            if is_zero_recording_stamp(unbracketed)
+                && !contains_standalone_digits_token(&stripped_transcript, unbracketed)
+            {
+                return None;
+            }
+            if has_hallucinated_year(due, transcript) {
+                return None;
+            }
+            Some(due.to_owned())
+        });
+    }
+    out.truncate(MAX_TAPE_TASKS);
+    out
+}
+
 /// Merges the per-chunk Map notes into one Reduce input: every chunk's
 /// summary, key points, open items, and tasks in chunk order, deduplicated
 /// on the normalized line so repeated seams do not triple-list.
@@ -791,10 +1286,13 @@ fn push_unique(out: &mut Vec<String>, value: &str) {
 }
 
 /// First sentence of a transcript (up to the first terminator), so the
-/// fallback title stays a short label. Non-empty input stays non-empty:
-/// a transcript with no terminator contributes its whole trimmed text.
+/// fallback title stays a short label. A leading `[MM:SS]` / `[H:MM:SS]`
+/// stamp (plus whitespace) is dropped first — whisper sometimes opens the
+/// transcript with the window stamp, and a title must never start on it.
+/// Non-empty input stays non-empty: a transcript with no terminator
+/// contributes its whole trimmed text.
 pub fn first_transcript_sentence(transcript: &str) -> String {
-    let text = transcript.trim();
+    let text = strip_leading_timestamps(transcript.trim());
     if text.is_empty() {
         return String::new();
     }
@@ -808,6 +1306,29 @@ pub fn first_transcript_sentence(transcript: &str) -> String {
     } else {
         sentence.to_owned()
     }
+}
+
+/// Drops one or more leading `[MM:SS]` / `[H:MM:SS]` stamps and any
+/// following whitespace. The bracket contents must contain `:` and consist
+/// of ASCII digits/colons only (matching Mobile `pipeline.rs`), so
+/// ordinary prose brackets and plain numbers like `[123]` stay intact.
+fn strip_leading_timestamps(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inside = &after_open[..close];
+        if !inside.is_empty()
+            && inside.contains(':')
+            && inside.bytes().all(|b| b.is_ascii_digit() || b == b':')
+        {
+            rest = after_open[close + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
 }
 
 /// Reduce prompt body: the chunk notes to merge (single-chunk runs hand
@@ -901,6 +1422,29 @@ mod tests {
         // Empty sides degrade honestly.
         assert_eq!(stitch_chunk_overlap("", "next chunk"), "next chunk");
         assert_eq!(stitch_chunk_overlap("prev chunk", "   "), "prev chunk");
+    }
+
+    #[test]
+    fn real_recording_seams_stitch_without_losing_new_words() {
+        // Real 2 s overlap seam: the exact repeat is 9 words but whisper
+        // re-words the tail ("this." vs "a pancake…") — the fuzzy skip-1
+        // path drops the repeat and keeps every new word.
+        assert_eq!(
+            strip_overlap_prefix(
+                "It might be good if we did something like this.",
+                "It might be good if we did something like a pancake breakfast to encourage them to come."
+            ),
+            "a pancake breakfast to encourage them to come."
+        );
+        // Real seam with a divergent tail word ("him." vs "middle"): skip
+        // 1 previous word, match the 7-word overlap, keep the new tail.
+        assert_eq!(
+            strip_overlap_prefix(
+                "It's a lot to deal with for him.",
+                "It's a lot to deal with for middle schooler."
+            ),
+            "middle schooler."
+        );
     }
 
     #[test]
@@ -1066,7 +1610,7 @@ mod tests {
                 &[],
                 &[]
             ),
-            "Overview.\nKey decisions:\n- Ship Friday"
+            "Overview.\n\nKey decisions:\n- Ship Friday"
         );
         assert_eq!(
             assemble_meeting_summary(
@@ -1116,6 +1660,256 @@ mod tests {
             ),
             "Highlights:\n- budget approved"
         );
+    }
+
+    #[test]
+    fn summary_dedupes_bullets_across_sections_and_omits_fully_deduped_headers() {
+        // "Budget approved" repeats in key_points and open_items (and the
+        // highlight is a punctuation/case variant): the repeats drop and
+        // the Open items header vanishes entirely — no empty section.
+        assert_eq!(
+            assemble_meeting_summary(
+                TapeKind::Meeting,
+                "Overview.",
+                &["Budget approved".to_owned()],
+                &["Budget approved".to_owned(), "budget approved!".to_owned()],
+                &["Budget APPROVED".to_owned()]
+            ),
+            "Overview.\n\nKey decisions:\n- Budget approved"
+        );
+        // A section whose bullets are ALL duplicates of an earlier section
+        // is omitted; a partially-deduped section keeps only its new bullet.
+        assert_eq!(
+            assemble_meeting_summary(
+                TapeKind::Lecture,
+                "",
+                &["Light drives the light reactions".to_owned()],
+                &[
+                    "Light drives the light reactions".to_owned(),
+                    "Calvin cycle".to_owned()
+                ],
+                &[]
+            ),
+            "Key concepts:\n- Light drives the light reactions\n\nOpen items:\n- Calvin cycle"
+        );
+    }
+
+    #[test]
+    fn summary_scrubs_marked_moments_and_inline_timestamps() {
+        let out = assemble_meeting_summary(
+            TapeKind::Meeting,
+            "Marked moments: [00:18], [00:54]. Budget passed ([00:50]).",
+            &[
+                "Marked moments: [00:18], [00:54]".to_owned(),
+                "Ship API [00:50]".to_owned(),
+                "[00:18], [00:54]".to_owned(),
+            ],
+            &["Check rollout [1:02:03]".to_owned()],
+            &[],
+        );
+        assert_eq!(
+            out,
+            "Budget passed.\n\nKey decisions:\n- Ship API\n\nOpen items:\n- Check rollout"
+        );
+        assert!(!out.to_lowercase().contains("marked moments:"));
+        assert!(!out.contains("[00:18]") && !out.contains("[00:50]") && !out.contains("[1:02:03]"));
+    }
+
+    #[test]
+    fn summary_suppresses_near_duplicate_bullets_across_sections() {
+        let mut many_kp: Vec<String> =
+            vec!["Finalize budget allocation with finance team".to_owned()];
+        many_kp.extend((1..=9).map(|i| format!("Unique decision alpha{i} beta{i} gamma{i}")));
+        let open = vec![
+            "Finalize the budget allocation with finance team".to_owned(),
+            "Confirm warehouse lease renewal terms".to_owned(),
+            "Open item delta1".to_owned(),
+            "Open item delta2".to_owned(),
+            "Open item delta3".to_owned(),
+            "Open item delta4".to_owned(),
+            "Open item delta5".to_owned(),
+        ];
+        let highlights = vec![
+            "Finalize budget allocation with the finance team".to_owned(),
+            "Highlight epsilon1".to_owned(),
+            "Highlight epsilon2".to_owned(),
+            "Highlight epsilon3".to_owned(),
+            "Highlight epsilon4".to_owned(),
+            "Highlight epsilon5".to_owned(),
+            "Highlight epsilon6".to_owned(),
+        ];
+        let out = assemble_meeting_summary(TapeKind::Meeting, "", &many_kp, &open, &highlights);
+        assert!(out.contains("Confirm warehouse lease renewal terms"));
+        assert!(!out.contains("Finalize the budget allocation"));
+        assert!(!out.contains("Finalize budget allocation with the finance team"));
+        let section_counts: Vec<usize> = out
+            .split("\n\n")
+            .map(|block| block.lines().skip(1).count())
+            .collect();
+        assert_eq!(section_counts, vec![8, 5, 5]);
+    }
+
+    #[test]
+    fn summary_strips_leaked_overview_field_labels() {
+        let out = assemble_meeting_summary(
+            TapeKind::General,
+            "Short summary of the call. Tags: phone, lease Tasks: call back",
+            &["Replace kitchen faucet".to_owned()],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            out,
+            "Short summary of the call.\n\nKey points:\n- Replace kitchen faucet"
+        );
+    }
+
+    #[test]
+    fn sanitize_tape_tasks_drops_marker_stamps_prose_and_hallucinated_years() {
+        let transcript = "[00:44] Let us ship the update on 2027-02-06.";
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "Task 1".to_owned(),
+                due_text: Some("00:15".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 2".to_owned(),
+                due_text: Some("[00:44]".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 3".to_owned(),
+                due_text: Some("Due: 2024-01-15".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 4".to_owned(),
+                due_text: Some(
+                    "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+                        .to_owned(),
+                ),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 5".to_owned(),
+                due_text: Some("Due: Friday".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 6".to_owned(),
+                due_text: Some("2027-02-06".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 7".to_owned(),
+                due_text: Some("00:44".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 8".to_owned(),
+                due_text: Some("1:20".to_owned()),
+            },
+            ExtractedTaskCandidate {
+                title: "Task 9".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+        ];
+        let out = sanitize_tape_tasks(&candidates, transcript, &[44_000, 80_000]);
+        assert_eq!(out.len(), MAX_TAPE_TASKS);
+        assert_eq!(out[0].due_text, None, "00:15 dropped");
+        assert_eq!(out[1].due_text, None, "[00:44] dropped");
+        assert_eq!(out[2].due_text, None, "hallucinated 2024 dropped");
+        assert_eq!(out[3].due_text, None, "15-word prose dropped");
+        assert_eq!(out[4].due_text.as_deref(), Some("Friday"));
+        assert_eq!(out[5].due_text.as_deref(), Some("2027-02-06"));
+        assert_eq!(out[6].due_text, None, "marker 00:44 dropped");
+        assert_eq!(out[7].due_text, None, "marker 1:20 dropped");
+    }
+
+    #[test]
+    fn first_sentence_drops_a_leading_window_stamp() {
+        assert_eq!(
+            first_transcript_sentence("[00:00] hello everyone. Second sentence."),
+            "hello everyone"
+        );
+        // Hour-form stamp and extra whitespace drop too.
+        assert_eq!(
+            first_transcript_sentence("[1:02:03]   decision made. Next."),
+            "decision made"
+        );
+        // Prose brackets are never mistaken for a stamp.
+        assert_eq!(
+            first_transcript_sentence("[note] keep this line. Next."),
+            "[note] keep this line"
+        );
+        // Multiple stacked leading stamps drop cleanly.
+        assert_eq!(
+            first_transcript_sentence("[00:00] [00:01] hello. Next."),
+            "hello"
+        );
+        // Non-timestamp bracketed words and bare numbers stay intact.
+        assert_eq!(
+            first_transcript_sentence("[draft] hello. Next."),
+            "[draft] hello"
+        );
+        assert_eq!(
+            first_transcript_sentence("[123] hello. Next."),
+            "[123] hello"
+        );
+    }
+
+    #[test]
+    fn fuzzy_stitch_matches_exact_four_words_on_five_word_block() {
+        assert_eq!(
+            strip_overlap_prefix("one two three four tail.", "one two three four five six."),
+            "five six."
+        );
+    }
+
+    #[test]
+    fn map_reduce_notes_tolerate_null_bare_and_object_replies() {
+        // Nulls, a bare-string open_items, object items in highlights, and
+        // owner-keyed + bare-string tasks all parse without a schema error.
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "title": null,
+                "overview": ["Budget", "review"],
+                "key_decisions": [{"text": "Ship Friday"}, {"point": "Legal signed"}],
+                "highlights": [{"item": "Q3 closed"}, null, "none"],
+                "open_items": "Budget approval",
+                "tags": null,
+                "tasks": ["Email Sam", {"owner": "Kaiya", "title": "Ship the release notes", "due": "Friday"}, {"owner": "Kaiya", "title": "Kaiya: review draft"}]
+            }"#,
+        )
+        .expect("valid JSON");
+        let notes = parse_reduce_notes(value).expect("tolerant reduce parse");
+        assert_eq!(notes.title, "");
+        assert_eq!(notes.overview, "Budget review");
+        assert_eq!(notes.key_points, vec!["Ship Friday", "Legal signed"]);
+        assert_eq!(notes.highlights, vec!["Q3 closed"]);
+        assert_eq!(notes.open_items, vec!["Budget approval"]);
+        assert!(notes.tags.is_empty());
+        assert_eq!(
+            notes.tasks,
+            vec![
+                ExtractedTaskCandidate {
+                    title: "Email Sam".to_owned(),
+                    due_text: None,
+                },
+                ExtractedTaskCandidate {
+                    title: "Kaiya: Ship the release notes".to_owned(),
+                    due_text: Some("Friday".to_owned()),
+                },
+                ExtractedTaskCandidate {
+                    title: "Kaiya: review draft".to_owned(),
+                    due_text: None,
+                },
+            ]
+        );
+
+        // The Map type shares the helpers: null summary + bare-string vec.
+        let map: serde_json::Value =
+            serde_json::from_str(r#"{"summary": null, "decisions": "Budget approved", "open_items": null, "tasks": null}"#)
+                .expect("valid JSON");
+        let map_notes = parse_map_notes(map).expect("tolerant map parse");
+        assert_eq!(map_notes.summary, "");
+        assert_eq!(map_notes.key_points, vec!["Budget approved"]);
+        assert!(map_notes.open_items.is_empty());
+        assert!(map_notes.tasks.is_empty());
     }
 
     #[test]

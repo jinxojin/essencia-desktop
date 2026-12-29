@@ -184,10 +184,10 @@ fn vision_gate_response_format() -> serde_json::Value {
 pub const TAPE_CLASSIFY_PROMPT: &str = r#"Classify one recording transcript into a single kind. Output ONLY one JSON object with key: "kind" (one of "meeting", "lecture", "interview", "general").
 
 RULES:
-- "meeting": people coordinating, deciding, or assigning work.
-- "lecture": one speaker teaching, explaining, or presenting material.
-- "interview": question-and-answer between an asker and a responder.
-- "general": anything else, including phone calls, memos, music, and ambient sound.
+- "meeting": a workplace, school, or project team sync, standup, postmortem, design review, or group planning session where teammates coordinate, decide, or assign work (even when teammates ask each other questions; NOT a 1-on-1 personal phone call or radio/podcast interview).
+- "lecture": one instructor, professor, or presenter teaching, explaining concepts, or giving a class, seminar, or workshop (even with a greeting like "Good morning everyone", a brief audience question, or homework at the end).
+- "interview": a podcast, radio/journalism segment, job/hiring screen, user-research session, or fireside Q&A focused on questioning one guest or interviewee about their experience or views (NOT a staff meeting or personal repair phone call).
+- "general": solo voice memos, brainstorms, errands, journals, casual rambling, personal or service phone calls (e.g. landlord, clinic, support), music, and ambient sound.
 - Pick the single best kind. When unsure, choose "general"."#;
 
 /// JSON Schema for the tape classifier output (mobile parity).
@@ -235,11 +235,11 @@ pub const MEETING_MAP_PROMPT: &str = r#"Summarize one chunk of a long meeting tr
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
-- "summary": 1-2 sentences covering what this chunk decided or discussed. No preamble, no speaker labels.
-- "key_points": concrete choices actually made ("Ship Phase 1 on Friday"), empty array when none.
-- "open_items": unresolved questions, blockers, or follow-ups, empty array when none.
-- "tasks": only explicit personal actions with an owner or a clear imperative. "due_text" only when a date/time is stated in this chunk.
-- When the chunk starts with "Marked moments:", those timestamps mark moments the user found important: weight them in "summary" and "key_points" and never copy the raw "[MM:SS]" markers into any field.
+- "summary": 1-2 concise sentences covering what this chunk decided or discussed. No preamble, no speaker labels.
+- "key_points": up to 4 concrete choices actually made, empty array when none.
+- "open_items": up to 3 unresolved questions, blockers, or follow-ups, empty array when none.
+- "tasks": up to 4 concrete future actions assigned to an owner or explicitly agreed to do. Return [] when none — never turn past/completed actions or brainstorm ideas into tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
 /// Lecture Map variant of [`MEETING_MAP_PROMPT`]: the chunk is taught
@@ -249,11 +249,11 @@ const TAPE_MAP_LECTURE_PROMPT: &str = r#"Summarize one chunk of a long lecture t
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
-- "summary": 1-2 sentences covering what this chunk taught or explained. No preamble, no speaker labels.
-- "key_points": the key concepts, definitions, and facts taught in this chunk, empty array when none.
-- "open_items": unresolved questions, unclear points, or follow-ups, empty array when none.
-- "tasks": only explicit personal actions with an owner or a clear imperative. "due_text" only when a date/time is stated in this chunk.
-- When the chunk starts with "Marked moments:", those timestamps mark moments the user found important: weight them in "summary" and "key_points" and never copy the raw "[MM:SS]" markers into any field.
+- "summary": 1-2 concise sentences covering what this chunk taught or explained. No preamble, no speaker labels.
+- "key_points": up to 4 key concepts, definitions, and facts taught in this chunk, empty array when none.
+- "open_items": up to 3 unresolved questions or unclear points, empty array when none.
+- "tasks": only explicit homework, readings, or lab assignments given to listeners. Return [] when no assignment was given — never invent study or analysis tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
 /// Interview Map variant of [`MEETING_MAP_PROMPT`]: the chunk is
@@ -263,11 +263,11 @@ const TAPE_MAP_INTERVIEW_PROMPT: &str = r#"Summarize one chunk of a long intervi
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
-- "summary": 1-2 sentences covering what this chunk asked or answered. No preamble, no speaker labels.
-- "key_points": the key answers, positions, and claims stated in this chunk, empty array when none.
-- "open_items": unresolved questions, disagreements, or follow-ups, empty array when none.
-- "tasks": only explicit personal actions with an owner or a clear imperative. "due_text" only when a date/time is stated in this chunk.
-- When the chunk starts with "Marked moments:", those timestamps mark moments the user found important: weight them in "summary" and "key_points" and never copy the raw "[MM:SS]" markers into any field.
+- "summary": 1-2 concise sentences covering what this chunk asked or answered. No preamble, no speaker labels.
+- "key_points": up to 4 key answers, positions, and claims stated in this chunk, empty array when none.
+- "open_items": up to 3 unresolved questions, disagreements, or follow-ups, empty array when none.
+- "tasks": only concrete follow-ups explicitly promised during the conversation (including at the closing). Return [] when none — never turn past stories, opinions, or general advice into tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
 /// General Map variant of [`MEETING_MAP_PROMPT`]: the fail-open kind —
@@ -277,16 +277,16 @@ const TAPE_MAP_GENERAL_PROMPT: &str = r#"Summarize one chunk of a long recording
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
-- "summary": 1-2 sentences covering what this chunk discussed. No preamble, no speaker labels.
-- "key_points": the main points covered in this chunk, empty array when none.
-- "open_items": unresolved questions, blockers, or follow-ups, empty array when none.
-- "tasks": only explicit personal actions with an owner or a clear imperative. "due_text" only when a date/time is stated in this chunk.
-- When the chunk starts with "Marked moments:", those timestamps mark moments the user found important: weight them in "summary" and "key_points" and never copy the raw "[MM:SS]" markers into any field.
+- "summary": 1-2 concise sentences covering what this chunk discussed. No preamble, no speaker labels.
+- "key_points": up to 4 main points covered in this chunk, empty array when none.
+- "open_items": up to 3 unresolved questions, blockers, or follow-ups, empty array when none.
+- "tasks": up to 4 concrete personal errands, reminders, appointments, or plans ("need to...", "remember to...", "I'll..."). Return [] for pure brainstorms or reflections — never invent tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
 /// JSON Schema for the Map stage output (shared by all four tape kinds,
 /// mobile parity).
-pub const MEETING_MAP_JSON_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["summary","key_points","open_items","tasks"],"properties":{"summary":{"type":"string"},"key_points":{"type":"array","items":{"type":"string"},"maxItems":6},"open_items":{"type":"array","items":{"type":"string"},"maxItems":6},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"},"due_text":{"type":["string","null"]}}},"maxItems":8}}}"#;
+pub const MEETING_MAP_JSON_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["summary","key_points","open_items","tasks"],"properties":{"summary":{"type":"string"},"key_points":{"type":"array","items":{"type":"string"}},"open_items":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"},"due_text":{"type":["string","null"]}}}}}}"#;
 
 /// Meeting Reduce stage (mobile ADR-0111 Phase 1, Tape Mode slice 1 unified
 /// schema): merge the per-chunk Map notes into one record. The Rust
@@ -300,13 +300,13 @@ RULES:
 - Language: Write every field in the SAME language as the notes. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different decisions into one.
 - "title": short sentence-case phrase (2-6 words, no ending period) naming the meeting's main subject.
-- "overview": 2-3 sentences summarizing the whole meeting.
-- "key_points": deduplicated concrete choices, most important first.
-- "highlights": notable quotes, numbers, or outcomes worth keeping.
-- "open_items": unresolved questions, blockers, and follow-ups.
+- "overview": 2-3 concise sentences of plain prose summarizing the whole meeting (no section headers, bullet lists, or field labels inside overview).
+- "key_points": up to 5 concise, deduplicated concrete choices, most important first.
+- "highlights": up to 3 notable quotes, numbers, or outcomes NOT already in "key_points" (empty array when none).
+- "open_items": up to 3 unresolved questions, blockers, or follow-ups NOT already in "key_points" or "tasks" (empty array when none).
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": deduplicated explicit personal actions; keep a stated owner as a "Owner: action" prefix. "due_text" only when a date/time is stated.
-- When the input contains "Marked moments:", those timestamps mark moments the user found important: weight them in "overview" and "key_points" and never copy the raw "[MM:SS]" markers into any field."#;
+- "tasks": up to 6 deduplicated concrete future actions assigned to an owner or explicitly agreed to do; keep a stated owner as an "Owner: action" prefix. Return [] when none — never turn past/completed actions, observations, or brainstorm ideas into tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// Lecture Reduce variant of [`MEETING_REDUCE_PROMPT`].
 const TAPE_REDUCE_LECTURE_PROMPT: &str = r#"Merge the per-chunk notes of one long lecture into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
@@ -315,13 +315,13 @@ RULES:
 - Language: Write every field in the SAME language as the notes. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different points into one.
 - "title": short sentence-case phrase (2-6 words, no ending period) naming the lecture's main subject.
-- "overview": 2-3 sentences summarizing the whole lecture.
-- "key_points": deduplicated key concepts, most important first.
-- "highlights": notable quotes, numbers, or examples worth keeping.
-- "open_items": unresolved questions and follow-ups.
+- "overview": 2-3 concise sentences of plain prose summarizing the whole lecture (no section headers, bullet lists, or field labels inside overview).
+- "key_points": up to 5 concise, deduplicated key concepts, most important first.
+- "highlights": up to 3 notable quotes, numbers, or examples NOT already in "key_points" (empty array when none).
+- "open_items": up to 3 unresolved questions or follow-ups NOT already in "key_points" (empty array when none).
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": deduplicated explicit personal actions; keep a stated owner as a "Owner: action" prefix. "due_text" only when a date/time is stated.
-- When the input contains "Marked moments:", those timestamps mark moments the user found important: weight them in "overview" and "key_points" and never copy the raw "[MM:SS]" markers into any field."#;
+- "tasks": only explicit homework, readings, or lab assignments given to listeners. Return [] when no assignment was given — never invent study or analysis tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// Interview Reduce variant of [`MEETING_REDUCE_PROMPT`].
 const TAPE_REDUCE_INTERVIEW_PROMPT: &str = r#"Merge the per-chunk notes of one long interview into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
@@ -330,13 +330,13 @@ RULES:
 - Language: Write every field in the SAME language as the notes. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different answers into one.
 - "title": short sentence-case phrase (2-6 words, no ending period) naming the interview's main subject.
-- "overview": 2-3 sentences summarizing the whole interview.
-- "key_points": deduplicated key answers and positions, most important first.
-- "highlights": notable quotes, numbers, or claims worth keeping.
-- "open_items": unresolved questions, disagreements, and follow-ups.
+- "overview": 2-3 concise sentences of plain prose summarizing the whole interview (no section headers, bullet lists, or field labels inside overview).
+- "key_points": up to 5 concise, deduplicated key answers and positions, most important first.
+- "highlights": up to 3 notable quotes, numbers, or claims NOT already in "key_points" (empty array when none).
+- "open_items": up to 3 unresolved questions, disagreements, or follow-ups NOT already in "key_points" (empty array when none).
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": deduplicated explicit personal actions; keep a stated owner as a "Owner: action" prefix. "due_text" only when a date/time is stated.
-- When the input contains "Marked moments:", those timestamps mark moments the user found important: weight them in "overview" and "key_points" and never copy the raw "[MM:SS]" markers into any field."#;
+- "tasks": only concrete follow-ups explicitly promised during the conversation (including at the closing); keep a stated owner as an "Owner: action" prefix. Return [] when none — never turn past stories, opinions, or general advice into tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// General Reduce variant of [`MEETING_REDUCE_PROMPT`].
 const TAPE_REDUCE_GENERAL_PROMPT: &str = r#"Merge the per-chunk notes of one long recording into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
@@ -345,17 +345,17 @@ RULES:
 - Language: Write every field in the SAME language as the notes. Never translate.
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different points into one.
 - "title": short sentence-case phrase (2-6 words, no ending period) naming the recording's main subject.
-- "overview": 2-3 sentences summarizing the whole recording.
-- "key_points": deduplicated main points, most important first.
-- "highlights": notable quotes, numbers, or outcomes worth keeping.
-- "open_items": unresolved questions, blockers, and follow-ups.
+- "overview": 2-3 concise sentences of plain prose summarizing the whole recording (no section headers, bullet lists, or field labels inside overview).
+- "key_points": up to 5 concise, deduplicated main points, most important first.
+- "highlights": up to 3 notable quotes, numbers, or outcomes NOT already in "key_points" (empty array when none).
+- "open_items": up to 3 unresolved questions, blockers, or follow-ups NOT already in "key_points" or "tasks" (empty array when none).
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": deduplicated explicit personal actions; keep a stated owner as a "Owner: action" prefix. "due_text" only when a date/time is stated.
-- When the input contains "Marked moments:", those timestamps mark moments the user found important: weight them in "overview" and "key_points" and never copy the raw "[MM:SS]" markers into any field."#;
+- "tasks": up to 6 deduplicated concrete personal errands, reminders, appointments, or plans ("need to...", "remember to...", "I'll..."), keeping a stated owner as an "Owner: action" prefix when applicable. Return [] for pure brainstorms or reflections — never invent tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// JSON Schema for the Reduce stage output (shared by all four tape kinds,
 /// mobile parity).
-pub const MEETING_REDUCE_JSON_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["title","overview","key_points","highlights","open_items","tags","tasks"],"properties":{"title":{"type":"string"},"overview":{"type":"string"},"key_points":{"type":"array","items":{"type":"string"},"maxItems":8},"highlights":{"type":"array","items":{"type":"string"},"maxItems":8},"open_items":{"type":"array","items":{"type":"string"},"maxItems":8},"tags":{"type":"array","items":{"type":"string"},"maxItems":4},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"},"due_text":{"type":["string","null"]}}},"maxItems":12}}}"#;
+pub const MEETING_REDUCE_JSON_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["title","overview","key_points","highlights","open_items","tags","tasks"],"properties":{"title":{"type":"string"},"overview":{"type":"string"},"key_points":{"type":"array","items":{"type":"string"}},"highlights":{"type":"array","items":{"type":"string"}},"open_items":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"},"due_text":{"type":["string","null"]}}}}}}"#;
 
 /// Strict JSON schema for the Map stage reply (mirrors
 /// [`MEETING_MAP_JSON_SCHEMA`]; shared by all four tape kinds).
@@ -371,13 +371,11 @@ pub fn meeting_map_response_format() -> serde_json::Value {
                     "summary": { "type": "string" },
                     "key_points": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 6
+                        "items": { "type": "string" }
                     },
                     "open_items": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 6
+                        "items": { "type": "string" }
                     },
                     "tasks": {
                         "type": "array",
@@ -389,8 +387,7 @@ pub fn meeting_map_response_format() -> serde_json::Value {
                             },
                             "required": ["title"],
                             "additionalProperties": false
-                        },
-                        "maxItems": 8
+                        }
                     }
                 },
                 "required": ["summary", "key_points", "open_items", "tasks"],
@@ -415,23 +412,19 @@ pub fn meeting_reduce_response_format() -> serde_json::Value {
                     "overview": { "type": "string" },
                     "key_points": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 8
+                        "items": { "type": "string" }
                     },
                     "highlights": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 8
+                        "items": { "type": "string" }
                     },
                     "open_items": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 8
+                        "items": { "type": "string" }
                     },
                     "tags": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": 4
+                        "items": { "type": "string" }
                     },
                     "tasks": {
                         "type": "array",
@@ -443,8 +436,7 @@ pub fn meeting_reduce_response_format() -> serde_json::Value {
                             },
                             "required": ["title"],
                             "additionalProperties": false
-                        },
-                        "maxItems": 12
+                        }
                     }
                 },
                 "required": [
@@ -559,11 +551,24 @@ pub async fn complete_structured_json(
         let status = response.status();
         if status.is_success() {
             let body = response.text().await.map_err(AiError::Http)?;
-            let raw = completion_content(&body)?;
+            let (raw, finish_reason) = completion_content(&body)?;
+            if finish_reason.as_deref() == Some("length") {
+                // Metadata only — never the reply text itself.
+                tracing::warn!(
+                    chars = raw.len(),
+                    "ai: meeting structured reply truncated (finish_reason=length)"
+                );
+            }
             let candidate = extract_json_object(&raw).ok_or_else(|| {
-                AiError::Parse("no JSON object found in the meeting output".to_owned())
+                AiError::Parse(format!(
+                    "no JSON object found in the meeting output (len={}, finish_reason={})",
+                    raw.len(),
+                    finish_reason.as_deref().unwrap_or("unknown")
+                ))
             })?;
-            return serde_json::from_str(candidate).map_err(|err| {
+            // Grammar-less engines emit trailing commas before `}` / `]`;
+            // scrub them (outside strings) so serde_json still parses.
+            return serde_json::from_str(&strip_trailing_commas(candidate)).map_err(|err| {
                 AiError::Parse(format!("meeting JSON did not match the schema: {err}"))
             });
         }
@@ -582,6 +587,57 @@ pub async fn complete_structured_json(
             .map(|status| status.to_string())
             .unwrap_or_default()
     )))
+}
+
+/// Strip trailing commas immediately before `}` / `]` outside quoted
+/// strings: grammar-less engines (Gemma / LiteRT-LM class) emit
+/// `"a", "b", }` and serde_json rejects the whole reply. The scan is
+/// quote/escape-aware, so commas inside string content stay verbatim.
+fn strip_trailing_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            continue;
+        }
+        if ch != ',' {
+            out.push(ch);
+            continue;
+        }
+        // Keep the comma unless a `}` / `]` follows (ignoring whitespace).
+        // Lookahead clones the peekable so the main stream stays in sync —
+        // consuming here would desync the string state machine (a consumed
+        // opening `"` would later be mistaken for a closing one).
+        let mut closer = None;
+        let mut lookahead = chars.clone();
+        while let Some(&next) = lookahead.peek() {
+            if next.is_whitespace() {
+                lookahead.next();
+                continue;
+            }
+            closer = Some(next);
+            break;
+        }
+        if !matches!(closer, Some('}' | ']')) {
+            out.push(',');
+        }
+    }
+    out
 }
 
 /// Tape Mode classifier generation cap (Tape Mode slice 1, mobile parity):
@@ -635,7 +691,7 @@ fn tape_classify_payload(model: &str, user_text: &str, extended: bool) -> serde_
 /// Parse one tape-classifier reply: strict JSON `{ "kind": ... }` with the
 /// raw `kind` string handed back for [`parse_tape_kind`] mapping.
 fn parse_tape_classify_body(body: &str) -> Result<String, AiError> {
-    let raw = completion_content(body)?;
+    let raw = completion_content(body)?.0;
     let candidate = extract_json_object(&raw).ok_or_else(|| {
         AiError::Parse("no JSON object found in the tape classify output".to_owned())
     })?;
@@ -1193,32 +1249,40 @@ pub fn should_retry_text_only(status_code: u16, had_image: bool) -> bool {
     had_image && (status_code == 400 || status_code == 500)
 }
 
-/// Read the assistant message content out of a `chat/completions` body.
-fn completion_content(body: &str) -> Result<String, AiError> {
+/// Read the assistant message content and the `finish_reason` out of a
+/// `chat/completions` JSON body. The reason drives honest truncation
+/// diagnostics: `length` means the reply hit the token cap mid-JSON.
+fn completion_content(body: &str) -> Result<(String, Option<String>), AiError> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| AiError::Parse(format!("chat/completions response is not JSON: {err}")))?;
-    value
+    let choice = value
         .get("choices")
         .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
+        .and_then(|choices| choices.first());
+    let content = choice
         .and_then(|choice| choice.get("message"))
         .and_then(|message| message.get("content"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| AiError::Parse("no assistant message content in response".to_owned()))
+        .ok_or_else(|| AiError::Parse("no assistant message content in response".to_owned()))?;
+    let finish_reason = choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Ok((content, finish_reason))
 }
 
 /// Read the assistant message out of a `chat/completions` JSON body and
 /// parse it into an [`LlmExtraction`].
 fn parse_completion_body(body: &str) -> Result<LlmExtraction, AiError> {
-    let raw = completion_content(body)?;
+    let raw = completion_content(body)?.0;
     parse_llm_json(&raw)
 }
 
 /// Read the assistant message out of a `chat/completions` JSON body and
 /// parse it into a [`VisionGateResult`].
 fn parse_vision_completion_body(body: &str) -> Result<VisionGateResult, AiError> {
-    let raw = completion_content(body)?;
+    let raw = completion_content(body)?.0;
     parse_vision_json(&raw)
 }
 

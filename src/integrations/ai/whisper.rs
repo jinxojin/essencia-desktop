@@ -34,12 +34,15 @@ const CHUNK_OVERLAP_MS: u64 = 2_000;
 const CHUNK_HINT_TAIL_CHARS: usize = 80;
 /// Re-stamp a transcript block at least this often, even when no silence
 /// was skipped, so a reader can always locate a moment in the recording.
-const CHUNK_TIMESTAMP_INTERVAL_MS: u64 = 60_000;
+const CHUNK_TIMESTAMP_INTERVAL_MS: u64 = 50_000;
 /// Longest owner/action overlap considered when stitching two windows.
-const STITCH_MAX_WORDS: usize = 6;
+const STITCH_MAX_WORDS: usize = 14;
 /// Shortest owner/action overlap accepted when stitching two windows — a
 /// single shared word is usually coincidence, not a repeated phrase.
 const STITCH_MIN_WORDS: usize = 2;
+/// Shortest overlap accepted once the previous tail is skipped (1-2 words)
+/// to line up: the skip loosens the match, so it demands more words.
+const STITCH_MIN_WORDS_FUZZY: usize = 4;
 
 /// Minimum RMS over normalized samples (`-1.0..=1.0`) that counts as
 /// speech energy; below it a recording is treated as near-silent.
@@ -361,11 +364,13 @@ fn word_key(word: &str) -> String {
 
 /// Strips the seam words whisper repeats between two adjacent windows: the
 /// 2 s audio overlap makes the tail of `previous` reappear at the front of
-/// `next`. Compares the last [`STITCH_MAX_WORDS`] words of `previous`
-/// against the first [`STITCH_MAX_WORDS`] words of `next` (case- and
-/// punctuation-insensitive) and drops the longest run of at least
-/// [`STITCH_MIN_WORDS`] matching words from the front of `next`. Returns
-/// the remaining tail of `next` (empty when `next` is all seam repeat).
+/// `next`. Exact seam first — the last [`STITCH_MAX_WORDS`] words of
+/// `previous` must equal the first words of `next` verbatim (case- and
+/// punctuation-insensitive). When that misses, whisper re-words 1-2 words
+/// around the overlap: skip that many trailing words of `previous` and
+/// demand a longer run of at least [`STITCH_MIN_WORDS_FUZZY`] fully-keyed
+/// words. Drops `next_words[..count]`; returns the remaining tail of `next`
+/// (empty when `next` is all seam repeat).
 fn strip_overlap_prefix(previous: &str, next: &str) -> String {
     let next = next.trim();
     if previous.trim().is_empty() || next.is_empty() {
@@ -373,23 +378,37 @@ fn strip_overlap_prefix(previous: &str, next: &str) -> String {
     }
     let prev_words: Vec<&str> = previous.split_whitespace().collect();
     let next_words: Vec<&str> = next.split_whitespace().collect();
+    let prev_keys: Vec<String> = prev_words.iter().map(|word| word_key(word)).collect();
+    let next_keys: Vec<String> = next_words.iter().map(|word| word_key(word)).collect();
     let limit = STITCH_MAX_WORDS.min(prev_words.len()).min(next_words.len());
-    let mut matched = 0usize;
     for count in (STITCH_MIN_WORDS..=limit).rev() {
-        let head: Vec<String> = prev_words[prev_words.len() - count..]
-            .iter()
-            .map(|word| word_key(word))
-            .collect();
-        let tail: Vec<String> = next_words[..count]
-            .iter()
-            .map(|word| word_key(word))
-            .collect();
-        if head == tail {
-            matched = count;
-            break;
+        if prev_keys[prev_keys.len() - count..] == next_keys[..count] {
+            return next_words[count..].join(" ");
         }
     }
-    next_words[matched..].join(" ")
+    for skip_tail in 1..=2 {
+        let prev_len = prev_words.len();
+        if prev_len < skip_tail + STITCH_MIN_WORDS_FUZZY {
+            continue;
+        }
+        let fuzzy_limit = STITCH_MAX_WORDS
+            .min(prev_len - skip_tail)
+            .min(next_words.len());
+        for count in (STITCH_MIN_WORDS_FUZZY..=fuzzy_limit).rev() {
+            let window = &prev_keys[prev_len - skip_tail - count..prev_len - skip_tail];
+            if window
+                .iter()
+                .chain(next_keys[..count].iter())
+                .any(|key| key.is_empty())
+            {
+                continue;
+            }
+            if *window == next_keys[..count] {
+                return next_words[count..].join(" ");
+            }
+        }
+    }
+    next_words.join(" ")
 }
 
 /// Renders decoded windows as one timestamped transcript. A block is
@@ -1054,11 +1073,11 @@ mod tests {
             "one request per window"
         );
         assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)], "progress per window");
-        // Window 2 starts at 58 s (< 60 s past the first stamp): it continues
-        // unstamped, and the seam repeat "gamma delta" is stitched away.
+        // Window 2 starts at 58 s (≥ the 50 s stamp interval): it is
+        // re-stamped, and the seam repeat "gamma delta" is stitched away.
         assert_eq!(
             transcript,
-            "[00:00] alpha beta gamma delta\nepsilon\n[01:56] zeta eta"
+            "[00:00] alpha beta gamma delta\n[00:58] epsilon\n[01:56] zeta eta"
         );
     }
 
@@ -1153,6 +1172,37 @@ mod tests {
         assert_eq!(
             format_chunked_transcript(&blocks),
             "[00:00] alpha beta gamma delta\n[02:10] epsilon"
+        );
+    }
+
+    #[test]
+    fn real_recording_seams_stitch_without_losing_new_words() {
+        // Real 2 s overlap seam: the exact repeat is 9 words but whisper
+        // re-words the tail ("this." vs "a pancake…") — the fuzzy skip-1
+        // path drops the repeat and keeps every new word.
+        assert_eq!(
+            strip_overlap_prefix(
+                "It might be good if we did something like this.",
+                "It might be good if we did something like a pancake breakfast to encourage them to come."
+            ),
+            "a pancake breakfast to encourage them to come."
+        );
+        // Real seam with a divergent tail word ("him." vs "middle"): skip
+        // 1 previous word, match the 7-word overlap, keep the new tail.
+        assert_eq!(
+            strip_overlap_prefix(
+                "It's a lot to deal with for him.",
+                "It's a lot to deal with for middle schooler."
+            ),
+            "middle schooler."
+        );
+    }
+
+    #[test]
+    fn fuzzy_stitch_matches_exact_four_words_on_five_word_block() {
+        assert_eq!(
+            strip_overlap_prefix("one two three four tail.", "one two three four five six."),
+            "five six."
         );
     }
 

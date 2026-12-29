@@ -550,6 +550,162 @@ fn ai_processed_tape_tags_land_on_the_capture_with_tape_leading() {
 }
 
 #[test]
+fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
+    // 1. A tape-tagged fallback pass raises the calm Tape fallback toast.
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "tape note".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let capture_id = state.captures.last().unwrap().id.clone();
+    state.captures.last_mut().unwrap().tags = vec!["tape".to_owned()];
+    let processed = AiProcessedCapture {
+        capture_id: capture_id.clone(),
+        title: "Tape note".to_owned(),
+        summary: "Tape note.".to_owned(),
+        body: "tape note".to_owned(),
+        transcript: Some("the spoken words".to_owned()),
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+    };
+    update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    let toast = state.toast.as_ref().expect("the fallback toast pins");
+    assert_eq!(
+        toast.text,
+        "Local Tape processing fell back — kept transcript and markers."
+    );
+
+    // 2. An untagged capture with a long (> 2400-char) transcript also toasts.
+    let mut long_state = boot();
+    update(
+        &mut long_state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut long_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "long voice note".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut long_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let long_id = long_state.captures.last().unwrap().id.clone();
+    let long_processed = AiProcessedCapture {
+        capture_id: long_id,
+        title: "Long voice note".to_owned(),
+        summary: "Long voice note.".to_owned(),
+        body: "long voice note".to_owned(),
+        transcript: Some("word ".repeat(500)),
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+    };
+    update_with_effects(
+        &mut long_state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(long_processed))),
+    );
+    let long_toast = long_state
+        .toast
+        .as_ref()
+        .expect("long untagged transcript fallback toasts");
+    assert_eq!(
+        long_toast.text,
+        "Local Tape processing fell back — kept transcript and markers."
+    );
+
+    // 3. A short untagged Quick Capture voice memo stays quiet on fallback.
+    let mut short_state = boot();
+    update(
+        &mut short_state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut short_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "quick memo".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut short_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let short_id = short_state.captures.last().unwrap().id.clone();
+    let short_processed = AiProcessedCapture {
+        capture_id: short_id,
+        title: "Quick memo".to_owned(),
+        summary: "Quick memo.".to_owned(),
+        body: "quick memo".to_owned(),
+        transcript: Some("A short forty-character voice memo here.".to_owned()),
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+    };
+    update_with_effects(
+        &mut short_state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(short_processed))),
+    );
+    assert!(
+        short_state.toast.is_none(),
+        "a short non-tape voice capture stays quiet on fallback"
+    );
+
+    // 4. A completed pass never toasts, even with a tape tag and transcript.
+    let mut clean = boot();
+    update(
+        &mut clean,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut clean,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged("note".to_owned())),
+    );
+    update_with_effects(
+        &mut clean,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let clean_id = clean.captures.last().unwrap().id.clone();
+    let processed = AiProcessedCapture {
+        capture_id: clean_id,
+        title: "Note".to_owned(),
+        summary: "Note.".to_owned(),
+        body: "note".to_owned(),
+        transcript: Some("the spoken words".to_owned()),
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: vec!["tape".to_owned()],
+    };
+    update_with_effects(
+        &mut clean,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    assert!(clean.toast.is_none(), "a completed pass stays quiet");
+}
+
+#[test]
 fn ai_config_change_persists_through_store_effect() {
     let mut state = boot();
     let config = AiConfigData {

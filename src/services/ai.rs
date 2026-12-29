@@ -15,16 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
-use crate::integrations::ai::{ExtractedTaskCandidate, LlmExtraction, llm, whisper};
+use crate::integrations::ai::{AiError, ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
 use crate::services::ai_meeting::{
     DEFAULT_CTX_SIZE, MEETING_SINGLE_PASS_CHARS, MeetingMapNotes, TAPE_TAG, TapeKind,
     assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
-    dedupe_highlights, dedupe_task_candidates, first_transcript_sentence,
-    format_chunk_with_markers, format_timestamp_ms, is_body_marker_line, map_chunk_char_budget,
-    markers_for_chunks, meeting_reduce_user_text, merge_map_notes, parse_map_notes,
-    parse_reduce_notes, parse_tape_kind, split_transcript_chunks, tape_tags,
-    user_marker_timestamps_ms,
+    dedupe_highlights, first_transcript_sentence, format_chunk_with_markers, format_timestamp_ms,
+    is_body_marker_line, map_chunk_char_budget, markers_for_chunks, meeting_reduce_user_text,
+    merge_map_notes, parse_map_notes, parse_reduce_notes, parse_tape_kind, sanitize_tape_tasks,
+    split_transcript_chunks, tape_tags, user_marker_timestamps_ms,
 };
 use crate::services::datetime::{
     format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
@@ -1394,17 +1393,25 @@ async fn run_meeting_map_reduce(
         Ok(reduce) => reduce,
         Err(first_err) => {
             // Reduce is the one call whose parse failure sinks the whole run
-            // (Map chunks degrade individually), so it earns exactly one
-            // retry before the honest fallback.
+            // (Map chunks degrade individually), so a PARSE failure earns
+            // exactly one retry with a formatting nudge; transport /
+            // availability failures (HTTP 5xx, unreachable) never retry.
+            if !matches!(first_err, AiError::Parse(_)) {
+                tracing::warn!(%first_err, "ai: meeting reduce failed — not retried");
+                return None;
+            }
             if cancelled(input) {
                 return None;
             }
-            tracing::warn!(%first_err, "ai: meeting reduce failed — retrying once");
+            tracing::warn!(%first_err, "ai: meeting reduce parse failed — retrying once");
+            let nudged = format!(
+                "{user_text}\n\nReturn ONLY a single valid JSON object matching the required keys."
+            );
             llm::complete_structured_json(
                 config,
                 &llm::tape_reduce_prompt(kind),
                 &llm::meeting_reduce_response_format(),
-                &user_text,
+                &nudged,
                 // The retry mirrors the first attempt: thinking stays OFF.
                 false,
             )
@@ -1442,7 +1449,10 @@ async fn run_meeting_map_reduce(
     } else {
         ensure_trailing_period(&summary)
     };
-    let extracted_tasks = tasks_from_candidates(&dedupe_task_candidates(&reduce.tasks), now);
+    let extracted_tasks = tasks_from_candidates(
+        &sanitize_tape_tasks(&reduce.tasks, &transcript, &marker_ms),
+        now,
+    );
     Some(CapturePipelineOutput {
         capture_id: input.capture_id.clone(),
         title,

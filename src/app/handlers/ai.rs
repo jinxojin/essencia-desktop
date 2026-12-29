@@ -67,6 +67,20 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 })
                 .collect();
             state.tasks.extend(tasks.iter().cloned());
+            // A Tape that fell back keeps its transcript + markers, but the
+            // user deserves a calm, honest heads-up instead of a silent
+            // status change. Only tape/meeting-tagged captures or long
+            // (> MEETING_SINGLE_PASS_CHARS) transcripts raise the Tape
+            // fallback toast so short Quick Capture voice memos stay quiet.
+            let tape_fallback = capture.ai_status == "fallback"
+                && (capture
+                    .tags
+                    .iter()
+                    .any(|tag| crate::services::ai_meeting::is_tape_tag(tag))
+                    || capture.transcript.as_deref().is_some_and(|text| {
+                        text.chars().count()
+                            > crate::services::ai_meeting::MEETING_SINGLE_PASS_CHARS
+                    }));
             // One guarded transaction commits the enriched capture AND its
             // tasks together; a deleted/trashed row rejects the whole write.
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
@@ -74,6 +88,12 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 tasks: tasks.into_iter().map(Box::new).collect(),
             }));
             debug!(capture_id = %processed.capture_id, "AI capture processed");
+            if tape_fallback {
+                show_error_toast(
+                    state,
+                    "Local Tape processing fell back — kept transcript and markers.".to_owned(),
+                );
+            }
         }
         AiMessage::AiConfigChanged(config) => {
             state.managed_ai.ai_config = config.clone();
