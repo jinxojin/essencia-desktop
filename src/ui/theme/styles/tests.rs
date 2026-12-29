@@ -925,6 +925,21 @@ fn new_wave_styles_are_token_derived_and_shadowless() {
         assert_eq!(mascot.border.width, 0.0);
         assert_eq!(mascot.shadow, no_shadow());
 
+        // Live Tape header status dot: solid `color` fill at PILL radius,
+        // no border or shadow — the caller picks Signal Red strictly while
+        // recording, the muted token for paused/idle.
+        let dot = tape_status_dot_style(hex(tokens.accent))(&theme);
+        assert_eq!(dot.background, Some(Background::Color(hex(tokens.accent))));
+        assert_eq!(dot.text_color, None);
+        assert_eq!(dot.border.width, 0.0);
+        assert_eq!(dot.border.radius, radius::PILL.into());
+        assert_eq!(dot.shadow, no_shadow());
+        let muted_dot = tape_status_dot_style(hex(tokens.text_muted))(&theme);
+        assert_ne!(
+            muted_dot.background, dot.background,
+            "the muted dot never borrows the recording accent"
+        );
+
         let idle_ink = hex(tokens.text_secondary);
         let hover_ink = hex(tokens.text_primary);
         assert_eq!(

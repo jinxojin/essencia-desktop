@@ -1,22 +1,27 @@
 //! Layer 2 — Tape Mode recorder overlay (mobile ADR-0111 parity, Tape Mode
-//! slice 4 rebrand): a scrim-anchored card with the phase-gated status pill
-//! (Signal Red strictly while recording, muted otherwise), sample-counted
-//! clock, segmented RMS meter, title input, the read-only grouped `[MM:SS]`
-//! timestamp pill strip (Tape Mode slice 3 pure markers — the free-text
-//! NOTES field is gone), the clickable `Add marker` button beside the
-//! `M` / `Ctrl+M` hint, and Pause / Save / Discard controls with a two-step
-//! inline confirm for takes past the 5 s threshold. All widget styles come
-//! from `theme::styles` — no inline closures or literals here.
+//! slice 4 rebrand + EssenciaTapeDeck blueprint): a scrim-anchored card with
+//! the single-line header ("Tape" left, live Signal Red / muted status dot +
+//! label, compact × close right), the EssenciaTapeDeck telemetry card
+//! (pack-aware twin reels, centered [Play/Pause] + `MM:SS` transport, the
+//! 12-square RMS meter, and the Essential Yellow cue bridge — see
+//! [`crate::ui::components::tape_deck`]), the always-visible MARKERS card
+//! (count right, slot-0 `[+]` add pill, read-only mono `[MM:SS]` stamps),
+//! and the single Execute Save above the guarded Ghost Discard. The middle
+//! Pause / Add-marker row is fully retired: pause lives in the deck
+//! transport, markers in the card. All widget styles come from
+//! `theme::styles` — no inline closures or literals here.
+
+use std::borrow::Cow;
 
 use iced::widget::{Column, Container, Row, Space, container, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Element, Length};
 
 use crate::app::meeting::{body_marker_stamps, format_marker_stamp};
-use crate::app::{AppMessage, AppState, CaptureMessage, MeetingPhase};
+use crate::app::{AppMessage, AppState, CaptureMessage, IconPack, MeetingPhase, ThemeMode};
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, compact_action_button, icon_label_button, label_for_input,
-    labeled_input, svg_icon, svg_icon_button,
+    ButtonVariant, action_button_fill, compact_action_button, label_for_input, svg_icon_button,
 };
+use crate::ui::components::tape_deck::{TapeDeck, tape_deck};
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
@@ -25,10 +30,10 @@ use super::modals::{RMS_METER_SEGMENTS, format_voice_duration, rms_active_segmen
 
 /// Width of the fixed recorder card.
 const MEETING_CARD_WIDTH: f32 = 520.0;
-/// Width of one live RMS meter segment (Quick Capture parity).
-const MEETING_SEGMENT_WIDTH: f32 = 6.0;
-/// Height of one live RMS meter segment (Quick Capture parity).
-const MEETING_SEGMENT_HEIGHT: f32 = 14.0;
+/// Deck SVG width: the card's inner width after the LG outer padding AND
+/// the SMD card padding on both sides (the twin reels sit at its edges,
+/// the cue bridge spans them — the deck must never overflow the panel).
+const MEETING_DECK_WIDTH: f32 = MEETING_CARD_WIDTH - 2.0 * spacing::LG - 2.0 * spacing::SMD;
 
 /// The Tape Mode overlay: mounted above every modal layer while
 /// [`crate::app::MeetingState::open`]. The scrim deliberately does NOT
@@ -53,15 +58,48 @@ pub fn meeting_overlay<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 fn card_column<'a>(state: &'a AppState) -> Column<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
-    let tokens = tokens_for(mode);
-    let meeting = &state.meeting;
+    Column::new()
+        .spacing(spacing::MD)
+        .width(Length::Fill)
+        .push(header(mode, pack, state))
+        .push(deck_card(mode, pack, state))
+        .push(marker_card(mode, state))
+        .push(action_column(mode, state))
+}
 
-    let header = Row::with_children(vec![
+/// Single-line header (mobile sheet parity): "Tape" leads, the live status
+/// trails — a Signal Red dot strictly while recording, the muted dot for
+/// paused/idle — and the compact × close button ends the row.
+fn header(mode: ThemeMode, pack: IconPack, state: &AppState) -> Row<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    // Signal Red is a live-recording signal only: paused and idle render
+    // the muted dot + label, never the red accent.
+    let (dot_color, label) = match state.meeting.phase {
+        MeetingPhase::Recording => (parse_hex(tokens.accent), "Recording"),
+        MeetingPhase::Paused => (parse_hex(tokens.text_muted), "Paused"),
+        MeetingPhase::Idle => (parse_hex(tokens.text_muted), "Not recording"),
+        MeetingPhase::Starting => (parse_hex(tokens.text_muted), "Starting…"),
+        MeetingPhase::Stopping => (parse_hex(tokens.text_muted), "Stopping"),
+    };
+    let dot = container(
+        Space::new()
+            .width(Length::Fixed(spacing::SM))
+            .height(Length::Fixed(spacing::SM)),
+    )
+    .style(styles::tape_status_dot_style(dot_color));
+    Row::with_children(vec![
         text("Tape")
             .font(UI_FONT_SEMIBOLD)
             .size(typography::MD)
             .color(parse_hex(tokens.text_display))
             .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into(),
+        dot.into(),
+        text(label)
+            .font(MONO_FONT)
+            .size(typography::SMALL)
+            .color(dot_color)
             .align_y(Alignment::Center)
             .into(),
         svg_icon_button(
@@ -75,272 +113,158 @@ fn card_column<'a>(state: &'a AppState) -> Column<'a, AppMessage> {
         ),
     ])
     .align_y(Alignment::Center)
-    .spacing(spacing::SM);
-
-    Column::new()
-        .spacing(spacing::MD)
-        .width(Length::Fill)
-        .push(header)
-        .push(telemetry_row(mode, pack, state))
-        .push(labeled_input(
-            mode,
-            "TITLE",
-            "Tape title",
-            &meeting.title,
-            |title| AppMessage::Capture(CaptureMessage::MeetingTitleChanged(title)),
-            None,
-            false,
-        ))
-        .push(marker_strip(mode, state))
-        .push(marker_row(mode, state))
-        .push(action_row(mode, pack, state))
+    .spacing(spacing::SM)
 }
 
-/// Read-only grouped timestamp strip (Tape Mode slice 3/4): one `[MM:SS]`
-/// pill per marker added via `Add marker` or `M` / `Ctrl+M`, parsed from the
-/// body draft. Bare stamps and legacy `[MM:SS] label` lines both render
-/// their stamp; the strip is display-only (the saved body keeps every line
-/// verbatim), and the muted caption stands in while no marker exists yet.
-fn marker_strip(mode: crate::app::ThemeMode, state: &AppState) -> Column<'static, AppMessage> {
+/// The EssenciaTapeDeck telemetry card: twin pack-aware 48px reels, the
+/// centered [Play/Pause] + `MM:SS` transport, the 12-square RMS meter,
+/// and the Essential Yellow cue bridge — geometry and the marker glow
+/// envelope live in [`crate::ui::components::tape_deck`]. The state-driven
+/// reel angles advance via `MeetingState::step_tape_reels` (a pause coasts
+/// them to rest), the marker drop pulses the envelope on both reels and
+/// the bridge, and reduced motion keeps the angles at rest with an
+/// opacity-only pulse.
+fn deck_card(mode: ThemeMode, pack: IconPack, state: &AppState) -> Container<'static, AppMessage> {
+    let paused = state.meeting.phase == MeetingPhase::Paused;
+    let deck = TapeDeck {
+        mode,
+        pack,
+        width: MEETING_DECK_WIDTH,
+        left_angle_deg: state.meeting.left_angle_deg,
+        right_angle_deg: state.meeting.right_angle_deg,
+        // Wall-clock ms since the last marker drop — the envelope outlives
+        // a pause (the elapsed clock freezes, the pulse does not).
+        cue_elapsed_ms: state
+            .meeting
+            .marker_pulse_started
+            .map(|start| start.elapsed().as_millis() as u64),
+        reduced_motion: state.reduced_motion,
+        paused,
+        clock: Cow::Owned(format_voice_duration(state.meeting.elapsed_ms)),
+        meter_lit: if paused {
+            0
+        } else {
+            rms_active_segments(state.meeting.rms, RMS_METER_SEGMENTS)
+        },
+        on_toggle_play_pause: AppMessage::Capture(CaptureMessage::ToggleMeetingPause),
+    };
+    container(tape_deck(deck))
+        .width(Length::Fill)
+        .padding(spacing::SMD)
+        .style(styles::surface_raised_panel(mode))
+}
+
+/// Always-visible MARKERS card (mobile sheet parity — the row height never
+/// jumps): the label leads, the marker count trails in mono, and slot 0 is
+/// the `[+]` add pill followed by one read-only mono `[MM:SS]` stamp per
+/// marker in a single horizontally scrolling row. The add pill is inert
+/// while no take is live; the `M` / `Ctrl+M` hotkeys stay gated by the app
+/// handler either way.
+fn marker_card(mode: ThemeMode, state: &AppState) -> Container<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let mut strip = Column::new().spacing(spacing::XS).width(Length::Fill);
-    strip = strip.push(label_for_input(mode, "MARKERS"));
     let stamps = body_marker_stamps(&state.meeting.body);
-    if stamps.is_empty() {
-        strip = strip.push(
-            text("No markers yet")
+    let header = Row::with_children(vec![
+        container(label_for_input(mode, "MARKERS"))
+            .width(Length::Fill)
+            .into(),
+        text(stamps.len().to_string())
+            .font(MONO_FONT)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .align_y(Alignment::Center)
+            .into(),
+    ])
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    let add = compact_action_button(
+        mode,
+        ButtonVariant::Secondary,
+        "+",
+        state
+            .meeting
+            .recording_active()
+            .then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker)),
+    );
+    let mut pills: Vec<Element<'static, AppMessage>> = vec![add.into()];
+    // Read-only stamps (Tape Mode slice 3): display-only, the saved body
+    // keeps every line verbatim.
+    pills.extend(stamps.iter().map(|ms| {
+        container(
+            text(format_marker_stamp(*ms))
                 .font(MONO_FONT)
                 .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted)),
-        );
-    } else {
-        let pills: Vec<Element<'static, AppMessage>> = stamps
-            .iter()
-            .map(|ms| {
-                container(
-                    text(format_marker_stamp(*ms))
-                        .font(MONO_FONT)
-                        .size(typography::CAPTION)
-                        .color(parse_hex(tokens.text_secondary))
-                        .align_y(Alignment::Center),
-                )
-                .height(Length::Fixed(24.0))
-                .padding([0.0, spacing::SM])
-                .align_y(Alignment::Center)
-                .style(styles::marker_stamp_style(mode))
-                .into()
-            })
-            .collect();
-        strip = strip.push(Row::with_children(pills).spacing(spacing::XS).wrap());
-    }
-    strip
-}
-
-/// Phase-gated status pill (Signal Red only while recording) + monospace
-/// clock + segmented live RMS meter — the Quick Capture recording language,
-/// mirrored for the tape draft.
-fn telemetry_row(
-    mode: crate::app::ThemeMode,
-    pack: crate::app::IconPack,
-    state: &AppState,
-) -> Row<'static, AppMessage> {
-    let tokens = tokens_for(mode);
-    let meeting = &state.meeting;
-    let paused = meeting.phase == MeetingPhase::Paused;
-    // Signal Red is a live-recording signal only: idle READY and PAUSED
-    // render the muted pill, never the red accent.
-    let pill: Element<'static, AppMessage> = match meeting.phase {
-        MeetingPhase::Recording => recording_pill(mode, pack, "RECORDING").into(),
-        MeetingPhase::Idle => muted_pill(mode, pack, "READY").into(),
-        MeetingPhase::Paused => muted_pill(mode, pack, "PAUSED").into(),
-    };
-
-    let meter_lit = if paused {
-        0
-    } else {
-        rms_active_segments(meeting.rms, RMS_METER_SEGMENTS)
-    };
-    let meter = Row::with_children(
-        (0..RMS_METER_SEGMENTS)
-            .map(|index| {
-                container(
-                    Space::new()
-                        .width(Length::Fixed(MEETING_SEGMENT_WIDTH))
-                        .height(Length::Fixed(MEETING_SEGMENT_HEIGHT)),
-                )
-                .style(styles::segment_cell_style(parse_hex(
-                    if index < meter_lit {
-                        tokens.accent
-                    } else {
-                        tokens.divider_strong
-                    },
-                )))
-                .into()
-            })
-            .collect::<Vec<Element<'static, AppMessage>>>(),
-    )
-    .spacing(spacing::XS)
-    .align_y(Alignment::Center);
-
-    Row::with_children(vec![
-        pill,
-        text(format_voice_duration(meeting.elapsed_ms))
-            .font(MONO_FONT)
-            .size(typography::BODY)
-            .color(parse_hex(tokens.text_display))
-            .into(),
-        meter.into(),
-        Space::new().width(Length::Fill).into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::SM)
-    .width(Length::Fill)
-}
-
-/// Shared pill row: Microphone glyph + mono caption label tinted `ink`.
-fn pill_row(
-    pack: crate::app::IconPack,
-    label: &'static str,
-    ink: Color,
-) -> Row<'static, AppMessage> {
-    Row::with_children(vec![
-        svg_icon(pack, UiIcon::Microphone, false, 14.0, ink),
-        text(label)
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(ink)
-            .align_y(Alignment::Center)
-            .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::XS)
-}
-
-/// Live-recording pill: the solid Signal Red fill — the only red signal in
-/// the overlay, strictly for `MeetingPhase::Recording`.
-fn recording_pill(
-    mode: crate::app::ThemeMode,
-    pack: crate::app::IconPack,
-    label: &'static str,
-) -> Container<'static, AppMessage> {
-    let ink = parse_hex(tokens_for(mode).accent_ink);
-    container(pill_row(pack, label, ink))
+                .color(parse_hex(tokens.text_secondary))
+                .align_y(Alignment::Center),
+        )
         .height(Length::Fixed(24.0))
-        .align_y(Alignment::Center)
         .padding([0.0, spacing::SM])
-        .style(styles::recording_pill_style(mode))
-}
-
-/// Muted status pill for idle READY / PAUSED: elevated surface with
-/// secondary ink — never the red recording accent.
-fn muted_pill(
-    mode: crate::app::ThemeMode,
-    pack: crate::app::IconPack,
-    label: &'static str,
-) -> Container<'static, AppMessage> {
-    let ink = parse_hex(tokens_for(mode).text_secondary);
-    container(pill_row(pack, label, ink))
-        .height(Length::Fixed(24.0))
         .align_y(Alignment::Center)
-        .padding([0.0, spacing::SM])
-        .style(styles::muted_pill_style(mode))
-}
-
-/// Marker row: the clickable `Add marker` Secondary button beside the muted
-/// `M` / `Ctrl+M` hotkey grammar. The button is inert while no take is live;
-/// the hotkeys stay gated by the app handler either way.
-fn marker_row(mode: crate::app::ThemeMode, state: &AppState) -> Row<'static, AppMessage> {
-    let tokens = tokens_for(mode);
-    let marker_on_press = state
-        .meeting
-        .recording_active()
-        .then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker));
-    Row::with_children(vec![
-        compact_action_button(
-            mode,
-            ButtonVariant::Secondary,
-            "Add marker",
-            marker_on_press,
-        )
-        .into(),
-        text("Mark the current moment with M or Ctrl+M")
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_muted))
-            .align_y(Alignment::Center)
-            .into(),
-    ])
-    .align_y(Alignment::Center)
-    .spacing(spacing::SM)
-}
-
-/// Pause/Resume, Save & process, and Discard — the three honest endings.
-/// A take past the 5 s threshold swaps the Discard slot to the inline
-/// two-step confirm (Cancel Ghost + Confirm discard Destructive) until the
-/// choice is resolved.
-fn action_row(
-    mode: crate::app::ThemeMode,
-    pack: crate::app::IconPack,
-    state: &AppState,
-) -> Row<'static, AppMessage> {
-    let paused = state.meeting.phase == MeetingPhase::Paused;
-    let mut children: Vec<Element<'static, AppMessage>> = if state.meeting.confirm_discard {
-        vec![
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Cancel",
-                Some(AppMessage::Capture(CaptureMessage::CancelMeetingDiscard)),
-            )
-            .into(),
-            action_button(
-                mode,
-                ButtonVariant::Destructive,
-                "Confirm discard",
-                Some(AppMessage::Capture(CaptureMessage::DiscardMeetingRecording)),
-            )
-            .into(),
-        ]
-    } else {
-        vec![
-            action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Discard",
-                Some(AppMessage::Capture(CaptureMessage::DiscardMeetingRecording)),
-            )
-            .into(),
-        ]
-    };
-    children.push(Space::new().width(Length::Fill).into());
-    children.push(
-        icon_label_button(
-            mode,
-            pack,
-            if paused { UiIcon::Play } else { UiIcon::Pause },
-            if paused { "Resume" } else { "Pause" },
-            ButtonVariant::Secondary,
-            Some(AppMessage::Capture(CaptureMessage::ToggleMeetingPause)),
-        )
-        .width(Length::Fixed(116.0))
-        .into(),
-    );
-    children.push(
-        icon_label_button(
-            mode,
-            pack,
-            UiIcon::Check,
-            "Save & process",
-            ButtonVariant::Execute,
-            Some(AppMessage::Capture(CaptureMessage::SaveMeetingRecording)),
-        )
-        .width(Length::Fixed(164.0))
-        .into(),
-    );
-    Row::with_children(children)
+        .style(styles::marker_stamp_style(mode))
+        .into()
+    }));
+    // Wrapping row (deep sweep): every marker stamp stays visible — the
+    // horizontal scrollable that hid markers off-screen is retired.
+    let pills_row = Row::with_children(pills)
         .align_y(Alignment::Center)
         .spacing(spacing::SM)
-        .width(Length::Fill)
+        .wrap();
+    container(
+        Column::new()
+            .spacing(spacing::SM)
+            .width(Length::Fill)
+            .push(header)
+            .push(pills_row),
+    )
+    .width(Length::Fill)
+    .padding(spacing::SMD)
+    .style(styles::surface_raised_panel(mode))
+}
+
+/// The honest endings: Save is the overlay's single Execute (the middle
+/// Pause / Add-marker row is retired), and Discard keeps the two-step
+/// inline guard — a take past the 5 s threshold swaps the Ghost slot to
+/// Cancel Ghost + Confirm discard Destructive until the choice resolves.
+fn action_column(mode: ThemeMode, state: &AppState) -> Column<'static, AppMessage> {
+    let mut column = Column::new().spacing(spacing::SM).width(Length::Fill);
+    // No live take: Save/Discard are inert (the handler gates too, but the
+    // buttons never offer a press that would do nothing).
+    let live = state.meeting.recording_active();
+    column = column.push(action_button_fill(
+        mode,
+        ButtonVariant::Execute,
+        "Save",
+        live.then_some(AppMessage::Capture(CaptureMessage::SaveMeetingRecording)),
+    ));
+    if state.meeting.confirm_discard {
+        column = column.push(
+            Row::with_children(vec![
+                action_button_fill(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    Some(AppMessage::Capture(CaptureMessage::CancelMeetingDiscard)),
+                )
+                .into(),
+                action_button_fill(
+                    mode,
+                    ButtonVariant::Destructive,
+                    "Confirm discard",
+                    Some(AppMessage::Capture(CaptureMessage::DiscardMeetingRecording)),
+                )
+                .into(),
+            ])
+            .spacing(spacing::SM)
+            .width(Length::Fill),
+        );
+    } else {
+        column = column.push(action_button_fill(
+            mode,
+            ButtonVariant::Ghost,
+            "Discard",
+            live.then_some(AppMessage::Capture(CaptureMessage::DiscardMeetingRecording)),
+        ));
+    }
+    column
 }
 
 #[cfg(test)]
@@ -360,7 +284,7 @@ mod tests {
         state.meeting.phase = MeetingPhase::Recording;
         state.meeting.elapsed_ms = 65_000;
         state.meeting.rms = 0.5;
-        // Bare slice-3 stamps plus a legacy labelled line: the strip reads
+        // Bare slice-3 stamps plus a legacy labelled line: the card reads
         // both tolerantly.
         state.meeting.body = "[00:12] kickoff\n[01:05]\n".to_owned();
         let _element = meeting_overlay(&state);
@@ -380,5 +304,25 @@ mod tests {
         paused.meeting.phase = MeetingPhase::Paused;
         paused.meeting.elapsed_ms = 30_000;
         let _element = meeting_overlay(&paused);
+    }
+
+    #[test]
+    fn overlay_renders_the_live_marker_pulse_and_both_icon_packs() {
+        let mut state = crate::app::boot();
+        state.meeting.open = true;
+        state.meeting.phase = MeetingPhase::Recording;
+        state.meeting.elapsed_ms = 8_000;
+        state.meeting.rms = 0.6;
+        state.meeting.body = "[00:08]\n".to_owned();
+        state.meeting.left_angle_deg = 42.0;
+        state.meeting.right_angle_deg = 47.04;
+        state.meeting.marker_pulse_started = Some(std::time::Instant::now());
+        {
+            let _element = meeting_overlay(&state);
+        }
+
+        // Dot Matrix pack: the deck swaps to the dot-ring reels.
+        state.icon_pack = crate::app::IconPack::DotMatrix;
+        let _element = meeting_overlay(&state);
     }
 }

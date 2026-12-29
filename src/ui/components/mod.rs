@@ -15,6 +15,7 @@ pub mod controls;
 pub mod feedback;
 pub mod state;
 pub mod surfaces;
+pub mod tape_deck;
 
 use crate::app::{AppMessage, ThemeMode};
 use crate::ui::theme::fonts::UI_FONT_SEMIBOLD;

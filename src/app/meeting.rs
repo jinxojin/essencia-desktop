@@ -1,12 +1,30 @@
 //! Layer 1 — Tape Mode session state (mobile ADR-0111 parity, Tape Mode
-//! slice 4 rebrand).
+//! slice 4 rebrand + v5 tape-deck visual lock parity).
 //!
 //! Pure state and marker helpers for the Tape recorder overlay: the
 //! recorder phase, the elapsed/RMS telemetry mirrored from
-//! [`super::AiRuntime`], the marker-augmented body draft, and the saved
-//! draft hand-off. No IO, no iced, no services.
+//! [`super::AiRuntime`], the marker-augmented body draft, the saved
+//! draft hand-off, and the EssenciaTapeDeck reel inertia physics
+//! (26 RPM supply / 1.12x take-up, 180ms spin-up / 250ms coast-to-stop —
+//! mobile `EssenciaTapeDeck` byte-for-byte). No IO, no iced, no services.
 //!
 //! Strict isolation: only `std` and `tracing`.
+
+/// Reel physics lock (mobile `EssenciaTapeDeck` parity): the supply reel
+/// turns at 26 RPM = 156°/s and the take-up reel at exactly 1.12x that
+/// (174.72°/s); spin-up eases 0→1 over 180ms and coast-to-stop eases
+/// 1→0 over 250ms (ease-out cubic), settling below the velocity epsilon.
+pub const TAPE_SUPPLY_DEG_PER_SEC: f32 = 156.0;
+pub const TAPE_TAKEUP_MULTIPLIER: f32 = 1.12;
+pub const TAPE_TAKEUP_DEG_PER_SEC: f32 = TAPE_SUPPLY_DEG_PER_SEC * TAPE_TAKEUP_MULTIPLIER;
+pub const TAPE_SPIN_UP_MS: f32 = 180.0;
+pub const TAPE_COAST_STOP_MS: f32 = 250.0;
+pub const TAPE_VELOCITY_EPSILON: f32 = 0.001;
+
+/// Wall-clock window of the marker glow envelope (ms): the deck keeps
+/// animation frames alive while a marker pulse is inside it (50ms attack
+/// + 750ms exit — [`crate::ui::components::tape_deck`] mirrors the curve).
+pub const MEETING_MARKER_PULSE_MS: u64 = 800;
 
 /// Recorder phase of a Tape Mode session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,10 +32,19 @@ pub enum MeetingPhase {
     /// Overlay idle: nothing is recording.
     #[default]
     Idle,
+    /// Overlay opened and the recorder start handshake is in flight: the
+    /// header shows `Starting…`, and a close defers its discard until
+    /// [`super::CaptureMessage::MeetingRecordingStarted`] lands (a stop now
+    /// would race the start).
+    Starting,
     /// Microphone is streaming into the WAV draft.
     Recording,
     /// Capture paused: samples are discarded, elapsed time frozen.
     Paused,
+    /// A save/discard stop is in flight: the overlay stays up (close paths
+    /// are no-ops) so markers and the title survive until
+    /// [`super::CaptureMessage::MeetingRecordingStopped`] commits.
+    Stopping,
 }
 
 /// Full Tape Mode overlay session state (lives on [`super::AppState`]).
@@ -49,6 +76,39 @@ pub struct MeetingState {
     /// the draft. Cleared by `reset()`, Save, Resume, and Cancel — never
     /// persists across sessions.
     pub confirm_discard: bool,
+    /// A close landed while the recorder start handshake was in flight
+    /// ([`MeetingPhase::Starting`]): the draft discard is deferred until
+    /// `MeetingRecordingStarted(Ok(()))` arrives, because a stop emitted
+    /// now would race the start. Consumed by the Started handler; cleared
+    /// by `reset()`.
+    pub pending_discard_on_start: bool,
+    /// Wall-clock start of the live marker glow pulse (EssenciaTapeDeck):
+    /// stamped whenever a marker lands, so the deck's 50ms-attack /
+    /// 750ms-exit Essential Yellow envelope runs on wall time even while
+    /// the take is paused (the elapsed clock freezes). Cleared by every
+    /// `reset()`; the frame gate keeps rendering while the pulse is
+    /// inside its [`MEETING_MARKER_PULSE_MS`] window.
+    pub marker_pulse_started: Option<std::time::Instant>,
+    /// Supply-reel rotation in degrees (clockwise), advanced per frame by
+    /// [`MeetingState::step_tape_reels`] — wraps at 360, freezes at rest.
+    pub left_angle_deg: f32,
+    /// Take-up-reel rotation in degrees: every step adds exactly
+    /// [`TAPE_TAKEUP_MULTIPLIER`] times the supply step (asymmetric lock).
+    pub right_angle_deg: f32,
+    /// Reel inertia velocity `0.0..=1.0` — eased toward 1 while recording
+    /// and toward 0 while coasting (the mobile `spinVelocity` twin).
+    pub reel_velocity: f32,
+    /// Stamp of the last reel step, the dt source for the next one
+    /// ( [`crate::ui::motion::tick_meeting_reels`] computes the delta).
+    pub last_anim_frame: Option<std::time::Instant>,
+    /// Inertia-ramp anchor: progress in ms into the current ramp, or
+    /// `None` = re-anchor from the live velocity on the next step (the
+    /// handlers re-anchor on every phase flip, mirroring the mobile
+    /// `LaunchedEffect(recording, ...)` restart).
+    pub reel_ramp_ms: Option<f32>,
+    /// Reel velocity at the current ramp anchor — an interrupted ramp
+    /// eases from the live velocity, never a snap.
+    pub reel_ramp_from: f32,
 }
 
 impl MeetingState {
@@ -62,6 +122,91 @@ impl MeetingState {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Re-anchor the reel inertia ramp from the live velocity (the mobile
+    /// `LaunchedEffect(recording, ...)` restart): the next
+    /// [`MeetingState::step_tape_reels`] call captures the current
+    /// [`MeetingState::reel_velocity`] as the ramp start, so an interrupted
+    /// spin-up/coast eases on instead of snapping. The frame stamp is
+    /// dropped with it — a ramp resumed after the overlay idled (frames
+    /// released, stamp stale) computes a zero dt on its first frame
+    /// instead of jumping by the whole stale wall-clock delta.
+    pub fn reanchor_reel_ramp(&mut self) {
+        self.reel_ramp_ms = None;
+        self.last_anim_frame = None;
+    }
+
+    /// Advance the twin reels one frame (v5 physics lock): the velocity
+    /// eases toward the target along the ease-out-cubic ramp
+    /// ([`TAPE_SPIN_UP_MS`] spin-up while recording, [`TAPE_COAST_STOP_MS`]
+    /// coast-to-stop otherwise), then both reels step by
+    /// [`tape_reel_step_degrees`] — the take-up reel by exactly
+    /// [`TAPE_TAKEUP_MULTIPLIER`] the supply step. `dt_s <= 0` (the first
+    /// frame after a re-anchor) updates the ramp without moving the
+    /// angles. Pure math — the wall-clock stamp rides along for the next
+    /// frame's dt. Unit-tested.
+    pub fn step_tape_reels(&mut self, dt_s: f32, recording: bool) {
+        let ramp_ms = if recording {
+            TAPE_SPIN_UP_MS
+        } else {
+            TAPE_COAST_STOP_MS
+        };
+        let target = if recording { 1.0 } else { 0.0 };
+        if self.reel_ramp_ms.is_none() {
+            self.reel_ramp_ms = Some(0.0);
+            self.reel_ramp_from = self.reel_velocity;
+        }
+        let elapsed_ms = self.reel_ramp_ms.unwrap_or(0.0) + dt_s.max(0.0) * 1000.0;
+        self.reel_ramp_ms = Some(elapsed_ms);
+        self.reel_velocity = tape_velocity_at(elapsed_ms, ramp_ms, self.reel_ramp_from, target);
+        self.last_anim_frame = Some(std::time::Instant::now());
+        self.left_angle_deg = (self.left_angle_deg
+            + tape_reel_step_degrees(self.reel_velocity, dt_s, 1.0))
+        .rem_euclid(360.0);
+        self.right_angle_deg = (self.right_angle_deg
+            + tape_reel_step_degrees(self.reel_velocity, dt_s, TAPE_TAKEUP_MULTIPLIER))
+        .rem_euclid(360.0);
+    }
+
+    /// `true` exactly while the deck needs animation frames: a recording
+    /// is live (spin-up + meter), the reels are still coasting above
+    /// [`TAPE_VELOCITY_EPSILON`], or a marker glow pulse is inside its
+    /// [`MEETING_MARKER_PULSE_MS`] window (the pulse outlives a pause —
+    /// it runs on wall time). The shell gates `frames()` and the reel
+    /// tick on this, so a settled overlay releases the frame stream.
+    pub fn needs_animation_frame(&self) -> bool {
+        self.phase == MeetingPhase::Recording
+            || self.reel_velocity > TAPE_VELOCITY_EPSILON
+            || self
+                .marker_pulse_started
+                .is_some_and(|start| start.elapsed().as_millis() < MEETING_MARKER_PULSE_MS as u128)
+    }
+}
+
+/// Ease-out cubic on a clamped `0..1` progress: 0 → 1, fast start, soft
+/// land (the mobile `easeOutCubic` twin — the ramp and envelope share the
+/// exact curve). Pure — unit-tested.
+pub fn ease_out_cubic(progress: f32) -> f32 {
+    let remaining = (1.0 - progress).clamp(0.0, 1.0);
+    1.0 - remaining * remaining * remaining
+}
+
+/// Reel inertia velocity for `elapsed_ms` into a `ramp_ms` ramp from
+/// `from` toward `target` — spin-up is 0→1 over 180ms, coast-to-stop is
+/// 1→0 over 250ms; an interrupted ramp eases from the live velocity and
+/// lands exactly on the target (no overshoot). Pure — unit-tested.
+pub fn tape_velocity_at(elapsed_ms: f32, ramp_ms: f32, from: f32, target: f32) -> f32 {
+    if ramp_ms <= 0.0 {
+        return target;
+    }
+    from + (target - from) * ease_out_cubic(elapsed_ms / ramp_ms)
+}
+
+/// One reel's rotation step in degrees for a frame: 26 RPM supply scaled
+/// by the velocity and `multiplier` (1.0 supply, 1.12 take-up). Pure —
+/// unit-tested.
+pub fn tape_reel_step_degrees(velocity: f32, delta_seconds: f32, multiplier: f32) -> f32 {
+    TAPE_SUPPLY_DEG_PER_SEC * velocity * delta_seconds * multiplier
 }
 
 /// `[MM:SS]` (under an hour) / `[H:MM:SS]` (past it) marker stamp — the

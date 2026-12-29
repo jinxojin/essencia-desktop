@@ -1067,6 +1067,7 @@ fn effect_predicates_route_media_and_ai_effects() {
             config: Box::new(AiConfigData::default()),
             managed: Box::new(ManagedAiConfigData::default()),
             is_meeting: false,
+            existing_transcript: None,
         })
         .is_ai()
     );
@@ -1280,6 +1281,55 @@ fn process_capture_requested_requeues_idle_captures_and_guards_the_rest() {
         )),
     );
     assert!(fx.is_empty(), "unknown captures never queue AI work");
+}
+
+#[test]
+fn reprocessing_a_tape_capture_forces_map_reduce_and_reuses_the_transcript() {
+    // Tape contract: the `tape` tag forces `is_meeting`, the bare marker
+    // body is the user text (the title is never stacked on top), and a
+    // stored transcript rides the effect so Whisper never re-runs.
+    let mut state = boot();
+    let mut tape = capture("cap-tape", "Tape title");
+    tape.tags = vec![crate::services::ai_meeting::TAPE_TAG.to_owned()];
+    tape.body = "[00:12] kickoff\n[01:05] wrap-up".to_owned();
+    tape.transcript = Some("[00:12] kickoff transcript".to_owned());
+    state.captures.push(tape);
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-tape".to_owned(),
+        )),
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiProcessCapture {
+            capture_id,
+            text,
+            is_meeting,
+            existing_transcript,
+            ..
+        }) if capture_id == "cap-tape"
+            && *is_meeting
+            && text == "[00:12] kickoff\n[01:05] wrap-up"
+            && existing_transcript.as_deref() == Some("[00:12] kickoff transcript")
+    )));
+
+    // A plain untagged capture keeps the title+body stacking rule.
+    let mut plain = capture("cap-plain", "Groceries");
+    plain.body = "milk".to_owned();
+    state.captures.push(plain);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-plain".to_owned(),
+        )),
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiProcessCapture { text, is_meeting, .. })
+            if text == "Groceries\nmilk" && !*is_meeting
+    )));
 }
 
 #[test]

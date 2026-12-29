@@ -302,26 +302,42 @@ honest EmptyState, never fabricated pixels. Footer: caption small
 `Meeting*` name; user-facing copy reads **Tape**) floats above the modal
 layer while `AppState::meeting.open` (`stack![modal_layer, meeting_overlay]`);
 the scrim never closes on backdrop click — an active take ends only via
-Save, the confirmed Discard, or the guarded `Esc` path (app layer: takes
-older than 5 s ignore `CloseOverlay`). Card: `UI_FONT_SEMIBOLD` md "Tape"
-title + Ghost × close, telemetry row reusing the Quick Capture recording
-language — phase-gated status pill (Signal Red `styles::recording_pill_style`
-strictly while recording; `styles::muted_pill_style` `surface_elevated` +
-`text_secondary` for idle READY / PAUSED) with a Microphone glyph,
-`MONO_FONT` `MM:SS` clock, and the same segmented RMS meter
-(`segment_cell_style` + `rms_active_segments`) — over a TITLE input and the
-read-only MARKERS stamp strip (one recessed
-`styles::marker_stamp_style` `[MM:SS]` pill per marker — display-only, the
-saved body keeps every line verbatim — with a "No markers yet" caption
-while empty), the compact `Add marker` Secondary button beside the
-`MONO_FONT` hint "Mark the current moment with M or Ctrl+M" (inert while no
-take is live), and the action row Discard (Ghost) / Pause-Resume
-(Secondary, `UiIcon::Pause`/`Play`) / Save & process (Execute,
-`UiIcon::Check`) at fixed widths. Discard on a take older than 5 s swaps
-its slot to the inline two-step confirm (Cancel Ghost + Confirm discard
-Destructive) until resolved — `MeetingState::confirm_discard`, cleared by
-Save, Resume, Cancel, and every reset. All styling from `theme::styles`;
-zero inline closures or literals.
+Save, the confirmed Discard, or the guarded `Esc`/× paths (app layer: past
+the 5 s threshold `Esc` ignores the close and the guarded × close arms the
+two-step discard confirm instead of dropping the take). Single-line header:
+`UI_FONT_SEMIBOLD`
+md "Tape" left, the live status right — an 8px `styles::tape_status_dot_style`
+dot + mono label, Signal Red (`accent`) strictly while recording, muted for
+paused/idle — and the compact Ghost × close. The EssenciaTapeDeck telemetry
+card (`components::tape_deck`, mobile `EssenciaTapeDeck` v5 visual-lock
+parity, zero new crates) is one per-frame `svg::Handle::from_memory` —
+pack-aware 48px twin reels (a strictly 3-primitive Minimal Ring for Classic:
+outer circle + one radial stripe + center dot; a 14+3+1 Dot Matrix ring for
+Dot Matrix) spinning on state-driven reel inertia
+(`MeetingState::step_tape_reels`: 26 RPM supply / 1.12x take-up, 180ms
+spin-up / 250ms coast-to-stop), the Essential Yellow cue bridge spanning the
+reel inner edges (1.0px resting hairline + 1.35px end pins, decoupled
+`MarkerGlowEnvelope` — 50ms cubic attack, 750ms exit with a slower width
+decay — on wall-clock `MeetingState::marker_pulse_started` stamped on every
+marker drop) with yellow glow overlays on both reels while the envelope is
+hot, and the top-anchored `[Play/Pause]` Ghost icon button + `MONO_FONT`
+`MM:SS` transport column above the bridge (96px deck, 5.0px meter squares on
+a 3.0px grid; reduced motion keeps the reel angles at rest and pulses
+opacity only at 0.65 * envelope alpha).
+The always-visible MARKERS card (raised panel, never jumps): label left,
+mono count right, slot-0 `[+]` Secondary add pill (inert while no take is
+live) then one recessed `styles::marker_stamp_style` read-only `[MM:SS]`
+pill per marker in a **wrapping** row (every stamp stays visible — the old
+horizontal scrollable is retired) — display-only, the saved body keeps
+every line verbatim. Bottom: `Save` as the single full-width Execute, and
+`Save`/`Discard` stay inert while no take is live (the handler gates too);
+a failed Save surfaces an error toast with the reason. The middle Pause /
+Add-marker row is retired (pause lives in the deck transport, markers in
+the card). Discard stays Ghost with the inline
+two-step confirm for takes older than 5 s (Cancel Ghost + Confirm discard
+Destructive) — `MeetingState::confirm_discard`, cleared by Save, Resume,
+Cancel, and every reset. All styling from `theme::styles`; zero inline
+closures or literals.
 
 ## QuickCaptureStrip (Essential tap bar)
 

@@ -3,12 +3,15 @@
 //! markers, and the save/discard hand-off into the tape capture +
 //! Map-Reduce AI queue.
 
-use super::super::*;
-use crate::services::ai_meeting::TAPE_TAG;
+use std::time::Instant;
 
-/// Esc never silently drops a take longer than this: a close request while
-/// a recording is live past the threshold is ignored (the user must Save or
-/// Discard explicitly). Shorter accidental takes may be dropped.
+use super::super::*;
+use crate::services::ai_meeting::{TAPE_TAG, is_body_marker_line};
+
+/// A take longer than this is never silently dropped: the guarded close (×)
+/// arms the two-step discard confirm instead, and Esc is ignored outright
+/// (the user must Save or Discard explicitly). Shorter accidental takes may
+/// be dropped by either path.
 pub(super) const MEETING_ESC_DISCARD_THRESHOLD_MS: u64 = 5_000;
 
 /// `true` for the Tape Mode session messages routed to this handler
@@ -20,6 +23,7 @@ pub(super) fn is_meeting_message(message: &CaptureMessage) -> bool {
             | CaptureMessage::CloseMeetingRecorder
             | CaptureMessage::ToggleMeetingPause
             | CaptureMessage::AddMeetingMarker
+            | CaptureMessage::TapeModeHotkey
             | CaptureMessage::MeetingTitleChanged(_)
             | CaptureMessage::MeetingBodyChanged(_)
             | CaptureMessage::SaveMeetingRecording
@@ -31,14 +35,40 @@ pub(super) fn is_meeting_message(message: &CaptureMessage) -> bool {
     )
 }
 
+/// Drop a bare `[MM:SS]` marker at the live elapsed position and flash the
+/// deck's marker glow envelope (shared by the plain `M` and the Ctrl+M
+/// context hotkey; a no-op while no take is live).
+fn drop_meeting_marker(state: &mut AppState) {
+    if !state.meeting.recording_active() {
+        return;
+    }
+    meeting::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms);
+    // The deck's marker glow envelope flashes on every marker that lands
+    // (wall-clock pulse — it outlives a pause and keeps the frame gate
+    // alive for its 800ms window).
+    state.meeting.marker_pulse_started = Some(Instant::now());
+    debug!(
+        elapsed_ms = state.meeting.elapsed_ms,
+        "meeting marker added"
+    );
+}
+
 pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     match message {
         CaptureMessage::OpenMeetingRecorder => {
+            // Double-open guard: a second open while a session is live (the
+            // start handshake or a recording) is a no-op — never wipe the
+            // draft or emit a duplicate MediaMeetingStart.
+            if state.meeting.open {
+                return effects;
+            }
             // Fresh session: any stale telemetry/draft is dropped, and the
-            // streaming recorder starts immediately on open.
+            // streaming recorder starts immediately on open. The phase is
+            // `Starting` until the runtime confirms the stream is live.
             state.meeting.reset();
             state.meeting.open = true;
+            state.meeting.phase = MeetingPhase::Starting;
             state.media_request_seq += 1;
             let stem = format!("meeting-{}", uuid::Uuid::now_v7());
             effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStart {
@@ -47,11 +77,30 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("meeting recorder overlay opened");
         }
         CaptureMessage::CloseMeetingRecorder => {
+            if state.meeting.phase == MeetingPhase::Starting {
+                // The start handshake hasn't confirmed yet: defer the
+                // discard until `MeetingRecordingStarted` lands — a stop
+                // emitted now would race the start.
+                state.meeting.reset();
+                state.meeting.pending_discard_on_start = true;
+                debug!("meeting close during start deferred the discard");
+                return effects;
+            }
+            if state.meeting.phase == MeetingPhase::Stopping {
+                // A stop is already in flight: the overlay stays up so the
+                // markers/title survive until `MeetingRecordingStopped`
+                // commits.
+                debug!("meeting close ignored while stopping");
+                return effects;
+            }
             if state.meeting.recording_active() {
                 if state.meeting.elapsed_ms > MEETING_ESC_DISCARD_THRESHOLD_MS {
-                    // A real take is never silently discarded: Esc is
-                    // ignored and the user must Save or Discard.
-                    debug!("meeting close ignored: active recording protected");
+                    // A real take is never dropped by a close: the guarded
+                    // close arms the inline two-step discard confirm
+                    // (Cancel / Confirm discard) and keeps the overlay up —
+                    // the user chooses Save or Discard.
+                    state.meeting.confirm_discard = true;
+                    debug!("meeting close armed the discard confirmation");
                     return effects;
                 }
                 effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStop {
@@ -64,6 +113,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::ToggleMeetingPause => match state.meeting.phase {
             MeetingPhase::Recording => {
                 state.meeting.phase = MeetingPhase::Paused;
+                // Reel inertia re-anchors: the reels coast 1→0 from the
+                // live velocity over 250ms (v5 lock parity).
+                state.meeting.reanchor_reel_ramp();
                 effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingPause));
                 debug!("meeting recording paused");
             }
@@ -71,18 +123,51 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.meeting.phase = MeetingPhase::Recording;
                 // Resuming disarms any pending two-step discard confirm.
                 state.meeting.confirm_discard = false;
+                // Reel inertia re-anchors: spin-up eases from the live
+                // velocity (a mid-coast resume never snaps).
+                state.meeting.reanchor_reel_ramp();
                 effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingResume));
                 debug!("meeting recording resumed");
             }
             MeetingPhase::Idle => {}
+            // A start or stop handshake is in flight: pause toggling is a
+            // no-op until the runtime settles the phase.
+            MeetingPhase::Starting | MeetingPhase::Stopping => {}
         },
         CaptureMessage::AddMeetingMarker => {
+            drop_meeting_marker(state);
+        }
+        CaptureMessage::TapeModeHotkey => {
             if state.meeting.recording_active() {
-                meeting::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms);
-                debug!(
-                    elapsed_ms = state.meeting.elapsed_ms,
-                    "meeting marker added"
-                );
+                // A take is live: same bare `[MM:SS]` marker drop as the
+                // plain `M` hotkey.
+                drop_meeting_marker(state);
+            } else if !state.meeting.open
+                // Rebind capture owns every key while a rebinding row is
+                // armed: never open Tape Mode behind the Settings dialog.
+                && state.hotkey_rebind.rebinding_hotkey.is_none()
+                && state.hotkey_rebind.rebinding_global_hotkey.is_none()
+            {
+                // Clean slate: dismiss a non-recording Quick Capture /
+                // Search modal so the deck never stacks on a half-filled
+                // draft (a hold/long recording keeps its overlay).
+                if state.quick_capture_open
+                    && state.quick_capture.voice_mode == VoiceCaptureMode::Idle
+                {
+                    state.quick_capture_open = false;
+                }
+                if state.search_overlay.search_open {
+                    close_search(state);
+                }
+                state.meeting.reset();
+                state.meeting.open = true;
+                state.meeting.phase = MeetingPhase::Starting;
+                state.media_request_seq += 1;
+                let stem = format!("meeting-{}", uuid::Uuid::now_v7());
+                effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStart {
+                    stem,
+                }));
+                debug!("tape mode opened via Ctrl+M");
             }
         }
         CaptureMessage::MeetingTitleChanged(title) => {
@@ -98,8 +183,12 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             // Saving disarms any pending two-step discard confirm.
             state.meeting.confirm_discard = false;
             // Freeze the session clock at the stop edge; the runtime returns
-            // the kept draft through `MeetingRecordingStopped`.
-            state.meeting.phase = MeetingPhase::Idle;
+            // the kept draft through `MeetingRecordingStopped`. The overlay
+            // stays up (`Stopping`) so markers/title survive until the
+            // commit; the reels re-anchor so they coast 1→0 from the live
+            // velocity to rest.
+            state.meeting.phase = MeetingPhase::Stopping;
+            state.meeting.reanchor_reel_ramp();
             effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStop {
                 discard: false,
             }));
@@ -121,7 +210,10 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 return effects;
             }
             state.meeting.confirm_discard = false;
-            state.meeting.phase = MeetingPhase::Idle;
+            // The overlay stays up (`Stopping`) until `MeetingRecordingStopped`
+            // commits the drop; the reels re-anchor to rest.
+            state.meeting.phase = MeetingPhase::Stopping;
+            state.meeting.reanchor_reel_ramp();
             effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStop {
                 discard: true,
             }));
@@ -133,12 +225,26 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
         CaptureMessage::MeetingRecordingStarted(result) => match result {
             Ok(()) => {
+                if !state.meeting.open {
+                    // The overlay closed while the start handshake was in
+                    // flight: honor the deferred discard now that the
+                    // recorder is live (the session is already reset).
+                    state.meeting.pending_discard_on_start = false;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaMeetingStop {
+                        discard: true,
+                    }));
+                    debug!("deferred start discard fired on a closed overlay");
+                    return effects;
+                }
                 state.meeting.phase = MeetingPhase::Recording;
                 state.status = "Recording tape".to_owned();
             }
             Err(reason) => {
+                // A real startup failure is never silent: warn log + pinned
+                // error toast + honest reset (the overlay closes with it).
+                tracing::warn!(%reason, "tape recorder failed to start");
+                show_error_toast(state, format!("Tape recording failed: {reason}"));
                 state.meeting.reset();
-                state.status = format!("Tape recording failed: {reason}");
                 debug!("meeting recorder failed to start");
             }
         },
@@ -149,11 +255,16 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.meeting.reset();
                 return effects;
             }
-            let Ok(clip) = result else {
-                state.meeting.reset();
-                return effects;
+            let clip = match result {
+                Ok(clip) => *clip,
+                Err(err) => {
+                    // A failed save is never silent: the user keeps the
+                    // reason (a discard is an intentional drop — quiet).
+                    show_error_toast(state, format!("Failed to save tape: {err}"));
+                    state.meeting.reset();
+                    return effects;
+                }
             };
-            let clip = *clip;
             let now = now_local();
             // Markers only: the body (with bare `[MM:SS]` lines) is
             // preserved verbatim; the transcript arrives later via the AI
@@ -168,10 +279,21 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 }
             };
             let id = new_local_id();
-            let summary = if note.is_empty() {
-                title.clone()
-            } else {
-                note.chars().take(60).collect()
+            // Pre-AI placeholder summary: free-text lines only — bare
+            // `[MM:SS]` stamps and legacy labelled marker lines never leak
+            // into the summary (the AI transcript arrives later); a
+            // marker-only take falls back to the title.
+            let summary = {
+                let free_text: Vec<&str> = note
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !is_body_marker_line(line))
+                    .collect();
+                if free_text.is_empty() {
+                    title.clone()
+                } else {
+                    free_text.join(" ").chars().take(60).collect()
+                }
             };
             let capture = Capture {
                 id: id.clone(),
@@ -208,6 +330,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 config: Box::new(state.managed_ai.ai_config.clone()),
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: true,
+                existing_transcript: None,
             }));
             debug!("tape recording stopped: tape capture queued for AI");
         }

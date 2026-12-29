@@ -226,6 +226,14 @@ pub fn marker_stamp_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Styl
     move |_| flat_container(Some(ink), Some(bg), border, 1.0, radius::PILL)
 }
 
+/// Live Tape status dot (recorder header): a solid `color` fill at
+/// `PILL` radius, no border or shadow. Signal Red strictly while the
+/// take records; the muted token for paused/idle — the dot never
+/// decorates a non-recording state with the red accent.
+pub fn tape_status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| flat_container(None, Some(color), color, 0.0, radius::PILL)
+}
+
 /// Clean transparent container wrapping Pica mascot SVGs (no fill, border,
 /// radius, or shadow).
 pub fn mascot_container_style(

@@ -384,19 +384,36 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 shell.app.quick_capture.voice_elapsed_ms = elapsed_ms;
             }
             // Poll the streaming Meeting recorder while a take is live so
-            // the overlay meter/clock advance (ADR-0111 parity); the paused
-            // flag mirrors the recorder honestly (a runtime miss keeps the
-            // last known values).
+            // the overlay meter/clock advance (ADR-0111 parity). The phase
+            // is owned by the handler (pause/resume are user intent — the
+            // runtime's paused flag lags a fresh toggle and would fight
+            // it), so telemetry only refreshes values: a paused take
+            // zeroes the meter, and the marker pulse window expires on
+            // wall time. A runtime miss keeps the last known values.
             if shell.app.meeting.recording_active()
-                && let Some((rms, elapsed_ms, paused)) = shell.ai_runtime.live_meeting_telemetry()
+                && let Some((rms, elapsed_ms, _runtime_paused)) =
+                    shell.ai_runtime.live_meeting_telemetry()
             {
-                shell.app.meeting.rms = rms;
+                shell.app.meeting.rms =
+                    if shell.app.meeting.phase == crate::app::MeetingPhase::Paused {
+                        0.0
+                    } else {
+                        rms
+                    };
                 shell.app.meeting.elapsed_ms = elapsed_ms;
-                shell.app.meeting.phase = if paused {
-                    crate::app::MeetingPhase::Paused
-                } else {
-                    crate::app::MeetingPhase::Recording
-                };
+                if shell.app.meeting.marker_pulse_started.is_some_and(|start| {
+                    start.elapsed().as_millis()
+                        >= crate::app::meeting::MEETING_MARKER_PULSE_MS as u128
+                }) {
+                    shell.app.meeting.marker_pulse_started = None;
+                }
+            }
+            // Reel inertia ticks only while the Tape overlay is open AND the
+            // deck needs animation frames (spin-up, coast-to-stop, or the
+            // marker-glow window) — `is_active_pulse` gates the frame stream,
+            // so a settled overlay releases the tick with the frames (0% CPU).
+            if shell.app.meeting.open && shell.app.meeting.needs_animation_frame() {
+                motion::tick_meeting_reels(&mut shell.app, now);
             }
             // Mirror the in-flight Local AI stage progress into the state
             // so the inspector badge animates (a miss keeps the last known

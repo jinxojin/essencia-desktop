@@ -8,14 +8,15 @@ use super::{
     meeting_reduce_response_format, tape_map_prompt, tape_reduce_prompt,
 };
 use super::{
-    GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, VISION_GATE_JSON_SCHEMA,
-    VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate, bearer_header_value,
-    capture_extraction_response_format, chat_payload, check_llm_health, extract_capture,
-    extract_json_object, format_http_error, format_llm_health_detail,
+    GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, TAPE_CLASSIFY_MAX_TOKENS,
+    VISION_GATE_JSON_SCHEMA, VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate,
+    bearer_header_value, capture_extraction_response_format, chat_payload, check_llm_health,
+    extract_capture, extract_json_object, format_http_error, format_llm_health_detail,
     image_only_discarded_extraction, llm_auth_headers, lock_text_only_extraction, parse_llm_json,
     parse_model_ids, parse_vision_json, redact_secret, retriable_rejection, should_retry_text_only,
-    sniff_image_mime, stage2_extraction, strip_image_context_labels, user_references_visual,
-    vision_gate_response_format, vision_gate_user_content,
+    sniff_image_mime, stage2_extraction, strip_image_context_labels, tape_classify_payload,
+    tape_classify_response_format, user_references_visual, vision_gate_response_format,
+    vision_gate_user_content,
 };
 use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -409,6 +410,40 @@ fn extended_payload_carries_thinking_flag_and_capture_json_schema() {
     assert!(plain.get("chat_template_kwargs").is_none());
     assert!(plain.get("reasoning_effort").is_none());
     assert!(plain.get("response_format").is_none());
+}
+
+#[test]
+fn tape_classify_payload_turns_thinking_off_on_the_extended_attempt() {
+    // Qwen 3.5 must never reason inside the 24-token classifier cap: the
+    // extended attempt pins `enable_thinking: false` + the strict schema,
+    // and both attempts keep temperature 0.0.
+    let extended = tape_classify_payload("test-model", "roadmap sync", true);
+    assert_eq!(extended["model"], "test-model");
+    assert_eq!(extended["temperature"], 0.0);
+    assert_eq!(extended["max_tokens"], TAPE_CLASSIFY_MAX_TOKENS);
+    assert_eq!(TAPE_CLASSIFY_MAX_TOKENS, 24);
+    assert_eq!(extended["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(extended.get("reasoning_effort").is_none());
+    assert_eq!(extended["response_format"]["type"], "json_schema");
+    assert_eq!(
+        extended["response_format"]["json_schema"]["name"],
+        "tape_classify"
+    );
+    assert_eq!(extended["messages"][0]["content"], TAPE_CLASSIFY_PROMPT);
+    // The plain retry (older llama.cpp builds reject the hardening fields)
+    // keeps the deterministic knobs but drops both extended fields.
+    let plain = tape_classify_payload("test-model", "roadmap sync", false);
+    assert_eq!(plain["temperature"], 0.0);
+    assert_eq!(plain["max_tokens"], TAPE_CLASSIFY_MAX_TOKENS);
+    assert!(plain.get("chat_template_kwargs").is_none());
+    assert!(plain.get("response_format").is_none());
+    // The strict classifier format mirrors the shared schema string.
+    let schema: serde_json::Value =
+        serde_json::from_str(TAPE_CLASSIFY_JSON_SCHEMA).expect("classify schema JSON");
+    assert_eq!(
+        tape_classify_response_format()["json_schema"]["schema"],
+        schema
+    );
 }
 
 #[test]

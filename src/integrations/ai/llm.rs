@@ -608,47 +608,31 @@ fn tape_classify_response_format() -> serde_json::Value {
     })
 }
 
-/// One tape-classifier chat call (Tape Mode slice 1): temperature 0.0 and a
-/// 24-token cap, single attempt with no retry ladder — a classifier hiccup
-/// degrades fail-open to [`TapeKind::General`] in the caller, so a degraded
-/// reply never sinks a meeting run. Returns the raw `kind` value; the caller
-/// maps it through `parse_tape_kind`.
-pub async fn complete_tape_classify(config: &AiConfig, user_text: &str) -> Result<String, AiError> {
-    let url = format!(
-        "{}/chat/completions",
-        config.llm_base_url.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(EXTRACT_TIMEOUT)
-        .default_headers(llm_auth_headers(config))
-        .build()
-        .map_err(AiError::Http)?;
-    let payload = serde_json::json!({
-        "model": config.llm_model,
+/// Build the tape-classifier payload: temperature 0.0 + the 24-token cap on
+/// both attempts; the extended attempt adds the thinking-OFF template kwargs
+/// and the strict JSON `response_format` (older llama.cpp builds reject them
+/// and get the plain retry). Pure — unit-tested in `llm_tests.rs`.
+fn tape_classify_payload(model: &str, user_text: &str, extended: bool) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "model": model,
         "temperature": 0.0,
         "max_tokens": TAPE_CLASSIFY_MAX_TOKENS,
         "messages": [
             { "role": "system", "content": TAPE_CLASSIFY_PROMPT },
             { "role": "user", "content": [{ "type": "text", "text": user_text }] },
         ],
-        "response_format": tape_classify_response_format(),
     });
-    let response = client
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(AiError::Http)?;
-    let status = response.status();
-    if !status.is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AiError::Unavailable(redact_secret(
-            &format_http_error(&url, status, &err_body),
-            &config.llm_api_key,
-        )));
+    if extended {
+        payload["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        payload["response_format"] = tape_classify_response_format();
     }
-    let body = response.text().await.map_err(AiError::Http)?;
-    let raw = completion_content(&body)?;
+    payload
+}
+
+/// Parse one tape-classifier reply: strict JSON `{ "kind": ... }` with the
+/// raw `kind` string handed back for [`parse_tape_kind`] mapping.
+fn parse_tape_classify_body(body: &str) -> Result<String, AiError> {
+    let raw = completion_content(body)?;
     let candidate = extract_json_object(&raw).ok_or_else(|| {
         AiError::Parse("no JSON object found in the tape classify output".to_owned())
     })?;
@@ -662,6 +646,54 @@ pub async fn complete_tape_classify(config: &AiConfig, user_text: &str) -> Resul
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| AiError::Parse("tape classify reply has no \"kind\"".to_owned()))
+}
+
+/// One tape-classifier chat call (Tape Mode slice 1): temperature 0.0 and a
+/// 24-token cap, thinking explicitly OFF (`enable_thinking: false` — Qwen
+/// 3.5 otherwise burns the cap on reasoning), strict JSON via the extended
+/// attempt's `response_format`, and a plain retry for older llama.cpp builds.
+/// A classifier hiccup degrades fail-open to [`TapeKind::General`] in the
+/// caller, so a degraded reply never sinks a meeting run. Returns the raw
+/// `kind` value; the caller maps it through `parse_tape_kind`.
+pub async fn complete_tape_classify(config: &AiConfig, user_text: &str) -> Result<String, AiError> {
+    let url = format!(
+        "{}/chat/completions",
+        config.llm_base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(EXTRACT_TIMEOUT)
+        .default_headers(llm_auth_headers(config))
+        .build()
+        .map_err(AiError::Http)?;
+    let mut last_status: Option<reqwest::StatusCode> = None;
+    for extended in [true, false] {
+        let payload = tape_classify_payload(&config.llm_model, user_text, extended);
+        let response = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(AiError::Http)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = response.text().await.map_err(AiError::Http)?;
+            return parse_tape_classify_body(&body);
+        }
+        if !retriable_rejection(status.as_u16()) {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AiError::Unavailable(redact_secret(
+                &format_http_error(&url, status, &err_body),
+                &config.llm_api_key,
+            )));
+        }
+        last_status = Some(status);
+    }
+    Err(AiError::Unavailable(format!(
+        "tape classify endpoint {url} returned HTTP {} on every retry",
+        last_status
+            .map(|status| status.to_string())
+            .unwrap_or_default()
+    )))
 }
 
 /// Parsed Stage 1 vision gate reply.

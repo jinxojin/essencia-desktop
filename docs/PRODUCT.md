@@ -189,24 +189,33 @@ byte-compatible.
 - **Tape Mode** (mobile ADR-0111 §9 parity) — the Library `Tape` filter
   pill (superscript count matches the canonical `tape` tag and the legacy
   `meeting` read-compat spelling) and the `Record tape` chip — the latter
-  opens the recorder overlay: a phase-gated status pill (Signal Red only while
-  recording, muted for idle READY / PAUSED), `MM:SS` clock, and segmented
-  RMS meter fed by a streaming 16 kHz WAV writer (header patched every 5 s,
-  so a killed process loses at most 5 s). Pause/Resume freezes the take;
-  the `Add marker` button or `M`/`Ctrl+M` drop bare `[MM:SS]` marker lines
-  shown in the overlay's read-only stamp strip. Save keeps a canonical
-  `tape`-tagged capture and routes it through chunked Whisper
-  transcription, a marker-agnostic `TapeKind` classifier (meeting /
-  lecture / interview / general, fail-open to general) that picks one of
-  four Map-Reduce prompt variants on one `key_points` schema, and an
-  honest fallback that never drops the transcript or markers (the
-  inspector badge shows live `AI <stage> n/m` progress). `Esc` never
-  silently discards a take older than 5 s, and Discard on such a take asks
-  a two-step inline confirm (Cancel / Confirm discard) first — only Save,
-  the confirmed Discard, or the guarded close ends it. In the inspector,
-  the take's markers ride above the plain body as clickable seek pills
-  (raw marker lines stripped from the display, saved verbatim) and
-  transcript stamps stay clickable seek buttons.
+  opens the recorder overlay: a single-line "Tape" header with the live
+  Signal Red / muted status dot and compact ×, the EssenciaTapeDeck
+  telemetry card (pack-aware 48px twin reels spinning on asymmetric reel
+  inertia — 26 RPM supply / 1.12x take-up with 180ms spin-up and 250ms
+  coast-to-stop, a centered `[Play/Pause]` + `MM:SS` transport, the
+  12-square RMS meter, and the Essential Yellow cue bridge + reel glow
+  envelopes flashing on every marker drop — dynamic in-memory SVG, no
+  canvas dependency), and the always-visible MARKERS card (count + slot-0 `[+]`
+  + read-only `[MM:SS]` pills) fed by a streaming 16 kHz WAV writer
+  (header patched every 5 s, so a killed process loses at most 5 s).
+  Pause/Resume lives in the deck transport and freezes the take; the `[+]`
+  pill or `M`/`Ctrl+M` drop bare `[MM:SS]` marker lines. Save is the
+  single Execute; it keeps a canonical `tape`-tagged capture and routes it
+  through chunked Whisper transcription, a marker-agnostic `TapeKind`
+  classifier (meeting / lecture / interview / general, fail-open to
+  general) that picks one of four Map-Reduce prompt variants on one
+  `key_points` schema, and an honest fallback that never drops the
+  transcript or markers (the inspector badge shows live `AI <stage> n/m`
+  progress). A take older than 5 s is never silently discarded: `Esc`
+  ignores the close and the guarded × close arms the same two-step inline
+  confirm (Cancel / Confirm discard) — only Save or the confirmed Discard
+  ends it, and a failed Save surfaces an error toast with the reason.
+  The honest fallback never drops the transcript or markers and titles
+  the tape from the first transcript sentence, then the first free-text
+  body line, then `"Tape"` — never a bare `[MM:SS]` stamp. In the inspector, the take's markers ride above the plain body
+  as clickable seek pills (raw marker lines stripped from the display,
+  saved verbatim) and transcript stamps stay clickable seek buttons.
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.

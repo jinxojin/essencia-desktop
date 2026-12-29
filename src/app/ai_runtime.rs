@@ -513,6 +513,7 @@ impl AiRuntime {
                 config,
                 managed,
                 is_meeting,
+                existing_transcript,
             } => {
                 let base = AiConfig::from(&*config);
                 // Managed mode launches engines on demand before the
@@ -565,6 +566,7 @@ impl AiRuntime {
                         audio_path,
                         cancellation: Some(Arc::clone(&cancel)),
                         is_meeting,
+                        existing_transcript,
                         progress: Some(progress),
                     })
                     .await;

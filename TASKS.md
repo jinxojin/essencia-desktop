@@ -371,9 +371,32 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
 - [x] Copy reads **Tape** on every user-facing surface (overlay title,
   Library pill/empty state, status lines) while internal `Meeting*` names
   stay, mirroring mobile ADR-0111 §9.5's upgrade-safe naming.
-- [ ] Follow-up: record the desktop Tape mirror in
-  `../essencia-mobile/docs/DESIGN_SYNC.md` (Meeting Mode row + Log still
-  carry the "desktop says Meeting" open gap) — this task was
-  workspace-only, so the mobile repo was not touched.
+- [x] EssenciaTapeDeck blueprint (`task_desktop_tape_deck_ui`,
+  2026-12-29): the overlay mirrors the mobile Tape recorder sheet —
+  single-line "Tape" header with the live Signal Red / muted status dot +
+  compact ×, the deck telemetry card (`src/ui/components/tape_deck.rs`:
+  pack-aware twin reels rotating off the sample-counted clock, centered
+  `[Play/Pause]` + `MM:SS` transport, 12-square RMS meter, 50ms-attack /
+  750ms-decay Essential Yellow cue bridge via per-frame
+  `svg::Handle::from_memory` — zero new crates, no `iced/canvas`), the
+  always-visible MARKERS card (count + slot-0 `[+]` + read-only pills),
+  and the retired middle row leaving Save (Execute) + guarded Discard
+  (Ghost). `MeetingState::cue_pulse_started` stamps the wall-clock pulse;
+  `is_active_pulse` arms the frame stream for live tape sessions.
+- [x] Slice 1 parity nit-picks (2026-12-29, mirrors the mobile
+  `docs/DESIGN_SYNC.md` Tape Mode row update + the mobile `TASKS.md`
+  nit-pick record): the default untitled tape title reads **Tape**
+  (`TAPE_CAPTURE_TITLE` in `src/app/mod.rs`, saved via
+  `src/app/handlers/meeting.rs`) matching mobile's saved title "Tape";
+  the dead `assemble_meeting_highlights` helper and its dead test
+  assertions are retired from `src/services/ai_meeting.rs` (same shape
+  as mobile `crates/essencia-inference/src/meeting.rs`), with
+  `dedupe_highlights` staying the only Highlights path; the
+  `TapeKind::Interview` "Key answers" heading is untouched.
+- [ ] Follow-up: record the desktop Tape mirror (slices 2/4 + the
+  EssenciaTapeDeck blueprint) in `../essencia-mobile/docs/DESIGN_SYNC.md`
+  (its Meeting Mode row open gap + deck entry still need a mobile-repo
+  session; the slice-1 title/nit-pick half is recorded on both sides —
+  these tasks were workspace-only, so the mobile repo was not touched).
 - [ ] On-device phone↔desktop smoke test for tape tags, classifier, and
   marker seek — pending device attachment.

@@ -233,11 +233,11 @@ pub(super) fn keyboard_event_to_message(
         return Some(UiMessage::App(AppMessage::CloseOverlay));
     }
     if !repeat {
-        // Ctrl+M adds a meeting marker from anywhere (a hotkey candidate
-        // bypasses the text-focus gate; the handler gates on an active
-        // meeting recording).
+        // Ctrl+M is the context tape hotkey: drop a `[MM:SS]` marker while
+        // a take is live, otherwise open Tape Mode (the handler decides
+        // from state). A hotkey candidate bypasses the text-focus gate.
         if modifiers.control()
-            && let Some(message) = meeting_marker_message(key.as_ref(), modifiers)
+            && let Some(message) = ctrl_meeting_hotkey_message(key.as_ref(), modifiers)
         {
             return Some(UiMessage::App(message));
         }
@@ -259,10 +259,12 @@ pub(super) fn keyboard_event_to_message(
     routed.map(UiMessage::App)
 }
 
-/// `M` (plain) and `Ctrl+M` map to [`CaptureMessage::AddMeetingMarker`]:
-/// the app handler gates on an active meeting recording, so the mapping is
-/// always safe to emit. Modifier-free presses only pass when no other
-/// modifier is held; the `Ctrl+M` form requires Control exactly.
+/// `M` (plain) maps to [`CaptureMessage::AddMeetingMarker`]: the app handler
+/// gates on an active meeting recording, so the mapping is always safe to
+/// emit (marker-only — the `Ctrl+M` form is the context tape hotkey in
+/// [`ctrl_meeting_hotkey_message`]). Only passes when no other modifier is
+/// held; `command()` is an alias for `control()` off macOS (iced 0.14), so
+/// the bare form requires every modifier bit clear.
 fn meeting_marker_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
     let Key::Character(char) = key else {
         return None;
@@ -275,12 +277,25 @@ fn meeting_marker_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMes
         && !modifiers.alt()
         && !modifiers.shift()
         && !modifiers.logo();
-    let ctrl_only = modifiers.control()
-        && !modifiers.command()
-        && !modifiers.alt()
-        && !modifiers.shift()
-        && !modifiers.logo();
-    (bare || ctrl_only).then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker))
+    bare.then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker))
+}
+
+/// `Ctrl+M` maps to [`CaptureMessage::TapeModeHotkey`]: the handler drops a
+/// bare `[MM:SS]` marker while a take is live and opens the Tape Mode
+/// overlay otherwise (plain `M` stays marker-only). Requires Control and
+/// nothing else — `command()` is an alias for `control()` off macOS (iced
+/// 0.14), so it can never gate the Ctrl form, and `!logo()` excludes Cmd+M
+/// on macOS (where the Command key folds into the Logo bit).
+fn ctrl_meeting_hotkey_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
+    let Key::Character(char) = key else {
+        return None;
+    };
+    if !char.eq_ignore_ascii_case("m") {
+        return None;
+    }
+    let ctrl_only =
+        modifiers.control() && !modifiers.alt() && !modifiers.shift() && !modifiers.logo();
+    ctrl_only.then_some(AppMessage::Capture(CaptureMessage::TapeModeHotkey))
 }
 
 #[cfg(test)]
@@ -350,6 +365,66 @@ mod tests {
                 key: key.to_owned(),
             },
         }))
+    }
+
+    #[test]
+    fn ctrl_m_maps_to_the_context_tape_hotkey_and_plain_m_stays_marker_only() {
+        // iced 0.14 aliases `command()` to `control()` off macOS, so the
+        // Ctrl+M form must not gate on `!command()` — it fires everywhere.
+        let window = iced::window::Id::unique();
+        assert_eq!(
+            keyboard_event_to_message(
+                key_press_event(
+                    Key::Character("m".to_owned().into()),
+                    Modifiers::CTRL,
+                    false,
+                ),
+                iced::event::Status::Ignored,
+                window,
+            ),
+            Some(UiMessage::App(AppMessage::Capture(
+                CaptureMessage::TapeModeHotkey,
+            ))),
+        );
+        // The plain `M` form still maps through the unfocused-field route —
+        // marker-only, never the context hotkey.
+        assert_eq!(
+            keyboard_event_to_message(
+                key_press_event(
+                    Key::Character("m".to_owned().into()),
+                    Modifiers::NONE,
+                    false
+                ),
+                iced::event::Status::Ignored,
+                window,
+            ),
+            Some(UiMessage::App(AppMessage::Capture(
+                CaptureMessage::AddMeetingMarker,
+            ))),
+        );
+        // Ctrl+Shift+M is neither hotkey (whatever it maps to, it is never
+        // the marker message nor the context tape hotkey).
+        let shifted = keyboard_event_to_message(
+            key_press_event(
+                Key::Character("m".to_owned().into()),
+                Modifiers::CTRL | Modifiers::SHIFT,
+                false,
+            ),
+            iced::event::Status::Ignored,
+            window,
+        );
+        assert_ne!(
+            shifted,
+            Some(UiMessage::App(AppMessage::Capture(
+                CaptureMessage::AddMeetingMarker,
+            ))),
+        );
+        assert_ne!(
+            shifted,
+            Some(UiMessage::App(AppMessage::Capture(
+                CaptureMessage::TapeModeHotkey,
+            ))),
+        );
     }
 
     #[test]

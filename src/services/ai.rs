@@ -21,9 +21,9 @@ use crate::services::ai_meeting::{
     DEFAULT_CTX_SIZE, MEETING_SINGLE_PASS_CHARS, MeetingMapNotes, TAPE_TAG, TapeKind,
     assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
     dedupe_highlights, dedupe_task_candidates, first_transcript_sentence,
-    format_chunk_with_markers, format_timestamp_ms, map_chunk_char_budget, markers_for_chunks,
-    meeting_reduce_user_text, merge_map_notes, parse_map_notes, parse_reduce_notes,
-    parse_tape_kind, split_transcript_chunks, tape_tags, user_body_markers,
+    format_chunk_with_markers, format_timestamp_ms, is_body_marker_line, map_chunk_char_budget,
+    markers_for_chunks, meeting_reduce_user_text, merge_map_notes, parse_map_notes,
+    parse_reduce_notes, parse_tape_kind, split_transcript_chunks, tape_tags,
     user_marker_timestamps_ms,
 };
 use crate::services::datetime::{
@@ -927,6 +927,10 @@ pub struct CapturePipelineInput {
     /// (canonical) or `meeting` (legacy spelling); transcripts longer than
     /// [`MEETING_SINGLE_PASS_CHARS`] route there automatically.
     pub is_meeting: bool,
+    /// Transcript stored on the capture from a previous run (re-process):
+    /// when non-blank the pipeline reuses it verbatim instead of paying for
+    /// Whisper again — the audio file never changes between runs.
+    pub existing_transcript: Option<String>,
     /// Live stage-progress observer (`"transcribe"`/`"map"`/`"reduce"`,
     /// completed, total) — the runtime mirrors it into the inspector badge.
     pub progress: Option<AiProgressObserver>,
@@ -1034,29 +1038,34 @@ impl CaptureProcessor for LocalAiProcessor {
         if cancelled(&input) {
             return fallback_output(&input, &input.text, None, now);
         }
-        let transcript = match input.audio_path.as_deref() {
-            Some(path) => {
-                // Meeting Mode (ADR-0111 parity): long recordings decode
-                // window-by-window through the chunked facade so only one
-                // window is ever resident; every window reports progress.
-                let cancel = input.cancellation.clone().unwrap_or_default();
-                let progress = input.progress.clone();
-                let mut callback = move |done: u64, total: u64| {
-                    if let Some(progress) = &progress {
-                        progress("transcribe", done, total);
-                    }
-                };
-                whisper::transcribe_wav_chunked(
-                    &self.config,
-                    Path::new(path),
-                    ocr_seed.as_deref(),
-                    &cancel,
-                    Some(&mut callback),
-                )
-                .await
-                .ok()
-            }
-            None => None,
+        let transcript = match input.existing_transcript.as_deref() {
+            // Re-process: a stored transcript is reused verbatim — the audio
+            // file never changes between runs, so Whisper never re-runs.
+            Some(existing) if !existing.trim().is_empty() => Some(existing.to_owned()),
+            _ => match input.audio_path.as_deref() {
+                Some(path) => {
+                    // Meeting Mode (ADR-0111 parity): long recordings decode
+                    // window-by-window through the chunked facade so only one
+                    // window is ever resident; every window reports progress.
+                    let cancel = input.cancellation.clone().unwrap_or_default();
+                    let progress = input.progress.clone();
+                    let mut callback = move |done: u64, total: u64| {
+                        if let Some(progress) = &progress {
+                            progress("transcribe", done, total);
+                        }
+                    };
+                    whisper::transcribe_wav_chunked(
+                        &self.config,
+                        Path::new(path),
+                        ocr_seed.as_deref(),
+                        &cancel,
+                        Some(&mut callback),
+                    )
+                    .await
+                    .ok()
+                }
+                None => None,
+            },
         };
         let utterance = utterance_text(&input.text, transcript.as_deref());
         // Meeting/Tape Mode (ADR-0111 Phase 1, Tape Mode slice 1): a long
@@ -1461,23 +1470,27 @@ async fn run_tape_classify(config: &AiConfig, transcript: &str) -> TapeKind {
 /// Honest Meeting/Tape Mode result when Map-Reduce was cancelled or produced
 /// nothing usable: the full transcript and the user's markers are kept, and
 /// the canonical `tape` tag is applied. Never fabricated model output. The
-/// title derives from the user's first marker when present, else the first
-/// transcript sentence.
+/// title derives from the first transcript sentence, else the first
+/// free-text body line, else `"Tape"` — never a bare `[MM:SS]` marker stamp
+/// (deep-sweep fix: markers are moments, not titles).
 fn meeting_fallback(
     input: &CapturePipelineInput,
     transcript: Option<String>,
     now: NaiveDateTime,
 ) -> CapturePipelineOutput {
-    let markers = user_body_markers(&input.text);
-    let utterance = markers.first().map_or_else(
-        || {
-            transcript
-                .as_deref()
-                .map(first_transcript_sentence)
-                .unwrap_or_default()
-        },
-        String::clone,
-    );
+    let utterance = transcript
+        .as_deref()
+        .map(first_transcript_sentence)
+        .filter(|sentence| !sentence.trim().is_empty())
+        .or_else(|| {
+            input
+                .text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !is_body_marker_line(line))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Tape".to_owned());
     let mut out = fallback_output(input, &utterance, transcript, now);
     // Markers only: the fallback never pastes the transcript over the
     // user's body either — it travels in `transcript`.

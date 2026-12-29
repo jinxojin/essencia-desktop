@@ -436,30 +436,6 @@ pub fn assemble_meeting_summary(
     out
 }
 
-/// Highlights with the user's own `[MM:SS]` markers first: the moments the
-/// user chose to mark outrank anything the model picked up.
-pub fn assemble_meeting_highlights(
-    user_markers: &[String],
-    model_highlights: &[String],
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for marker in user_markers {
-        let marker = marker.trim();
-        if marker.is_empty() || out.iter().any(|existing: &String| existing == marker) {
-            continue;
-        }
-        out.push(marker.to_owned());
-    }
-    for highlight in model_highlights {
-        let highlight = highlight.trim();
-        if highlight.is_empty() || out.iter().any(|existing: &String| existing == highlight) {
-            continue;
-        }
-        out.push(highlight.to_owned());
-    }
-    out
-}
-
 /// Deduplicated model highlights: trimmed, empty entries dropped,
 /// case-insensitive duplicates removed, first spelling wins. No raw
 /// `[MM:SS]` marker is ever prepended (Tape Mode slice 1): the moments the
@@ -480,15 +456,7 @@ pub fn user_body_markers(body: &str) -> Vec<String> {
     let mut markers: Vec<String> = Vec::new();
     for line in body.lines() {
         let line = line.trim();
-        if !line.starts_with('[') {
-            continue;
-        }
-        let Some(close) = line.find(']') else {
-            continue;
-        };
-        let stamp = &line[1..close];
-        // A marker is digits, colons, and optional separators only.
-        if stamp.is_empty() || !stamp.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        if !is_body_marker_line(line) {
             continue;
         }
         if !markers.iter().any(|existing: &String| *existing == line) {
@@ -496,6 +464,21 @@ pub fn user_body_markers(body: &str) -> Vec<String> {
         }
     }
     markers
+}
+
+/// `true` when the trimmed `line` is a `[MM:SS]` / `[H:MM:SS]` marker stamp
+/// line — bare slice-3 stamps and legacy labelled lines alike. Marker lines
+/// never feed fallback titles or pre-AI summaries (deep-sweep fix).
+pub fn is_body_marker_line(line: &str) -> bool {
+    if !line.starts_with('[') {
+        return false;
+    }
+    let Some(close) = line.find(']') else {
+        return false;
+    };
+    let stamp = &line[1..close];
+    // A marker is digits and colons only.
+    !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_digit() || c == ':')
 }
 
 /// Parses one `[MM:SS]` / `[H:MM:SS]` stamp to milliseconds. Surrounding
@@ -1065,19 +1048,11 @@ mod tests {
     }
 
     #[test]
-    fn markers_are_read_from_the_body_and_precede_highlights() {
+    fn markers_are_read_from_the_body() {
         let body = "[00:12] start\nnotes\n[1:02:03] decision\nnot a marker";
         assert_eq!(
             user_body_markers(body),
             vec!["[00:12] start".to_owned(), "[1:02:03] decision".to_owned()]
-        );
-        let highlights = assemble_meeting_highlights(
-            &["[00:12] start".to_owned()],
-            &["[00:12] start".to_owned(), "budget approved".to_owned()],
-        );
-        assert_eq!(
-            highlights,
-            vec!["[00:12] start".to_owned(), "budget approved".to_owned()]
         );
     }
 

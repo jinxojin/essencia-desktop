@@ -195,6 +195,35 @@ fn fallback_output_carries_no_tags() {
 }
 
 #[test]
+fn meeting_fallback_titles_from_transcript_then_free_text_never_markers() {
+    // Deep-sweep fix: the fallback title prefers the first transcript
+    // sentence, then a free-text body line, then "Tape" — a bare
+    // `[MM:SS]` marker stamp never titles a tape.
+    let mut input = CapturePipelineInput {
+        capture_id: "cap-tape".to_owned(),
+        text: "[00:12]\n[01:05]\n".to_owned(),
+        audio_path: Some("/tmp/tape.wav".to_owned()),
+        is_meeting: true,
+        ..CapturePipelineInput::default()
+    };
+    let output = meeting_fallback(&input, Some("Kickoff went well.".to_owned()), fixed_now());
+    assert_eq!(output.title, "Kickoff went well");
+    assert_eq!(output.tags, vec![TAPE_TAG.to_owned()]);
+    assert_eq!(output.body, "[00:12]\n[01:05]");
+
+    // No transcript: the first free-text body line titles the tape,
+    // skipping the marker lines above it.
+    input.text = "[00:12] kickoff\nRoadmap decided\n".to_owned();
+    let output = meeting_fallback(&input, None, fixed_now());
+    assert_eq!(output.title, "Roadmap decided");
+
+    // Marker-only body with no transcript: the honest "Tape" label.
+    input.text = "[00:12]\n[01:05]\n".to_owned();
+    let output = meeting_fallback(&input, None, fixed_now());
+    assert_eq!(output.title, "Tape");
+}
+
+#[test]
 fn verb_only_task_titles_are_enriched_from_the_capture() {
     assert_eq!(
         enrich_verb_only_task_title("attend", "Reminder: Annual meeting today 14:30", ""),
@@ -1624,6 +1653,7 @@ async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
             cancellation: None,
             is_meeting: true,
+            existing_transcript: None,
             progress: None,
         })
         .await;
@@ -1660,6 +1690,86 @@ async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
 }
 
 #[tokio::test]
+async fn reprocess_reuses_a_stored_transcript_without_touching_whisper() {
+    // A re-process run carries the previous transcript: Whisper is never
+    // re-run (the audio file never changes), and the classifier sees the
+    // stored text verbatim.
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let whisper_hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        r#"{"kind":"general"}"#,
+        r#"{"summary":"unused","key_points":[],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "Standup",
+            "overview": "Daily sync.",
+            "key_points": ["CI is green"],
+            "highlights": [],
+            "open_items": [],
+            "tags": [],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    let whisper_url = spawn_mock_endpoint(Arc::new({
+        let whisper_hits = Arc::clone(&whisper_hits);
+        move |_request: String| {
+            *whisper_hits.lock().expect("whisper hits") += 1;
+            serde_json::json!({ "text": "fresh transcription" }).to_string()
+        }
+    }));
+    let audio = write_tape_wav("reused");
+    let output = tape_processor(llm_url.clone(), whisper_url.clone())
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-reused".to_owned(),
+            text: "[00:41] standup note".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: Some("[00:41] Standup transcript".to_owned()),
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    assert_eq!(
+        *whisper_hits.lock().expect("whisper hits"),
+        0,
+        "a stored transcript is reused instead of re-running Whisper"
+    );
+    {
+        let requests = requests.lock().expect("requests");
+        assert!(
+            requests[0].contains("Standup transcript"),
+            "the classifier sees the stored transcript verbatim"
+        );
+    }
+    assert_eq!(output.title, "Standup");
+
+    // A blank stored transcript carries nothing: Whisper still runs.
+    let audio = write_tape_wav("reused-blank");
+    tape_processor(llm_url.clone(), whisper_url.clone())
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-blank".to_owned(),
+            text: "[00:41] standup note".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: Some("   ".to_owned()),
+            progress: None,
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+    assert_eq!(
+        *whisper_hits.lock().expect("whisper hits"),
+        1,
+        "a blank stored transcript falls through to Whisper"
+    );
+}
+
+#[tokio::test]
 async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto_route() {
     let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let llm_url = spawn_tape_endpoint(
@@ -1692,6 +1802,7 @@ async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
             cancellation: None,
             is_meeting: false,
+            existing_transcript: None,
             progress: None,
         })
         .await;
@@ -1750,6 +1861,7 @@ async fn tape_markers_inject_per_chunk_and_never_duplicate_into_reduce_or_summar
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
             cancellation: None,
             is_meeting: true,
+            existing_transcript: None,
             progress: None,
         })
         .await;
@@ -1823,6 +1935,7 @@ async fn tape_fallback_title_uses_first_sentence_not_a_bare_marker() {
             audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
             cancellation: None,
             is_meeting: true,
+            existing_transcript: None,
             progress: None,
         })
         .await;

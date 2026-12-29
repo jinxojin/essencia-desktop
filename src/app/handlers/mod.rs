@@ -274,9 +274,23 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.quick_capture_field = QuickCaptureField::Title;
             if state.meeting.open {
                 // Top Esc tier: the Meeting overlay floats above every
-                // other overlay. An active recording past the 5 s
-                // threshold is never silently discarded — the close is
-                // ignored and the user must Save or Discard explicitly.
+                // other overlay. A start or stop handshake is never raced
+                // by the close: `Starting` defers the discard until
+                // `MeetingRecordingStarted` lands, `Stopping` is a no-op
+                // so the markers/title survive until the commit. An active
+                // recording past the 5 s threshold is never silently
+                // discarded — the close is ignored and the user must Save
+                // or Discard explicitly.
+                if state.meeting.phase == MeetingPhase::Starting {
+                    state.meeting.reset();
+                    state.meeting.pending_discard_on_start = true;
+                    debug!("Esc during start deferred the discard");
+                    return effects;
+                }
+                if state.meeting.phase == MeetingPhase::Stopping {
+                    debug!("Esc ignored while stopping");
+                    return effects;
+                }
                 if state.meeting.recording_active() {
                     if state.meeting.elapsed_ms > meeting::MEETING_ESC_DISCARD_THRESHOLD_MS {
                         debug!("meeting close ignored: active recording protected");

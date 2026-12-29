@@ -405,6 +405,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     config: Box::new(state.managed_ai.ai_config.clone()),
                     managed: Box::new(state.managed_ai.config.clone()),
                     is_meeting: false,
+                    existing_transcript: None,
                 }));
                 debug!("clipboard image captured and queued for AI");
             }
@@ -551,16 +552,30 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if capture.deleted_at.is_some() || capture.ai_status == AI_STATUS_PROCESSING {
                 return effects;
             }
-            // Mirror the Quick Capture submit text rule: title + body stacked
-            // when both exist, whichever exists otherwise.
+            // Tape captures keep the Map-Reduce contract: the bare `[MM:SS]`
+            // body markers ARE the user text (the title is never stacked on
+            // top), the tape tag forces the chunked pipeline, and a stored
+            // transcript is reused instead of re-running Whisper — the audio
+            // file never changes between runs.
+            let is_meeting = capture
+                .tags
+                .iter()
+                .any(|tag| crate::services::ai_meeting::is_tape_tag(tag));
             let title = capture.title.trim().to_owned();
             let body = capture.body.trim().to_owned();
-            let text = match (title.is_empty(), body.is_empty()) {
-                (false, false) => format!("{title}\n{body}"),
-                (false, true) => title,
-                (true, false) => body,
-                (true, true) => String::new(),
+            let text = if is_meeting {
+                body
+            } else {
+                // Mirror the Quick Capture submit text rule: title + body
+                // stacked when both exist, whichever exists otherwise.
+                match (title.is_empty(), body.is_empty()) {
+                    (false, false) => format!("{title}\n{body}"),
+                    (false, true) => title,
+                    (true, false) => body,
+                    (true, true) => String::new(),
+                }
             };
+            let existing_transcript = capture.transcript.clone();
             let image_path = capture.image_asset.clone();
             let audio_path = capture.audio_path.clone();
             let config = state.managed_ai.ai_config.clone();
@@ -578,7 +593,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 audio_path,
                 config: Box::new(config),
                 managed: Box::new(managed),
-                is_meeting: false,
+                is_meeting,
+                existing_transcript,
             }));
             debug!(capture_id = %id, "capture re-queued for local AI processing");
         }
@@ -1013,6 +1029,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 config: Box::new(state.managed_ai.ai_config.clone()),
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: false,
+                existing_transcript: None,
             }));
             debug!("voice recording stopped: capture queued for AI");
         }
@@ -1150,6 +1167,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 config: Box::new(state.managed_ai.ai_config.clone()),
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: false,
+                existing_transcript: None,
             }));
             debug!("quick capture submitted: capture queued for AI");
         }
@@ -1160,6 +1178,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         | CaptureMessage::CloseMeetingRecorder
         | CaptureMessage::ToggleMeetingPause
         | CaptureMessage::AddMeetingMarker
+        | CaptureMessage::TapeModeHotkey
         | CaptureMessage::MeetingTitleChanged(_)
         | CaptureMessage::MeetingBodyChanged(_)
         | CaptureMessage::SaveMeetingRecording

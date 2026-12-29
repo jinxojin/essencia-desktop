@@ -429,6 +429,11 @@ pub enum CaptureMessage {
     /// Append a bare `[MM:SS]` marker line at the current elapsed position
     /// to the tape body draft (M / Ctrl+M hotkeys).
     AddMeetingMarker,
+    /// Ctrl+M context hotkey: drop a bare `[MM:SS]` marker while a take is
+    /// live, otherwise open the Tape Mode overlay (cleanly dismissing any
+    /// non-recording Quick Capture / Search modal first). The plain `M`
+    /// form stays marker-only via [`Self::AddMeetingMarker`].
+    TapeModeHotkey,
     /// Replace the tape title draft.
     MeetingTitleChanged(String),
     /// Replace the tape body draft (marker lines included; legacy free text
@@ -1115,6 +1120,10 @@ pub enum AiEffect {
         /// Tape Mode capture (mobile ADR-0111 parity): forces the chunked
         /// Map-Reduce pipeline even for a short transcript.
         is_meeting: bool,
+        /// Transcript from a previous run of this capture (re-process):
+        /// non-blank, the pipeline reuses it verbatim instead of paying
+        /// for Whisper again — the audio file never changes between runs.
+        existing_transcript: Option<String>,
     },
     /// Cooperatively cancel the tracked Local AI job for one capture: the
     /// runtime flips the job's shared `Arc<AtomicBool>` cancellation flag so
