@@ -95,14 +95,22 @@ pub struct AudioRecorder {
 impl AudioRecorder {
     /// Open the cpal default input device and begin capturing immediately.
     pub fn start() -> Result<Self, AudioError> {
-        // Fast-fail probe before the worker spawn: propagate the real probe
-        // error (a `StreamBuild` message names the device that actually
-        // failed), never collapse every failure into `NoInputDevice`.
-        let _ = select_input_device_and_config()?;
         let rms = Arc::new(AtomicU32::new(0));
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        // Bounded startup handshake (mirrors `StreamingAudioRecorder::start`):
+        // the worker probes the device exactly once and every pre-play failure
+        // — probe, stream build, play — returns the real error here instead of
+        // collapsing into `NoInputDevice` or recording silence forever.
+        // Capacity 1 means the send never blocks; a dropped sender (worker
+        // panic before the send) reads as `WorkerPanic`.
+        let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Result<(), AudioError>>(1);
         let worker_rms = Arc::clone(&rms);
-        let worker = thread::spawn(move || run_recording(stop_rx, worker_rms));
+        let worker = thread::spawn(move || run_recording(stop_rx, worker_rms, startup_tx));
+        match startup_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_sender_dropped) => return Err(AudioError::WorkerPanic),
+        }
         Ok(Self {
             rms,
             stop_tx,
@@ -307,119 +315,139 @@ fn normalize_u8(sample: u8) -> f32 {
 fn run_recording(
     stop_rx: Receiver<Option<PathBuf>>,
     rms: Arc<AtomicU32>,
+    startup_tx: SyncSender<Result<(), AudioError>>,
 ) -> Result<RecordedAudio, AudioError> {
-    let (device, config) = select_input_device_and_config()?;
-    let channels = config.channels() as usize;
-    let source_rate = config.sample_rate().0;
-    let stream_config = config.config();
     let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let err_fn = |_err: cpal::StreamError| {};
+    // Startup handshake (mirrors `run_streaming_recording`): the device is
+    // probed exactly once inside the closure below, and every pre-play
+    // failure — probe, stream build, play — sends the real error over the
+    // bounded channel so `start` surfaces it instead of a thread recording
+    // silence forever. A dropped sender (worker panic before the send) reads
+    // as `WorkerPanic`; `Ok` lands once the stream is actually playing.
+    let started = (|| -> Result<(cpal::Stream, u32), AudioError> {
+        let (device, config) = select_input_device_and_config()?;
+        let channels = config.channels() as usize;
+        let source_rate = config.sample_rate().0;
+        let stream_config = config.config();
+        let err_fn = |_err: cpal::StreamError| {};
 
-    let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_f32,
+        let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
+            let stream = match sample_format {
+                cpal::SampleFormat::F32 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_f32,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::F64 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_f64,
+                cpal::SampleFormat::F64 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_f64,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_i16,
+                cpal::SampleFormat::I16 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_i16,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I32 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_i32,
+                cpal::SampleFormat::I32 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_i32,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_u16,
+                cpal::SampleFormat::U16 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_u16,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U32 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_u32,
+                cpal::SampleFormat::U32 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_u32,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I8 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_i8,
+                cpal::SampleFormat::I8 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_i8,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U8 => device.build_input_stream(
-                &stream_config,
-                input_callback(
-                    Arc::clone(&buffer),
-                    Arc::clone(&rms),
-                    channels,
-                    normalize_u8,
+                cpal::SampleFormat::U8 => device.build_input_stream(
+                    &stream_config,
+                    input_callback(
+                        Arc::clone(&buffer),
+                        Arc::clone(&rms),
+                        channels,
+                        normalize_u8,
+                    ),
+                    err_fn,
+                    None,
                 ),
-                err_fn,
-                None,
-            ),
-            other => {
-                return Err(AudioError::StreamBuild(format!(
-                    "unsupported input sample format {other:?}"
-                )));
-            }
+                other => {
+                    return Err(AudioError::StreamBuild(format!(
+                        "unsupported input sample format {other:?}"
+                    )));
+                }
+            };
+            stream.map_err(|err| AudioError::StreamBuild(err.to_string()))
         };
-        stream.map_err(|err| AudioError::StreamBuild(err.to_string()))
-    };
 
-    let stream = build(config.sample_format())?;
-    // cpal builds input streams paused — `play()` is what actually starts
-    // capture (a stream that is never played records silence forever).
-    stream
-        .play()
-        .map_err(|err| AudioError::StreamBuild(err.to_string()))?;
+        let stream = build(config.sample_format())?;
+        // cpal builds input streams paused — `play()` is what actually starts
+        // capture (a stream that is never played records silence forever).
+        stream
+            .play()
+            .map_err(|err| AudioError::StreamBuild(err.to_string()))?;
+        Ok((stream, source_rate))
+    })();
+    let (stream, source_rate) = match started {
+        Ok(value) => {
+            let _ = startup_tx.send(Ok(()));
+            value
+        }
+        Err(err) => {
+            let _ = startup_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
     let Ok(Some(dest)) = stop_rx.recv() else {
         drop(stream);
         return Err(AudioError::Cancelled);
@@ -869,7 +897,16 @@ fn run_streaming_recording(
         let channels = config.channels() as usize;
         let source_rate = config.sample_rate().0;
         let stream_config = config.config();
-        let err_fn = |_err: cpal::StreamError| {};
+        // A fatal stream error (device gone) ends the take honestly: log the
+        // real cpal error and flip `stopped` so the worker drops the stream,
+        // flushes the header, and commits what was written so far.
+        let err_fn = {
+            let stopped = Arc::clone(&stopped);
+            move |err: cpal::StreamError| {
+                tracing::warn!(%err, "streaming audio input stream error");
+                stopped.store(true, Ordering::Relaxed);
+            }
+        };
         let wav = StreamingWavFile::create(&dest)?;
         let sink: Arc<Mutex<StreamSink>> = Arc::new(Mutex::new(StreamSink {
             wav,

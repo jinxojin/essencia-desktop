@@ -520,12 +520,15 @@ pub fn json_schema_for_system_prompt(system_prompt: &str) -> Option<&'static str
 /// [`stage2_extraction`], but returns the raw JSON object so the caller
 /// parses it into its stage-specific notes type (an unreadable reply is a
 /// `Parse` error the Map-Reduce orchestration degrades, never a silent
-/// empty note).
+/// empty note). `enable_thinking` overrides `config.enable_thinking` for
+/// the extended attempt — the Tape Map/Reduce stages pass `false` (a
+/// deterministic note must never spend tokens on a reasoning trace).
 pub async fn complete_structured_json(
     config: &AiConfig,
     system_prompt: &str,
     response_format: &serde_json::Value,
     user_text: &str,
+    enable_thinking: bool,
 ) -> Result<serde_json::Value, AiError> {
     let url = format!(
         "{}/chat/completions",
@@ -544,7 +547,7 @@ pub async fn complete_structured_json(
             system_prompt,
             content.clone(),
             extended,
-            config.enable_thinking,
+            enable_thinking,
             response_format,
         );
         let response = client

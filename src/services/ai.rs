@@ -1346,6 +1346,9 @@ async fn run_meeting_map_reduce(
                 &llm::tape_map_prompt(kind),
                 &llm::meeting_map_response_format(),
                 &chunk_input,
+                // Tape Map notes are deterministic: thinking stays OFF
+                // even when the global config enables it.
+                false,
             )
             .await;
             notes.push(match reply {
@@ -1382,6 +1385,8 @@ async fn run_meeting_map_reduce(
         &llm::tape_reduce_prompt(kind),
         &llm::meeting_reduce_response_format(),
         &user_text,
+        // Tape Reduce is deterministic like Map: thinking stays OFF.
+        false,
     )
     .await
     .and_then(parse_reduce_notes)
@@ -1400,6 +1405,8 @@ async fn run_meeting_map_reduce(
                 &llm::tape_reduce_prompt(kind),
                 &llm::meeting_reduce_response_format(),
                 &user_text,
+                // The retry mirrors the first attempt: thinking stays OFF.
+                false,
             )
             .await
             .and_then(parse_reduce_notes)

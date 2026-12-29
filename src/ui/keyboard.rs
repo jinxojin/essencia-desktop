@@ -233,18 +233,23 @@ pub(super) fn keyboard_event_to_message(
         return Some(UiMessage::App(AppMessage::CloseOverlay));
     }
     if !repeat {
-        // Ctrl+M is the context tape hotkey: drop a `[MM:SS]` marker while
-        // a take is live, otherwise open Tape Mode (the handler decides
-        // from state). A hotkey candidate bypasses the text-focus gate.
+        // Command/Alt/Logo hotkey candidates bypass the focus gate (gated in
+        // update_shell against the persisted binding table). Candidate
+        // routing runs FIRST: while a rebind row is armed, Ctrl+M is captured
+        // as the new binding instead of dispatching the tape hotkey behind
+        // the Settings dialog.
+        if let Some(message) = hotkey_candidate_message(key.as_ref(), modifiers, false) {
+            return Some(message);
+        }
+        // Ctrl+M fallback: off macOS the candidate gate above always claims
+        // Ctrl combos (`command()` aliases `control()`), so this only fires
+        // on macOS — where Ctrl never matches the candidate gate. The handler
+        // decides from state: drop a `[MM:SS]` marker while a take is live,
+        // otherwise open Tape Mode.
         if modifiers.control()
             && let Some(message) = ctrl_meeting_hotkey_message(key.as_ref(), modifiers)
         {
             return Some(UiMessage::App(message));
-        }
-        // Command/Alt/Logo hotkey candidates bypass the focus gate (gated in
-        // update_shell against the persisted binding table).
-        if let Some(message) = hotkey_candidate_message(key.as_ref(), modifiers, false) {
-            return Some(message);
         }
     }
     if status != iced::event::Status::Ignored {
@@ -280,12 +285,14 @@ fn meeting_marker_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMes
     bare.then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker))
 }
 
-/// `Ctrl+M` maps to [`CaptureMessage::TapeModeHotkey`]: the handler drops a
-/// bare `[MM:SS]` marker while a take is live and opens the Tape Mode
-/// overlay otherwise (plain `M` stays marker-only). Requires Control and
-/// nothing else — `command()` is an alias for `control()` off macOS (iced
-/// 0.14), so it can never gate the Ctrl form, and `!logo()` excludes Cmd+M
-/// on macOS (where the Command key folds into the Logo bit).
+/// `Ctrl+M` fallback mapping to [`CaptureMessage::TapeModeHotkey`]: the
+/// handler drops a bare `[MM:SS]` marker while a take is live and opens the
+/// Tape Mode overlay otherwise (plain `M` stays marker-only). Off macOS the
+/// candidate gate in [`hotkey_candidate_message`] always claims Ctrl combos
+/// first (`command()` aliases `control()` there), so this only fires on
+/// macOS — where `!logo()` excludes Cmd+M (the Command key folds into the
+/// Logo bit). Off macOS the unbound Ctrl+M tape dispatch happens in
+/// [`crate::ui::shell::route_hotkey_candidate`] instead.
 fn ctrl_meeting_hotkey_message(key: Key<&str>, modifiers: Modifiers) -> Option<AppMessage> {
     let Key::Character(char) = key else {
         return None;
@@ -369,23 +376,44 @@ mod tests {
 
     #[test]
     fn ctrl_m_maps_to_the_context_tape_hotkey_and_plain_m_stays_marker_only() {
-        // iced 0.14 aliases `command()` to `control()` off macOS, so the
-        // Ctrl+M form must not gate on `!command()` — it fires everywhere.
+        // Candidate routing runs first: off macOS `command()` aliases
+        // `control()`, so Ctrl+M is captured as a hotkey candidate here and
+        // the shell dispatches the tape hotkey for the unbound combo; on
+        // macOS Ctrl never matches the candidate gate, so the keyboard layer
+        // dispatches the tape hotkey directly.
         let window = iced::window::Id::unique();
-        assert_eq!(
-            keyboard_event_to_message(
-                key_press_event(
-                    Key::Character("m".to_owned().into()),
-                    Modifiers::CTRL,
-                    false,
-                ),
-                iced::event::Status::Ignored,
-                window,
+        let ctrl_m = keyboard_event_to_message(
+            key_press_event(
+                Key::Character("m".to_owned().into()),
+                Modifiers::CTRL,
+                false,
             ),
-            Some(UiMessage::App(AppMessage::Capture(
-                CaptureMessage::TapeModeHotkey,
-            ))),
+            iced::event::Status::Ignored,
+            window,
         );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                ctrl_m,
+                Some(UiMessage::App(AppMessage::Capture(
+                    CaptureMessage::TapeModeHotkey,
+                ))),
+            );
+        } else {
+            assert_eq!(
+                ctrl_m,
+                Some(UiMessage::App(AppMessage::Hotkey(
+                    HotkeyMessage::HotkeyCandidate {
+                        combo: HotkeyCombo {
+                            command: true,
+                            alt: false,
+                            super_key: false,
+                            shift: false,
+                            key: "m".to_owned(),
+                        },
+                    },
+                ))),
+            );
+        }
         // The plain `M` form still maps through the unfocused-field route —
         // marker-only, never the context hotkey.
         assert_eq!(
@@ -425,6 +453,73 @@ mod tests {
                 CaptureMessage::TapeModeHotkey,
             ))),
         );
+    }
+
+    #[test]
+    fn ctrl_m_rebind_captures_the_combo_and_unbound_ctrl_m_opens_tape() {
+        let window = iced::window::Id::unique();
+        let ctrl_m_event = || {
+            keyboard_event_to_message(
+                key_press_event(
+                    Key::Character("m".to_owned().into()),
+                    Modifiers::CTRL,
+                    false,
+                ),
+                iced::event::Status::Ignored,
+                window,
+            )
+            .expect("Ctrl+M candidate")
+        };
+
+        // Local rebind row armed: Ctrl+M is captured as the new Search
+        // binding — the tape deck never opens behind the Settings dialog.
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(
+            &mut shell,
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginHotkeyRebind(
+                HotkeyAction::Search,
+            ))),
+        );
+        let _ = update_shell(&mut shell, ctrl_m_event());
+        assert_eq!(shell.app.hotkey_bindings.search.key, "m");
+        assert_eq!(
+            shell.app.hotkey_rebind.rebinding_hotkey, None,
+            "a save exits capture mode"
+        );
+        assert!(!shell.app.meeting.open, "the tape deck never opened");
+
+        // Global rebind capture outranks live dispatch: Ctrl+M routes
+        // through CommitGlobalHotkeyRebind and is rejected (Ctrl-bearing),
+        // so the row stays armed and the deck still never opens.
+        let mut global = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(
+            &mut global,
+            UiMessage::App(AppMessage::Hotkey(HotkeyMessage::BeginGlobalHotkeyRebind(
+                GlobalHotkeyAction::Capture,
+            ))),
+        );
+        let _ = update_shell(&mut global, ctrl_m_event());
+        assert_eq!(
+            global.app.hotkey_rebind.rebinding_global_hotkey,
+            Some(GlobalHotkeyAction::Capture),
+            "a rejected combo stays in capture mode"
+        );
+        assert!(
+            global
+                .app
+                .hotkey_rebind
+                .global_hotkey_rebind_feedback
+                .is_some(),
+            "the rejection copy pins on the row"
+        );
+        assert!(!global.app.meeting.open, "the tape deck never opened");
+
+        // Unbound Ctrl+M outside any rebind: the candidate routes through
+        // the shell, which dispatches the tape hotkey — the deck opens.
+        let mut shell = ShellState::new(LaunchOptions::default().boot());
+        let _ = update_shell(&mut shell, ctrl_m_event());
+        assert!(shell.app.meeting.open);
+        assert_eq!(shell.app.meeting.phase, crate::app::MeetingPhase::Starting);
     }
 
     #[test]

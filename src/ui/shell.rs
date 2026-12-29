@@ -412,10 +412,31 @@ pub(super) fn route_hotkey_candidate(
         AppMessage::ToggleSidebar
     } else if *combo == shell.app.hotkey_bindings.settings {
         AppMessage::SelectNav(WorkspaceView::Settings)
+    } else if is_unbound_ctrl_m(combo) {
+        // Unbound Ctrl+M is the context tape hotkey: after rebind capture
+        // and every user binding had their chance, dispatch the tape message
+        // (the handler drops a marker while a take is live, opens the deck
+        // otherwise).
+        AppMessage::Capture(CaptureMessage::TapeModeHotkey)
     } else {
         return Task::none();
     };
     dispatch_app(shell, target)
+}
+
+/// True exactly for the unbound Ctrl+M context tape hotkey: Ctrl-only `m`
+/// off macOS, where the candidate gate claims Ctrl combos (`command()`
+/// aliases `control()` there). On macOS Ctrl+M never reaches the candidate
+/// route — the keyboard layer dispatches the tape hotkey directly — and
+/// Cmd+M stays inert (Command folds into the Logo bit, so it is excluded
+/// from the Ctrl form upstream).
+fn is_unbound_ctrl_m(combo: &HotkeyCombo) -> bool {
+    combo.command
+        && !combo.super_key
+        && !combo.alt
+        && !combo.shift
+        && combo.key == "m"
+        && !cfg!(target_os = "macos")
 }
 
 /// True while opening Settings must immediately probe hardware & preset

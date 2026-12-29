@@ -113,9 +113,12 @@ pub struct MeetingState {
 
 impl MeetingState {
     /// `true` while a take is live (recording or paused) — the Esc guard
-    /// and the marker hotkeys gate on this.
+    /// and the marker hotkeys gate on this. The start/stop handshakes
+    /// (`Starting`/`Stopping`) are NOT live: no marker may land and no
+    /// stop may be emitted while a stream is still being built or torn
+    /// down.
     pub fn recording_active(&self) -> bool {
-        self.phase != MeetingPhase::Idle
+        matches!(self.phase, MeetingPhase::Recording | MeetingPhase::Paused)
     }
 
     /// Reset to a fresh idle session (close/discard paths).
@@ -318,6 +321,12 @@ mod tests {
         assert!(state.recording_active());
         state.phase = MeetingPhase::Paused;
         assert!(state.recording_active());
+        // The start/stop handshakes are never "live": no marker, stop, or
+        // escalation may fire while a stream is being built or torn down.
+        state.phase = MeetingPhase::Starting;
+        assert!(!state.recording_active());
+        state.phase = MeetingPhase::Stopping;
+        assert!(!state.recording_active());
         state.reset();
         assert!(!state.recording_active());
         assert_eq!(state, MeetingState::default());

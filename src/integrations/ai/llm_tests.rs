@@ -11,12 +11,12 @@ use super::{
     GateDecision, MAX_HTTP_ERROR_DETAIL_CHARS, SYSTEM_PROMPT, TAPE_CLASSIFY_MAX_TOKENS,
     VISION_GATE_JSON_SCHEMA, VISION_GATE_PROMPT, VisionGateResult, apply_vision_gate,
     bearer_header_value, capture_extraction_response_format, chat_payload, check_llm_health,
-    extract_capture, extract_json_object, format_http_error, format_llm_health_detail,
-    image_only_discarded_extraction, llm_auth_headers, lock_text_only_extraction, parse_llm_json,
-    parse_model_ids, parse_vision_json, redact_secret, retriable_rejection, should_retry_text_only,
-    sniff_image_mime, stage2_extraction, strip_image_context_labels, tape_classify_payload,
-    tape_classify_response_format, user_references_visual, vision_gate_response_format,
-    vision_gate_user_content,
+    complete_structured_json, extract_capture, extract_json_object, format_http_error,
+    format_llm_health_detail, image_only_discarded_extraction, llm_auth_headers,
+    lock_text_only_extraction, parse_llm_json, parse_model_ids, parse_vision_json, redact_secret,
+    retriable_rejection, should_retry_text_only, sniff_image_mime, stage2_extraction,
+    strip_image_context_labels, tape_classify_payload, tape_classify_response_format,
+    user_references_visual, vision_gate_response_format, vision_gate_user_content,
 };
 use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -443,6 +443,72 @@ fn tape_classify_payload_turns_thinking_off_on_the_extended_attempt() {
     assert_eq!(
         tape_classify_response_format()["json_schema"]["schema"],
         schema
+    );
+}
+
+#[tokio::test]
+async fn tape_map_reduce_payloads_force_thinking_off_even_when_config_enables_it() {
+    // The Tape Map/Reduce override pins `enable_thinking: false` on the wire
+    // even when the global config enables it: a deterministic note must never
+    // spend tokens on a reasoning trace.
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::integrations::ai::AiConfig;
+
+    let ok_body = serde_json::json!({
+        "choices": [{ "message": { "content": r#"{"title":"t","overview":"o"}"# } }]
+    })
+    .to_string();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let config = AiConfig {
+        llm_base_url: format!("http://{addr}/v1"),
+        enable_thinking: true,
+        ..AiConfig::default()
+    };
+    let value = complete_structured_json(
+        &config,
+        "map prompt",
+        &meeting_map_response_format(),
+        "chunk text",
+        false,
+    )
+    .await
+    .expect("structured reply parses");
+    assert_eq!(value["title"], "t");
+    let bodies = captured.lock().unwrap();
+    assert_eq!(bodies.len(), 1, "a successful attempt is never retried");
+    assert!(
+        bodies[0].contains("\"enable_thinking\":false"),
+        "the Tape payload pins thinking off on the wire"
+    );
+    assert!(!bodies[0].contains("\"enable_thinking\":true"));
+    assert!(
+        !bodies[0].contains("reasoning_effort"),
+        "no reasoning effort rides a thinking-off payload"
     );
 }
 

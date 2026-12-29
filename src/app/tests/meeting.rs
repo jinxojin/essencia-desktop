@@ -839,6 +839,75 @@ fn closing_during_start_defers_the_discard_until_the_start_confirms() {
 }
 
 #[test]
+fn handshakes_never_look_live_to_the_save_discard_marker_gates() {
+    // Starting: the stream is still being built — save/discard/marker/
+    // hotkey are all no-ops (no stop may race the start handshake, no
+    // marker may land before the stream is live).
+    let mut state = boot();
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
+    );
+    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
+    state.meeting.body = "[00:02] keep\n".to_owned();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
+    );
+    assert!(fx.is_empty(), "no stop may race the start handshake");
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
+    );
+    assert!(fx.is_empty());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AddMeetingMarker),
+    );
+    assert!(
+        fx.is_empty(),
+        "no marker may land before the stream is live"
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeModeHotkey),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
+    assert_eq!(state.meeting.body, "[00:02] keep\n");
+
+    // Stopping: the stop is already in flight — nothing re-fires a stop,
+    // arms a discard, or drops a stray marker until the commit lands.
+    let mut stopping = recording_state(9_000);
+    update_with_effects(
+        &mut stopping,
+        AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
+    );
+    assert_eq!(stopping.meeting.phase, MeetingPhase::Stopping);
+    let fx = update_with_effects(
+        &mut stopping,
+        AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
+    );
+    assert!(fx.is_empty(), "no duplicate stop while stopping");
+    let fx = update_with_effects(
+        &mut stopping,
+        AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
+    );
+    assert!(fx.is_empty());
+    let fx = update_with_effects(
+        &mut stopping,
+        AppMessage::Capture(CaptureMessage::AddMeetingMarker),
+    );
+    assert!(fx.is_empty(), "no stray marker while stopping");
+    let fx = update_with_effects(
+        &mut stopping,
+        AppMessage::Capture(CaptureMessage::TapeModeHotkey),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(stopping.meeting.phase, MeetingPhase::Stopping);
+}
+
+#[test]
 fn stopping_makes_the_close_paths_no_ops_until_the_commit() {
     let mut state = recording_state(30_000);
     update_with_effects(
