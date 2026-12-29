@@ -212,8 +212,11 @@ byte-compatible.
   confirm (Cancel / Confirm discard) — only Save or the confirmed Discard
   ends it, and a failed Save surfaces an error toast with the reason.
   The honest fallback never drops the transcript or markers and titles
-  the tape from the first transcript sentence, then the first free-text
-  body line, then `"Tape"` — never a bare `[MM:SS]` stamp. In the inspector, the take's markers ride above the plain body
+  the tape from the first transcript sentence (a leading `[MM:SS]` window
+  stamp is dropped first), then the first free-text
+  body line, then `"Tape"` — never a bare `[MM:SS]` stamp. A calm toast
+  ("Local Tape processing fell back — kept transcript and markers.")
+  reports the fallback; a completed pass stays quiet. In the inspector, the take's markers ride above the plain body
   as clickable seek pills (raw marker lines stripped from the display,
   saved verbatim) and transcript stamps stay clickable seek buttons.
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
