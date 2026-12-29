@@ -176,14 +176,15 @@ fn marker_card(mode: ThemeMode, state: &AppState) -> Container<'static, AppMessa
     ])
     .align_y(Alignment::Center)
     .width(Length::Fill);
+    let can_mark = state.meeting.recording_active()
+        && !stamps
+            .iter()
+            .any(|&ms| ms / 1000 == state.meeting.elapsed_ms / 1000);
     let add = compact_action_button(
         mode,
         ButtonVariant::Secondary,
         "+",
-        state
-            .meeting
-            .recording_active()
-            .then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker)),
+        can_mark.then_some(AppMessage::Capture(CaptureMessage::AddMeetingMarker)),
     );
     let mut pills: Vec<Element<'static, AppMessage>> = vec![add.into()];
     // Read-only stamps (Tape Mode slice 3): display-only, the saved body

@@ -973,3 +973,43 @@ fn start_failure_pins_an_error_toast_and_resets_the_session() {
     assert_eq!(toast.tone, ToastTone::Error);
     assert!(toast.is_pinned());
 }
+
+#[test]
+fn duplicate_marker_while_paused_is_ignored() {
+    let mut state = boot();
+    state.meeting.open = true;
+    state.meeting.phase = MeetingPhase::Paused;
+    state.meeting.elapsed_ms = 9_000;
+    state.meeting.body.clear();
+
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AddMeetingMarker),
+    );
+    assert_eq!(state.meeting.body, "[00:09]");
+    assert!(state.meeting.marker_pulse_started.is_some());
+
+    let earlier_pulse = std::time::Instant::now() - std::time::Duration::from_millis(250);
+    state.meeting.marker_pulse_started = Some(earlier_pulse);
+
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AddMeetingMarker),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeModeHotkey),
+    );
+    state.meeting.elapsed_ms = 9_400;
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AddMeetingMarker),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeModeHotkey),
+    );
+
+    assert_eq!(state.meeting.body, "[00:09]");
+    assert_eq!(state.meeting.marker_pulse_started, Some(earlier_pulse));
+}

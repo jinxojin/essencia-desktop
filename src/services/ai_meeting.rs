@@ -85,6 +85,55 @@ pub fn parse_tape_kind(raw: &str) -> TapeKind {
     }
 }
 
+fn strip_markdown_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let body = after_open
+            .find('\n')
+            .map(|idx| &after_open[idx + 1..])
+            .unwrap_or(after_open);
+        body.trim_end().strip_suffix("```").unwrap_or(body).trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Parses one raw classifier reply into a [`TapeKind`]: accepts strict
+/// `{"kind": "..."}` JSON first, then falls back to bare-word replies
+/// (`"interview"`, ``"`lecture`"``, `"kind: general"`). Returns `None` for
+/// anything else.
+pub fn parse_tape_kind_reply(raw: &str) -> Option<TapeKind> {
+    if let Some(kind_str) = crate::integrations::ai::llm::extract_json_object(raw)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|val| val.get("kind")?.as_str().map(str::to_owned))
+    {
+        return Some(parse_tape_kind(&kind_str));
+    }
+    const PUNCT: &[char] = &['"', '\'', '`', '.', ',', ':', ';'];
+    let stripped = strip_markdown_fence(raw).trim().trim_matches(PUNCT).trim();
+    let lower = stripped.to_lowercase();
+    let candidate = if let Some(rest) = lower.strip_prefix("kind") {
+        let after_ws = rest.trim_start();
+        if let Some(val) = after_ws
+            .strip_prefix(':')
+            .or_else(|| after_ws.strip_prefix('='))
+        {
+            val.trim().trim_matches(PUNCT).trim()
+        } else {
+            lower.as_str()
+        }
+    } else {
+        lower.as_str()
+    };
+    match candidate {
+        "meeting" => Some(TapeKind::Meeting),
+        "lecture" => Some(TapeKind::Lecture),
+        "interview" => Some(TapeKind::Interview),
+        "general" => Some(TapeKind::General),
+        _ => None,
+    }
+}
+
 /// `[MM:SS]` for a meeting under an hour, `[H:MM:SS]` past it — the same
 /// shape as the recorder's duration label, so body markers and transcript
 /// stamps read identically (mirror of the whisper window formatter).
@@ -1541,6 +1590,36 @@ mod tests {
         assert_eq!(TapeKind::Interview.as_str(), "interview");
         assert_eq!(TapeKind::Meeting.as_str(), "meeting");
         assert_eq!(TapeKind::General.as_str(), "general");
+    }
+
+    #[test]
+    fn parse_tape_kind_accepts_bare_word_replies() {
+        assert_eq!(
+            parse_tape_kind_reply("interview"),
+            Some(TapeKind::Interview)
+        );
+        assert_eq!(
+            parse_tape_kind_reply("  Meeting.\n"),
+            Some(TapeKind::Meeting)
+        );
+        assert_eq!(parse_tape_kind_reply("`lecture`"), Some(TapeKind::Lecture));
+        assert_eq!(
+            parse_tape_kind_reply("kind: general"),
+            Some(TapeKind::General)
+        );
+        assert_eq!(
+            parse_tape_kind_reply("kind = interview"),
+            Some(TapeKind::Interview)
+        );
+        assert_eq!(
+            parse_tape_kind_reply("```text\nlecture\n```"),
+            Some(TapeKind::Lecture)
+        );
+        assert_eq!(
+            parse_tape_kind_reply(r#"{"kind":"meeting"}"#),
+            Some(TapeKind::Meeting)
+        );
+        assert_eq!(parse_tape_kind_reply("unknown"), None);
     }
 
     #[test]

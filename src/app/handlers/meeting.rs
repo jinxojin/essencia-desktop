@@ -42,7 +42,9 @@ fn drop_meeting_marker(state: &mut AppState) {
     if !state.meeting.recording_active() {
         return;
     }
-    meeting::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms);
+    if !meeting::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms) {
+        return;
+    }
     // The deck's marker glow envelope flashes on every marker that lands
     // (wall-clock pulse — it outlives a pause and keeps the frame gate
     // alive for its 800ms window).

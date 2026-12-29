@@ -231,12 +231,20 @@ pub fn format_marker_stamp(duration_ms: u64) -> String {
 /// the marker opens a fresh line (after a newline when the body already has
 /// content) and carries no label (Tape Mode slice 3 pure timestamp marker) —
 /// the overlay's read-only strip renders the stamps, so nothing is typed
-/// after them.
-pub fn insert_body_marker(body: &mut String, position_ms: u64) {
+/// after them. Returns `false` without mutating `body` when the formatted
+/// second is already marked.
+pub fn insert_body_marker(body: &mut String, position_ms: u64) -> bool {
+    if body_marker_stamps(body)
+        .iter()
+        .any(|&ms| ms / 1000 == position_ms / 1000)
+    {
+        return false;
+    }
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
     body.push_str(&format_marker_stamp(position_ms));
+    true
 }
 
 /// The `[MM:SS]` / `[H:MM:SS]` marker stamps in `body`, in order — bare
@@ -293,18 +301,30 @@ mod tests {
         // Tape Mode slice 3: a marker is a pure `[MM:SS]` line — no trailing
         // space, no label to type after it.
         let mut body = "notes".to_owned();
-        insert_body_marker(&mut body, 12_000);
+        assert!(insert_body_marker(&mut body, 12_000));
         assert_eq!(body, "notes\n[00:12]");
-        insert_body_marker(&mut body, 75_000);
+        assert!(insert_body_marker(&mut body, 75_000));
         assert_eq!(body, "notes\n[00:12]\n[01:15]");
         let mut empty = String::new();
-        insert_body_marker(&mut empty, 5_000);
+        assert!(insert_body_marker(&mut empty, 5_000));
         assert_eq!(empty, "[00:05]");
         // A legacy labelled line keeps its text; the new marker still opens
         // a fresh bare line.
         let mut legacy = "[00:12] kickoff\n".to_owned();
-        insert_body_marker(&mut legacy, 65_000);
+        assert!(insert_body_marker(&mut legacy, 65_000));
         assert_eq!(legacy, "[00:12] kickoff\n[01:05]");
+    }
+
+    #[test]
+    fn duplicate_second_marker_is_ignored() {
+        let mut body = String::new();
+        assert!(insert_body_marker(&mut body, 9_000));
+        assert_eq!(body, "[00:09]");
+        assert!(!insert_body_marker(&mut body, 9_400));
+        assert!(!insert_body_marker(&mut body, 9_000));
+        assert_eq!(body, "[00:09]");
+        assert!(insert_body_marker(&mut body, 10_000));
+        assert_eq!(body, "[00:09]\n[00:10]");
     }
 
     #[test]

@@ -13,10 +13,11 @@ use super::{
     bearer_header_value, capture_extraction_response_format, chat_payload, check_llm_health,
     complete_structured_json, extract_capture, extract_json_object, format_http_error,
     format_llm_health_detail, image_only_discarded_extraction, llm_auth_headers,
-    lock_text_only_extraction, parse_llm_json, parse_model_ids, parse_vision_json, redact_secret,
-    retriable_rejection, should_retry_text_only, sniff_image_mime, stage2_extraction,
-    strip_image_context_labels, tape_classify_payload, tape_classify_response_format,
-    user_references_visual, vision_gate_response_format, vision_gate_user_content,
+    lock_text_only_extraction, parse_llm_json, parse_model_ids, parse_tape_classify_body,
+    parse_vision_json, redact_secret, repair_unquoted_array_items, retriable_rejection,
+    should_retry_text_only, sniff_image_mime, stage2_extraction, strip_image_context_labels,
+    tape_classify_payload, tape_classify_response_format, user_references_visual,
+    vision_gate_response_format, vision_gate_user_content,
 };
 use crate::integrations::ai::{AiError, LlmExtraction};
 
@@ -1701,4 +1702,92 @@ fn tape_prompts_and_schemas_cover_all_four_kinds() {
         Some(EXTRACTION_JSON_SCHEMA)
     );
     assert_eq!(json_schema_for_system_prompt("custom"), None);
+}
+
+#[test]
+fn parse_tape_classify_body_accepts_bare_word_replies() {
+    let body_for = |content: &str| {
+        serde_json::json!({
+            "choices": [{ "message": { "content": content }, "finish_reason": "stop" }]
+        })
+        .to_string()
+    };
+    assert_eq!(
+        parse_tape_classify_body(&body_for("interview")).expect("bare interview"),
+        "interview"
+    );
+    assert_eq!(
+        parse_tape_classify_body(&body_for("  Meeting.\n")).expect("bare meeting"),
+        "meeting"
+    );
+    assert_eq!(
+        parse_tape_classify_body(&body_for("`lecture`")).expect("backtick lecture"),
+        "lecture"
+    );
+    assert_eq!(
+        parse_tape_classify_body(&body_for("kind: general")).expect("kind: general"),
+        "general"
+    );
+    assert_eq!(
+        parse_tape_classify_body(&body_for(r#"{"kind":"interview"}"#)).expect("json"),
+        "interview"
+    );
+    assert!(parse_tape_classify_body(&body_for("unknown")).is_err());
+}
+
+#[tokio::test]
+async fn complete_structured_json_repairs_unquoted_tags_array() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let raw = "```json\n{\n  \"title\": \"weekly student success meeting\",\n  \"overview\": \"Discussed attendance.\",\n  \"key_points\": [\"Check Friday absences\"],\n  \"open_items\": [],\n  \"highlights\": [],\n  \"tags\": [\n    attendance, health, student support, family issues\n  ],\n  \"tasks\": [\n    {\n      \"title\": \"Organize a pancake breakfast\",\n      \"due_text\": \"\"\n    }\n  ]\n}\n```";
+    let repaired = repair_unquoted_array_items(extract_json_object(raw).expect("json obj"));
+    let parsed_local: serde_json::Value =
+        serde_json::from_str(&repaired).expect("repaired local JSON");
+    assert_eq!(
+        parsed_local["tags"],
+        serde_json::json!(["attendance", "health", "student support", "family issues"])
+    );
+
+    let ok_body = serde_json::json!({
+        "choices": [{ "message": { "content": raw }, "finish_reason": "stop" }]
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let config = crate::integrations::ai::AiConfig {
+        llm_base_url: format!("http://{addr}/v1"),
+        ..crate::integrations::ai::AiConfig::default()
+    };
+    let value = complete_structured_json(
+        &config,
+        "reduce prompt",
+        &meeting_reduce_response_format(),
+        "merged text",
+        false,
+    )
+    .await
+    .expect("complete_structured_json repairs unquoted tags array");
+    assert_eq!(
+        value["tags"],
+        serde_json::json!(["attendance", "health", "student support", "family issues"])
+    );
+    assert_eq!(
+        value["tasks"],
+        serde_json::json!([{ "title": "Organize a pancake breakfast", "due_text": "" }])
+    );
 }

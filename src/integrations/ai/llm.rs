@@ -566,11 +566,15 @@ pub async fn complete_structured_json(
                     finish_reason.as_deref().unwrap_or("unknown")
                 ))
             })?;
-            // Grammar-less engines emit trailing commas before `}` / `]`;
-            // scrub them (outside strings) so serde_json still parses.
-            return serde_json::from_str(&strip_trailing_commas(candidate)).map_err(|err| {
-                AiError::Parse(format!("meeting JSON did not match the schema: {err}"))
-            });
+            // Grammar-less engines emit trailing commas before `}` / `]`
+            // and unquoted bare identifiers in arrays (e.g., Gemma 4 E2B
+            // `"tags": [attendance, health]`). Repair only as a fallback.
+            let cleaned = strip_trailing_commas(candidate);
+            return serde_json::from_str(&cleaned)
+                .or_else(|_| serde_json::from_str(&repair_unquoted_array_items(&cleaned)))
+                .map_err(|err| {
+                    AiError::Parse(format!("meeting JSON did not match the schema: {err}"))
+                });
         }
         if !retriable_rejection(status.as_u16()) {
             let err_body = response.text().await.unwrap_or_default();
@@ -640,7 +644,116 @@ fn strip_trailing_commas(input: &str) -> String {
     out
 }
 
-/// Tape Mode classifier generation cap (Tape Mode slice 1, mobile parity):
+/// Fallback repair for grammar-less engines (Gemma 4 E2B / LiteRT-LM)
+/// that emit unquoted bare identifiers inside JSON arrays such as
+/// `"tags": [attendance, health, student support]`. Only called when
+/// standard JSON parsing (after `strip_trailing_commas`) fails.
+fn repair_unquoted_array_items(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch != '[' {
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        let inner_start = i + 1;
+        let mut j = inner_start;
+        let mut bracket_depth = 1usize;
+        let mut brace_depth = 0usize;
+        let mut arr_in_str = false;
+        let mut arr_esc = false;
+        let mut commas = Vec::new();
+        let mut close_pos = None;
+        while j < bytes.len() {
+            let c = input[j..].chars().next().unwrap();
+            let c_len = c.len_utf8();
+            if arr_in_str {
+                if arr_esc {
+                    arr_esc = false;
+                } else if c == '\\' {
+                    arr_esc = true;
+                } else if c == '"' {
+                    arr_in_str = false;
+                }
+            } else {
+                match c {
+                    '"' => arr_in_str = true,
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth = brace_depth.saturating_sub(1),
+                    '[' => bracket_depth += 1,
+                    ']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            close_pos = Some(j);
+                            break;
+                        }
+                    }
+                    ',' if bracket_depth == 1 && brace_depth == 0 => commas.push(j),
+                    _ => {}
+                }
+            }
+            j += c_len;
+        }
+        let Some(end) = close_pos else {
+            out.push('[');
+            i += 1;
+            continue;
+        };
+        out.push('[');
+        let mut seg_start = inner_start;
+        let mut first = true;
+        for comma_idx in commas.into_iter().chain(std::iter::once(end)) {
+            let trimmed = input[seg_start..comma_idx].trim();
+            seg_start = comma_idx + 1;
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            if trimmed.starts_with('"')
+                || matches!(trimmed, "true" | "false" | "null")
+                || serde_json::from_str::<serde_json::Number>(trimmed).is_ok()
+            {
+                out.push_str(trimmed);
+            } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                out.push_str(&repair_unquoted_array_items(trimmed));
+            } else {
+                out.push_str(
+                    &serde_json::to_string(trimmed).unwrap_or_else(|_| format!("\"{trimmed}\"")),
+                );
+            }
+        }
+        out.push(']');
+        i = end + 1;
+    }
+    out
+}
 /// the reply is one JSON object holding one short word.
 const TAPE_CLASSIFY_MAX_TOKENS: u32 = 24;
 
@@ -688,23 +801,53 @@ fn tape_classify_payload(model: &str, user_text: &str, extended: bool) -> serde_
     payload
 }
 
-/// Parse one tape-classifier reply: strict JSON `{ "kind": ... }` with the
-/// raw `kind` string handed back for [`parse_tape_kind`] mapping.
+fn parse_bare_tape_kind(raw: &str) -> Option<&'static str> {
+    const PUNCT: &[char] = &['"', '\'', '`', '.', ',', ':', ';'];
+    let stripped = strip_markdown_fence(raw)
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches(PUNCT)
+        .trim();
+    let lower = stripped.to_lowercase();
+    let candidate = if let Some(rest) = lower.strip_prefix("kind") {
+        let after_ws = rest.trim_start();
+        if let Some(val) = after_ws
+            .strip_prefix(':')
+            .or_else(|| after_ws.strip_prefix('='))
+        {
+            val.trim().trim_matches(PUNCT).trim()
+        } else {
+            lower.as_str()
+        }
+    } else {
+        lower.as_str()
+    };
+    match candidate {
+        "meeting" => Some("meeting"),
+        "lecture" => Some("lecture"),
+        "interview" => Some("interview"),
+        "general" => Some("general"),
+        _ => None,
+    }
+}
+
+/// Parse one tape-classifier reply: strict JSON `{ "kind": ... }` first,
+/// falling back to bare-word replies (`"interview"`, ``"`lecture`"``,
+/// `"kind: general"`) emitted by grammar-less engines.
 fn parse_tape_classify_body(body: &str) -> Result<String, AiError> {
     let raw = completion_content(body)?.0;
-    let candidate = extract_json_object(&raw).ok_or_else(|| {
-        AiError::Parse("no JSON object found in the tape classify output".to_owned())
-    })?;
-    let value: serde_json::Value = serde_json::from_str(candidate).map_err(|err| {
-        AiError::Parse(format!(
-            "tape classify JSON did not match the schema: {err}"
-        ))
-    })?;
-    value
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| AiError::Parse("tape classify reply has no \"kind\"".to_owned()))
+    if let Some(kind) = extract_json_object(&raw)
+        .and_then(|candidate| serde_json::from_str::<serde_json::Value>(candidate).ok())
+        .and_then(|value| value.get("kind")?.as_str().map(str::to_owned))
+    {
+        return Ok(kind);
+    }
+    if let Some(bare) = parse_bare_tape_kind(&raw) {
+        return Ok(bare.to_owned());
+    }
+    Err(AiError::Parse(
+        "no JSON object or known kind found in the tape classify output".to_owned(),
+    ))
 }
 
 /// One tape-classifier chat call (Tape Mode slice 1): temperature 0.0 and a
@@ -1453,7 +1596,7 @@ fn is_valid_screen_type(raw: &str) -> bool {
     )
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let mut text = raw.trim();
     if let Some(stripped) = strip_think_block(text) {
         text = stripped;
