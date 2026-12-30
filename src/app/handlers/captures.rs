@@ -128,6 +128,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state);
             debug!("quick capture saved");
         }
         CaptureMessage::CaptureClipboard => {
@@ -192,6 +193,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = Some(id.clone());
+                super::reset_inspector_disclosure(state);
                 debug!("capture selected for inspector");
             }
         }
@@ -207,6 +209,10 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }
             state.image_lightbox = None;
             state.selected_capture = None;
+            super::reset_inspector_disclosure(state);
+        }
+        CaptureMessage::ToggleInspectorTranscript => {
+            state.inspector_transcript_expanded = !state.inspector_transcript_expanded;
         }
         CaptureMessage::ToggleTaskComplete(id) => {
             let mut toggled_status: Option<TaskStatus> = None;
@@ -483,6 +489,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
+                super::reset_inspector_disclosure(state);
             }
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
                 capture_id: id,
@@ -510,6 +517,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.trashed_captures.insert(0, trashed);
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
+                super::reset_inspector_disclosure(state);
             }
             cancel_inline_edit(state);
             close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
@@ -656,6 +664,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
+                super::reset_inspector_disclosure(state);
             }
             cancel_inline_edit(state);
             if state.trashed_captures.is_empty() {
@@ -711,6 +720,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 super::push_nav_history(state);
             }
             state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state);
             state.inline_edit.editing_capture_id = Some(id.clone());
             state.inline_edit.edit_title_draft = title;
             state.inline_edit.edit_body_draft = body;
@@ -1021,6 +1031,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state);
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: note,
@@ -1159,6 +1170,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state);
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: ai_text,

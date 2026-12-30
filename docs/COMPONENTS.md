@@ -370,8 +370,16 @@ width inside surface panels), so no single-row multi-column cramping:
   body, with raw marker lines stripped from the plain display
   (`body_without_marker_lines`) — the saved data keeps them verbatim;
   audio-less captures keep every line plain, never a dead seek pill.
-  Transcript blocks keep per-line seek chips (`marker_button_lines` →
-  `AudioSeekToMs`) only when the capture has local audio.
+  Legacy twin `[MM:SS]` lines in the same formatted second collapse to
+  the first (`dedup_body_markers`, display-only dedup), and the pill row
+  wraps with `vertical_spacing(spacing::XS)`.
+  The Summary group renders structured blocks (`parse_summary_blocks` →
+  `render_summary_blocks`): Tape Mode `Key decisions:`-style headings are
+  semibold primary ink, bullets hang under a muted `•` slot, plain prose
+  stays paragraphs. The transcript is a collapsed-by-default disclosure
+  row (`Show`/`Hide transcript` + chevron, `ToggleInspectorTranscript`);
+  per-line seek chips (`marker_button_lines` → `AudioSeekToMs`) render
+  only while expanded and only when the capture has local audio.
 - Footer states the persistence truth (`local SQLite · …` or session-only
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash

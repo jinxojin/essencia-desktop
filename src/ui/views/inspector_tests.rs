@@ -429,3 +429,239 @@ fn inspector_ai_action_button_gates_stop_and_process() {
     );
     let _element: Element<'_, AppMessage> = inspector(&idle, idle_capture);
 }
+
+/// Seeded voice capture with a local memo attached, for marker-pill tests.
+fn memo_capture() -> Capture {
+    let mut capture = boot_with_theme(ThemeMode::Light)
+        .captures
+        .into_iter()
+        .find(|c| c.id == "cap-voice-1")
+        .expect("cap-voice-1 seeded");
+    capture.audio_path = Some("/tmp/media/memo.wav".to_owned());
+    capture
+}
+
+#[test]
+fn parse_summary_blocks_splits_tape_structure() {
+    // Mobile parity: Tape Mode headings + bullets split into structured
+    // blocks; the intro prose stays one paragraph.
+    let blocks = parse_summary_blocks(
+        "A tape of the review.\n\nKey decisions:\n- Ship the beta\n- Freeze scope\n\nHighlights:\n• Zero regressions",
+    );
+    assert_eq!(
+        blocks,
+        vec![
+            SummaryBlock::Paragraph("A tape of the review.".to_owned()),
+            SummaryBlock::Heading("Key decisions:".to_owned()),
+            SummaryBlock::Bullet("Ship the beta".to_owned()),
+            SummaryBlock::Bullet("Freeze scope".to_owned()),
+            SummaryBlock::Heading("Highlights:".to_owned()),
+            SummaryBlock::Bullet("Zero regressions".to_owned()),
+        ]
+    );
+    // `* ` bullets strip their prefix too.
+    assert_eq!(
+        parse_summary_blocks("Decisions:\n* Ship it"),
+        vec![
+            SummaryBlock::Heading("Decisions:".to_owned()),
+            SummaryBlock::Bullet("Ship it".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn parse_summary_blocks_keeps_plain_and_multi_paragraph_summaries() {
+    assert_eq!(
+        parse_summary_blocks("One paragraph, no structure."),
+        vec![SummaryBlock::Paragraph(
+            "One paragraph, no structure.".to_owned()
+        )]
+    );
+    assert_eq!(
+        parse_summary_blocks("First para.\n\nSecond para."),
+        vec![
+            SummaryBlock::Paragraph("First para.".to_owned()),
+            SummaryBlock::Paragraph("Second para.".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn parse_summary_blocks_ignores_mid_sentence_colons_and_bold() {
+    // A mid-sentence colon, a **bold** line, and a colon line whose next
+    // non-blank line is prose all stay plain paragraphs (mobile parity).
+    assert_eq!(
+        parse_summary_blocks("We met: discussed.\n\n**Bold note**\n\nStill prose."),
+        vec![
+            SummaryBlock::Paragraph("We met: discussed.".to_owned()),
+            SummaryBlock::Paragraph("**Bold note**".to_owned()),
+            SummaryBlock::Paragraph("Still prose.".to_owned()),
+        ]
+    );
+    assert_eq!(
+        parse_summary_blocks("Note:\nstill prose, not bullets."),
+        vec![SummaryBlock::Paragraph(
+            "Note:\nstill prose, not bullets.".to_owned()
+        )]
+    );
+    // A custom short heading counts only when a bullet follows.
+    assert_eq!(
+        parse_summary_blocks("Decisions:\n- Ship it\n\nMore:\n- Also ship"),
+        vec![
+            SummaryBlock::Heading("Decisions:".to_owned()),
+            SummaryBlock::Bullet("Ship it".to_owned()),
+            SummaryBlock::Heading("More:".to_owned()),
+            SummaryBlock::Bullet("Also ship".to_owned()),
+        ]
+    );
+    // Bullet gate: never `**...**` markdown-bold lines.
+    assert!(is_summary_bullet_line("- item") && is_summary_bullet_line("• item"));
+    assert!(!is_summary_bullet_line("**bold**"));
+    // The six canonical headings match case-insensitively.
+    assert!(is_structured_summary_heading("KEY DECISIONS:", None));
+    assert!(is_structured_summary_heading("open items:", None));
+    assert!(is_structured_summary_heading("Key points:", None));
+    assert!(!is_structured_summary_heading(
+        "Random:",
+        Some("prose next")
+    ));
+}
+
+#[test]
+fn render_summary_blocks_constructs_for_every_block_kind() {
+    let blocks = parse_summary_blocks(
+        "Intro.\n\nKey decisions:\n- Ship it\n\nHighlights:\n• Zero regressions",
+    );
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let _column: Column<'_, AppMessage> = render_summary_blocks(mode, &blocks);
+    }
+}
+
+#[test]
+fn inspector_transcript_disclosure_defaults_collapsed_toggles_and_resets() {
+    // Default: collapsed at boot.
+    let mut state = boot_with_theme(ThemeMode::Light);
+    assert!(!state.inspector_transcript_expanded);
+    // Toggle flips the flag both ways.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleInspectorTranscript),
+    );
+    assert!(state.inspector_transcript_expanded);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleInspectorTranscript),
+    );
+    assert!(!state.inspector_transcript_expanded);
+    // Selecting a capture resets the disclosure to collapsed.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleInspectorTranscript),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-voice-1".to_owned())),
+    );
+    assert!(!state.inspector_transcript_expanded);
+    // Deselecting resets it too.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleInspectorTranscript),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeselectCapture),
+    );
+    assert!(!state.inspector_transcript_expanded);
+
+    // Both disclosure states render for a capture carrying a transcript.
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut themed = with_selection(mode, "cap-voice-1");
+        if let Some(capture) = themed.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+            capture.transcript = Some("[00:05] spoken line\nsecond line".to_owned());
+        }
+        {
+            let capture = app::selected_capture(&themed).unwrap();
+            let _collapsed: Element<'_, AppMessage> = inspector(&themed, capture);
+        }
+        update(
+            &mut themed,
+            AppMessage::Capture(CaptureMessage::ToggleInspectorTranscript),
+        );
+        assert!(themed.inspector_transcript_expanded);
+        {
+            let capture = app::selected_capture(&themed).unwrap();
+            let _expanded: Element<'_, AppMessage> = inspector(&themed, capture);
+        }
+    }
+}
+
+#[test]
+fn dedup_body_markers_keeps_first_per_formatted_stamp() {
+    // Mobile `inspectorDisplayMarkers` parity: twin `[MM:SS]` lines in the
+    // same formatted second collapse to the first (first wins), order is
+    // preserved, and non-marker lines never ride.
+    let body = "[00:12] Intro\nTalked about the plan.\n[00:12] Intro again\n[0:30] Second take\n[00:30] Second twin\n[01:05] Outro";
+    let markers = dedup_body_markers(body);
+    assert_eq!(
+        markers,
+        vec![
+            ("[00:12]".to_owned(), "Intro".to_owned(), 12_000),
+            ("[0:30]".to_owned(), "Second take".to_owned(), 30_000),
+            ("[01:05]".to_owned(), "Outro".to_owned(), 65_000),
+        ]
+    );
+    assert!(dedup_body_markers("plain prose, no markers").is_empty());
+}
+
+#[test]
+fn body_marker_pills_dedup_twins_and_gate_on_audio() {
+    let capture = memo_capture();
+    let body = "[00:12] Intro\n[00:12] Intro twin\n[01:05] Outro";
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pills =
+            body_marker_pills(mode, &capture, body).expect("seekable capture renders pills");
+        let _element: Element<'_, AppMessage> = pills;
+    }
+    // Audio-less captures never offer dead seek pills.
+    let mut silent = capture.clone();
+    silent.audio_path = None;
+    assert!(body_marker_pills(ThemeMode::Light, &silent, body).is_none());
+    // Marker-less bodies render no pill row.
+    assert!(body_marker_pills(ThemeMode::Light, &capture, "plain prose").is_none());
+}
+
+#[test]
+fn is_tape_capture_badges_tagged_voice_only() {
+    // Voice + canonical `tape` tag badges TAPE.
+    let mut tape = memo_capture();
+    tape.tags = vec!["tape".to_owned()];
+    assert!(is_tape_capture(&tape));
+    // Legacy `meeting` spelling stays read-compatible (trimmed, case-insensitive).
+    tape.tags = vec![" Meeting ".to_owned()];
+    assert!(is_tape_capture(&tape));
+    tape.tags = vec!["TAPE".to_owned()];
+    assert!(is_tape_capture(&tape));
+    // Plain voice without tape/meeting tags keeps its kind badge.
+    tape.tags = vec!["design".to_owned()];
+    assert!(!is_tape_capture(&tape));
+    tape.tags.clear();
+    assert!(!is_tape_capture(&tape));
+    // Typed captures never badge as tape whatever their tags.
+    let mut note = memo_capture();
+    note.kind = CaptureKind::Note;
+    note.tags = vec!["tape".to_owned()];
+    assert!(!is_tape_capture(&note));
+    // The TAPE badge renders through the inspector for tagged voice captures.
+    let mut state = boot_with_theme(ThemeMode::Dark);
+    if let Some(capture) = state.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+        capture.tags = vec!["tape".to_owned()];
+    }
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-voice-1".to_owned())),
+    );
+    let capture = app::selected_capture(&state).unwrap();
+    assert!(is_tape_capture(capture));
+    let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}

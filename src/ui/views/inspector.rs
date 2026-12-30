@@ -8,6 +8,7 @@
 //! screenshots show a clean unavailable-image panel when missing, and web
 //! links include one-click copy buttons.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use iced::ContentFit;
@@ -262,18 +263,18 @@ fn marker_button_lines(
 /// seek chip with nowhere to seek would lie) and its body carries at least
 /// one marker line. Bare `[MM:SS]` stamps and legacy `[MM:SS] label` lines
 /// both ride as time-only pills; tapping one seeks the loaded memo or
-/// opens it at the marker position.
+/// opens it at the marker position. Twin stamps in the same formatted
+/// second collapse to the first via [`dedup_body_markers`].
 fn body_marker_pills(
     mode: ThemeMode,
     capture: &Capture,
     body: &str,
 ) -> Option<Element<'static, AppMessage>> {
     capture.audio_path.as_ref()?;
-    let pills: Vec<Element<'static, AppMessage>> = body
-        .lines()
-        .filter_map(|line| {
-            let (stamp, _, position_ms) = parse_marker_line(line.trim())?;
-            Some(clickable_chip(
+    let pills: Vec<Element<'static, AppMessage>> = dedup_body_markers(body)
+        .into_iter()
+        .map(|(stamp, _, position_ms)| {
+            clickable_chip(
                 mode,
                 stamp,
                 false,
@@ -281,13 +282,38 @@ fn body_marker_pills(
                     capture_id: capture.id.clone(),
                     position_ms,
                 }),
-            ))
+            )
         })
         .collect();
     if pills.is_empty() {
         return None;
     }
-    Some(Row::with_children(pills).spacing(spacing::XS).wrap().into())
+    Some(
+        Row::with_children(pills)
+            .spacing(spacing::XS)
+            .wrap()
+            .vertical_spacing(spacing::XS)
+            .into(),
+    )
+}
+
+/// Display-only marker dedup (mobile `inspectorDisplayMarkers` parity):
+/// legacy pre-patch tapes can carry twin `[MM:SS]` lines in the same
+/// formatted second — the pill row keeps the first per formatted stamp
+/// (order-preserving `HashSet` guard) so twins never render twice, while
+/// the saved body keeps every line untouched (ADR-0111 invariant 1).
+fn dedup_body_markers(body: &str) -> Vec<(String, String, u64)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut markers: Vec<(String, String, u64)> = Vec::new();
+    for line in body.lines() {
+        let Some((stamp, rest, position_ms)) = parse_marker_line(line.trim()) else {
+            continue;
+        };
+        if seen.insert(format_mm_ss(position_ms)) {
+            markers.push((stamp, rest, position_ms));
+        }
+    }
+    markers
 }
 
 /// The body with its marker lines removed (mobile `bodyWithoutMarkerLines`
@@ -322,6 +348,178 @@ fn plain_body_lines(mode: ThemeMode, body: &str, size: f32) -> Column<'static, A
         )
     }
     column
+}
+
+/// One structured block of a capture summary (mobile inspector parity):
+/// Tape Mode summaries carry `Key decisions:`-style headings and
+/// `- `/`• `/`* ` bullets; plain prose summaries are paragraphs. Parsing
+/// is pure (no widget types) so the rules stay unit-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SummaryBlock {
+    Paragraph(String),
+    Heading(String),
+    Bullet(String),
+}
+
+/// The six canonical Tape Mode summary headings (mobile
+/// `TAPE_SUMMARY_HEADINGS` parity), matched case-insensitively.
+const TAPE_SUMMARY_HEADINGS: [&str; 6] = [
+    "key decisions:",
+    "key concepts:",
+    "key answers:",
+    "key points:",
+    "open items:",
+    "highlights:",
+];
+
+/// `- `, `• `, `* ` bullet lines — never `**...**` markdown-bold lines.
+fn is_summary_bullet_line(line: &str) -> bool {
+    if line.starts_with("**") {
+        return false;
+    }
+    line.starts_with("- ") || line.starts_with("• ") || line.starts_with("* ")
+}
+
+/// Structured-summary heading gate (mobile parity): the six Tape Mode
+/// headings match case-insensitively; any short 2..40-char line ending in
+/// `:` counts as a heading only when the next non-blank line is a bullet —
+/// a mid-sentence colon or a colon line followed by prose stays plain text.
+fn is_structured_summary_heading(line: &str, next_non_blank: Option<&str>) -> bool {
+    if TAPE_SUMMARY_HEADINGS
+        .iter()
+        .any(|heading| line.eq_ignore_ascii_case(heading))
+    {
+        return true;
+    }
+    line.chars().count() >= 2
+        && line.chars().count() <= 40
+        && !is_summary_bullet_line(line)
+        && line.ends_with(':')
+        && next_non_blank.is_some_and(is_summary_bullet_line)
+}
+
+/// Split a summary into structured blocks (mobile
+/// `parseInspectorSummaryBlocks` parity): blank lines flush paragraphs,
+/// heading lines stand alone, bullet lines strip their `- `/`• `/`* `
+/// prefix, and every other line joins into a `\n`-separated paragraph.
+fn parse_summary_blocks(summary: &str) -> Vec<SummaryBlock> {
+    let lines: Vec<&str> = summary.lines().map(str::trim).collect();
+    let mut blocks: Vec<SummaryBlock> = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
+    let flush_paragraph = |blocks: &mut Vec<SummaryBlock>, paragraph: &mut Vec<&str>| {
+        if !paragraph.is_empty() {
+            blocks.push(SummaryBlock::Paragraph(paragraph.join("\n")));
+            paragraph.clear();
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let next_non_blank = lines[index + 1..]
+            .iter()
+            .copied()
+            .find(|next| !next.is_empty());
+        if line.is_empty() {
+            flush_paragraph(&mut blocks, &mut paragraph);
+        } else if is_structured_summary_heading(line, next_non_blank) {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(SummaryBlock::Heading((*line).to_owned()));
+        } else if is_summary_bullet_line(line) {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            let text = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("• "))
+                .or_else(|| line.strip_prefix("* "))
+                .unwrap_or(line);
+            blocks.push(SummaryBlock::Bullet((*text).to_owned()));
+        } else {
+            paragraph.push(line);
+        }
+    }
+    flush_paragraph(&mut blocks, &mut paragraph);
+    blocks
+}
+
+/// Render parsed summary blocks with the mobile inspector typography
+/// (2026-12-30 handout): primary-ink paragraphs, semibold headings with a
+/// `SM` top gap (plus an `XS` tail gap so Heading -> Bullet never
+/// double-spaces), and hanging-indent bullets — a `14px` muted `•` slot
+/// with an `XS` gap before the text. The `•` glyph is covered by the
+/// bundled Geist OFL font.
+fn render_summary_blocks(mode: ThemeMode, blocks: &[SummaryBlock]) -> Column<'static, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut column = Column::new().width(Length::Fill);
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            SummaryBlock::Paragraph(content) => {
+                if index > 0 {
+                    column = column.push(Space::new().height(spacing::SM));
+                }
+                column = column.push(
+                    text(content.clone())
+                        .font(UI_FONT)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                );
+            }
+            SummaryBlock::Heading(content) => {
+                if index > 0 {
+                    column = column.push(Space::new().height(spacing::SM));
+                }
+                column = column.push(
+                    text(content.clone())
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::BODY)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                );
+                if index + 1 < blocks.len() {
+                    column = column.push(Space::new().height(spacing::XS));
+                }
+            }
+            SummaryBlock::Bullet(content) => {
+                let previous_is_heading =
+                    index > 0 && matches!(blocks[index - 1], SummaryBlock::Heading(_));
+                if index > 0 && !previous_is_heading {
+                    column = column.push(Space::new().height(spacing::XS));
+                }
+                column = column.push(
+                    Row::with_children(vec![
+                        container(
+                            text("•")
+                                .font(UI_FONT)
+                                .size(typography::BODY)
+                                .color(parse_hex(tokens.text_muted)),
+                        )
+                        .width(Length::Fixed(14.0))
+                        .into(),
+                        text(content.clone())
+                            .font(UI_FONT)
+                            .size(typography::BODY)
+                            .color(parse_hex(tokens.text_primary))
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .align_y(Alignment::Start)
+                    .spacing(spacing::XS)
+                    .width(Length::Fill),
+                );
+            }
+        }
+    }
+    column
+}
+
+/// Tape badge gate (mobile `isTapeCapture` parity): a voice capture tagged
+/// with the canonical `tape` tag (legacy `meeting` spelling stays
+/// read-compatible; trimmed, case-insensitive) badges `TAPE` in the
+/// Original group header. Typed captures never badge as tape whatever
+/// their tags.
+fn is_tape_capture(capture: &Capture) -> bool {
+    capture.kind == CaptureKind::Voice
+        && capture.tags.iter().any(|tag| {
+            let trimmed = tag.trim();
+            trimmed.eq_ignore_ascii_case("tape") || trimmed.eq_ignore_ascii_case("meeting")
+        })
 }
 
 /// The inspector body with spring-animated linked-task checkboxes driven by
@@ -468,6 +666,9 @@ pub fn inspector_with_motion<'a>(
     .width(Length::Fill);
 
     // Summary group — omitted when blank or merely repeating the header title.
+    // Structured rendering (mobile parity): Tape Mode `Key decisions:`-style
+    // headings and bullets parse into primary-ink blocks; plain prose stays
+    // one paragraph.
     let summary_trimmed = capture.summary.trim();
     let summary_card: Option<Element<'static, AppMessage>> =
         if !summary_trimmed.is_empty() && summary_trimmed != title_text.trim() {
@@ -476,12 +677,7 @@ pub fn inspector_with_motion<'a>(
                 "Summary",
                 None,
                 None,
-                text(summary_trimmed.to_owned())
-                    .font(UI_FONT)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill)
-                    .into(),
+                render_summary_blocks(mode, &parse_summary_blocks(&capture.summary)).into(),
             ))
         } else {
             None
@@ -562,7 +758,12 @@ pub fn inspector_with_motion<'a>(
             .into(),
         )
     } else {
-        let kind_badge = text(kind_title(capture.kind).to_uppercase())
+        let kind_badge_label = if is_tape_capture(capture) {
+            "TAPE".to_owned()
+        } else {
+            kind_title(capture.kind).to_uppercase()
+        };
+        let kind_badge = text(kind_badge_label)
             .font(MONO_FONT)
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
@@ -609,18 +810,54 @@ pub fn inspector_with_motion<'a>(
             && !transcript.trim().is_empty()
         {
             original_body = original_body.push(divider_subtle(mode));
+            // Collapsible transcript (mobile parity): collapsed by default,
+            // toggled by the disclosure row; the flag resets whenever the
+            // selected capture changes. Marker lines render only expanded.
+            let transcript_expanded = state.inspector_transcript_expanded;
             original_body = original_body.push(
-                text("Transcript")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary)),
+                button(
+                    owned_row(vec![
+                        text(if transcript_expanded {
+                            "Hide transcript"
+                        } else {
+                            "Show transcript"
+                        })
+                        .font(UI_FONT_SEMIBOLD)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill)
+                        .into(),
+                        svg_icon(
+                            pack,
+                            if transcript_expanded {
+                                UiIcon::ChevronDown
+                            } else {
+                                UiIcon::ChevronRight
+                            },
+                            false,
+                            14.0,
+                            parse_hex(tokens.text_muted),
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::XS)
+                    .width(Length::Fill),
+                )
+                .padding([spacing::XS, spacing::SM])
+                .width(Length::Fill)
+                .style(styles::list_row_button_style(mode, false))
+                .on_press(AppMessage::Capture(
+                    CaptureMessage::ToggleInspectorTranscript,
+                )),
             );
-            original_body = original_body.push(marker_button_lines(
-                mode,
-                capture,
-                transcript.trim(),
-                typography::SMALL,
-            ));
+            if transcript_expanded {
+                original_body = original_body.push(marker_button_lines(
+                    mode,
+                    capture,
+                    transcript.trim(),
+                    typography::SMALL,
+                ));
+            }
         }
         if let Some(duration) = &capture.audio_duration {
             let cue = if capture.audio_path.is_some() {

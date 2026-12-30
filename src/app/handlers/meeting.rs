@@ -323,6 +323,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 capture: Box::new(capture),
             }));
             state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state);
             state.meeting.reset();
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,

@@ -166,8 +166,9 @@ byte-compatible.
   checklist (overdue dates highlighted in red).
 - **Library + Detail Inspector** — capture kind filter chips with live counts
   (`All`, `Note`, `Voice`, `Screenshot`, `Web`), a 2-column masonry capture
-  grid, and a right-hand Detail Inspector (uppercase Doto summary, original
-  capture + kind-specific cues, **tag chips** that jump into tag search,
+  grid, and a right-hand Detail Inspector (structured summary blocks,
+  original capture + kind-specific cues — a `tape`/`meeting`-tagged voice
+  memo badges **TAPE** — **tag chips** that jump into tag search,
   extracted links, linked tasks, related captures, collection membership,
   delete, and a Local AI job button — **Stop** while the capture is queued or
   processing (cooperative cancellation, immediate idle reset, late output
@@ -218,7 +219,9 @@ byte-compatible.
   ("Local Tape processing fell back — kept transcript and markers.")
   reports the fallback; a completed pass stays quiet. In the inspector, the take's markers ride above the plain body
   as clickable seek pills (raw marker lines stripped from the display,
-  saved verbatim) and transcript stamps stay clickable seek buttons.
+  saved verbatim; twin stamps in one formatted second collapse to the
+  first) and the transcript hides behind a collapsed-by-default
+  `Show transcript` disclosure whose seek buttons appear only expanded.
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.

@@ -78,6 +78,7 @@ fn restore_nav_entry(state: &mut AppState, entry: NavEntry, effects: &mut Vec<Ap
     };
     state.selected_capture = next_capture;
     state.selected_collection = next_collection;
+    reset_inspector_disclosure(state);
     clear_pending_confirmations(state);
     if state.view == WorkspaceView::Settings {
         on_enter_settings_tab(state, state.settings_tab, effects);
@@ -94,6 +95,13 @@ fn clear_pending_confirmations(state: &mut AppState) {
     state.peer_sync.pending_unpair_device_id = None;
     state.peer_sync.vault_erase_armed = false;
     state.managed_ai.pending_delete_preset = None;
+}
+
+/// Reset the inspector's transcript disclosure whenever the selected capture
+/// changes (select, replace, or clear), so a freshly inspected capture never
+/// inherits the previous capture's expanded transcript (mobile parity).
+pub(super) fn reset_inspector_disclosure(state: &mut AppState) {
+    state.inspector_transcript_expanded = false;
 }
 
 /// Pure state transition returning any async [`AppEffect`]s to execute in
@@ -195,6 +203,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = None;
+                reset_inspector_disclosure(state);
                 debug!("navigated back from inspector");
             }
         }
@@ -335,6 +344,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = None;
+                reset_inspector_disclosure(state);
             }
         }
         AppMessage::HideSidebar => {
@@ -529,6 +539,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     && !state.captures.iter().any(|c| c.id == selected)
                 {
                     state.selected_capture = None;
+                    reset_inspector_disclosure(state);
                 }
                 state.selected_collection = state
                     .selected_collection
@@ -619,6 +630,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.collections.clear();
             state.selected_capture = None;
             state.selected_collection = None;
+            reset_inspector_disclosure(state);
             state.confirming_permanent_delete_id = None;
             state.confirming_collection_delete_id = None;
             state.search_overlay.local_search_capture_ids = None;

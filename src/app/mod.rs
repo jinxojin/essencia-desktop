@@ -213,6 +213,10 @@ pub enum CaptureMessage {
     SelectCapture(String),
     /// Clear the selected capture.
     DeselectCapture,
+    /// Toggle the inspector's collapsible transcript block (Show / Hide
+    /// transcript). The flag resets to collapsed whenever the selected
+    /// capture changes (select, replace, or clear).
+    ToggleInspectorTranscript,
     /// Toggle a task between completed and open (ignored when unknown).
     ToggleTaskComplete(String),
     /// Create a new manual collection with the given name.
@@ -1800,6 +1804,10 @@ pub struct AppState {
     pub captures: Vec<Capture>,
     /// Capture selected for the detail inspector, if any.
     pub selected_capture: Option<String>,
+    /// `true` while the inspector's collapsible transcript block is
+    /// expanded (`false` = collapsed default; reset whenever the selected
+    /// capture changes, mobile inspector parity).
+    pub inspector_transcript_expanded: bool,
     /// Tasks across upcoming, overdue, and completed.
     pub tasks: Vec<SpaceTask>,
     /// Events shown on the For-you view.
@@ -2020,6 +2028,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         load_state: ViewLoadState::Ready,
         captures: service.captures().into_iter().map(Capture::from).collect(),
         selected_capture: None,
+        inspector_transcript_expanded: false,
         tasks: service.tasks().into_iter().map(SpaceTask::from).collect(),
         events: service.events().into_iter().map(SpaceEvent::from).collect(),
         collections: service
