@@ -330,6 +330,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             let prior_turns = state.tape_ask.turns.clone();
             state.tape_ask.seq = seq;
             state.tape_ask.busy = true;
+            state.tape_ask.busy_started = Some(std::time::Instant::now());
             state.tape_ask.capture_id = Some(capture_id.clone());
             state.tape_ask.pending_question = Some(question.clone());
             state.tape_ask.draft.clear();
@@ -349,6 +350,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if state.tape_ask.busy {
                 state.tape_ask.seq = state.tape_ask.seq.wrapping_add(1);
                 state.tape_ask.busy = false;
+                state.tape_ask.busy_started = None;
                 state.tape_ask.pending_question = None;
                 effects.push(AppEffect::Ai(AiEffect::AiCancelTapeAsk));
             }

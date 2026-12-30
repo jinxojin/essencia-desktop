@@ -2133,6 +2133,9 @@ pub struct TapeAskState {
     pub draft: String,
     /// `true` while a generation request is in flight.
     pub busy: bool,
+    /// Wall-clock anchor for the animated `Thinking…` indicator; `None`
+    /// whenever settled (the animation only runs while [`Self::busy`]).
+    pub busy_started: Option<std::time::Instant>,
     /// Monotonic sequence number used to discard stale or cancelled replies.
     pub seq: u64,
     /// Capture id the active session belongs to.

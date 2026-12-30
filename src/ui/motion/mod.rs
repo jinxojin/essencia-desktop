@@ -51,14 +51,16 @@ pub const PRESS_SCALE: f32 = 0.97;
 /// memo playback (so `AiRuntime::live_audio_telemetry` advances the Detail
 /// Inspector scrub bar), an active managed-model download (so
 /// `AiRuntime::live_download_progress` animates the Essential Yellow bar),
-/// or any capture whose Local AI pipeline is still [`AI_PROCESSING_STATUS`]
-/// (driving the Essential Yellow activity badge). A settled, pulse-idle
-/// workspace returns `false` so the frame subscription self-releases back to
-/// 0% idle CPU.
+/// a Tape Ask question in flight (so the inspector's `Thinking…` indicator
+/// cycles its dots and breathes its pulse per frame), or any capture whose
+/// Local AI pipeline is still [`AI_PROCESSING_STATUS`] (driving the Essential
+/// Yellow activity badge). A settled, pulse-idle workspace returns `false` so
+/// the frame subscription self-releases back to 0% idle CPU.
 pub fn is_active_pulse(state: &AppState) -> bool {
     state.quick_capture.voice_mode != VoiceCaptureMode::Idle
         || (state.meeting.open && state.meeting.needs_animation_frame())
         || state.audio_playback.is_playing()
+        || state.tape_ask.busy
         || state.managed_ai.ai_download_active.is_some()
         || state.diarization_download_active.is_some()
         || state
@@ -1041,6 +1043,18 @@ mod tests {
         // Paused at rest with no pulse: the gate releases (0% idle CPU).
         state.meeting.phase = MeetingPhase::Paused;
         state.meeting.reel_velocity = 0.0;
+        assert!(!is_active_pulse(&state));
+    }
+
+    #[test]
+    fn tape_ask_busy_keeps_the_frame_stream_alive() {
+        let mut state = crate::app::boot();
+        // A settled Ask session never pulses the frame stream.
+        assert!(!is_active_pulse(&state));
+        state.tape_ask.busy = true;
+        // The animated `Thinking…` indicator needs the frame stream.
+        assert!(is_active_pulse(&state));
+        state.tape_ask.busy = false;
         assert!(!is_active_pulse(&state));
     }
 }

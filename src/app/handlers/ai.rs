@@ -301,6 +301,7 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 return effects;
             }
             state.tape_ask.busy = false;
+            state.tape_ask.busy_started = None;
             let pending_question = state.tape_ask.pending_question.take();
             match result {
                 Ok(reply) => {

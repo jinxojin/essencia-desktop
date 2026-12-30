@@ -80,10 +80,11 @@ pub fn inspector<'a>(state: &'a AppState, capture: &'a Capture) -> Element<'a, A
 }
 
 /// Inline voice memo player stacked in two rows for the 340px inspector:
-/// Row 1 the full-width seek slider, Row 2 the centered transport (`-10s`,
-/// pack-aware `Play`/`Pause` glyph button, `+10s`) balanced between a left
-/// fill space and the right-aligned monospace `MM:SS / MM:SS` timer. Falls
-/// back honestly when the audio file is missing and not currently loaded.
+/// Row 1 the full-width seek slider, Row 2 a symmetric three-zone row —
+/// the elapsed monospace `MM:SS` pinned far-left, the transport group
+/// (`-10s`, pack-aware `Play`/`Pause` glyph button, `+10s`) centered, and
+/// the total `MM:SS` pinned far-right (mobile parity). Falls back honestly
+/// when the audio file is missing and not currently loaded.
 fn voice_memo_player(
     mode: ThemeMode,
     pack: IconPack,
@@ -134,7 +135,10 @@ fn voice_memo_player(
             .unwrap_or_else(|| "00:00".to_owned())
     };
     Column::new()
-        .spacing(spacing::SM)
+        // Tightened row rhythm (2026-12-30 Pass 1.5): the seek rail and
+        // the controls row sit 2px apart — one cohesive block inside the
+        // 340px pane.
+        .spacing(2.0)
         .width(Length::Fill)
         .push(
             slider(0.0f32..=1.0f32, fraction, |fraction| {
@@ -146,7 +150,15 @@ fn voice_memo_player(
         )
         .push(
             Row::with_children(vec![
-                Space::new().width(Length::Fill).into(),
+                container(
+                    text(elapsed_label.clone())
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Start)
+                .into(),
                 Row::with_children(vec![
                     action_button(
                         mode,
@@ -191,7 +203,7 @@ fn voice_memo_player(
                 .spacing(spacing::XS)
                 .into(),
                 container(
-                    text(format!("{elapsed_label} / {total_label}"))
+                    text(total_label)
                         .font(MONO_FONT)
                         .size(typography::CAPTION)
                         .color(parse_hex(tokens.text_muted)),
@@ -778,6 +790,62 @@ fn tape_citation_chip_label(ms: u64, segments: &[crate::app::TapeSegmentData]) -
     }
 }
 
+/// Dot-cycle step for the busy `Thinking…` indicator: one dot advances
+/// every 400 ms (mobile-parity pulse cadence).
+const THINKING_DOT_STEP_MS: u64 = 400;
+
+/// Pure busy-indicator phase: cycles `Thinking.` → `Thinking..` →
+/// `Thinking...` one dot per [`THINKING_DOT_STEP_MS`], paired with a smooth
+/// cosine pulse alpha in `0.45..=1.0` (peak at each step boundary, trough
+/// mid-step) that drives the label's muted→primary ink interpolation.
+fn thinking_indicator_text(elapsed_ms: u64) -> (&'static str, f32) {
+    const DOTS: [&str; 3] = ["Thinking.", "Thinking..", "Thinking..."];
+    let step = (elapsed_ms / THINKING_DOT_STEP_MS) % 3;
+    let phase = (elapsed_ms % THINKING_DOT_STEP_MS) as f32 / THINKING_DOT_STEP_MS as f32
+        * std::f32::consts::TAU;
+    let pulse = 0.45 + 0.55 * 0.5 * (1.0 + phase.cos());
+    (DOTS[step as usize], pulse)
+}
+
+/// Vocabulary parity with mobile (2026-12-30 Pass 1.6): resetting a tape
+/// Ask session is `New`, never `Clear`.
+const TAPE_ASK_NEW_LABEL: &str = "New";
+/// Tooltip/label for the quiet under-answer Copy action.
+const TAPE_ASK_COPY_TOOLTIP: &str = "Copy answer";
+
+/// True once the tape Ask session holds a turn, answer, or error — gates
+/// the bottom `New` ghost button so it never shows on an empty session.
+fn tape_ask_has_chat(ask: &crate::app::TapeAskState) -> bool {
+    ask.answer.is_some() || !ask.turns.is_empty() || ask.error.is_some()
+}
+
+/// Copy action gate (2026-12-30 Pass 1.6): hidden while busy/streaming and
+/// for blank answers; only a settled non-blank answer can be copied.
+fn tape_ask_copy_available(busy: bool, answer: &str) -> bool {
+    !busy && !answer.trim().is_empty()
+}
+
+/// Quiet pack-aware Copy icon button under a settled tape answer.
+fn tape_ask_copy_button<'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    answer: String,
+) -> Element<'a, AppMessage> {
+    button_with_tooltip(
+        mode,
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::Copy,
+            false,
+            14.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::CopyToClipboard(answer)),
+        ),
+        TAPE_ASK_COPY_TOOLTIP,
+    )
+}
+
 /// The dedicated "Ask" inspector tab (ADR-0012 Slice 2 Option A): the
 /// grounded Q&A conversation in minimal chat grammar — right-aligned user
 /// bubbles above frameless assistant replies, a `Thinking…` line under the
@@ -789,6 +857,7 @@ fn tape_citation_chip_label(ms: u64, segments: &[crate::app::TapeSegmentData]) -
 /// Ask Vault tab.
 fn tape_ask_tab<'a>(
     mode: ThemeMode,
+    pack: IconPack,
     state: &'a AppState,
     capture: &'a Capture,
     playable: bool,
@@ -813,24 +882,41 @@ fn tape_ask_tab<'a>(
     // Turns history: every completed `(question, answer)` pair, oldest
     // first (capped at 3 by the handler) — the question rides as a user
     // bubble above the frameless answer.
-    for (question, answer) in &state.tape_ask.turns {
-        history = history.push(
-            Column::new()
-                .spacing(spacing::XS)
-                .width(Length::Fill)
-                .push(ask_user_bubble(mode, question.clone()))
-                .push(
-                    text(answer.clone())
-                        .font(UI_FONT)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary))
-                        .width(Length::Fill),
-                ),
-        );
+    let latest_answer = state.tape_ask.answer.as_deref();
+    let latest_answer_in_history = latest_answer.is_some()
+        && state
+            .tape_ask
+            .turns
+            .last()
+            .is_some_and(|(_, last)| Some(last.as_str()) == latest_answer);
+    let citations_attach_to_latest =
+        latest_answer.is_some() && !state.tape_ask.cited_timestamps_ms.is_empty();
+    let turns_len = state.tape_ask.turns.len();
+    for (index, (question, answer)) in state.tape_ask.turns.iter().enumerate() {
+        let is_latest_settled_turn = latest_answer_in_history && index + 1 == turns_len;
+        let copy_under_turn = tape_ask_copy_available(state.tape_ask.busy, answer)
+            && !(is_latest_settled_turn && citations_attach_to_latest);
+        let mut turn = Column::new()
+            .spacing(spacing::XS)
+            .width(Length::Fill)
+            .push(ask_user_bubble(mode, question.clone()))
+            .push(
+                text(answer.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+            );
+        if copy_under_turn {
+            turn = turn.push(tape_ask_copy_button(mode, pack, answer.clone()));
+        }
+        history = history.push(turn);
     }
-    // Live in-flight turn: the pending question bubble plus the
-    // left-aligned `Thinking…` line ride one spacing::XS column (matching
-    // the completed turns' intra-turn gap).
+    // Live in-flight turn: the pending question bubble plus the animated
+    // `Thinking…` line ride one spacing::XS column (matching the completed
+    // turns' intra-turn gap). The dots cycle and the label breathes between
+    // muted and primary ink only while busy — the settled form stays fully
+    // deterministic for snapshot tests.
     if state.tape_ask.busy {
         let mut live = Column::new().spacing(spacing::XS).width(Length::Fill);
         if let Some(question) = state
@@ -841,12 +927,19 @@ fn tape_ask_tab<'a>(
         {
             live = live.push(ask_user_bubble(mode, question.to_owned()));
         }
-        live = live.push(
-            text("Thinking…")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted)),
-        );
+        let elapsed_ms = state
+            .tape_ask
+            .busy_started
+            .map(|started| started.elapsed().as_millis())
+            .unwrap_or(0);
+        let (label, pulse) = thinking_indicator_text(elapsed_ms as u64);
+        live = live.push(text(label).font(MONO_FONT).size(typography::CAPTION).color(
+            styles::mix_colors(
+                parse_hex(tokens.text_muted),
+                parse_hex(tokens.text_primary),
+                pulse,
+            ),
+        ));
         history = history.push(live);
     }
     if let Some(answer) = state.tape_ask.answer.as_deref() {
@@ -857,57 +950,68 @@ fn tape_ask_tab<'a>(
             .turns
             .last()
             .is_some_and(|(_, last)| last == answer);
-        if !in_history {
-            history = history.push(
-                text(answer)
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_primary))
+        let has_rail = !state.tape_ask.cited_timestamps_ms.is_empty();
+        if !in_history || has_rail {
+            let mut latest = Column::new().spacing(spacing::XS).width(Length::Fill);
+            if !in_history {
+                latest = latest.push(
+                    text(answer)
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                );
+            }
+            if has_rail {
+                let segments = state
+                    .tape_segments
+                    .get(&capture.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let chips: Vec<Element<'a, AppMessage>> = state
+                    .tape_ask
+                    .cited_timestamps_ms
+                    .iter()
+                    .map(|&ms| {
+                        let label = tape_citation_chip_label(ms, segments);
+                        if playable {
+                            clickable_chip(
+                                mode,
+                                label,
+                                false,
+                                AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+                                    capture_id: capture.id.clone(),
+                                    position_ms: ms,
+                                    auto_play: false,
+                                }),
+                            )
+                        } else {
+                            text(label)
+                                .font(MONO_FONT)
+                                .size(typography::CAPTION)
+                                .color(parse_hex(tokens.text_muted))
+                                .into()
+                        }
+                    })
+                    .collect();
+                latest = latest.push(
+                    scrollable(
+                        Row::with_children(chips)
+                            .spacing(spacing::XS)
+                            .align_y(Alignment::Center),
+                    )
+                    .direction(ScrollDirection::Horizontal(styles::thin_scrollbar()))
+                    .style(styles::scrollable_style(mode))
                     .width(Length::Fill),
-            );
-        }
-        if !state.tape_ask.cited_timestamps_ms.is_empty() {
-            let segments = state
-                .tape_segments
-                .get(&capture.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let chips: Vec<Element<'a, AppMessage>> = state
-                .tape_ask
-                .cited_timestamps_ms
-                .iter()
-                .map(|&ms| {
-                    let label = tape_citation_chip_label(ms, segments);
-                    if playable {
-                        clickable_chip(
-                            mode,
-                            label,
-                            false,
-                            AppMessage::Capture(CaptureMessage::AudioSeekToMs {
-                                capture_id: capture.id.clone(),
-                                position_ms: ms,
-                                auto_play: false,
-                            }),
-                        )
-                    } else {
-                        text(label)
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into()
-                    }
-                })
-                .collect();
-            history = history.push(
-                scrollable(
-                    Row::with_children(chips)
-                        .spacing(spacing::XS)
-                        .align_y(Alignment::Center),
-                )
-                .direction(ScrollDirection::Horizontal(styles::thin_scrollbar()))
-                .style(styles::scrollable_style(mode))
-                .width(Length::Fill),
-            );
+                );
+            }
+            // Quiet Copy beneath the citation strip (or beneath the
+            // standalone answer when no citations attach); never shown
+            // while idle, busy, or for a blank answer (2026-12-30 Pass 1.6).
+            if tape_ask_copy_available(state.tape_ask.busy, answer) {
+                latest = latest.push(tape_ask_copy_button(mode, pack, answer.to_owned()));
+            }
+            history = history.push(latest);
         }
     }
     if let Some(err) = state.tape_ask.error.as_deref() {
@@ -919,8 +1023,8 @@ fn tape_ask_tab<'a>(
                 .width(Length::Fill),
         );
     }
-    // Question input bar: draft input + Ask/Stop, with Clear once a turn
-    // exists.
+    // Question input bar: draft input + Ask/Stop, with New once a chat
+    // exists (2026-12-30 Pass 1.6 vocabulary parity with mobile).
     let action_btn = if state.tape_ask.busy {
         action_button(
             mode,
@@ -947,14 +1051,11 @@ fn tape_ask_tab<'a>(
                 .width(Length::Fill),
         )
         .push(action_btn);
-    if state.tape_ask.answer.is_some()
-        || !state.tape_ask.turns.is_empty()
-        || state.tape_ask.error.is_some()
-    {
+    if tape_ask_has_chat(&state.tape_ask) {
         controls = controls.push(action_button(
             mode,
             ButtonVariant::Ghost,
-            "Clear",
+            TAPE_ASK_NEW_LABEL,
             Some(AppMessage::Capture(CaptureMessage::ClearTapeAsk)),
         ));
     }
@@ -1886,7 +1987,7 @@ pub fn inspector_with_motion<'a>(
         if let Some(path) = pinned_audio {
             shell = shell.push(
                 container(voice_memo_player(mode, pack, state, capture, path))
-                    .padding([spacing::SM, spacing::MD])
+                    .padding([spacing::XS, spacing::MD])
                     .width(Length::Fill),
             );
         }
@@ -1918,7 +2019,7 @@ pub fn inspector_with_motion<'a>(
                     .padding(spacing::XS)
                     .style(styles::segmented_capsule_track_style(mode)),
                 )
-                .padding([spacing::SM, spacing::MD])
+                .padding([spacing::XS, spacing::MD])
                 .width(Length::Fill),
             );
         }
@@ -1928,7 +2029,7 @@ pub fn inspector_with_motion<'a>(
     }
     let body: Element<'a, AppMessage> = match active_tab {
         InspectorTab::Overview => scroll.into(),
-        InspectorTab::Ask => tape_ask_tab(mode, state, capture, playable_audio.is_some()),
+        InspectorTab::Ask => tape_ask_tab(mode, pack, state, capture, playable_audio.is_some()),
     };
     shell
         .push(body)
