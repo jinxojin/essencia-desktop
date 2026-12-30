@@ -184,11 +184,18 @@ fn vision_gate_response_format() -> serde_json::Value {
 pub const TAPE_CLASSIFY_PROMPT: &str = r#"Classify one recording transcript into a single kind. Output ONLY one JSON object with key: "kind" (one of "meeting", "lecture", "interview", "general").
 
 RULES:
-- "meeting": a workplace, school, or project team sync, standup, postmortem, design review, or group planning session where teammates coordinate, decide, or assign work (including when teammates ask each other questions).
-- "lecture": one instructor, professor, or presenter teaching, explaining concepts, or giving a class, seminar, or workshop (including with an opening greeting, a brief audience question, or homework at the end).
-- "interview": a podcast, radio/journalism segment, job/hiring screen, user-research session, or fireside Q&A between an interviewer asking questions and one guest answering about their experience or views.
-- "general": solo voice memos, brainstorms, errands, journals, casual rambling, personal or service phone calls (e.g. landlord, clinic, support), music, and ambient sound.
-- Pick the single best kind. When unsure, choose "general"."#;
+- "meeting": a workplace, school, or project team sync, standup, postmortem, design review, or group planning session where teammates coordinate, decide, or assign work (even when teammates ask each other questions).
+- "lecture": one instructor, professor, or presenter teaching concepts to an audience in a class, seminar, or workshop (even with an opening greeting like "Good morning everyone", a brief audience question, or an assignment at the end).
+- "interview": a podcast, radio/journalism segment, job screen, user-research session, or fireside Q&A where a host or interviewer questions one guest about their experience or views.
+- "general": solo voice memos, personal brain dumps or solo project brainstorms, errands, journals, casual rambling, personal or service phone calls (e.g. home repair, clinic, support), music, and ambient sound.
+- Pick the single best kind. When unsure, choose "general".
+
+EXAMPLES (format and boundary guide only — NEVER copy words from EXAMPLES):
+"Alright team, sprint status — did QA clear the billing patch, and can Leo update the docs?" -> {"kind":"meeting"}
+"Good morning everyone, today we cover photosynthesis and how chloroplasts convert light into ATP. Question in the back?" -> {"kind":"lecture"}
+"Welcome to the show, Clara. What made you leave finance to open a ceramic studio?" -> {"kind":"interview"}
+"Late-night brain dump for my woodworking shelf: the pine brackets feel flimsy, maybe switch to thicker oak and hide the screws." -> {"kind":"general"}
+"Hi Sarah, my kitchen sink pipe has been dripping since morning, could the handyman stop by Tuesday?" -> {"kind":"general"}"#;
 
 /// JSON Schema for the tape classifier output (mobile parity).
 pub const TAPE_CLASSIFY_JSON_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["meeting","lecture","interview","general"]}}}"#;
@@ -234,11 +241,12 @@ pub const MEETING_MAP_PROMPT: &str = r#"Summarize one chunk of a long meeting tr
 
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
+- Voice: Write direct, factual notes. Never write "The user...", "The author...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
 - "summary": 1-2 concise sentences covering what this chunk decided or discussed. No preamble, no speaker labels.
 - "key_points": up to 4 concrete choices or plans agreed in this chunk (state outcomes directly, not "Proposed..."), empty array when none.
-- "open_items": up to 3 unresolved questions, blockers, or follow-ups, empty array when none.
-- "tasks": up to 4 concrete future actions assigned, requested ("can you..."), or agreed to do ("let's...", "we should...", "I'll...") — extract EVERY real follow-up even if already in "key_points". Return [] ONLY when no future action was agreed or requested — never turn past/completed actions or brainstorm ideas into tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- "open_items": up to 3 questions, blockers, or decisions explicitly left UNRESOLVED in this chunk, [] when none — never invent questions or list items already answered.
+- "tasks": up to 4 concrete future actions assigned, requested ("can you..."), or agreed to do ("let's...", "we should...", "I'll...") — extract EVERY real follow-up even if already in "key_points". Write each task "title" as a concrete verb-first action (if a person is named, write "Name: action" — NEVER output just a person's name, repeat the name twice, or write the literal word "Owner" or a timestamp). Return [] ONLY when no future action was agreed or requested — never turn past/completed actions or brainstorm ideas into tasks. "due_text": ONLY when a real day, date, or time is explicitly spoken in this chunk (short 1-4 word time phrase only, never the task action; omit/null if none — NEVER invent "tomorrow", "next week", "next meeting", or durations, and never copy recording timestamps).
 - When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
@@ -248,11 +256,12 @@ const TAPE_MAP_LECTURE_PROMPT: &str = r#"Summarize one chunk of a long lecture t
 
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
+- Voice: Write direct, factual study notes. Never write "The speaker...", "The user...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
 - "summary": 1-2 concise sentences covering what this chunk taught or explained. No preamble, no speaker labels.
-- "key_points": up to 4 key concepts, definitions, and facts taught in this chunk, empty array when none.
-- "open_items": up to 3 unresolved questions or unclear points, empty array when none.
-- "tasks": explicit homework, readings, problem sets, lab assignments, practical exercises, or uploads assigned to listeners — extract them even if already mentioned in "key_points". Return [] ONLY when no assignment or exercise was given — never invent study or analysis tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- "key_points": up to 4 key concepts, definitions, and facts taught in this chunk (not homework/assignments), empty array when none.
+- "open_items": usually []. Include an item (up to 3) ONLY if the instructor or a student explicitly leaves a question unanswered in this chunk — never invent study or follow-up questions.
+- "tasks": usually []. Extract a task ONLY when the instructor explicitly assigns homework, reading, a problem set, lab, or hands-on practice/submission exercise for listeners to complete or bring — extract it even if mentioned elsewhere. Never invent study or analysis tasks. "due_text": ONLY when a real day, date, or time is explicitly spoken in this chunk (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent deadlines or copy recording timestamps).
 - When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
@@ -262,11 +271,12 @@ const TAPE_MAP_INTERVIEW_PROMPT: &str = r#"Summarize one chunk of a long intervi
 
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
+- Voice: Write direct, factual notes using the guest's name when known. Never write "The user..." or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
 - "summary": 1-2 concise sentences covering what this chunk asked or answered. No preamble, no speaker labels.
 - "key_points": up to 4 key answers, positions, and claims stated in this chunk, empty array when none.
-- "open_items": up to 3 unresolved questions, disagreements, or follow-ups, empty array when none.
-- "tasks": concrete follow-ups explicitly promised during the conversation (including closing promises like sending an email or voucher) — extract them even if already in "key_points". Return [] ONLY when no follow-up was promised — never turn past stories, opinions, or general advice into tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- "open_items": usually []. Include an item (up to 3) ONLY if a question or disagreement is explicitly left unanswered in this chunk — never copy answered interview questions or invent follow-up questions.
+- "tasks": usually []. Never turn a guest's advice, tips, past work, opinions, or recommendations to listeners into tasks. Extract a task ONLY when the host or guest explicitly promises a concrete personal follow-up action between themselves after the conversation, even if mentioned in "key_points". "due_text": ONLY when a real day, date, or time is explicitly spoken in this chunk (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent deadlines or copy recording timestamps).
 - When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
@@ -276,11 +286,12 @@ const TAPE_MAP_GENERAL_PROMPT: &str = r#"Summarize one chunk of a long recording
 
 RULES:
 - Language: Write every field in the SAME language as the chunk. Never translate.
+- Voice: Write direct, factual notes. Never write "The speaker...", "The user...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as spoken. Never invent facts, times, or actions.
 - "summary": 1-2 concise sentences covering what this chunk discussed. No preamble, no speaker labels.
 - "key_points": up to 4 main points covered in this chunk, empty array when none.
-- "open_items": up to 3 unresolved questions, blockers, or follow-ups, empty array when none.
-- "tasks": up to 4 concrete personal errands, bills, messages, appointments, or reminders ("need to...", "remember to...", "remind me...", "I'll...") — extract EVERY real personal action even if undated or already in "key_points". Return [] ONLY for pure brainstorms or reflections — never invent tasks. "due_text" ONLY when a real date, day, or clock time is stated in this chunk (never recording timestamps like "00:15" or guessed dates).
+- "open_items": up to 3 questions, blockers, or checks explicitly left UNRESOLVED in this chunk, [] when none — never invent questions.
+- "tasks": Return [] for brainstorms or creative/product/game design ideas ("what if...", "maybe...", "we could...") — never turn hypothetical ideas into "Implement/Design/Develop" tasks. Otherwise, extract up to 4 concrete real-life errands, bills, calls, messages, appointments, or reminders the speaker commits to doing ("need to...", "remember to...", "I'll..."), writing each "title" as a verb phrase (never just a place or name) and combining multi-item shopping or packing lists into one errand; extract EVERY real commitment even if undated or already in "key_points". "due_text": ONLY when a real day, date, or time is explicitly spoken in this chunk (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent "tomorrow", "next session", "night", or durations, and never copy recording timestamps).
 - When the chunk starts with "Marked moments:", treat those timestamps as silent importance hints only — weight them in "summary" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field.
 - Ignore filler, small talk, and transcription noise."#;
 
@@ -294,63 +305,67 @@ pub const MEETING_MAP_JSON_SCHEMA: &str = r#"{"type":"object","additionalPropert
 /// prose. Kept as the Meeting variant of [`tape_reduce_prompt`] for
 /// backward-compatible callers; `key_decisions` became `key_points`.
 /// Mirrors the mobile `prompt.rs` text verbatim.
-pub const MEETING_REDUCE_PROMPT: &str = r#"Merge the per-chunk notes of one long meeting into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
+pub const MEETING_REDUCE_PROMPT: &str = r#"Distill one meeting (transcript or per-chunk notes) into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
 
 RULES:
-- Language: Write every field in the SAME language as the notes. Never translate.
+- Language: Write every field in the SAME language as the input. Never translate.
+- Voice: Write direct, factual notes. Never write "The user...", "The author...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different decisions into one.
-- "title": short sentence-case phrase (2-6 words, no ending period) naming the meeting's main subject.
+- "title": short capitalized phrase (2-6 words, no ending period) naming the meeting's main subject.
 - "overview": 2-3 concise sentences of plain prose summarizing the whole meeting (no section headers, bullet lists, or field labels inside overview).
 - "key_points": up to 5 concise, deduplicated concrete decisions or agreed plans, most important first; state each outcome directly (e.g. "Organize X to achieve Y", not "Proposed X" or "Suggested X").
 - "highlights": up to 3 notable quotes, numbers, or outcomes NOT already in "key_points" (empty array when none).
-- "open_items": up to 3 unresolved questions, blockers, or follow-ups NOT already in "key_points" or "tasks" (empty array when none).
+- "open_items": up to 3 questions, blockers, or decisions explicitly left UNRESOLVED and NOT already in "key_points" or "tasks". Return [] when none — never invent questions or placeholder text.
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": up to 6 deduplicated concrete future actions assigned, requested ("can you..."), or agreed to do ("let's...", "we should...", "I'll..."); keep a stated owner as an "Owner: action" prefix. Extract EVERY real follow-up even if already stated in "key_points". Return [] ONLY when no future action was agreed or requested — never turn past/completed actions, observations, or brainstorm ideas into tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- "tasks": up to 6 deduplicated concrete future actions assigned, requested ("can you..."), or agreed to do ("let's...", "we should...", "I'll...") — keep all concrete tasks from the input and extract EVERY real follow-up even if already in "key_points". Write each task "title" as a concrete verb-first action (if a person is named, write "Name: action" — NEVER output just a person's name, repeat the name twice, or write the literal word "Owner" or a timestamp). Return [] ONLY when no future action was agreed or requested — never turn past/completed actions, observations, or brainstorm ideas into tasks. "due_text": ONLY when a real day, date, or time is explicitly stated in the input (short 1-4 word time phrase only, never the task action; omit/null if none — NEVER invent "tomorrow", "next week", "next meeting", or durations, and never copy recording timestamps).
 - When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// Lecture Reduce variant of [`MEETING_REDUCE_PROMPT`].
-const TAPE_REDUCE_LECTURE_PROMPT: &str = r#"Merge the per-chunk notes of one long lecture into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
+const TAPE_REDUCE_LECTURE_PROMPT: &str = r#"Distill one lecture (transcript or per-chunk notes) into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
 
 RULES:
-- Language: Write every field in the SAME language as the notes. Never translate.
+- Language: Write every field in the SAME language as the input. Never translate.
+- Voice: Write direct, factual study notes. Never write "The speaker...", "The user...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different points into one.
-- "title": short sentence-case phrase (2-6 words, no ending period) naming the lecture's main subject.
+- "title": short capitalized phrase (2-6 words, no ending period) naming the lecture's main subject.
 - "overview": 2-3 concise sentences of plain prose summarizing the whole lecture (no section headers, bullet lists, or field labels inside overview).
-- "key_points": up to 5 concise, deduplicated key concepts, most important first.
+- "key_points": up to 5 concise, deduplicated key concepts taught (not homework/assignments), most important first.
 - "highlights": up to 3 notable quotes, numbers, or examples NOT already in "key_points" (empty array when none).
-- "open_items": up to 3 unresolved questions or follow-ups NOT already in "key_points" (empty array when none).
+- "open_items": usually []. Include an item (up to 3) ONLY if the instructor or a student explicitly left a question unanswered — never invent study/follow-up questions or write placeholder text.
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": explicit homework, readings, problem sets, lab assignments, practical exercises, or uploads assigned to listeners — extract them even if already stated in "key_points". Return [] ONLY when no assignment or exercise was given — never invent study or analysis tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- "tasks": usually []. Extract a task ONLY when the instructor explicitly assigns homework, reading, a problem set, lab, or hands-on practice/submission exercise for listeners to complete or bring (often given near the end of the lecture) — extract it even if mentioned elsewhere. Never invent study or analysis tasks. "due_text": ONLY when a real day, date, or time is explicitly stated in the input (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent deadlines or copy recording timestamps).
 - When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// Interview Reduce variant of [`MEETING_REDUCE_PROMPT`].
-const TAPE_REDUCE_INTERVIEW_PROMPT: &str = r#"Merge the per-chunk notes of one long interview into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
+const TAPE_REDUCE_INTERVIEW_PROMPT: &str = r#"Distill one interview (transcript or per-chunk notes) into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
 
 RULES:
-- Language: Write every field in the SAME language as the notes. Never translate.
+- Language: Write every field in the SAME language as the input. Never translate.
+- Voice: Write direct, factual notes using the guest's name when known. Never write "The user..." or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different answers into one.
-- "title": short sentence-case phrase (2-6 words, no ending period) naming the interview's main subject.
+- "title": short capitalized phrase (2-6 words, no ending period) naming the interview's main subject.
 - "overview": 2-3 concise sentences of plain prose summarizing the whole interview (no section headers, bullet lists, or field labels inside overview).
 - "key_points": up to 5 concise, deduplicated key answers and positions, most important first.
 - "highlights": up to 3 notable quotes, numbers, or claims NOT already in "key_points" (empty array when none).
-- "open_items": up to 3 unresolved questions, disagreements, or follow-ups NOT already in "key_points" (empty array when none).
+- "open_items": usually []. Include an item (up to 3) ONLY if a question or disagreement was explicitly left unanswered — never copy answered interview questions, invent follow-up questions, or write placeholder text.
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": concrete follow-ups explicitly promised during the conversation (including closing promises like sending an email or voucher); keep a stated owner as an "Owner: action" prefix. Extract them even if already stated in "key_points". Return [] ONLY when no follow-up was promised — never turn past stories, opinions, or general advice into tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- "tasks": usually []. Never turn a guest's advice, tips, past work, opinions, or recommendations to listeners into tasks. Extract a task ONLY when the host or guest explicitly promises a concrete personal follow-up action between themselves after the conversation, even if already in "key_points" (never write the literal word "Owner" or a timestamp). "due_text": ONLY when a real day, date, or time is explicitly stated in the input (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent deadlines or copy recording timestamps).
 - When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// General Reduce variant of [`MEETING_REDUCE_PROMPT`].
-const TAPE_REDUCE_GENERAL_PROMPT: &str = r#"Merge the per-chunk notes of one long recording into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
+const TAPE_REDUCE_GENERAL_PROMPT: &str = r#"Distill one recording (transcript or per-chunk notes) into a single record. Output ONLY one JSON object with keys: "title", "overview", "key_points", "highlights", "open_items", "tags", "tasks" (array of {"title", "due_text"}).
 
 RULES:
-- Language: Write every field in the SAME language as the notes. Never translate.
+- Language: Write every field in the SAME language as the input. Never translate.
+- Voice: Write direct, factual notes. Never write "The speaker...", "The user...", or "This recording...".
 - Accuracy: Keep names, numbers, codes, dates, and URLs exactly as written. Never invent facts, times, or actions, and never merge two different points into one.
-- "title": short sentence-case phrase (2-6 words, no ending period) naming the recording's main subject.
+- "title": short capitalized phrase (2-6 words, no ending period) naming the recording's main subject.
 - "overview": 2-3 concise sentences of plain prose summarizing the whole recording (no section headers, bullet lists, or field labels inside overview).
 - "key_points": up to 5 concise, deduplicated main points, most important first.
 - "highlights": up to 3 notable quotes, numbers, or outcomes NOT already in "key_points" (empty array when none).
-- "open_items": up to 3 unresolved questions, blockers, or follow-ups NOT already in "key_points" or "tasks" (empty array when none).
+- "open_items": up to 3 questions, blockers, or checks explicitly left UNRESOLVED and NOT already in "key_points" or "tasks". Return [] when none — never invent questions or placeholder text.
 - "tags": 2-4 lowercase topical words. No dates, weekday names, or clock times.
-- "tasks": up to 6 deduplicated concrete personal errands, bills, messages, appointments, or reminders ("need to...", "remember to...", "remind me...", "I'll..."), keeping a stated owner as an "Owner: action" prefix when applicable. Extract EVERY real personal action even if undated or already stated in "key_points". Return [] ONLY for pure brainstorms or reflections — never invent tasks. "due_text" ONLY when a real date, day, or clock time is stated (omit if none; never recording timestamps like "00:15", long sentences, or guessed dates).
+- "tasks": Return [] for brainstorms or creative/product/game design ideas ("what if...", "maybe...", "we could...") — never turn hypothetical ideas into "Implement/Design/Develop" tasks. Otherwise, extract up to 6 deduplicated concrete real-life errands, bills, calls, messages, appointments, or reminders the speaker commits to doing ("need to...", "remember to...", "I'll..."), writing each "title" as a verb phrase (never just a place or name) and combining multi-item shopping or packing lists into one errand; extract EVERY real commitment even if undated or already in "key_points" (never write the literal word "Owner" or a timestamp). "due_text": ONLY when a real day, date, or time is explicitly stated in the input (short 1-4 word phrase, no verbs; omit/null if none — NEVER invent "tomorrow", "next session", "night", or durations, and never copy recording timestamps).
 - When the input contains "Marked moments:", treat those timestamps as silent importance hints only — weight them in "overview" and "key_points", and NEVER quote "Marked moments:" or copy any "[MM:SS]" timestamp into any field."#;
 
 /// JSON Schema for the Reduce stage output (shared by all four tape kinds,
