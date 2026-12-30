@@ -1294,9 +1294,79 @@ fn has_hallucinated_year(due: &str, transcript: &str) -> bool {
     false
 }
 
-/// Tape Mode Guard C: deduplicates candidates, strips leading `"due:"` /
-/// `"due "`, drops prose/marker/recording-timestamp/hallucinated-year
-/// `due_text` values to `None`, and caps the list at [`MAX_TAPE_TASKS`].
+const PLACEHOLDER_TASK_TITLES: &[&str] = &[
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "nil",
+    "nothing",
+    "no task",
+    "no tasks",
+    "no action",
+    "no actions",
+    "no action items",
+    "no follow-up",
+    "no follow-ups",
+    "no assignments",
+    "no homework",
+    "none explicitly stated",
+    "none identified",
+    "none mentioned",
+];
+
+fn trim_task_title_start(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '—'))
+}
+
+fn trim_task_title_edges(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '—'))
+}
+
+fn scrub_tape_task_title(raw: &str) -> String {
+    let no_stamps = strip_inline_timestamps(raw);
+    let collapsed = no_stamps.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = trim_task_title_start(&collapsed);
+    loop {
+        if s.len() >= 5 && s.is_char_boundary(5) && s[..5].eq_ignore_ascii_case("owner") {
+            let after = &s[5..];
+            if let Some(rest) = after.strip_prefix(':') {
+                s = trim_task_title_start(rest);
+                continue;
+            }
+            if after.starts_with(' ') {
+                let after_ws = after.trim_start();
+                if let Some(rest) = after_ws
+                    .strip_prefix(':')
+                    .or_else(|| after_ws.strip_prefix('-'))
+                    .or_else(|| after_ws.strip_prefix('—'))
+                {
+                    s = trim_task_title_start(rest);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    trim_task_title_edges(s).to_owned()
+}
+
+fn is_placeholder_task_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    let norm = lower.trim_end_matches(['.', '!', '?']).trim();
+    norm.is_empty()
+        || PLACEHOLDER_TASK_TITLES.contains(&norm)
+        || norm.starts_with("no tasks ")
+        || norm.starts_with("no action items ")
+        || norm.starts_with("no follow-ups ")
+        || norm.starts_with("none ")
+}
+
+/// Tape Mode Guard C: scrubs stray inline timestamps and literal `"Owner:"`
+/// prefixes, drops placeholder/empty titles, deduplicates candidates, strips
+/// leading `"due:"` / `"due "`, drops prose/marker/recording-timestamp/
+/// hallucinated-year `due_text` values to `None`, and caps the list at
+/// [`MAX_TAPE_TASKS`].
 pub fn sanitize_tape_tasks(
     candidates: &[ExtractedTaskCandidate],
     transcript: &str,
@@ -1353,12 +1423,16 @@ pub fn sanitize_tape_tasks(
     let mut seen_tokens: Vec<HashSet<String>> = Vec::new();
 
     for candidate in dedupe_task_candidates(candidates) {
+        let title = scrub_tape_task_title(&candidate.title);
+        if is_placeholder_task_title(&title) {
+            continue;
+        }
         let cleaned_due = candidate.due_text.as_deref().and_then(sanitize_due);
-        let norm = normalize_for_dedup(&candidate.title);
+        let norm = normalize_for_dedup(&title);
         if norm.is_empty() {
             continue;
         }
-        let tokens = content_tokens(&candidate.title);
+        let tokens = content_tokens(&title);
 
         let dup_idx = seen_norm.iter().position(|prev| prev == &norm).or_else(|| {
             if tokens.len() < 3 {
@@ -1380,7 +1454,7 @@ pub fn sanitize_tape_tasks(
         seen_norm.push(norm);
         seen_tokens.push(tokens);
         out.push(ExtractedTaskCandidate {
-            title: candidate.title,
+            title,
             due_text: cleaned_due,
         });
         if out.len() >= MAX_TAPE_TASKS {
@@ -2007,6 +2081,46 @@ mod tests {
         assert_eq!(out[5].due_text.as_deref(), Some("2027-02-06"));
         assert_eq!(out[6].due_text, None, "marker 00:44 dropped");
         assert_eq!(out[7].due_text, None, "marker 1:20 dropped");
+    }
+
+    #[test]
+    fn sanitize_tape_tasks_drops_placeholders_and_strips_owner_and_timestamps() {
+        let candidates = vec![
+            ExtractedTaskCandidate {
+                title: "None".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "N/A".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "No action items.".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "No tasks were assigned.".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "Owner: [00:15] - Confirm timeline".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "Owner: [00:44]".to_owned(),
+                due_text: None,
+            },
+            ExtractedTaskCandidate {
+                title: "Maya: lower statement timeout".to_owned(),
+                due_text: Some("tomorrow".to_owned()),
+            },
+        ];
+        let out = sanitize_tape_tasks(&candidates, "", &[]);
+        let titles: Vec<&str> = out.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Confirm timeline", "Maya: lower statement timeout"]
+        );
     }
 
     #[test]
