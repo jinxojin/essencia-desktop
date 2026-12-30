@@ -27,8 +27,7 @@ use iced::widget::{Column, Row, Space, button, column, container, row, text, tex
 use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
 
-const DOWNLOAD_BAR_HEIGHT: f32 = 7.0;
-const DOWNLOAD_BAR_PORTIONS: u16 = 200;
+use super::download_progress_bar;
 
 /// The four curated package tiers, in card order.
 const PRESET_TIERS: [ModelPreset; 4] = [
@@ -212,46 +211,6 @@ fn format_bytes(bytes: u64) -> String {
 /// Total installed model bytes across the probed curated presets.
 fn total_installed_bytes(presets: &[PresetStatusSummary]) -> u64 {
     presets.iter().map(|entry| entry.installed_size_bytes).sum()
-}
-
-/// Clean Essential Yellow streaming-model download bar.
-fn download_progress_bar(mode: ThemeMode, fraction: f32) -> Element<'static, AppMessage> {
-    let filled = ((fraction.clamp(0.0, 1.0) * DOWNLOAD_BAR_PORTIONS as f32).round() as u16)
-        .min(DOWNLOAD_BAR_PORTIONS);
-    let remaining = DOWNLOAD_BAR_PORTIONS - filled;
-    let mut children: Vec<Element<'static, AppMessage>> = Vec::new();
-    let inner_height = (DOWNLOAD_BAR_HEIGHT - 1.0).max(4.0);
-    if filled > 0 {
-        children.push(
-            container(
-                Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fixed(inner_height)),
-            )
-            .width(Length::FillPortion(filled))
-            .height(Length::Fixed(inner_height))
-            .style(styles::download_progress_fill_style(mode))
-            .into(),
-        );
-    }
-    if remaining > 0 {
-        children.push(
-            container(
-                Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fixed(inner_height)),
-            )
-            .width(Length::FillPortion(remaining))
-            .height(Length::Fixed(inner_height))
-            .into(),
-        );
-    }
-    container(Row::with_children(children))
-        .width(Length::Fill)
-        .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT + 1.0))
-        .padding(1.0)
-        .style(styles::download_progress_track_style(mode))
-        .into()
 }
 
 /// One compact mono caption readout line.

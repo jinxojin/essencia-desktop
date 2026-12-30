@@ -41,9 +41,10 @@ pub use domain::{
     NavEntry, PairedDeviceSummary, PeerSyncInfoData, PeerSyncLastSync, PeerSyncPairOutcome,
     PeerSyncRestoreChoice, PeerSyncRestoreOutcomeData, PeerSyncSection, PeerSyncState,
     PeerSyncSyncOutcome, PeerSyncVaultResolveOutcome, PendingPairRequest, QuickCaptureDraft,
-    RecordedVoiceClip, SettingsTab, SpaceEvent, SpaceTask, StoreOpenTarget, SyncStatus, TaskStatus,
-    ToastState, ToastTone, VaultConflictData, ViewLoadState, VoiceCaptureMode,
-    WorkspaceCapabilities, WorkspaceView,
+    RecordedVoiceClip, SelfVoiceEnrollOutcome, SettingsTab, SpaceEvent, SpaceTask,
+    SpeakerProfileSummary, StoreOpenTarget, SyncStatus, TapeKindPreference, TapeSegmentData,
+    TapeSpeakerUpdatedData, TapeVoiceSample, TaskStatus, ToastState, ToastTone, VaultConflictData,
+    ViewLoadState, VoiceCaptureMode, VoiceSampleState, WorkspaceCapabilities, WorkspaceView,
 };
 // ADR-0110 (mobile) recovery passphrase policy, re-exported through the
 // Layer-5 gate so Layer 2 reaches the shared estimator/constants without
@@ -211,12 +212,35 @@ pub enum CaptureMessage {
     CaptureClipboard,
     /// Select a capture for the detail inspector (ignored when unknown).
     SelectCapture(String),
+    /// Select a capture AND land playback on `seek_ms` (ADR-0012, mobile
+    /// ADR-0113 parity: an Ask Vault citation tap opens the tape at the
+    /// answering moment). Ignored when unknown. Tape captures lazy-load
+    /// their `tape_segments` like [`Self::SelectCapture`]; the seek rides
+    /// the marker-open path (`MediaAudioPlayAt` seeds the cursor at open,
+    /// so it never races audio startup) or seeks an already-loaded player
+    /// of the same capture in place. Captures without a memo just select.
+    SelectCaptureAt {
+        /// Capture identifier.
+        id: String,
+        /// Seek offset in ms from the recording head.
+        seek_ms: u64,
+    },
     /// Clear the selected capture.
     DeselectCapture,
     /// Toggle the inspector's collapsible transcript block (Show / Hide
     /// transcript). The flag resets to collapsed whenever the selected
     /// capture changes (select, replace, or clear).
     ToggleInspectorTranscript,
+    /// Toggle the inspector's inline "Ask this tape" disclosure (ADR-0012 Slice 2).
+    ToggleTapeAsk,
+    /// Edit the inline "Ask this tape" question draft.
+    TapeAskDraftChanged(String),
+    /// Submit the current "Ask this tape" question against the selected tape.
+    SubmitTapeAsk,
+    /// Cooperatively cancel an in-flight "Ask this tape" request.
+    CancelTapeAsk,
+    /// Clear the ephemeral "Ask this tape" session (and cancel if busy).
+    ClearTapeAsk,
     /// Toggle a task between completed and open (ignored when unknown).
     ToggleTaskComplete(String),
     /// Create a new manual collection with the given name.
@@ -470,6 +494,33 @@ pub enum CaptureMessage {
         /// Target position in ms from the start of the memo.
         position_ms: u64,
     },
+    /// Relative seek (`-10_000` / `+10_000`) on the loaded voice memo player.
+    AudioSeekRelativeMs {
+        /// Relative offset in milliseconds (clamped to `0..=duration_ms`).
+        delta_ms: i64,
+    },
+}
+
+/// Layer-1 bridge to `essencia_core::tape_markers::resolve_marker_seek_ms`
+/// so Layer 2 (`src/ui`) never imports `crate::services` directly.
+pub fn resolve_marker_seek_ms(
+    marker_ms: u64,
+    has_label: bool,
+    segments: &[TapeSegmentData],
+) -> u64 {
+    let mapped: Vec<crate::services::core::diarization::AttributedSegment> = segments
+        .iter()
+        .map(|s| crate::services::core::diarization::AttributedSegment {
+            seq: s.seq,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            cluster_id: s.cluster_id,
+            speaker_profile_id: s.speaker_profile_id.clone(),
+            speaker_label: s.speaker_label.clone(),
+            text: s.text.clone(),
+        })
+        .collect();
+    crate::services::core::tape_markers::resolve_marker_seek_ms(marker_ms, has_label, &mapped)
 }
 
 /// Ai-domain message payloads.
@@ -537,6 +588,15 @@ pub enum AiMessage {
         field: AiCustomPathField,
         /// Selected path, `Ok(None)` if cancelled, or failure reason.
         result: Result<Option<String>, String>,
+    },
+    /// Reply from an inline "Ask this tape" request (ADR-0012 Slice 2).
+    TapeAskFinished {
+        /// Capture id the question was asked about.
+        capture_id: String,
+        /// Monotonic request sequence (stale replies are discarded).
+        seq: u64,
+        /// Generated answer or honest error message.
+        result: Result<String, String>,
     },
 }
 
@@ -784,6 +844,95 @@ pub enum AppMessage {
     ToggleExtraDark,
     /// Switch the bundled UI icon pack (`Classic` / `DotMatrix`).
     SetIconPack(IconPack),
+    /// Set the `Default tape type` override in `Settings > Tape` (ADR-0011).
+    SetTapeKindDefault(TapeKindPreference),
+    /// Toggle `Identify speakers` in `Settings > Tape` (ADR-0011 Slice 2).
+    /// Toggling ON without installed models starts the ~32 MB download and
+    /// enables ON only after SHA-256 verification succeeds.
+    ToggleTapeDiarization(bool),
+    /// Start downloading the standalone ~32 MB speaker model pack.
+    DownloadDiarizationModelsRequested,
+    /// Cancel the active speaker model download.
+    CancelDiarizationDownloadRequested,
+    /// Completion outcome of the speaker model pack download.
+    DiarizationDownloadCompleted(Result<(), String>),
+    /// Arm confirmation-gated deletion of speaker models.
+    RequestDeleteDiarizationModels,
+    /// Cancel pending speaker model deletion.
+    CancelDeleteDiarizationModels,
+    /// Confirm deletion of speaker models (resets `Identify speakers = false`).
+    ConfirmDeleteDiarizationModels,
+    /// Completion outcome of deleting speaker models.
+    DiarizationDeleteCompleted(Result<(), String>),
+    /// Reloaded active saved voice profiles from SQLite.
+    SpeakerProfilesLoaded(Result<Vec<SpeakerProfileSummary>, String>),
+    /// Begin inline rename for a saved voice profile.
+    StartRenameSpeaker(String),
+    /// Edit draft text for a saved voice profile rename.
+    RenameSpeakerDraftChanged(String),
+    /// Commit the active saved voice profile rename.
+    CommitRenameSpeaker,
+    /// Cancel inline rename for a saved voice profile.
+    CancelRenameSpeaker,
+    /// Arm confirmation before forgetting a saved voice profile.
+    RequestDeleteSpeaker(String),
+    /// Cancel pending saved voice profile forget confirmation.
+    CancelDeleteSpeaker,
+    /// Confirmed forget of a saved voice profile (zeroes `embedding_blob`).
+    ConfirmDeleteSpeaker(String),
+    /// "Enroll from voice notes" (ADR-0011 Slice 3): collects up to 8 recent
+    /// non-Tape voice notes with local WAV audio and extracts their voiceprints
+    /// on the AI runtime, then runs the enrollment consensus.
+    EnrollSelfVoice,
+    /// Outcome of the voice-note enrollment consensus: honest enrolled /
+    /// skipped counts, or the reason the samples could not enroll.
+    SelfVoiceEnrolled(Result<SelfVoiceEnrollOutcome, String>),
+    /// Open the "Capture 10 seconds" sample recorder panel (`Settings > Tape`).
+    OpenVoiceSampleRecorder,
+    /// Close the sample recorder panel: a live recording is discarded first;
+    /// a running voiceprint extraction is never interrupted.
+    CloseVoiceSampleRecorder,
+    /// Start / stop the 10-second sample recording (emits `MediaStartVoice` /
+    /// `MediaStopVoice`); a stopped sample under 6 s is rejected honestly.
+    ToggleVoiceSampleRecording,
+    /// Result of the 10-second sample voiceprint extraction: the encoded
+    /// 256-dim bytes ready for the self-profile save.
+    VoiceSampleEmbedded(Result<Vec<u8>, String>),
+    /// Select / deselect a speaker chip in the Tape inspector's chip strip.
+    SelectSpeakerChip {
+        /// Capture the strip belongs to.
+        capture_id: String,
+        /// Cluster the tapped chip represents.
+        cluster_id: u32,
+    },
+    /// Edit the "Name for this tape" draft in the speaker actions panel.
+    SpeakerRenameDraftChanged(String),
+    /// Commit the rename for the selected tape speaker cluster.
+    CommitSpeakerRename,
+    /// "Remember this voice": extract the selected cluster's voiceprint from
+    /// the tape audio, save it as a new profile, and link the cluster to it.
+    RememberTapeSpeakerVoice,
+    /// "Merge with another speaker": fold the selected cluster into `target`.
+    MergeTapeSpeakerInto {
+        /// Capture the strip belongs to.
+        capture_id: String,
+        /// Cluster receiving the selected cluster's segments.
+        target_cluster_id: u32,
+    },
+    /// Attributed segments loaded for one capture (inspector chip strip).
+    StoreTapeSegmentsLoaded {
+        /// Capture the segments belong to.
+        capture_id: String,
+        /// Loaded segments (the capture may legitimately carry none).
+        result: Result<Vec<TapeSegmentData>, String>,
+    },
+    /// A tape speaker write (rename / merge / link) landed: transcript and
+    /// segments are re-materialized for the inspector.
+    TapeSpeakerUpdated(Result<TapeSpeakerUpdatedData, String>),
+    /// A speaker profile was saved via `remember_speaker_voice`.
+    SpeakerProfileRemembered(Result<String, String>),
+    /// Voiceprint for one tape cluster was extracted ("Remember this voice").
+    TapeVoiceRemembered(Result<TapeVoiceSample, String>),
     /// Switch the top-level navigation view.
     SelectNav(WorkspaceView),
     /// Switch the active sub-menu tab inside Settings (`None` = sub-menu index).
@@ -942,6 +1091,8 @@ pub enum CaptureEffect {
         capture: Box<Capture>,
         /// Tasks extracted by the pipeline (committed together).
         tasks: Vec<Box<SpaceTask>>,
+        /// Optional speaker-attributed Tape segments from diarization.
+        tape_segments: Vec<TapeSegmentData>,
     },
     /// Persist a task completion toggle.
     StoreToggleTask {
@@ -1128,6 +1279,10 @@ pub enum AiEffect {
         /// non-blank, the pipeline reuses it verbatim instead of paying
         /// for Whisper again — the audio file never changes between runs.
         existing_transcript: Option<String>,
+        /// `Default tape type` snapshot from `Settings > Tape` (ADR-0011).
+        tape_kind_default: TapeKindPreference,
+        /// `Identify speakers` snapshot from `Settings > Tape` (ADR-0011 Slice 2).
+        tape_diarization_enabled: bool,
     },
     /// Cooperatively cancel the tracked Local AI job for one capture: the
     /// runtime flips the job's shared `Arc<AtomicBool>` cancellation flag so
@@ -1137,6 +1292,23 @@ pub enum AiEffect {
         /// Capture identifier whose processing job is cancelled.
         capture_id: String,
     },
+    /// Run an ephemeral inline "Ask this tape" Q&A turn (ADR-0012 Slice 2).
+    AiAskTape {
+        /// Capture identifier being asked about.
+        capture_id: String,
+        /// Monotonic sequence number for stale-reply discard.
+        seq: u64,
+        /// User question.
+        question: String,
+        /// Up to 3 prior `(question, answer)` turns (prompt keeps last 2).
+        prior_turns: Vec<(String, String)>,
+        /// Endpoint configuration snapshot.
+        config: Box<AiConfigData>,
+        /// Managed runtime configuration snapshot.
+        managed: Box<ManagedAiConfigData>,
+    },
+    /// Cancel any in-flight inline "Ask this tape" request.
+    AiCancelTapeAsk,
     /// Probe both Local AI endpoints for reachability.
     AiCheckHealth {
         /// Endpoint configuration to probe.
@@ -1161,8 +1333,41 @@ pub enum AiEffect {
         /// automatic engine build kicks in.
         custom_whisper_bin: Option<String>,
     },
-    /// Cancel the active preset download.
+    /// Cancel the active preset or speaker-model download.
     AiCancelDownload,
+    /// Download the standalone ~32 MB speaker diarization model pack.
+    AiDownloadDiarizationModels,
+    /// Delete the standalone speaker diarization ONNX models.
+    AiDeleteDiarizationModels,
+    /// "Enroll from voice notes" (ADR-0011 Slice 3): extract one voiceprint
+    /// per candidate WAV (>= 5 s of decoded audio) and run the enrollment
+    /// consensus on the background thread.
+    AiEnrollSelfVoice {
+        /// `(capture_id, wav_path)` candidates in list order, max 8.
+        candidates: Vec<(String, String)>,
+    },
+    /// Extract the voiceprint of the just-recorded 10-second sample; the
+    /// single-use WAV is deleted whatever the outcome.
+    AiEmbedVoiceSample {
+        /// WAV path of the recorded sample.
+        path: String,
+    },
+    /// "Remember this voice": extract one cluster voiceprint from the tape
+    /// audio over the cluster's segment turns.
+    AiRememberTapeSpeaker {
+        /// Capture carrying the cluster.
+        capture_id: String,
+        /// Cluster whose segments define the slice window.
+        cluster_id: u32,
+        /// Chosen label (draft rename or existing cluster label).
+        label: String,
+        /// Linked profile id to update via running average (`None` mints a new id).
+        existing_profile_id: Option<String>,
+        /// Tape audio WAV path.
+        wav_path: String,
+        /// `(start_ms, end_ms)` of every segment in the cluster.
+        turns: Vec<(u64, u64)>,
+    },
     /// Open the native OS file picker for a custom model path slot.
     PickCustomModelFile {
         /// Target custom model slot.
@@ -1382,6 +1587,88 @@ pub enum AppEffect {
         /// Selected icon pack.
         pack: IconPack,
     },
+    /// Persist the `Default tape type` override (ADR-0011).
+    StoreSaveTapeKindDefault {
+        /// Selected tape type preference.
+        preference: TapeKindPreference,
+    },
+    /// Persist the `Identify speakers` toggle (ADR-0011 Slice 2).
+    StoreSaveTapeDiarizationEnabled {
+        /// `true` when automatic speaker separation is enabled.
+        enabled: bool,
+    },
+    /// Load active saved voice profiles from SQLite (`Settings > Tape`).
+    StoreLoadSpeakerProfiles,
+    /// Rename an active saved voice profile in SQLite.
+    StoreRenameSpeakerProfile {
+        /// Profile id.
+        id: String,
+        /// Trimmed replacement display name.
+        new_display_name: String,
+    },
+    /// Soft-delete a saved voice profile and zero its embedding blob.
+    StoreDeleteSpeakerProfile {
+        /// Profile id.
+        id: String,
+    },
+    /// Save one voiceprint sample as a speaker profile ("Remember this voice"
+    /// / single-sample "Capture 10 seconds"); replies with the profile id.
+    StoreRememberTapeSpeaker {
+        /// Existing profile to merge into (`None` mints a new id).
+        existing_profile_id: Option<String>,
+        /// Display name for the profile.
+        display_name: String,
+        /// `true` for the self ("You") profile.
+        is_self: bool,
+        /// L2-normalized 256-dim voiceprint (LE f32, 1024 bytes).
+        embedding_bytes: Vec<u8>,
+    },
+    /// Save a consensus-enrolled self voice profile with its exact inlier
+    /// `sample_count`, replacing any prior self centroid cleanly.
+    StoreSaveSelfVoice {
+        /// Existing self profile id (`None` mints a new id).
+        existing_profile_id: Option<String>,
+        /// Display name (preserves custom rename, defaults to "You").
+        display_name: String,
+        /// L2-normalized 256-dim centroid (LE f32, 1024 bytes).
+        embedding_bytes: Vec<u8>,
+        /// Exact number of inlier samples averaged into this centroid.
+        sample_count: u32,
+    },
+    /// Link one tape cluster to a saved speaker profile (label + profile id).
+    StoreLinkTapeSpeakerProfile {
+        /// Capture carrying the cluster.
+        capture_id: String,
+        /// Cluster to relink.
+        cluster_id: u32,
+        /// Profile the cluster now belongs to.
+        profile_id: String,
+        /// Chosen label to persist onto `tape_segments` + `captures.transcript`.
+        label: String,
+    },
+    /// Rename one tape speaker cluster for this tape only.
+    StoreRenameTapeSpeaker {
+        /// Capture carrying the cluster.
+        capture_id: String,
+        /// Cluster to rename.
+        cluster_id: u32,
+        /// New tape-local label.
+        label: String,
+    },
+    /// Merge one tape speaker cluster into another for this tape.
+    StoreMergeTapeSpeakers {
+        /// Capture carrying both clusters.
+        capture_id: String,
+        /// Cluster whose segments fold into the target.
+        source_cluster_id: u32,
+        /// Cluster receiving the segments.
+        target_cluster_id: u32,
+    },
+    /// Load attributed segments for one capture (inspector chip strip).
+    StoreLoadTapeSegments {
+        /// Capture to load segments for.
+        capture_id: String,
+    },
     /// Persist the sidebar dock/hidden preference (Overlay hover peeks
     /// are never persisted).
     StoreSaveSidebarMode {
@@ -1466,14 +1753,21 @@ impl AppEffect {
             | Self::Ai(
                 AiEffect::AiProcessCapture { .. }
                 | AiEffect::AiCancelProcessing { .. }
+                | AiEffect::AiAskTape { .. }
+                | AiEffect::AiCancelTapeAsk
                 | AiEffect::AiCheckHealth { .. }
                 | AiEffect::AiRefreshManagedStatus { .. }
                 | AiEffect::AiDownloadPreset { .. }
                 | AiEffect::AiCancelDownload
+                | AiEffect::AiDownloadDiarizationModels
+                | AiEffect::AiDeleteDiarizationModels
                 | AiEffect::AiDeletePreset { .. }
                 | AiEffect::AiStartManaged { .. }
                 | AiEffect::AiStopManaged { .. }
-                | AiEffect::AiSetKeepWarm { .. },
+                | AiEffect::AiSetKeepWarm { .. }
+                | AiEffect::AiEnrollSelfVoice { .. }
+                | AiEffect::AiEmbedVoiceSample { .. }
+                | AiEffect::AiRememberTapeSpeaker { .. },
             )
             | Self::Hotkey(
                 HotkeyEffect::OpenGlobalShortcutPortal
@@ -1507,6 +1801,17 @@ impl AppEffect {
             | Self::StoreSaveTheme { .. }
             | Self::StoreSaveExtraDark { .. }
             | Self::StoreSaveIconPack { .. }
+            | Self::StoreSaveTapeKindDefault { .. }
+            | Self::StoreSaveTapeDiarizationEnabled { .. }
+            | Self::StoreLoadSpeakerProfiles
+            | Self::StoreRenameSpeakerProfile { .. }
+            | Self::StoreDeleteSpeakerProfile { .. }
+            | Self::StoreRememberTapeSpeaker { .. }
+            | Self::StoreSaveSelfVoice { .. }
+            | Self::StoreLinkTapeSpeakerProfile { .. }
+            | Self::StoreRenameTapeSpeaker { .. }
+            | Self::StoreMergeTapeSpeakers { .. }
+            | Self::StoreLoadTapeSegments { .. }
             | Self::StoreSaveSidebarMode { .. }
             | Self::StoreSaveReducedMotion { .. }
             | Self::StoreSaveTaskReminders { .. }
@@ -1554,10 +1859,14 @@ impl AppEffect {
             Self::Ai(
                 AiEffect::AiProcessCapture { .. }
                     | AiEffect::AiCancelProcessing { .. }
+                    | AiEffect::AiAskTape { .. }
+                    | AiEffect::AiCancelTapeAsk
                     | AiEffect::AiCheckHealth { .. }
                     | AiEffect::AiRefreshManagedStatus { .. }
                     | AiEffect::AiDownloadPreset { .. }
                     | AiEffect::AiCancelDownload
+                    | AiEffect::AiDownloadDiarizationModels
+                    | AiEffect::AiDeleteDiarizationModels
                     | AiEffect::AiDeletePreset { .. }
                     | AiEffect::AiStartManaged { .. }
                     | AiEffect::AiStopManaged { .. }
@@ -1754,6 +2063,32 @@ pub struct ManagedAiState {
     pub browsing_custom_path: Option<AiCustomPathField>,
 }
 
+/// Ephemeral inline "Ask this tape" state inside the Tape Inspector
+/// (ADR-0012 Slice 2). Resets whenever the selected capture changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TapeAskState {
+    /// Whether the collapsible "Ask this tape" disclosure is expanded.
+    pub expanded: bool,
+    /// Current question input draft.
+    pub draft: String,
+    /// `true` while a generation request is in flight.
+    pub busy: bool,
+    /// Monotonic sequence number used to discard stale or cancelled replies.
+    pub seq: u64,
+    /// Capture id the active session belongs to.
+    pub capture_id: Option<String>,
+    /// Submitted question for the in-flight request (recorded into `turns` on success).
+    pub pending_question: Option<String>,
+    /// Completed `(question, answer)` turns (capped at 3).
+    pub turns: Vec<(String, String)>,
+    /// Latest grounded answer.
+    pub answer: Option<String>,
+    /// Unique cited timestamps parsed from `answer`, in first-appearance order.
+    pub cited_timestamps_ms: Vec<u64>,
+    /// Honest failure message when the request fails.
+    pub error: Option<String>,
+}
+
 /// Search overlay query, selection, and result state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SearchOverlayState {
@@ -1786,6 +2121,49 @@ pub struct AppState {
     pub extra_dark_preferred: bool,
     /// Selected bundled icon pack (`Classic` by default), persisted in SQLite.
     pub icon_pack: IconPack,
+    /// Persisted `Default tape type` override (`Auto` by default).
+    pub tape_kind_default: TapeKindPreference,
+    /// Persisted `Identify speakers` toggle (`false` by default).
+    pub tape_diarization_enabled: bool,
+    /// Live install state of the standalone ~32 MB speaker model pack.
+    pub diarization_models_installed: bool,
+    /// Live speaker model download `(label, fraction)` when active.
+    pub diarization_download_active: Option<(String, f32)>,
+    /// Auto-enable `Identify speakers` once the current download succeeds.
+    pub diarization_enable_on_complete: bool,
+    /// Copyable error message from the last speaker model download/delete.
+    pub diarization_error: Option<String>,
+    /// `true` while Delete speaker models awaits confirmation.
+    pub confirming_delete_diarization_models: bool,
+    /// Live active saved voice profiles (`Settings > Tape`).
+    pub speaker_profiles: Vec<SpeakerProfileSummary>,
+    /// Profile id currently being renamed inline in `Settings > Tape`.
+    pub renaming_speaker_id: Option<String>,
+    /// Draft text for the inline speaker rename input.
+    pub renaming_speaker_draft: String,
+    /// Profile id armed for confirmation-gated Forget in `Settings > Tape`.
+    pub confirming_delete_speaker_id: Option<String>,
+    /// Per-capture attributed tape segments powering the inspector's speaker
+    /// chip strip (loaded lazily when a tape capture is selected).
+    pub tape_segments: BTreeMap<String, Vec<TapeSegmentData>>,
+    /// Selected `(capture_id, cluster_id)` speaker chip in the inspector.
+    pub speaker_chip: Option<(String, u32)>,
+    /// Draft for the "Name for this tape" rename input.
+    pub speaker_rename_draft: String,
+    /// `true` while a tape speaker write / voiceprint extraction runs.
+    pub speaker_action_busy: bool,
+    /// Honest error from the last failed tape speaker action.
+    pub speaker_action_error: Option<String>,
+    /// Pending `(capture_id, cluster_id, label)` awaiting its saved profile id
+    /// ("Remember this voice" two-step: extract → save profile → link).
+    pub pending_tape_link: Option<(String, u32, String)>,
+    /// Honest status line of the last "Your voice" enrollment pass.
+    pub self_voice_status: Option<String>,
+    /// `true` while the voice-note enrollment consensus runs.
+    pub self_voice_busy: bool,
+    /// Live state of the "Capture 10 seconds" sample recorder panel
+    /// (`None` = closed).
+    pub voice_sample: Option<VoiceSampleState>,
     /// Honest status line shown in the shell.
     pub status: String,
     /// Currently selected navigation view.
@@ -1808,6 +2186,8 @@ pub struct AppState {
     /// expanded (`false` = collapsed default; reset whenever the selected
     /// capture changes, mobile inspector parity).
     pub inspector_transcript_expanded: bool,
+    /// Ephemeral inline "Ask this tape" session state (ADR-0012 Slice 2).
+    pub tape_ask: TapeAskState,
     /// Tasks across upcoming, overdue, and completed.
     pub tasks: Vec<SpaceTask>,
     /// Events shown on the For-you view.
@@ -2019,6 +2399,26 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         theme,
         extra_dark_preferred: theme == ThemeMode::ExtraDark,
         icon_pack: IconPack::default(),
+        tape_kind_default: TapeKindPreference::default(),
+        tape_diarization_enabled: false,
+        diarization_models_installed: false,
+        diarization_download_active: None,
+        diarization_enable_on_complete: false,
+        diarization_error: None,
+        confirming_delete_diarization_models: false,
+        speaker_profiles: Vec::new(),
+        renaming_speaker_id: None,
+        renaming_speaker_draft: String::new(),
+        confirming_delete_speaker_id: None,
+        tape_segments: BTreeMap::new(),
+        speaker_chip: None,
+        speaker_rename_draft: String::new(),
+        speaker_action_busy: false,
+        speaker_action_error: None,
+        pending_tape_link: None,
+        self_voice_status: None,
+        self_voice_busy: false,
+        voice_sample: None,
         status: INITIAL_STATUS.to_owned(),
         view: WorkspaceView::ForYou,
         settings_tab: None,
@@ -2029,6 +2429,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         captures: service.captures().into_iter().map(Capture::from).collect(),
         selected_capture: None,
         inspector_transcript_expanded: false,
+        tape_ask: TapeAskState::default(),
         tasks: service.tasks().into_iter().map(SpaceTask::from).collect(),
         events: service.events().into_iter().map(SpaceEvent::from).collect(),
         collections: service

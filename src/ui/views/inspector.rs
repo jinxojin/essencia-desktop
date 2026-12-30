@@ -14,7 +14,7 @@ use std::path::Path;
 use iced::ContentFit;
 use iced::widget::scrollable::Direction as ScrollDirection;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, scrollable, slider, text,
+    Column, Row, Space, button, column, container, image, scrollable, slider, text, text_input,
 };
 use iced::{Alignment, Element, Length};
 
@@ -77,7 +77,7 @@ pub fn inspector_ai_action(capture: &Capture) -> AppMessage {
 
 /// The inspector body for a selected capture. Settled-form delegation of
 /// [`inspector_with_motion`] — checkbox endpoints render exactly as before.
-pub fn inspector<'a>(state: &'a AppState, capture: &Capture) -> Element<'a, AppMessage> {
+pub fn inspector<'a>(state: &'a AppState, capture: &'a Capture) -> Element<'a, AppMessage> {
     inspector_with_motion(state, capture, &MotionState::from_state(state))
 }
 
@@ -152,6 +152,28 @@ fn voice_memo_player(
                     })),
                 )
                 .width(Length::Fixed(AUDIO_TOGGLE_WIDTH))
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "-10s",
+                    (loaded && state.audio_playback.duration_ms > 0).then_some(
+                        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
+                            delta_ms: -10_000,
+                        }),
+                    ),
+                )
+                .into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "+10s",
+                    (loaded && state.audio_playback.duration_ms > 0).then_some(
+                        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
+                            delta_ms: 10_000,
+                        }),
+                    ),
+                )
                 .into(),
                 Space::new().width(Length::Fill).into(),
                 text(format!("{elapsed_label} / {total_label}"))
@@ -269,18 +291,21 @@ fn body_marker_pills(
     mode: ThemeMode,
     capture: &Capture,
     body: &str,
+    segments: &[crate::app::TapeSegmentData],
 ) -> Option<Element<'static, AppMessage>> {
     capture.audio_path.as_ref()?;
     let pills: Vec<Element<'static, AppMessage>> = dedup_body_markers(body)
         .into_iter()
-        .map(|(stamp, _, position_ms)| {
+        .map(|(stamp, rest, position_ms)| {
+            let resolved_ms =
+                crate::app::resolve_marker_seek_ms(position_ms, !rest.is_empty(), segments);
             clickable_chip(
                 mode,
                 stamp,
                 false,
                 AppMessage::Capture(CaptureMessage::AudioSeekToMs {
                     capture_id: capture.id.clone(),
-                    position_ms,
+                    position_ms: resolved_ms,
                 }),
             )
         })
@@ -522,12 +547,316 @@ fn is_tape_capture(capture: &Capture) -> bool {
         })
 }
 
+/// Unique `(cluster_id, label)` pairs in cluster-id order, labels taken from
+/// each cluster's first segment (mobile `tapeClusters` parity).
+fn tape_clusters(segments: &[crate::app::TapeSegmentData]) -> Vec<(u32, String)> {
+    let mut clusters: Vec<(u32, String)> = Vec::new();
+    for seg in segments {
+        if !clusters.iter().any(|(id, _)| *id == seg.cluster_id) {
+            clusters.push((seg.cluster_id, seg.speaker_label.clone()));
+        }
+    }
+    clusters.sort_by_key(|(cluster_id, _)| *cluster_id);
+    clusters
+}
+
+/// Wrapped speaker chip strip + conditional actions panel for tape captures:
+/// "Rename for this tape", "Remember this voice", and "Merge with another
+/// speaker" (mobile `CaptureInspector.kt` speaker menu parity).
+fn speaker_chip_strip<'a>(
+    mode: ThemeMode,
+    state: &'a AppState,
+    capture: &'a Capture,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
+    col = col.push(
+        text("Speakers")
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_secondary))
+            .width(Length::Fill),
+    );
+    let Some(segments) = state.tape_segments.get(&capture.id) else {
+        return col.into();
+    };
+    let clusters = tape_clusters(segments);
+    let chips: Vec<Element<'a, AppMessage>> = clusters
+        .iter()
+        .map(|(cluster_id, label)| {
+            clickable_chip(
+                mode,
+                label.clone(),
+                state
+                    .speaker_chip
+                    .as_ref()
+                    .is_some_and(|(id, cluster)| *id == capture.id && *cluster == *cluster_id),
+                AppMessage::SelectSpeakerChip {
+                    capture_id: capture.id.clone(),
+                    cluster_id: *cluster_id,
+                },
+            )
+        })
+        .collect();
+    col = col.push(Row::with_children(chips).spacing(spacing::XS).wrap());
+    if let Some((chip_capture, chip_cluster)) = &state.speaker_chip
+        && *chip_capture == capture.id
+    {
+        col = col.push(speaker_actions(
+            mode,
+            state,
+            capture,
+            *chip_cluster,
+            &clusters,
+        ));
+    }
+    col.into()
+}
+
+/// Format a millisecond tape timestamp as `MM:SS` or `H:MM:SS`.
+fn format_tape_ask_stamp(ms: u64) -> String {
+    let total_seconds = ms / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Resolve a cited timestamp to `Speaker · MM:SS` when matched to a real
+/// `tape_segments` turn (exact span or closest start within 2,000 ms), else
+/// plain `MM:SS`.
+fn tape_citation_chip_label(ms: u64, segments: &[crate::app::TapeSegmentData]) -> String {
+    let exact = segments
+        .iter()
+        .find(|seg| ms >= seg.start_ms && ms <= seg.end_ms);
+    let matched = exact.or_else(|| {
+        segments
+            .iter()
+            .filter(|seg| seg.start_ms.abs_diff(ms) <= 2_000)
+            .min_by_key(|seg| seg.start_ms.abs_diff(ms))
+    });
+    let stamp = format_tape_ask_stamp(ms);
+    match matched.map(|seg| seg.speaker_label.trim()) {
+        Some(speaker) if !speaker.is_empty() => format!("{speaker} · {stamp}"),
+        _ => stamp,
+    }
+}
+
+/// Expanded inline "Ask this tape" panel (ADR-0012 Slice 2).
+fn tape_ask_panel<'a>(
+    mode: ThemeMode,
+    state: &'a AppState,
+    capture: &'a Capture,
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
+    let action_btn = if state.tape_ask.busy {
+        action_button(
+            mode,
+            ButtonVariant::Secondary,
+            "Stop",
+            Some(AppMessage::Capture(CaptureMessage::CancelTapeAsk)),
+        )
+    } else {
+        let submit = (!state.tape_ask.draft.trim().is_empty())
+            .then_some(AppMessage::Capture(CaptureMessage::SubmitTapeAsk));
+        action_button(mode, ButtonVariant::Primary, "Ask", submit)
+    };
+    let mut controls = Row::new()
+        .spacing(spacing::XS)
+        .align_y(Alignment::Center)
+        .push(
+            text_input("Ask about this tape…", &state.tape_ask.draft)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .padding([spacing::XS, spacing::SM])
+                .style(styles::input_style(mode))
+                .on_input(|val| AppMessage::Capture(CaptureMessage::TapeAskDraftChanged(val)))
+                .on_submit(AppMessage::Capture(CaptureMessage::SubmitTapeAsk))
+                .width(Length::Fill),
+        )
+        .push(action_btn);
+    if state.tape_ask.answer.is_some()
+        || !state.tape_ask.turns.is_empty()
+        || state.tape_ask.error.is_some()
+    {
+        controls = controls.push(action_button(
+            mode,
+            ButtonVariant::Ghost,
+            "Clear",
+            Some(AppMessage::Capture(CaptureMessage::ClearTapeAsk)),
+        ));
+    }
+    col = col.push(controls);
+    if state.tape_ask.busy {
+        col = col.push(
+            text("Thinking…")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted)),
+        );
+    }
+    if let Some(answer) = state.tape_ask.answer.as_deref() {
+        col = col.push(
+            text(answer)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        );
+        if !state.tape_ask.cited_timestamps_ms.is_empty() {
+            let segments = state
+                .tape_segments
+                .get(&capture.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let chips: Vec<Element<'a, AppMessage>> = state
+                .tape_ask
+                .cited_timestamps_ms
+                .iter()
+                .map(|&ms| {
+                    let label = tape_citation_chip_label(ms, segments);
+                    if capture.audio_path.is_some() {
+                        clickable_chip(
+                            mode,
+                            label,
+                            false,
+                            AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+                                capture_id: capture.id.clone(),
+                                position_ms: ms,
+                            }),
+                        )
+                    } else {
+                        text(label)
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .into()
+                    }
+                })
+                .collect();
+            col = col.push(
+                Row::with_children(chips)
+                    .spacing(spacing::XS)
+                    .wrap()
+                    .vertical_spacing(spacing::XS),
+            );
+        }
+    }
+    if let Some(err) = state.tape_ask.error.as_deref() {
+        col = col.push(
+            text(err)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.error))
+                .width(Length::Fill),
+        );
+    }
+    col.into()
+}
+
+/// The actions panel under the selected chip: tape-local rename input,
+/// "Remember this voice" (needs local tape audio), merge targets, honest
+/// busy/error lines.
+fn speaker_actions<'a>(
+    mode: ThemeMode,
+    state: &'a AppState,
+    capture: &'a Capture,
+    cluster_id: u32,
+    clusters: &[(u32, String)],
+) -> Element<'a, AppMessage> {
+    let tokens = tokens_for(mode);
+    let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
+    let input = text_input("Speaker name", &state.speaker_rename_draft)
+        .on_input(AppMessage::SpeakerRenameDraftChanged)
+        .on_submit(AppMessage::CommitSpeakerRename)
+        .font(UI_FONT)
+        .size(typography::BODY)
+        .padding([spacing::XS, spacing::SMD])
+        .style(styles::input_style(mode))
+        .width(Length::Fill);
+    col = col.push(input);
+    let save_msg = (!state.speaker_rename_draft.trim().is_empty() && !state.speaker_action_busy)
+        .then_some(AppMessage::CommitSpeakerRename);
+    let remember_msg = (!state.speaker_action_busy
+        && state.diarization_models_installed
+        && capture.audio_path.is_some())
+    .then_some(AppMessage::RememberTapeSpeakerVoice);
+    col = col.push(
+        Row::with_children(vec![
+            action_button(mode, ButtonVariant::Primary, "Save name", save_msg).into(),
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Remember this voice",
+                remember_msg,
+            )
+            .into(),
+        ])
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    );
+    if state.speaker_action_busy {
+        col = col.push(
+            text("Working…")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary))
+                .width(Length::Fill),
+        );
+    }
+    let others: Vec<(u32, String)> = clusters
+        .iter()
+        .filter(|(id, _)| *id != cluster_id)
+        .cloned()
+        .collect();
+    if !others.is_empty() {
+        col = col.push(
+            text("Merge with another speaker")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_primary))
+                .width(Length::Fill),
+        );
+        let merge_chips: Vec<Element<'a, AppMessage>> = others
+            .iter()
+            .map(|(id, label)| {
+                clickable_chip(
+                    mode,
+                    label.clone(),
+                    false,
+                    AppMessage::MergeTapeSpeakerInto {
+                        capture_id: capture.id.clone(),
+                        target_cluster_id: *id,
+                    },
+                )
+            })
+            .collect();
+        col = col.push(Row::with_children(merge_chips).spacing(spacing::SM).wrap());
+    }
+    if let Some(error) = &state.speaker_action_error {
+        col = col.push(
+            text(error.clone())
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.accent_ink))
+                .width(Length::Fill),
+        );
+    }
+    col.into()
+}
+
 /// The inspector body with spring-animated linked-task checkboxes driven by
 /// `MotionState::task_check_progress`. All sections use uniform
 /// `surface_panel` cards with `card_header`s.
 pub fn inspector_with_motion<'a>(
     state: &'a AppState,
-    capture: &Capture,
+    capture: &'a Capture,
     motion: &MotionState,
 ) -> Element<'a, AppMessage> {
     let mode = state.theme;
@@ -543,6 +872,7 @@ pub fn inspector_with_motion<'a>(
         // `(stage, completed, total)` tick reads as `AI MAP 2/5`; a
         // not-yet-polled job keeps the honest generic label.
         let label = match state.live_ai_progress.as_ref() {
+            Some((stage, _, _)) if stage == "diarize" => "SEPARATING SPEAKERS".to_owned(),
             Some((stage, completed, total)) if *total > 0 => {
                 format!("AI {} {}/{}", stage.to_uppercase(), completed, total)
             }
@@ -768,7 +1098,7 @@ pub fn inspector_with_motion<'a>(
             .size(typography::CAPTION)
             .color(parse_hex(tokens.text_muted))
             .into();
-        let mut original_body: Column<'static, AppMessage> =
+        let mut original_body: Column<'a, AppMessage> =
             Column::new().spacing(spacing::SM).width(Length::Fill);
 
         let body_text = capture.body.trim();
@@ -778,7 +1108,12 @@ pub fn inspector_with_motion<'a>(
             // lines strip out of the plain display (saved data keeps them
             // verbatim). Marker-less or audio-less captures keep every
             // line plain — no dead seek affordance.
-            if let Some(pills) = body_marker_pills(mode, capture, body_text) {
+            let marker_segments = state
+                .tape_segments
+                .get(&capture.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(pills) = body_marker_pills(mode, capture, body_text, marker_segments) {
                 original_body = original_body.push(
                     text("Markers")
                         .font(UI_FONT_SEMIBOLD)
@@ -805,6 +1140,67 @@ pub fn inspector_with_motion<'a>(
                     .color(parse_hex(tokens.text_muted))
                     .width(Length::Fill),
             );
+        }
+        // Speaker chip strip (ADR-0011 Slice 3, mobile `CaptureInspector.kt`
+        // parity): one chip per unique cluster on this tape; tapping opens
+        // the actions panel (tape-local rename, "Remember this voice", merge
+        // with another speaker). Segments load lazily on selection.
+        if is_tape_capture(capture)
+            && state
+                .tape_segments
+                .get(&capture.id)
+                .is_some_and(|segments| !segments.is_empty())
+        {
+            original_body = original_body.push(divider_subtle(mode));
+            original_body = original_body.push(speaker_chip_strip(mode, state, capture));
+        }
+        // Inline "Ask this tape" (ADR-0012 Slice 2, mobile parity): shown on
+        // Tape captures with spoken content, collapsed by default between
+        // Speakers and Show transcript.
+        let has_spoken_content = state
+            .tape_segments
+            .get(&capture.id)
+            .is_some_and(|segments| !segments.is_empty())
+            || capture
+                .transcript
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+        if is_tape_capture(capture) && has_spoken_content {
+            original_body = original_body.push(divider_subtle(mode));
+            let ask_expanded = state.tape_ask.expanded;
+            original_body = original_body.push(
+                button(
+                    owned_row(vec![
+                        text("Ask this tape")
+                            .font(UI_FONT_SEMIBOLD)
+                            .size(typography::SMALL)
+                            .color(parse_hex(tokens.text_primary))
+                            .width(Length::Fill)
+                            .into(),
+                        svg_icon(
+                            pack,
+                            if ask_expanded {
+                                UiIcon::ChevronDown
+                            } else {
+                                UiIcon::ChevronRight
+                            },
+                            false,
+                            14.0,
+                            parse_hex(tokens.text_muted),
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing::XS)
+                    .width(Length::Fill),
+                )
+                .padding([spacing::XS, spacing::SM])
+                .width(Length::Fill)
+                .style(styles::list_row_button_style(mode, false))
+                .on_press(AppMessage::Capture(CaptureMessage::ToggleTapeAsk)),
+            );
+            if ask_expanded {
+                original_body = original_body.push(tape_ask_panel(mode, state, capture));
+            }
         }
         if let Some(transcript) = capture.transcript.as_deref()
             && !transcript.trim().is_empty()

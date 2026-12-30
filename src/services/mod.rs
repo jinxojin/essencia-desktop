@@ -27,6 +27,7 @@ pub mod store;
 // same way they reach the IPC channel through `crate::platform::ipc`'s
 // re-export below.
 pub use crate::platform::default_exports_dir;
+pub use crate::platform::default_models_dir;
 
 // Layer-5 re-export of the Layer-4 single-instance IPC channel: consumers
 // above this layer (app/ui/main) reach Unix-socket triggers through here.
@@ -44,7 +45,10 @@ pub use crate::platform::global_hotkeys::{
     default_global_shortcuts, detect_desktop_session_live,
 };
 
-pub use crate::integrations::ai::catalog::{ComputeTarget, ModelPreset};
+pub use crate::integrations::ai::catalog::{
+    ComputeTarget, DIARIZATION_TOTAL_BYTES, ModelPreset, delete_diarization_models,
+    diarization_artifacts, diarization_model_paths, diarization_models_installed,
+};
 pub use crate::integrations::peer_sync::{MemorySyncSecretStore, SyncIdentity, SyncSecretStore};
 /// Transport session stats/error re-exported so Layer 1 (`src/app`)
 /// maps outcomes without naming the integrations layer directly.
@@ -52,13 +56,15 @@ pub use crate::integrations::peer_transport::{PeerTransportError, SessionStats};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
-    LocalAiProcessor, check_ai_health, discard_unneeded_image, fallback_process,
-    tasks_from_candidates,
+    LocalAiProcessor, check_ai_health, complete_tape_ask, discard_unneeded_image,
+    extract_cluster_voiceprint, extract_voiceprint, fallback_process, tasks_from_candidates,
+    wav_duration_secs,
 };
 pub use ai_catalog::{
     GGUF_HEADER_WINDOW_BYTES, GgufKind, GgufProbe, classify_gguf_header, is_gguf_header,
     probe_gguf_header, probe_gguf_path,
 };
+pub use ai_meeting::TapeKind;
 pub use ai_supervisor::{
     AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,
     PresetStatusSummary, llama_server_args, port_from_base_url, resolve_ngl, whisper_server_args,
@@ -91,8 +97,8 @@ pub use peer_sync::{
     apply_lan_firewall, probe_lan_firewall,
 };
 pub use store::{
-    LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode, WorkspaceData,
-    WorkspacePreferences, WorkspaceSnapshot,
+    DbSpeakerProfile, LOCAL_SOURCE_ID, SearchHitIds, SpaceStore, StoreError, StoreOpenMode,
+    WorkspaceData, WorkspacePreferences, WorkspaceSnapshot,
 };
 
 /// Placeholder registry for application services.

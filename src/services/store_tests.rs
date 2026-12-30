@@ -2492,3 +2492,345 @@ async fn guarded_ai_result_rejects_trashed_tombstoned_and_missing_captures() {
         .unwrap();
     assert!(!committed, "a missing capture rejects the write");
 }
+
+#[tokio::test]
+async fn speaker_profile_crud_and_rename_tape_speaker_updates_fts() {
+    let store = mem_store().await;
+    let blob = |seed: u8| vec![seed; crate::services::core::diarization::EMBEDDING_BYTES];
+
+    store
+        .upsert_speaker_profile("p-bob", "bob", false, &blob(2), 1, "2026-12-30T10:00:00")
+        .await
+        .unwrap();
+    store
+        .upsert_speaker_profile(
+            "p-alice",
+            "Alice",
+            false,
+            &blob(1),
+            2,
+            "2026-12-30T10:01:00",
+        )
+        .await
+        .unwrap();
+    store
+        .upsert_speaker_profile("p-me1", "Me", true, &blob(3), 1, "2026-12-30T10:02:00")
+        .await
+        .unwrap();
+    store
+        .upsert_speaker_profile("p-me2", "You", true, &blob(4), 3, "2026-12-30T10:03:00")
+        .await
+        .unwrap();
+
+    let listed = store.list_speaker_profiles().await.unwrap();
+    let names: Vec<&str> = listed.iter().map(|p| p.display_name.as_str()).collect();
+    assert_eq!(names, vec!["You", "Alice", "bob", "Me"]);
+    assert_eq!(listed.iter().filter(|p| p.is_self).count(), 1);
+    assert_eq!(listed[0].id, "p-me2");
+
+    assert!(
+        store
+            .rename_speaker_profile("p-bob", "  Robert  ", "2026-12-30T10:04:00")
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .rename_speaker_profile("p-bob", "   ", "2026-12-30T10:05:00")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .list_speaker_profiles()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "p-bob" && p.display_name == "Robert")
+    );
+
+    assert!(
+        store
+            .delete_speaker_profile("p-alice", "2026-12-30T10:06:00")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .list_speaker_profiles()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "p-alice")
+    );
+    let blob_len: i64 = sqlx::query_scalar(
+        "SELECT length(embedding_blob) FROM speaker_profiles WHERE id = 'p-alice'",
+    )
+    .fetch_one(store.database().pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        blob_len, 0,
+        "deleted profile voiceprint bytes must be zeroed"
+    );
+
+    // Create a capture and rename speaker cluster -> FTS5 matches immediately.
+    let cap_id = EntityId::new().to_string();
+    let cap = sample_capture(&cap_id, ServiceCaptureKind::Voice, "Weekly sync");
+    store.save_capture(LOCAL_SOURCE_ID, &cap).await.unwrap();
+    let segs = vec![
+        crate::services::core::diarization::AttributedSegment {
+            seq: 0,
+            start_ms: 0,
+            end_ms: 5_000,
+            cluster_id: 1,
+            speaker_profile_id: None,
+            speaker_label: "Speaker 1".to_owned(),
+            text: "Kickoff notes.".to_owned(),
+        },
+        crate::services::core::diarization::AttributedSegment {
+            seq: 1,
+            start_ms: 6_000,
+            end_ms: 9_000,
+            cluster_id: 2,
+            speaker_profile_id: None,
+            speaker_label: "Speaker 2".to_owned(),
+            text: "Budget update.".to_owned(),
+        },
+    ];
+    store.replace_tape_segments(&cap_id, &segs).await.unwrap();
+    assert_eq!(store.list_tape_segments(&cap_id).await.unwrap(), segs);
+
+    let transcript = store
+        .rename_tape_speaker(&cap_id, 1, "Alice", Some("p-alice"))
+        .await
+        .unwrap();
+    assert_eq!(
+        transcript,
+        "[00:00] Alice: Kickoff notes.\n[00:06] Speaker 2: Budget update."
+    );
+    let hits = store
+        .database()
+        .search_capture_ids(LOCAL_SOURCE_ID, "Alice", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits, vec![cap_id]);
+}
+
+#[tokio::test]
+async fn merge_link_and_remember_speaker_voice_slice3() {
+    let store = mem_store().await;
+    let encode = |v: &[f32]| crate::services::core::diarization::encode_embedding(v).unwrap();
+    let seg = |seq: u32, cluster: u32, label: &str, start_ms: u64, text: &str| {
+        crate::services::core::diarization::AttributedSegment {
+            seq,
+            start_ms,
+            end_ms: start_ms + 4_000,
+            cluster_id: cluster,
+            speaker_profile_id: None,
+            speaker_label: label.to_owned(),
+            text: text.to_owned(),
+        }
+    };
+    let cap_id = EntityId::new().to_string();
+    let cap = sample_capture(&cap_id, ServiceCaptureKind::Voice, "Tape");
+    store.save_capture(LOCAL_SOURCE_ID, &cap).await.unwrap();
+    // 35 s apart: beyond MERGE_MAX_GAP_MS so the merge never collapses turns.
+    let segs = vec![
+        seg(0, 1, "Speaker 1", 0, "alpha"),
+        seg(1, 2, "Speaker 2", 35_000, "beta"),
+    ];
+    store.replace_tape_segments(&cap_id, &segs).await.unwrap();
+
+    // Merge cluster 1 into cluster 2: source takes the target's identity.
+    let transcript = store.merge_tape_speakers(&cap_id, 1, 2).await.unwrap();
+    assert_eq!(
+        transcript,
+        "[00:00] Speaker 2: alpha\n[00:35] Speaker 2: beta"
+    );
+    let stored = store.list_tape_segments(&cap_id).await.unwrap();
+    assert!(
+        stored
+            .iter()
+            .all(|s| s.cluster_id == 2 && s.speaker_label == "Speaker 2")
+    );
+    // Validation: identical clusters and a source with no segments reject.
+    assert!(store.merge_tape_speakers(&cap_id, 2, 2).await.is_err());
+    assert!(store.merge_tape_speakers(&cap_id, 1, 2).await.is_err());
+
+    // Remember a fresh voice profile (trimmed name, normalized unit vector).
+    let mut basis = vec![0.0f32; crate::services::core::diarization::EMBEDDING_DIM];
+    basis[0] = 1.0;
+    let id = store
+        .remember_speaker_voice(
+            None,
+            "  Nora  ",
+            false,
+            &encode(&basis),
+            "2026-12-30T11:00:00",
+        )
+        .await
+        .unwrap();
+    let profile = store
+        .list_speaker_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(profile.display_name, "Nora");
+    assert_eq!(profile.sample_count, 1);
+
+    // Link the merged cluster to the new profile: label + profile id land on
+    // every segment and the transcript re-materializes.
+    let transcript = store
+        .link_tape_speaker_profile(&cap_id, 2, &id, Some("Nora"))
+        .await
+        .unwrap();
+    assert_eq!(transcript, "[00:00] Nora: alpha\n[00:35] Nora: beta");
+    let stored = store.list_tape_segments(&cap_id).await.unwrap();
+    assert!(stored.iter().all(|s| {
+        s.speaker_profile_id.as_deref() == Some(id.as_str()) && s.speaker_label == "Nora"
+    }));
+
+    // A second sample merges into the existing profile (running average).
+    let again = store
+        .remember_speaker_voice(
+            Some(&id),
+            "Nora",
+            false,
+            &encode(&basis),
+            "2026-12-30T11:01:00",
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, id);
+    let profile = store
+        .list_speaker_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(profile.sample_count, 2);
+
+    // Honest rejections: blank name, malformed blob, unknown profile.
+    assert!(
+        store
+            .remember_speaker_voice(None, "   ", false, &encode(&basis), "2026-12-30T11:02:00")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .remember_speaker_voice(None, "Nora", false, &[0u8; 4], "2026-12-30T11:03:00")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .link_tape_speaker_profile(&cap_id, 2, "ghost-profile", None)
+            .await
+            .is_err()
+    );
+
+    // Consensus self-voice save sets exact sample_count and replaces cleanly.
+    let self_id = store
+        .save_self_voice_profile(None, "You", &encode(&basis), 4, "2026-12-30T11:04:00")
+        .await
+        .unwrap();
+    let self_id_2 = store
+        .save_self_voice_profile(
+            Some(&self_id),
+            "You",
+            &encode(&basis),
+            3,
+            "2026-12-30T11:05:00",
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_id, self_id_2);
+    let self_profile = store
+        .list_speaker_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == self_id)
+        .unwrap();
+    assert!(self_profile.is_self);
+    assert_eq!(self_profile.sample_count, 3);
+}
+
+#[tokio::test]
+async fn build_tape_ask_prompt_grounds_on_speaker_turns_within_budget() {
+    let store = mem_store().await;
+    let cap_id = EntityId::new().to_string();
+    let mut cap = sample_capture(&cap_id, ServiceCaptureKind::Voice, "Launch sync");
+    cap.summary = "Weekly launch sync.".to_owned();
+    cap.body = "Budget review with Robert.".to_owned();
+    cap.created_at = Some("2026-12-30T10:00:00".to_owned());
+    store.save_capture(LOCAL_SOURCE_ID, &cap).await.unwrap();
+    let seg = |seq: u32, cluster: u32, label: &str, start_ms: u64, text: &str| {
+        crate::services::core::diarization::AttributedSegment {
+            seq,
+            start_ms,
+            end_ms: start_ms + 4_000,
+            cluster_id: cluster,
+            speaker_profile_id: None,
+            speaker_label: label.to_owned(),
+            text: text.to_owned(),
+        }
+    };
+    let segs = vec![
+        seg(0, 1, "Speaker 1", 0, "Kickoff notes."),
+        seg(1, 2, "Robert", 300_000, "Launch budget is approved."),
+    ];
+    store.replace_tape_segments(&cap_id, &segs).await.unwrap();
+
+    let prompt = store
+        .build_tape_ask_prompt(
+            &cap_id,
+            "What did Robert say about the launch budget?",
+            &[("First question".to_owned(), "First answer".to_owned())],
+            4_000,
+        )
+        .await
+        .unwrap();
+
+    // The grounding rules ride verbatim from the shared core contract.
+    assert_eq!(
+        prompt.system_prompt,
+        crate::services::core::tape_ask::TAPE_ASK_SYSTEM_PROMPT
+    );
+    assert!(prompt.user_prompt.contains("Tape: Launch sync"));
+    assert!(prompt.user_prompt.contains("Date: 2026-12-30\n"));
+    // Speaker-labeled turns from tape_segments land inside the budget.
+    assert!(
+        prompt
+            .user_prompt
+            .contains("[00:00] Speaker 1: Kickoff notes.")
+    );
+    assert!(
+        prompt
+            .user_prompt
+            .contains("[05:00] Robert: Launch budget is approved.")
+    );
+    assert!(prompt.user_prompt.contains("Q: First question"));
+    assert!(prompt.user_prompt.contains("Question: What did Robert say"));
+    // The matched turn anchors the seek pills (Robert's turn wins the
+    // speaker+topic boost; the turns are far apart, no dedup collapse).
+    assert!(
+        prompt
+            .included_anchors
+            .iter()
+            .any(|anchor| anchor.speaker_label == "Robert")
+    );
+
+    // Unknown capture ids are honest errors.
+    assert!(
+        store
+            .build_tape_ask_prompt("missing-capture", "q", &[], 1_000)
+            .await
+            .is_err()
+    );
+}

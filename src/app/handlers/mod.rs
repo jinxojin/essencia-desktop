@@ -11,6 +11,37 @@ mod peer_sync;
 
 const MAX_NAV_HISTORY: usize = 64;
 
+/// Most recent voice notes one "Enroll from voice notes" pass may read
+/// (mobile `ENROLL_MAX_NOTES` parity, ADR-0011 Slice 3).
+const ENROLL_MAX_NOTES: usize = 8;
+
+/// Default display name for the self voice profile (ADR-0011 Slice 3.1;
+/// mobile `SettingsTapePage.kt` `"You"` parity).
+const SELF_VOICE_DISPLAY_NAME: &str = "You";
+
+fn self_voice_target(state: &AppState) -> (Option<String>, String) {
+    match state
+        .speaker_profiles
+        .iter()
+        .find(|profile| profile.is_self)
+    {
+        Some(profile) => {
+            let name = if profile.display_name.trim().is_empty() {
+                SELF_VOICE_DISPLAY_NAME.to_owned()
+            } else {
+                profile.display_name.clone()
+            };
+            (Some(profile.id.clone()), name)
+        }
+        None => (None, SELF_VOICE_DISPLAY_NAME.to_owned()),
+    }
+}
+
+/// Minimum recorded length (ms) for a 10-second enrollment sample; shorter
+/// takes are rejected honestly, never silently enrolled (mobile
+/// `submitRecording` parity).
+pub(super) const VOICE_SAMPLE_MIN_ACTIVE_MS: u64 = 6_000;
+
 fn current_nav_entry(state: &AppState) -> NavEntry {
     NavEntry {
         view: state.view,
@@ -50,6 +81,9 @@ fn on_enter_settings_tab(
         state.peer_sync.loading = true;
         effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreLoadPeerSyncInfo));
     }
+    if tab == Some(SettingsTab::Tape) {
+        effects.push(AppEffect::StoreLoadSpeakerProfiles);
+    }
     // Opening Peer Sync wants a listener even before the first pair
     // so a phone can scan the QR code with zero paired devices.
     if tab == Some(SettingsTab::PeerSync) {
@@ -78,7 +112,7 @@ fn restore_nav_entry(state: &mut AppState, entry: NavEntry, effects: &mut Vec<Ap
     };
     state.selected_capture = next_capture;
     state.selected_collection = next_collection;
-    reset_inspector_disclosure(state);
+    reset_inspector_disclosure(state, effects);
     clear_pending_confirmations(state);
     if state.view == WorkspaceView::Settings {
         on_enter_settings_tab(state, state.settings_tab, effects);
@@ -95,13 +129,39 @@ fn clear_pending_confirmations(state: &mut AppState) {
     state.peer_sync.pending_unpair_device_id = None;
     state.peer_sync.vault_erase_armed = false;
     state.managed_ai.pending_delete_preset = None;
+    state.confirming_delete_speaker_id = None;
+    state.renaming_speaker_id = None;
+    state.renaming_speaker_draft.clear();
 }
 
-/// Reset the inspector's transcript disclosure whenever the selected capture
-/// changes (select, replace, or clear), so a freshly inspected capture never
-/// inherits the previous capture's expanded transcript (mobile parity).
-pub(super) fn reset_inspector_disclosure(state: &mut AppState) {
+/// Reset the inspector's transcript disclosure and speaker-chip state
+/// whenever the selected capture changes (select, replace, or clear), so a
+/// freshly inspected capture never inherits the previous capture's expanded
+/// transcript or open speaker actions (mobile parity).
+pub(super) fn reset_inspector_disclosure(state: &mut AppState, effects: &mut Vec<AppEffect>) {
+    if state.tape_ask.busy {
+        effects.push(AppEffect::Ai(AiEffect::AiCancelTapeAsk));
+    }
     state.inspector_transcript_expanded = false;
+    state.speaker_chip = None;
+    state.speaker_rename_draft.clear();
+    state.speaker_action_error = None;
+    let next_seq = state.tape_ask.seq.wrapping_add(1);
+    state.tape_ask = TapeAskState {
+        seq: next_seq,
+        ..TapeAskState::default()
+    };
+}
+
+/// Tape badge gate (mobile `isTapeCapture` parity): a voice capture tagged
+/// with the canonical `tape` tag (legacy `meeting` spelling stays
+/// read-compatible; trimmed, case-insensitive).
+pub(super) fn is_tape_capture(capture: &Capture) -> bool {
+    capture.kind == CaptureKind::Voice
+        && capture.tags.iter().any(|tag| {
+            let trimmed = tag.trim();
+            trimmed.eq_ignore_ascii_case("tape") || trimmed.eq_ignore_ascii_case("meeting")
+        })
 }
 
 /// Pure state transition returning any async [`AppEffect`]s to execute in
@@ -147,6 +207,483 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             debug!(icon_pack = pack.as_str(), "icon pack changed");
             effects.push(AppEffect::StoreSaveIconPack { pack });
         }
+        AppMessage::SetTapeKindDefault(preference) => {
+            state.tape_kind_default = preference;
+            debug!(
+                tape_kind_default = preference.as_str(),
+                "default tape type changed"
+            );
+            effects.push(AppEffect::StoreSaveTapeKindDefault { preference });
+        }
+        AppMessage::ToggleTapeDiarization(enabled) => {
+            state.diarization_error = None;
+            if enabled && !state.diarization_models_installed {
+                // Honesty rule (ADR-0011): stay OFF until the ~32 MB pack
+                // downloads and passes SHA-256 verification.
+                if state.diarization_download_active.is_none()
+                    && state.managed_ai.ai_download_active.is_none()
+                {
+                    state.diarization_enable_on_complete = true;
+                    state.diarization_download_active = Some(("Speaker models".to_owned(), 0.0));
+                    effects.push(AppEffect::Ai(AiEffect::AiDownloadDiarizationModels));
+                }
+            } else {
+                state.tape_diarization_enabled = enabled;
+                effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled });
+            }
+        }
+        AppMessage::DownloadDiarizationModelsRequested => {
+            if state.diarization_download_active.is_none()
+                && state.managed_ai.ai_download_active.is_none()
+            {
+                state.diarization_error = None;
+                state.diarization_enable_on_complete = false;
+                state.diarization_download_active = Some(("Speaker models".to_owned(), 0.0));
+                effects.push(AppEffect::Ai(AiEffect::AiDownloadDiarizationModels));
+            }
+        }
+        AppMessage::CancelDiarizationDownloadRequested => {
+            effects.push(AppEffect::Ai(AiEffect::AiCancelDownload));
+        }
+        AppMessage::DiarizationDownloadCompleted(result) => {
+            let auto_enable = std::mem::take(&mut state.diarization_enable_on_complete);
+            state.diarization_download_active = None;
+            match result {
+                Ok(()) => {
+                    state.diarization_models_installed = true;
+                    state.diarization_error = None;
+                    if auto_enable {
+                        state.tape_diarization_enabled = true;
+                        effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled: true });
+                    }
+                    effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+                        config: Box::new(state.managed_ai.config.clone()),
+                    }));
+                }
+                Err(err) => {
+                    if !err.to_lowercase().contains("cancel") {
+                        state.diarization_error = Some(err);
+                    }
+                    state.tape_diarization_enabled = false;
+                    effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false });
+                }
+            }
+        }
+        AppMessage::RequestDeleteDiarizationModels => {
+            state.confirming_delete_diarization_models = true;
+        }
+        AppMessage::CancelDeleteDiarizationModels => {
+            state.confirming_delete_diarization_models = false;
+        }
+        AppMessage::ConfirmDeleteDiarizationModels => {
+            state.confirming_delete_diarization_models = false;
+            state.diarization_error = None;
+            effects.push(AppEffect::Ai(AiEffect::AiDeleteDiarizationModels));
+        }
+        AppMessage::DiarizationDeleteCompleted(result) => match result {
+            Ok(()) => {
+                state.diarization_models_installed = false;
+                state.tape_diarization_enabled = false;
+                state.diarization_error = None;
+                effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false });
+                effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+                    config: Box::new(state.managed_ai.config.clone()),
+                }));
+            }
+            Err(err) => {
+                state.diarization_error = Some(err);
+            }
+        },
+        AppMessage::SpeakerProfilesLoaded(result) => match result {
+            Ok(profiles) => {
+                state.speaker_profiles = profiles;
+                if let Some(armed) = state.confirming_delete_speaker_id.as_deref()
+                    && !state.speaker_profiles.iter().any(|p| p.id == armed)
+                {
+                    state.confirming_delete_speaker_id = None;
+                }
+                if let Some(editing) = state.renaming_speaker_id.as_deref()
+                    && !state.speaker_profiles.iter().any(|p| p.id == editing)
+                {
+                    state.renaming_speaker_id = None;
+                    state.renaming_speaker_draft.clear();
+                }
+            }
+            Err(err) => {
+                state.persistence_error = Some(err);
+            }
+        },
+        AppMessage::StartRenameSpeaker(id) => {
+            if let Some(profile) = state.speaker_profiles.iter().find(|p| p.id == id) {
+                state.confirming_delete_speaker_id = None;
+                state.renaming_speaker_draft = profile.display_name.clone();
+                state.renaming_speaker_id = Some(id);
+            }
+        }
+        AppMessage::RenameSpeakerDraftChanged(draft) => {
+            state.renaming_speaker_draft = draft;
+        }
+        AppMessage::CommitRenameSpeaker => {
+            let trimmed = state.renaming_speaker_draft.trim().to_owned();
+            if let Some(id) = state.renaming_speaker_id.clone()
+                && !trimmed.is_empty()
+            {
+                if let Some(profile) = state.speaker_profiles.iter_mut().find(|p| p.id == id) {
+                    profile.display_name = trimmed.clone();
+                }
+                state.renaming_speaker_id = None;
+                state.renaming_speaker_draft.clear();
+                effects.push(AppEffect::StoreRenameSpeakerProfile {
+                    id,
+                    new_display_name: trimmed,
+                });
+            }
+        }
+        AppMessage::CancelRenameSpeaker => {
+            state.renaming_speaker_id = None;
+            state.renaming_speaker_draft.clear();
+        }
+        AppMessage::RequestDeleteSpeaker(id) => {
+            if state.speaker_profiles.iter().any(|p| p.id == id) {
+                state.renaming_speaker_id = None;
+                state.renaming_speaker_draft.clear();
+                state.confirming_delete_speaker_id = Some(id);
+            }
+        }
+        AppMessage::CancelDeleteSpeaker => {
+            state.confirming_delete_speaker_id = None;
+        }
+        AppMessage::ConfirmDeleteSpeaker(id) => {
+            if state.confirming_delete_speaker_id.as_deref() == Some(id.as_str()) {
+                state.confirming_delete_speaker_id = None;
+                state.speaker_profiles.retain(|p| p.id != id);
+                effects.push(AppEffect::StoreDeleteSpeakerProfile { id });
+            }
+        }
+        AppMessage::EnrollSelfVoice => {
+            if state.self_voice_busy {
+                return effects;
+            }
+            // Honesty rule (ADR-0011 Slice 3): candidates are real local
+            // voice notes only — never tapes — and the runtime re-checks
+            // the >= 5 s floor against the decoded WAV before enrolling.
+            let candidates: Vec<(String, String)> = state
+                .captures
+                .iter()
+                .filter(|capture| capture.kind == CaptureKind::Voice && !is_tape_capture(capture))
+                .filter_map(|capture| {
+                    capture
+                        .audio_path
+                        .as_deref()
+                        .map(|path| (capture.id.clone(), path.to_owned()))
+                })
+                .take(ENROLL_MAX_NOTES)
+                .collect();
+            state.self_voice_status = None;
+            if candidates.is_empty() {
+                state.self_voice_status =
+                    Some("No voice notes yet. Record a sample instead.".to_owned());
+            } else {
+                state.self_voice_busy = true;
+                effects.push(AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }));
+            }
+        }
+        AppMessage::SelfVoiceEnrolled(result) => {
+            state.self_voice_busy = false;
+            match result {
+                Ok(outcome) => {
+                    state.self_voice_status = Some(if outcome.skipped > 0 {
+                        format!(
+                            "Enrolled from {} of {} samples ({} skipped).",
+                            outcome.inliers, outcome.total, outcome.skipped
+                        )
+                    } else {
+                        format!(
+                            "Enrolled from {} of {} samples.",
+                            outcome.inliers, outcome.total
+                        )
+                    });
+                    let (existing_profile_id, display_name) = self_voice_target(state);
+                    effects.push(AppEffect::StoreSaveSelfVoice {
+                        existing_profile_id,
+                        display_name,
+                        embedding_bytes: outcome.embedding_bytes,
+                        sample_count: outcome.inliers,
+                    });
+                }
+                Err(err) => {
+                    state.self_voice_status = Some(err);
+                }
+            }
+        }
+        AppMessage::OpenVoiceSampleRecorder => {
+            if state.voice_sample.is_none() && !state.self_voice_busy {
+                state.voice_sample = Some(VoiceSampleState::default());
+            }
+        }
+        AppMessage::CloseVoiceSampleRecorder => {
+            let sample = state
+                .voice_sample
+                .take()
+                .expect("close only fires when the panel is open");
+            // Never abandon a running extraction: the busy panel stays put
+            // (with its busy flag intact) until the reply lands.
+            if sample.busy {
+                state.voice_sample = Some(sample);
+                return effects;
+            }
+            if sample.recording {
+                effects.push(AppEffect::Capture(CaptureEffect::MediaStopVoice {
+                    discard: true,
+                }));
+            }
+            state.quick_capture.voice_rms = 0.0;
+            state.quick_capture.voice_elapsed_ms = 0;
+        }
+        AppMessage::ToggleVoiceSampleRecording => {
+            let Some(sample) = &mut state.voice_sample else {
+                return effects;
+            };
+            if sample.busy {
+                return effects;
+            }
+            if sample.recording {
+                sample.recording = false;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaStopVoice {
+                    discard: false,
+                }));
+            } else {
+                sample.recording = true;
+                sample.started = true;
+                sample.error = None;
+                sample.status = None;
+                state.media_request_seq += 1;
+                let seq = state.media_request_seq;
+                effects.push(AppEffect::Capture(CaptureEffect::MediaStartVoice {
+                    stem: format!("voice-sample-{seq}"),
+                }));
+            }
+        }
+        AppMessage::VoiceSampleEmbedded(result) => {
+            let Some(sample) = &mut state.voice_sample else {
+                return effects;
+            };
+            sample.busy = false;
+            match result {
+                Ok(embedding_bytes) => {
+                    sample.status = Some("Voice sample enrolled.".to_owned());
+                    let (existing_profile_id, display_name) = self_voice_target(state);
+                    effects.push(AppEffect::StoreRememberTapeSpeaker {
+                        existing_profile_id,
+                        display_name,
+                        is_self: true,
+                        embedding_bytes,
+                    });
+                }
+                Err(err) => {
+                    sample.error = Some(err);
+                }
+            }
+        }
+        AppMessage::SelectSpeakerChip {
+            capture_id,
+            cluster_id,
+        } => {
+            if state.speaker_action_busy {
+                return effects;
+            }
+            let already_open = state
+                .speaker_chip
+                .as_ref()
+                .is_some_and(|(id, cluster)| *id == capture_id && *cluster == cluster_id);
+            if already_open {
+                state.speaker_chip = None;
+                state.speaker_rename_draft.clear();
+                state.speaker_action_error = None;
+            } else {
+                state.speaker_rename_draft = state
+                    .tape_segments
+                    .get(&capture_id)
+                    .and_then(|segments| {
+                        segments
+                            .iter()
+                            .find(|seg| seg.cluster_id == cluster_id)
+                            .map(|seg| seg.speaker_label.clone())
+                    })
+                    .unwrap_or_default();
+                state.speaker_action_error = None;
+                state.speaker_chip = Some((capture_id, cluster_id));
+            }
+        }
+        AppMessage::SpeakerRenameDraftChanged(value) => {
+            state.speaker_rename_draft = value;
+        }
+        AppMessage::CommitSpeakerRename => {
+            let Some((capture_id, cluster_id)) = state.speaker_chip.clone() else {
+                return effects;
+            };
+            let label = state.speaker_rename_draft.trim().to_owned();
+            if label.is_empty() {
+                state.speaker_action_error = Some("Enter a speaker name.".to_owned());
+                return effects;
+            }
+            if state.speaker_action_busy {
+                return effects;
+            }
+            state.speaker_action_busy = true;
+            state.speaker_action_error = None;
+            effects.push(AppEffect::StoreRenameTapeSpeaker {
+                capture_id,
+                cluster_id,
+                label,
+            });
+        }
+        AppMessage::RememberTapeSpeakerVoice => {
+            let Some((capture_id, cluster_id)) = state.speaker_chip.clone() else {
+                return effects;
+            };
+            if state.speaker_action_busy {
+                return effects;
+            }
+            let wav_path = state
+                .captures
+                .iter()
+                .find(|capture| capture.id == capture_id)
+                .and_then(|capture| capture.audio_path.clone());
+            let Some(wav_path) = wav_path else {
+                state.speaker_action_error =
+                    Some("This tape has no local audio to learn from.".to_owned());
+                return effects;
+            };
+            let segments = state.tape_segments.get(&capture_id);
+            let turns: Vec<(u64, u64)> = segments
+                .map(|segments| {
+                    segments
+                        .iter()
+                        .filter(|seg| seg.cluster_id == cluster_id)
+                        .map(|seg| (seg.start_ms, seg.end_ms))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if turns.is_empty() {
+                state.speaker_action_error =
+                    Some("This speaker has no segments on this tape.".to_owned());
+                return effects;
+            }
+            let first_seg = segments
+                .and_then(|segments| segments.iter().find(|seg| seg.cluster_id == cluster_id));
+            let draft = state.speaker_rename_draft.trim();
+            let label = if !draft.is_empty() {
+                Some(draft.to_owned())
+            } else {
+                first_seg
+                    .map(|seg| seg.speaker_label.clone())
+                    .filter(|label| !label.trim().is_empty())
+            };
+            let Some(label) = label else {
+                state.speaker_action_error =
+                    Some("This speaker has no segments on this tape.".to_owned());
+                return effects;
+            };
+            let existing_profile_id = first_seg.and_then(|seg| seg.speaker_profile_id.clone());
+            state.speaker_action_busy = true;
+            state.speaker_action_error = None;
+            state.pending_tape_link = Some((capture_id.clone(), cluster_id, label.clone()));
+            effects.push(AppEffect::Ai(AiEffect::AiRememberTapeSpeaker {
+                capture_id,
+                cluster_id,
+                label,
+                existing_profile_id,
+                wav_path,
+                turns,
+            }));
+        }
+        AppMessage::MergeTapeSpeakerInto {
+            capture_id,
+            target_cluster_id,
+        } => {
+            let Some((source_capture, source_cluster)) = state.speaker_chip.clone() else {
+                return effects;
+            };
+            if state.speaker_action_busy
+                || source_capture != capture_id
+                || source_cluster == target_cluster_id
+            {
+                return effects;
+            }
+            state.speaker_action_busy = true;
+            state.speaker_action_error = None;
+            effects.push(AppEffect::StoreMergeTapeSpeakers {
+                capture_id,
+                source_cluster_id: source_cluster,
+                target_cluster_id,
+            });
+        }
+        AppMessage::StoreTapeSegmentsLoaded { capture_id, result } => {
+            if let Ok(segments) = result {
+                state.tape_segments.insert(capture_id, segments);
+            }
+        }
+        AppMessage::TapeSpeakerUpdated(result) => {
+            state.speaker_action_busy = false;
+            state.speaker_chip = None;
+            state.speaker_rename_draft.clear();
+            match result {
+                Ok(data) => {
+                    state.speaker_action_error = None;
+                    if let Some(capture) =
+                        state.captures.iter_mut().find(|c| c.id == data.capture_id)
+                    {
+                        capture.transcript = Some(data.transcript);
+                    }
+                    state.tape_segments.insert(data.capture_id, data.segments);
+                }
+                Err(err) => {
+                    state.speaker_action_error = Some(err);
+                }
+            }
+        }
+        AppMessage::SpeakerProfileRemembered(result) => match result {
+            Ok(profile_id) => {
+                effects.push(AppEffect::StoreLoadSpeakerProfiles);
+                // "Remember this voice" second step: the fresh profile id
+                // links the tape cluster whose extraction armed the pending
+                // link (mobile `rememberTapeVoice` parity).
+                if let Some((capture_id, cluster_id, label)) = state.pending_tape_link.take() {
+                    effects.push(AppEffect::StoreLinkTapeSpeakerProfile {
+                        capture_id,
+                        cluster_id,
+                        profile_id,
+                        label,
+                    });
+                }
+            }
+            Err(err) => {
+                state.speaker_action_busy = false;
+                state.pending_tape_link = None;
+                state.speaker_action_error = Some(err);
+            }
+        },
+        AppMessage::TapeVoiceRemembered(result) => match result {
+            Ok(sample) => {
+                // Reuses linked profile id (running-average update) when set;
+                // otherwise creates a fresh profile. The reply id links the
+                // tape cluster with the chosen label in the next step.
+                effects.push(AppEffect::StoreRememberTapeSpeaker {
+                    existing_profile_id: sample.existing_profile_id,
+                    display_name: sample.label,
+                    is_self: false,
+                    embedding_bytes: sample.embedding_bytes,
+                });
+            }
+            Err(err) => {
+                debug!(error = %err, "tape voiceprint extraction failed");
+                state.speaker_action_busy = false;
+                state.pending_tape_link = None;
+                state.speaker_action_error =
+                    Some("Could not save this voice. Try again.".to_owned());
+            }
+        },
         AppMessage::SelectNav(view) => {
             if view != state.view
                 || (view == WorkspaceView::Settings && state.settings_tab.is_some())
@@ -203,7 +740,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = None;
-                reset_inspector_disclosure(state);
+                reset_inspector_disclosure(state, &mut effects);
                 debug!("navigated back from inspector");
             }
         }
@@ -344,7 +881,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = None;
-                reset_inspector_disclosure(state);
+                reset_inspector_disclosure(state, &mut effects);
             }
         }
         AppMessage::HideSidebar => {
@@ -523,6 +1060,9 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 state.theme = data.theme;
                 state.extra_dark_preferred = data.extra_dark_preferred;
                 state.icon_pack = data.icon_pack;
+                state.tape_kind_default = data.tape_kind_default;
+                state.tape_diarization_enabled = data.tape_diarization_enabled;
+                state.speaker_profiles = data.speaker_profiles;
                 state.sidebar_mode = data.sidebar_mode;
                 state.reduced_motion = data.reduced_motion;
                 state.clipboard_suggest_enabled = data.clipboard_suggest_enabled;
@@ -539,7 +1079,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     && !state.captures.iter().any(|c| c.id == selected)
                 {
                     state.selected_capture = None;
-                    reset_inspector_disclosure(state);
+                    reset_inspector_disclosure(state, &mut effects);
                 }
                 state.selected_collection = state
                     .selected_collection
@@ -630,7 +1170,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             state.collections.clear();
             state.selected_capture = None;
             state.selected_collection = None;
-            reset_inspector_disclosure(state);
+            reset_inspector_disclosure(state, &mut effects);
             state.confirming_permanent_delete_id = None;
             state.confirming_collection_delete_id = None;
             state.search_overlay.local_search_capture_ids = None;

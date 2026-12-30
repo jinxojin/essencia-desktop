@@ -5,7 +5,9 @@
 //! Strict isolation: this module never imports the UI, application,
 //! service, or persistence layers.
 
+pub mod ask;
 pub mod catalog;
+pub mod diarization;
 pub mod downloader;
 pub mod llm;
 pub mod whisper;

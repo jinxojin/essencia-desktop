@@ -463,6 +463,8 @@ impl StoreRuntime {
             AppEffect::Ai(effect) => match effect {
                 AiEffect::AiProcessCapture { .. }
                 | AiEffect::AiCancelProcessing { .. }
+                | AiEffect::AiAskTape { .. }
+                | AiEffect::AiCancelTapeAsk
                 | AiEffect::AiCheckHealth { .. }
                 | AiEffect::AiRefreshManagedStatus { .. }
                 | AiEffect::AiDownloadPreset { .. }
@@ -523,21 +525,44 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save task",
             ),
-            AppEffect::Capture(CaptureEffect::StoreSaveAiResult { capture, tasks }) => {
+            AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
+                capture,
+                tasks,
+                tape_segments,
+            }) => {
                 let task_records: Vec<TaskRecord> =
                     tasks.iter().map(|task| TaskRecord::from(&**task)).collect();
-                quiet(
-                    store
-                        .save_ai_result(
-                            LOCAL_SOURCE_ID,
-                            &CaptureRecord::from(&*capture),
-                            &task_records,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| err.to_string()),
-                    "save AI result",
-                )
+                let res = store
+                    .save_ai_result(
+                        LOCAL_SOURCE_ID,
+                        &CaptureRecord::from(&*capture),
+                        &task_records,
+                    )
+                    .await;
+                let final_res = match res {
+                    Ok(true) if !tape_segments.is_empty() => {
+                        let mapped: Vec<crate::services::core::diarization::AttributedSegment> =
+                            tape_segments
+                                .into_iter()
+                                .map(|s| crate::services::core::diarization::AttributedSegment {
+                                    seq: s.seq,
+                                    start_ms: s.start_ms,
+                                    end_ms: s.end_ms,
+                                    cluster_id: s.cluster_id,
+                                    speaker_profile_id: s.speaker_profile_id,
+                                    speaker_label: s.speaker_label,
+                                    text: s.text,
+                                })
+                                .collect();
+                        store
+                            .replace_tape_segments(&capture.id, &mapped)
+                            .await
+                            .map_err(|err| err.to_string())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                };
+                quiet(final_res, "save AI result")
             }
             AppEffect::Capture(CaptureEffect::StoreToggleTask { task_id, status }) => quiet(
                 store
@@ -693,6 +718,145 @@ impl StoreRuntime {
                     .map_err(|err| err.to_string()),
                 "save icon pack",
             ),
+            AppEffect::StoreSaveTapeKindDefault { preference } => quiet(
+                store
+                    .save_tape_kind_default(preference.as_str())
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save default tape type",
+            ),
+            AppEffect::StoreSaveTapeDiarizationEnabled { enabled } => quiet(
+                store
+                    .save_tape_diarization_enabled(enabled)
+                    .await
+                    .map_err(|err| err.to_string()),
+                "save identify speakers",
+            ),
+            AppEffect::StoreLoadSpeakerProfiles => {
+                let result = store
+                    .list_speaker_profiles()
+                    .await
+                    .map(|profiles| {
+                        profiles
+                            .into_iter()
+                            .map(|p| super::domain::SpeakerProfileSummary {
+                                id: p.id,
+                                display_name: p.display_name,
+                                is_self: p.is_self,
+                                sample_count: p.sample_count,
+                                updated_at: p.updated_at,
+                            })
+                            .collect()
+                    })
+                    .map_err(|err| err.to_string());
+                Some(AppMessage::SpeakerProfilesLoaded(result))
+            }
+            AppEffect::StoreRenameSpeakerProfile {
+                id,
+                new_display_name,
+            } => {
+                let now = format_local_iso(now_local());
+                quiet(
+                    store
+                        .rename_speaker_profile(&id, &new_display_name, &now)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| err.to_string()),
+                    "rename speaker profile",
+                )
+            }
+            AppEffect::StoreDeleteSpeakerProfile { id } => {
+                let now = format_local_iso(now_local());
+                quiet(
+                    store
+                        .delete_speaker_profile(&id, &now)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| err.to_string()),
+                    "delete speaker profile",
+                )
+            }
+            AppEffect::StoreRememberTapeSpeaker {
+                existing_profile_id,
+                display_name,
+                is_self,
+                embedding_bytes,
+            } => {
+                let now = format_local_iso(now_local());
+                let result = store
+                    .remember_speaker_voice(
+                        existing_profile_id.as_deref(),
+                        &display_name,
+                        is_self,
+                        &embedding_bytes,
+                        &now,
+                    )
+                    .await
+                    .map_err(|err| err.to_string());
+                Some(AppMessage::SpeakerProfileRemembered(result))
+            }
+            AppEffect::StoreRenameTapeSpeaker {
+                capture_id,
+                cluster_id,
+                label,
+            } => {
+                let result = store
+                    .rename_tape_speaker(&capture_id, cluster_id, &label, None)
+                    .await;
+                tape_write_message(store, capture_id.as_str(), result).await
+            }
+            AppEffect::StoreMergeTapeSpeakers {
+                capture_id,
+                source_cluster_id,
+                target_cluster_id,
+            } => {
+                let result = store
+                    .merge_tape_speakers(&capture_id, source_cluster_id, target_cluster_id)
+                    .await;
+                tape_write_message(store, capture_id.as_str(), result).await
+            }
+            AppEffect::StoreSaveSelfVoice {
+                existing_profile_id,
+                display_name,
+                embedding_bytes,
+                sample_count,
+            } => {
+                let now = format_local_iso(now_local());
+                let result = store
+                    .save_self_voice_profile(
+                        existing_profile_id.as_deref(),
+                        &display_name,
+                        &embedding_bytes,
+                        sample_count,
+                        &now,
+                    )
+                    .await
+                    .map_err(|err| err.to_string());
+                Some(AppMessage::SpeakerProfileRemembered(result))
+            }
+            AppEffect::StoreLinkTapeSpeakerProfile {
+                capture_id,
+                cluster_id,
+                profile_id,
+                label,
+            } => {
+                let result = store
+                    .link_tape_speaker_profile(&capture_id, cluster_id, &profile_id, Some(&label))
+                    .await;
+                tape_write_message(store, capture_id.as_str(), result).await
+            }
+            AppEffect::StoreLoadTapeSegments { capture_id } => {
+                let result = store.list_tape_segments(&capture_id).await;
+                let result = result
+                    .map(|segments| {
+                        segments
+                            .into_iter()
+                            .map(tape_segment_data)
+                            .collect::<Vec<super::domain::TapeSegmentData>>()
+                    })
+                    .map_err(|err| err.to_string());
+                Some(AppMessage::StoreTapeSegmentsLoaded { capture_id, result })
+            }
             AppEffect::StoreSaveSidebarMode { mode } => quiet(
                 store
                     .save_sidebar_mode(mode.label())
@@ -942,6 +1106,48 @@ fn quiet(result: Result<(), String>, action: &str) -> Option<AppMessage> {
         Err(err) => Some(AppMessage::PersistenceFailed(format!(
             "{action} failed: {err}"
         ))),
+    }
+}
+
+/// Map one core attributed segment onto the app-domain chip-strip payload.
+fn tape_segment_data(
+    segment: crate::services::core::diarization::AttributedSegment,
+) -> super::domain::TapeSegmentData {
+    super::domain::TapeSegmentData {
+        seq: segment.seq,
+        start_ms: segment.start_ms,
+        end_ms: segment.end_ms,
+        cluster_id: segment.cluster_id,
+        speaker_profile_id: segment.speaker_profile_id,
+        speaker_label: segment.speaker_label,
+        text: segment.text,
+    }
+}
+
+/// Build the inspector refresh message for one tape speaker write: on success
+/// the re-materialized transcript plus updated segments; on failure the
+/// honest error string so the UI keeps the actions panel open with the reason.
+async fn tape_write_message(
+    store: &SpaceStore,
+    capture_id: &str,
+    result: Result<String, crate::services::StoreError>,
+) -> Option<AppMessage> {
+    match result {
+        Ok(transcript) => {
+            let segments = store
+                .list_tape_segments(capture_id)
+                .await
+                .map(|segments| segments.into_iter().map(tape_segment_data).collect())
+                .unwrap_or_default();
+            Some(AppMessage::TapeSpeakerUpdated(Ok(
+                super::domain::TapeSpeakerUpdatedData {
+                    capture_id: capture_id.to_owned(),
+                    transcript,
+                    segments,
+                },
+            )))
+        }
+        Err(err) => Some(AppMessage::TapeSpeakerUpdated(Err(err.to_string()))),
     }
 }
 

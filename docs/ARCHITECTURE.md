@@ -40,9 +40,9 @@ platform (cross-cutting, imported by services only)
 2. **`src/ui` — Iced shell (Layer 2).** `iced` + `app` only. Theme tokens
    mirror `design/TOKENS.toml`. **Never imports `database` or
    `integrations`** — UI != DB is the core boundary rule. Additions:
-   - **Mobile drill-down Settings** — six sub-menu tabs
-     (`SettingsTab::ALL`: Appearance, LocalAi, Hotkeys, Storage, PeerSync,
-     About) rendered one panel at a time with a back header,
+   - **Mobile drill-down Settings** — seven sub-menu tabs
+     (`SettingsTab::ALL`: Appearance, LocalAi, Hotkeys, Tape, Storage,
+     PeerSync, About) rendered one panel at a time with a back header,
      mirroring the mobile settings drill-down.
    - **Copyable error banners** — `copyable_error_banner` +
      `compact_copy_button` in `src/ui/components/feedback.rs` surface
@@ -70,7 +70,7 @@ platform (cross-cutting, imported by services only)
      `#tag` chip row; clicking a chip opens Spotlight Search prefilled
      with that tag (`AppMessage::SearchByTag`).
 3. **`src/database` — persistence (Layer 3).** Local-first SQLite + FTS5
-   (`sqlx 0.9` + embedded migrations `0001`–`0009`, WAL mode, source-scoped
+   (`sqlx 0.9` + embedded migrations `0001`–`0010`, WAL mode, source-scoped
    workspace metadata). No UI, app, services, or integrations imports.
    Migration additions:
    - **`migrations/0004_capture_tags.sql`** — `capture_tags (capture_id,
@@ -97,6 +97,15 @@ platform (cross-cutting, imported by services only)
      `src/database` on every capture/tag/link/AI/peer/trash/restore/delete
      write path. Byte-parity with the mobile source is asserted by
      `migration_0009_matches_mobile_sibling_byte_for_byte`.
+    - **`migrations/0010_tape_speakers.sql`** — ADR-0011 / Mobile ADR-0112,
+     desktop-owned schema copied byte-for-byte to mobile: local Voice ID
+     `speaker_profiles` (256-dim LE `f32` voiceprint blobs, zeroed on delete)
+     and per-tape `tape_segments` (FK to `captures(capture_id)` with
+     `ON DELETE CASCADE` and `speaker_profiles(id)` with `ON DELETE SET NULL`).
+     Pure alignment, cosine similarity, and transcript formatting live in
+     `essencia_core::diarization` (`default-features = false`); byte-parity
+     with mobile is asserted by
+     `migration_0010_matches_mobile_sibling_byte_for_byte`.
 4. **`src/integrations` — external world (Layer 4).** The `keyring 4.2` OS
    credential store for peer-sync identity, the offline synthetic `mock`
    provider, the managed-AI support modules, and the peer-sync transport.
@@ -109,6 +118,10 @@ platform (cross-cutting, imported by services only)
      0.8B **Q6_K**, ADR-0098).
    - `src/integrations/ai/downloader.rs` — cancelable streamed downloads
      with byte progress reporting and resumable `.part` files.
+   - `src/integrations/ai/diarization.rs` — offline speaker diarization and
+     voiceprint extraction over `sherpa-onnx` 2.0.4 (pyannote segmentation
+     3.0 + WeSpeaker ResNet34-LM; constructed per run and dropped after
+     extracting turns and cluster centroids).
    - `src/integrations/peer_sync.rs` — keyring-backed `SyncIdentity`
      (`device_id`, X25519 vault key, `iroh` secret key), `ESSA2:`/`ESSA1:`
      pairing-payload encode/decode via shared core, and the vault

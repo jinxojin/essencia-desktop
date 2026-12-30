@@ -85,6 +85,15 @@ async fn post_transcription(
     wav_path: &Path,
     initial_prompt: Option<&str>,
 ) -> Result<reqwest::Response, AiError> {
+    post_transcription_with_format(config, wav_path, initial_prompt, None).await
+}
+
+async fn post_transcription_with_format(
+    config: &AiConfig,
+    wav_path: &Path,
+    initial_prompt: Option<&str>,
+    response_format: Option<&str>,
+) -> Result<reqwest::Response, AiError> {
     let bytes = tokio::fs::read(wav_path).await.map_err(AiError::Io)?;
     let hint = effective_initial_prompt(initial_prompt, &bytes);
     let part = Part::bytes(bytes)
@@ -92,6 +101,9 @@ async fn post_transcription(
         .mime_str("audio/wav")
         .map_err(AiError::Http)?;
     let mut form = Form::new().text("model", config.whisper_model.clone());
+    if let Some(fmt) = response_format {
+        form = form.text("response_format", fmt.to_owned());
+    }
     if let Some(hint) = hint {
         form = form.text("prompt", hint.to_owned());
     }
@@ -630,6 +642,332 @@ pub async fn transcribe_wav_chunked(
         start_sample += step_samples;
     }
     Ok(format_chunked_transcript(&blocks))
+}
+
+/// Drops repeated 2 s seam words at the front of a contiguous window's timed
+/// segments while keeping timestamps on every surviving segment.
+pub fn dedupe_window_segments(
+    previous_raw: &str,
+    segments: Vec<essencia_core::diarization::TimedTranscriptSegment>,
+) -> Vec<essencia_core::diarization::TimedTranscriptSegment> {
+    if previous_raw.trim().is_empty() || segments.is_empty() {
+        return segments;
+    }
+    let joined = segments
+        .iter()
+        .map(|seg| seg.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let joined_words: Vec<&str> = joined.split_whitespace().collect();
+    let stripped = strip_overlap_prefix(previous_raw, &joined);
+    let stripped_words: Vec<&str> = stripped.split_whitespace().collect();
+    let mut words_to_drop = joined_words.len().saturating_sub(stripped_words.len());
+    if words_to_drop == 0 {
+        return segments;
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if words_to_drop == 0 {
+            out.push(seg);
+            continue;
+        }
+        let words: Vec<&str> = seg.text.split_whitespace().collect();
+        if words.len() <= words_to_drop {
+            words_to_drop -= words.len();
+            continue;
+        }
+        let kept = words[words_to_drop..].join(" ");
+        words_to_drop = 0;
+        if !kept.is_empty() {
+            out.push(essencia_core::diarization::TimedTranscriptSegment {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                text: kept,
+            });
+        }
+    }
+    out
+}
+
+/// Formats timed Whisper segments into the standard `[MM:SS]` timestamped
+/// transcript (used as fail-open fallback when diarization fails or finds 0 turns).
+pub fn format_plain_timed_segments(
+    segments: &[essencia_core::diarization::TimedTranscriptSegment],
+) -> String {
+    format_plain_timed_segments_with_markers(segments, &[])
+}
+
+/// Formats timed Whisper segments into `[MM:SS]` lines, forcing an extra inline
+/// timestamp anchor near each user marker timestamp.
+pub fn format_plain_timed_segments_with_markers(
+    segments: &[essencia_core::diarization::TimedTranscriptSegment],
+    marker_ms: &[u64],
+) -> String {
+    use std::collections::BTreeSet;
+    let blocks: Vec<TranscriptBlock> = segments
+        .iter()
+        .filter(|seg| !seg.text.trim().is_empty())
+        .map(|seg| TranscriptBlock {
+            start_ms: seg.start_ms,
+            text: seg.text.trim().to_owned(),
+            after_silence: false,
+        })
+        .collect();
+    let nonempty: Vec<&essencia_core::diarization::TimedTranscriptSegment> = segments
+        .iter()
+        .filter(|seg| !seg.text.trim().is_empty())
+        .collect();
+    let mut marker_anchors: BTreeSet<usize> = BTreeSet::new();
+    let window_before = essencia_core::tape_markers::MARKER_WINDOW_BEFORE_MS;
+    for &m in marker_ms {
+        let hit = nonempty
+            .iter()
+            .enumerate()
+            .find(|(_, seg)| seg.end_ms >= m.saturating_sub(window_before) && seg.start_ms <= m)
+            .map(|(idx, _)| idx)
+            .or_else(|| {
+                nonempty
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, seg)| seg.start_ms.abs_diff(m))
+                    .map(|(idx, _)| idx)
+            });
+        if let Some(idx) = hit {
+            marker_anchors.insert(idx);
+        }
+    }
+    // Skip re-stripping overlap: timed segments are already seam-deduped.
+    let mut out = String::new();
+    let mut last_stamped_ms: Option<u64> = None;
+    for (idx, block) in blocks.iter().enumerate() {
+        let stamp = out.is_empty()
+            || marker_anchors.contains(&idx)
+            || last_stamped_ms.is_none_or(|last| {
+                block.start_ms.saturating_sub(last) >= CHUNK_TIMESTAMP_INTERVAL_MS
+            });
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if stamp {
+            out.push_str(&format_timestamp_ms(block.start_ms));
+            out.push(' ');
+            last_stamped_ms = Some(block.start_ms);
+        }
+        out.push_str(&block.text);
+    }
+    out
+}
+
+/// Parses OpenAI/whisper-server `verbose_json` segments (seconds -> `ms`,
+/// offset by `window_start_ms`), falling back to one window-level segment when
+/// `segments` is absent or empty.
+fn parse_verbose_json_segments(
+    body: &str,
+    window_start_ms: u64,
+    window_duration_ms: u64,
+) -> Vec<essencia_core::diarization::TimedTranscriptSegment> {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(items) = value.get("segments").and_then(serde_json::Value::as_array)
+    {
+        let mut out = Vec::new();
+        for item in items {
+            let Some(raw_text) = item.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(text) = normalize_transcript(raw_text) else {
+                continue;
+            };
+            let start_sec = item
+                .get("start")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let end_sec = item
+                .get("end")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(start_sec)
+                .max(start_sec);
+            let start_ms = window_start_ms.saturating_add((start_sec * 1_000.0).round() as u64);
+            let end_ms = window_start_ms
+                .saturating_add((end_sec * 1_000.0).round() as u64)
+                .max(start_ms);
+            out.push(essencia_core::diarization::TimedTranscriptSegment {
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    match parse_transcript_body(trimmed) {
+        Ok(text) => vec![essencia_core::diarization::TimedTranscriptSegment {
+            start_ms: window_start_ms,
+            end_ms: window_start_ms.saturating_add(window_duration_ms),
+            text,
+        }],
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn transcribe_window_timed(
+    config: &AiConfig,
+    wav_path: &Path,
+    hint: Option<&str>,
+    window_start_ms: u64,
+    window_duration_ms: u64,
+) -> Result<Vec<essencia_core::diarization::TimedTranscriptSegment>, AiError> {
+    let response =
+        match post_transcription_with_format(config, wav_path, hint, Some("verbose_json")).await {
+            Ok(response) => response,
+            Err(err) => {
+                let Some(cli) = config.whisper_cli_path.as_deref() else {
+                    return Err(err);
+                };
+                let model = cli_model_argument(&config.whisper_model);
+                let text = transcribe_via_cli(cli, model, wav_path)
+                    .await
+                    .map_err(|cli_err| {
+                        AiError::Unavailable(format!(
+                            "Whisper HTTP failed ({err}); whisper-cli fallback failed ({cli_err})"
+                        ))
+                    })?;
+                return Ok(normalize_transcript(&text)
+                    .map(|clean| {
+                        vec![essencia_core::diarization::TimedTranscriptSegment {
+                            start_ms: window_start_ms,
+                            end_ms: window_start_ms.saturating_add(window_duration_ms),
+                            text: clean,
+                        }]
+                    })
+                    .unwrap_or_default());
+            }
+        };
+    if !response.status().is_success() {
+        return Err(AiError::Unavailable(format!(
+            "Whisper endpoint returned HTTP {} for a timed window",
+            response.status()
+        )));
+    }
+    let body = response.text().await.map_err(AiError::Http)?;
+    Ok(parse_verbose_json_segments(
+        &body,
+        window_start_ms,
+        window_duration_ms,
+    ))
+}
+
+/// Additive Tape Mode diarization path (Desktop ADR-0011): requests
+/// `verbose_json` segments across the same 60 s / 2 s overlap windows, offsets
+/// timestamps, strips seam overlap, and gracefully emits a window-level segment
+/// if an endpoint or `whisper-cli` returns plain text JSON without `segments`.
+pub async fn transcribe_wav_chunked_timed(
+    config: &AiConfig,
+    wav_path: &Path,
+    initial_prompt: Option<&str>,
+    cancel: &AtomicBool,
+    mut on_window: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+) -> Result<Vec<essencia_core::diarization::TimedTranscriptSegment>, AiError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(AiError::Cancelled("transcription cancelled".to_owned()));
+    }
+    let bytes = tokio::fs::read(wav_path).await.map_err(AiError::Io)?;
+    let Some((samples, sample_rate)) = wav_pcm_samples_with_rate(&bytes) else {
+        if let Some(report) = on_window.as_mut() {
+            report(1, 1);
+        }
+        return transcribe_window_timed(config, wav_path, initial_prompt, 0, 0).await;
+    };
+    let rate = u64::from(sample_rate.max(1));
+    let duration_ms = samples.len() as u64 * 1_000 / rate;
+    if duration_ms <= CHUNKED_THRESHOLD_MS {
+        if let Some(report) = on_window.as_mut() {
+            report(1, 1);
+        }
+        return transcribe_window_timed(config, wav_path, initial_prompt, 0, duration_ms).await;
+    }
+    let window_samples = usize::try_from(CHUNK_WINDOW_MS * rate / 1_000).unwrap_or(usize::MAX);
+    let overlap_samples = usize::try_from(CHUNK_OVERLAP_MS * rate / 1_000).unwrap_or(usize::MAX);
+    let step_samples = window_samples.saturating_sub(overlap_samples).max(1);
+    let total_windows =
+        u64::try_from(samples.len().saturating_sub(1) / step_samples + 1).unwrap_or(u64::MAX);
+    let mut out: Vec<essencia_core::diarization::TimedTranscriptSegment> = Vec::new();
+    let mut previous_tail = String::new();
+    let mut previous_raw = String::new();
+    let mut prev_skipped = false;
+    let mut windows_done: u64 = 0;
+    let mut start_sample = 0usize;
+    while start_sample < samples.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled("transcription cancelled".to_owned()));
+        }
+        windows_done = windows_done.saturating_add(1);
+        if let Some(report) = on_window.as_mut() {
+            report(windows_done, total_windows);
+        }
+        let end_sample = (start_sample + window_samples).min(samples.len());
+        let start_ms = start_sample as u64 * 1_000 / rate;
+        let window_duration_ms = (end_sample - start_sample) as u64 * 1_000 / rate;
+        let window = &samples[start_sample..end_sample];
+        if !audio_has_speech_energy(window) {
+            prev_skipped = true;
+        } else {
+            let hint = if previous_tail.is_empty() {
+                initial_prompt
+            } else {
+                Some(previous_tail.as_str())
+            };
+            let chunk_path = std::env::temp_dir().join(format!(
+                "essencia-meeting-timed-chunk-{}-{}.wav",
+                uuid::Uuid::now_v7(),
+                windows_done
+            ));
+            let decoded = match write_chunk_wav(&chunk_path, window, sample_rate.max(1)) {
+                Ok(()) => {
+                    transcribe_window_timed(config, &chunk_path, hint, start_ms, window_duration_ms)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            let _ = std::fs::remove_file(&chunk_path);
+            match decoded {
+                Ok(window_segments) if !window_segments.is_empty() => {
+                    let raw_joined = window_segments
+                        .iter()
+                        .map(|seg| seg.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let raw_trimmed = raw_joined.trim();
+                    let deduped = if previous_raw.is_empty() || prev_skipped {
+                        window_segments
+                    } else {
+                        dedupe_window_segments(&previous_raw, window_segments)
+                    };
+                    out.extend(deduped);
+                    previous_raw = raw_trimmed.to_owned();
+                    prev_skipped = false;
+                    previous_tail = raw_trimmed
+                        .chars()
+                        .rev()
+                        .take(CHUNK_HINT_TAIL_CHARS)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                }
+                Ok(_) => prev_skipped = true,
+                Err(err) => return Err(err),
+            }
+        }
+        if end_sample >= samples.len() {
+            break;
+        }
+        start_sample += step_samples;
+    }
+    Ok(out)
 }
 
 /// Whisper emits bracket/paren sentinel tokens (`[BLANK_AUDIO]`,
@@ -1212,5 +1550,55 @@ mod tests {
         assert_eq!(rate, 16_000);
         assert_eq!(samples.len(), 3);
         assert!(wav_pcm_samples_with_rate(b"nope").is_none());
+    }
+
+    #[test]
+    fn parse_verbose_json_offsets_segments_and_falls_back_to_plain_json() {
+        let verbose = r#"{
+            "text": "Hello world. Next turn.",
+            "segments": [
+                {"start": 0.5, "end": 2.25, "text": " Hello world. "},
+                {"start": 2.25, "end": 3.0, "text": "[BLANK_AUDIO]"},
+                {"start": 3.1, "end": 5.4, "text": "Next turn."}
+            ]
+        }"#;
+        let segs = parse_verbose_json_segments(verbose, 58_000, 60_000);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, 58_500);
+        assert_eq!(segs[0].end_ms, 60_250);
+        assert_eq!(segs[0].text, "Hello world.");
+        assert_eq!(segs[1].start_ms, 61_100);
+        assert_eq!(segs[1].end_ms, 63_400);
+        assert_eq!(segs[1].text, "Next turn.");
+
+        let plain = r#"{"text": "Fallback sentence."}"#;
+        let fb = parse_verbose_json_segments(plain, 10_000, 20_000);
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].start_ms, 10_000);
+        assert_eq!(fb[0].end_ms, 30_000);
+        assert_eq!(fb[0].text, "Fallback sentence.");
+    }
+
+    #[test]
+    fn dedupe_window_segments_strips_seam_words_and_preserves_timestamps() {
+        use essencia_core::diarization::TimedTranscriptSegment;
+        let segs = vec![
+            TimedTranscriptSegment {
+                start_ms: 58_000,
+                end_ms: 59_500,
+                text: "one two three".to_owned(),
+            },
+            TimedTranscriptSegment {
+                start_ms: 59_500,
+                end_ms: 62_000,
+                text: "four five six".to_owned(),
+            },
+        ];
+        let deduped = dedupe_window_segments("alpha one two three four", segs);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].start_ms, 59_500);
+        assert_eq!(deduped[0].end_ms, 62_000);
+        assert_eq!(deduped[0].text, "five six");
+        assert_eq!(format_plain_timed_segments(&deduped), "[00:59] five six");
     }
 }

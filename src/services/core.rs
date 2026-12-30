@@ -9,7 +9,10 @@
 //! dual-write sync engine (Handoff D5) and UUIDv7 minting (D3) consume it in
 //! Phase A2.
 
-pub use essencia_core::{backup, crypto, derive, domain, hlc, ids, pairing, sync, vault_envelope};
+pub use essencia_core::{
+    backup, crypto, derive, diarization, domain, hlc, ids, pairing, sync, tape_ask, tape_markers,
+    vault_envelope,
+};
 
 /// Semver of the shared `essencia-core` — re-exported through Layer 5 so
 /// app/ui reach it only as `crate::services::core::CORE_VERSION` (the

@@ -60,6 +60,7 @@ pub fn is_active_pulse(state: &AppState) -> bool {
         || (state.meeting.open && state.meeting.needs_animation_frame())
         || state.audio_playback.is_playing()
         || state.managed_ai.ai_download_active.is_some()
+        || state.diarization_download_active.is_some()
         || state
             .captures
             .iter()

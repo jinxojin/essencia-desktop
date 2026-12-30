@@ -28,8 +28,9 @@ use tokio::process::Child;
 use tokio::sync::Notify;
 
 use crate::integrations::ai::catalog::{
-    ArtifactKind, ComputeTarget, LEGACY_LITE_LLM_FILENAME, ModelPreset, artifacts_for_preset,
-    discover_binaries, inspect_preset_install, present_llm_path,
+    ArtifactKind, ComputeTarget, DIARIZATION_TOTAL_BYTES, LEGACY_LITE_LLM_FILENAME, ModelPreset,
+    artifacts_for_preset, delete_diarization_models, diarization_artifacts,
+    diarization_models_installed, discover_binaries, inspect_preset_install, present_llm_path,
 };
 use crate::integrations::ai::downloader::{DownloadProgress, delete_file, download_file};
 use crate::platform::hardware::{HardwareTier, SystemHardware, probe_hardware, recommend_hardware};
@@ -269,6 +270,8 @@ pub struct ManagedAiSnapshot {
     /// set and present on disk, plus the vision projector when configured
     /// (see [`custom_llm_ready`]).
     pub custom_ready: bool,
+    /// `true` when both standalone speaker diarization ONNX files exist.
+    pub diarization_models_installed: bool,
 }
 
 /// Resolve the effective `llama-server -ngl` value for a compute target.
@@ -717,6 +720,9 @@ struct SupervisorState {
     /// `true` while `download_preset` owns the download slot (no concurrent installs).
     download_active: bool,
     download: Option<(String, DownloadProgress)>,
+    /// Optional `(completed_bytes, pack_total_bytes)` offset for multi-file
+    /// downloads so `live_download_progress` reports combined fraction.
+    download_offset: Option<(u64, u64)>,
 }
 
 impl Default for SupervisorState {
@@ -736,6 +742,7 @@ impl Default for SupervisorState {
             in_flight_requests: 0,
             download_active: false,
             download: None,
+            download_offset: None,
         }
     }
 }
@@ -980,6 +987,7 @@ impl AiSupervisor {
             .map(|preset| preset_status(preset, &models_dir))
             .collect(),
             custom_ready: custom_llm_ready(cfg),
+            diarization_models_installed: diarization_models_installed(&models_dir),
         }
     }
 
@@ -1329,12 +1337,71 @@ impl AiSupervisor {
         Ok(())
     }
 
+    /// Stream both standalone speaker diarization ONNX models sequentially
+    /// through the shared download slot with combined byte progress and
+    /// SHA-256 verification (Desktop ADR-0011).
+    pub async fn download_diarization_models(&self) -> Result<(), String> {
+        let _slot = self.try_claim_download_slot().ok_or_else(|| {
+            "a model download or engine install is already in progress".to_owned()
+        })?;
+        let models_dir = default_models_dir();
+        std::fs::create_dir_all(&models_dir).map_err(|err| err.to_string())?;
+        let total_pack = DIARIZATION_TOTAL_BYTES.max(1);
+        let mut completed_bytes: u64 = 0;
+        for artifact in diarization_artifacts() {
+            let dest = models_dir.join(artifact.filename);
+            let file_expected = artifact.size_mb.saturating_mul(1_048_576);
+            if std::fs::metadata(&dest)
+                .map(|meta| meta.is_file() && meta.len() > 0)
+                .unwrap_or(false)
+            {
+                completed_bytes = completed_bytes.saturating_add(
+                    std::fs::metadata(&dest)
+                        .map(|m| m.len())
+                        .unwrap_or(file_expected),
+                );
+                continue;
+            }
+            let progress = DownloadProgress::new();
+            {
+                let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                st.download = Some((artifact.display_name.to_owned(), progress.clone()));
+                st.download_offset = Some((completed_bytes, total_pack));
+            }
+            let result = download_file(artifact.url, &dest, artifact.sha256, progress).await;
+            {
+                let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                st.download = None;
+                st.download_offset = None;
+            }
+            result.map_err(|err| err.to_string())?;
+            completed_bytes = completed_bytes.saturating_add(
+                std::fs::metadata(&dest)
+                    .map(|m| m.len())
+                    .unwrap_or(file_expected),
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove both standalone speaker diarization ONNX models (and `.part` files).
+    pub async fn delete_diarization_models(&self) -> Result<(), String> {
+        let models_dir = default_models_dir();
+        delete_diarization_models(&models_dir).map_err(|err| err.to_string())
+    }
+
     /// Non-blocking live download poll: `(artifact label, fraction 0..=1)`,
     /// `None` when nothing is downloading or the lock is momentarily held.
     pub fn live_download_progress(&self) -> Option<(String, f32)> {
         let st = self.inner.try_lock().ok()?;
         let (label, progress) = st.download.as_ref()?;
-        Some((label.clone(), progress.fraction()))
+        let fraction = if let Some((offset, total)) = st.download_offset {
+            let done = offset.saturating_add(progress.downloaded_bytes.load(Ordering::Relaxed));
+            (done as f64 / total.max(1) as f64).clamp(0.0, 1.0) as f32
+        } else {
+            progress.fraction()
+        };
+        Some((label.clone(), fraction))
     }
 
     fn touch_last_used(&self) {

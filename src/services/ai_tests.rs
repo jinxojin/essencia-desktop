@@ -206,7 +206,12 @@ fn meeting_fallback_titles_from_transcript_then_free_text_never_markers() {
         is_meeting: true,
         ..CapturePipelineInput::default()
     };
-    let output = meeting_fallback(&input, Some("Kickoff went well.".to_owned()), fixed_now());
+    let output = meeting_fallback(
+        &input,
+        Some("Kickoff went well.".to_owned()),
+        Vec::new(),
+        fixed_now(),
+    );
     assert_eq!(output.title, "Kickoff went well");
     assert_eq!(output.tags, vec![TAPE_TAG.to_owned()]);
     assert_eq!(output.body, "[00:12]\n[01:05]");
@@ -214,12 +219,12 @@ fn meeting_fallback_titles_from_transcript_then_free_text_never_markers() {
     // No transcript: the first free-text body line titles the tape,
     // skipping the marker lines above it.
     input.text = "[00:12] kickoff\nRoadmap decided\n".to_owned();
-    let output = meeting_fallback(&input, None, fixed_now());
+    let output = meeting_fallback(&input, None, Vec::new(), fixed_now());
     assert_eq!(output.title, "Roadmap decided");
 
     // Marker-only body with no transcript: the honest "Tape" label.
     input.text = "[00:12]\n[01:05]\n".to_owned();
-    let output = meeting_fallback(&input, None, fixed_now());
+    let output = meeting_fallback(&input, None, Vec::new(), fixed_now());
     assert_eq!(output.title, "Tape");
 }
 
@@ -1655,6 +1660,10 @@ async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
             is_meeting: true,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1667,7 +1676,7 @@ async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
         "classifier input is marker-agnostic"
     );
     assert!(
-        requests[1].contains("one long lecture"),
+        requests[1].contains("Distill one lecture"),
         "lecture Reduce variant"
     );
     assert!(
@@ -1729,6 +1738,10 @@ async fn reprocess_reuses_a_stored_transcript_without_touching_whisper() {
             is_meeting: true,
             existing_transcript: Some("[00:41] Standup transcript".to_owned()),
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1759,6 +1772,10 @@ async fn reprocess_reuses_a_stored_transcript_without_touching_whisper() {
             is_meeting: true,
             existing_transcript: Some("   ".to_owned()),
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1804,6 +1821,10 @@ async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto
             is_meeting: false,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1815,7 +1836,7 @@ async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto
         "long transcript auto-routes: classify + reduce"
     );
     assert!(
-        requests[1].contains("one long recording"),
+        requests[1].contains("Distill one recording"),
         "fail-open General Reduce variant"
     );
     assert!(output.summary.contains("Key points:\n- Release shipped"));
@@ -1863,6 +1884,10 @@ async fn tape_markers_inject_per_chunk_and_never_duplicate_into_reduce_or_summar
             is_meeting: true,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1884,7 +1909,7 @@ async fn tape_markers_inject_per_chunk_and_never_duplicate_into_reduce_or_summar
     );
     let reduce_request = requests
         .iter()
-        .find(|request| request.contains("Merge the per-chunk notes"))
+        .find(|request| request.contains("Distill one meeting"))
         .expect("reduce request");
     assert!(
         !reduce_request.contains("User markers:"),
@@ -1937,6 +1962,10 @@ async fn tape_fallback_title_uses_first_sentence_not_a_bare_marker() {
             is_meeting: true,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -1996,6 +2025,10 @@ async fn tape_reduce_parse_failure_retries_once_with_a_formatting_nudge() {
             is_meeting: true,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -2005,7 +2038,7 @@ async fn tape_reduce_parse_failure_retries_once_with_a_formatting_nudge() {
     assert_eq!(requests.len(), 3, "classify + reduce + one parse retry");
     let reduce_requests: Vec<&String> = requests
         .iter()
-        .filter(|request| request.contains("Merge the per-chunk notes"))
+        .filter(|request| request.contains("Distill one recording"))
         .collect();
     assert_eq!(reduce_requests.len(), 2);
     assert!(
@@ -2089,6 +2122,10 @@ async fn tape_reduce_http_failure_never_retries() {
             is_meeting: true,
             existing_transcript: None,
             progress: None,
+            tape_kind_override: None,
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
         })
         .await;
     let _ = std::fs::remove_file(&audio);
@@ -2099,4 +2136,66 @@ async fn tape_reduce_http_failure_never_retries() {
         "classify + the extended→plain ladder — the parse-only retry never fires"
     );
     assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+}
+
+#[tokio::test]
+async fn tape_kind_override_skips_classifier_and_routes_directly() {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_url = spawn_tape_endpoint(
+        Arc::clone(&requests),
+        r#"{"kind":"general"}"#,
+        r#"{"summary":"unused","key_points":[],"open_items":[],"tasks":[]}"#,
+        &serde_json::json!({
+            "title": "Founders Q&A",
+            "overview": "Host asked about hiring.",
+            "key_points": ["Hire slowly"],
+            "highlights": [],
+            "open_items": [],
+            "tags": ["hiring"],
+            "tasks": [],
+        })
+        .to_string(),
+    );
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({ "text": "Why do you hire slowly? Because culture matters." })
+            .to_string()
+    }));
+    let audio = write_tape_wav("override");
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-override".to_owned(),
+            text: "qa".to_owned(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: None,
+            progress: None,
+            tape_kind_override: Some(TapeKind::Interview),
+            tape_diarization_enabled: false,
+            diarization_models_dir: None,
+            speaker_profiles: Vec::new(),
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(
+        requests.len(),
+        1,
+        "fixed tape_kind_override skips classifier call"
+    );
+    assert!(
+        !requests[0].contains("Classify one recording transcript"),
+        "classifier prompt must not be sent when overridden"
+    );
+    assert!(
+        requests[0].contains("Distill one interview"),
+        "uses interview Reduce prompt"
+    );
+    assert!(
+        output.summary.contains("Key answers:"),
+        "summary: {}",
+        output.summary
+    );
 }

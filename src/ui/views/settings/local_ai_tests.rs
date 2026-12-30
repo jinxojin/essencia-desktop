@@ -90,6 +90,7 @@ fn managed_snapshot_fixture() -> crate::app::ManagedAiSnapshot {
             },
         ],
         custom_ready: false,
+        diarization_models_installed: false,
     }
 }
 

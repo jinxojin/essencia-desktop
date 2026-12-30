@@ -283,9 +283,11 @@ pub(super) fn batch_effects(
     }
     for effect in effects.iter().filter(|effect| effect.is_ai()) {
         let rt = ai.clone();
-        tasks.push(Task::perform(rt.execute_ai(effect.clone()), |opt| {
-            opt.map_or(UiMessage::Noop, UiMessage::App)
-        }));
+        let store_opt = store.cloned();
+        tasks.push(Task::perform(
+            rt.execute_ai(effect.clone(), store_opt),
+            |opt| opt.map_or(UiMessage::Noop, UiMessage::App),
+        ));
     }
     // Task due reminders (ADR-0010): each fired reminder also sends a
     // best-effort OS notification directly here — no runtime owns Notify
@@ -377,7 +379,14 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             shell.motion.tick(now);
             // Poll the live voice recorder while a capture is recording so
             // the waveform telemetry (RMS + elapsed) stays fresh per frame.
-            if shell.app.quick_capture.voice_mode != VoiceCaptureMode::Idle
+            // The "Capture 10 seconds" enrollment sample shares the recorder
+            // (ADR-0011 Slice 3), so its panel polls the same telemetry.
+            let sample_recording = shell
+                .app
+                .voice_sample
+                .as_ref()
+                .is_some_and(|sample| sample.recording);
+            if (shell.app.quick_capture.voice_mode != VoiceCaptureMode::Idle || sample_recording)
                 && let Some((rms, elapsed_ms)) = shell.ai_runtime.live_voice_telemetry()
             {
                 shell.app.quick_capture.voice_rms = rms;
@@ -429,6 +438,11 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 && let Some((label, fraction)) = shell.ai_runtime.live_download_progress()
             {
                 shell.app.managed_ai.ai_download_active = Some((label, fraction));
+            }
+            if shell.app.diarization_download_active.is_some()
+                && let Some((label, fraction)) = shell.ai_runtime.live_download_progress()
+            {
+                shell.app.diarization_download_active = Some((label, fraction));
             }
             // Poll the inline voice memo player while playback is active so
             // the Detail Inspector scrub bar and MM:SS time advance every

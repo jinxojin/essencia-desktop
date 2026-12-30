@@ -159,8 +159,9 @@ impl DesktopHarness {
                         );
                     if should_run {
                         let ai = self.ai_runtime.clone();
-                        if let Some(reply) =
-                            self.rt.block_on(ai.execute_ai(AppEffect::Ai(ai_effect)))
+                        if let Some(reply) = self
+                            .rt
+                            .block_on(ai.execute_ai(AppEffect::Ai(ai_effect), None))
                         {
                             queue.push_back(reply);
                         }

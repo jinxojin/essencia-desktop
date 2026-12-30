@@ -54,6 +54,8 @@ pub enum SettingsTab {
     LocalAi,
     /// Desktop Essential Key and workspace shortcut reference.
     Hotkeys,
+    /// Default tape type override and live saved voice profiles (ADR-0011).
+    Tape,
     /// Local SQLite + FTS5 storage location and workspace reset/clear controls.
     Storage,
     /// Device-to-device peer sync: ESSA1 pairing code, fingerprint, and the
@@ -87,10 +89,11 @@ pub enum PeerSyncSection {
 
 impl SettingsTab {
     /// Ordered list of all Settings sub-menu tabs.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::LocalAi,
         Self::Hotkeys,
+        Self::Tape,
         Self::Storage,
         Self::PeerSync,
         Self::About,
@@ -102,11 +105,80 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::LocalAi => "Local Models",
             Self::Hotkeys => "Capture",
+            Self::Tape => "Tape",
             Self::Storage => "Storage",
             Self::PeerSync => "Sync",
             Self::About => "About",
         }
     }
+}
+
+/// User-selectable `Default tape type` setting from `Settings > Tape`
+/// (ADR-0011). `Auto` invokes `TAPE_CLASSIFY_PROMPT`; fixed kinds skip
+/// classification and route straight into that kind's Map/Reduce prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TapeKindPreference {
+    #[default]
+    Auto,
+    Meeting,
+    Lecture,
+    Interview,
+    General,
+}
+
+impl TapeKindPreference {
+    /// Ordered picker options.
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Meeting,
+        Self::Lecture,
+        Self::Interview,
+        Self::General,
+    ];
+
+    /// Stable SQLite settings key value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Meeting => "meeting",
+            Self::Lecture => "lecture",
+            Self::Interview => "interview",
+            Self::General => "general",
+        }
+    }
+
+    /// Display label for pills and summary rows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Meeting => "Meeting",
+            Self::Lecture => "Lecture",
+            Self::Interview => "Interview",
+            Self::General => "General",
+        }
+    }
+
+    /// Parses a persisted string, falling back to [`Self::Auto`].
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "meeting" => Self::Meeting,
+            "lecture" => Self::Lecture,
+            "interview" => Self::Interview,
+            "general" => Self::General,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// App-layer summary of one active saved voice profile (`Settings > Tape`).
+/// Raw voiceprint embedding bytes never leave the persistence layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerProfileSummary {
+    pub id: String,
+    pub display_name: String,
+    pub is_self: bool,
+    pub sample_count: u32,
+    pub updated_at: String,
 }
 
 /// Bundled icon pack style selectable in Appearance settings.
@@ -811,6 +883,77 @@ impl From<ExtractedTaskSpec> for AiExtractedTask {
     }
 }
 
+/// One speaker-attributed segment carried from the AI pipeline into `StoreSaveAiResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeSegmentData {
+    pub seq: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub cluster_id: u32,
+    pub speaker_profile_id: Option<String>,
+    pub speaker_label: String,
+    pub text: String,
+}
+
+/// Outcome of one "Enroll from voice notes" consensus pass (ADR-0011 Slice
+/// 3): the encoded L2-normalized centroid ready for the self-profile save
+/// plus honest enrolled / skipped counts for the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfVoiceEnrollOutcome {
+    /// L2-normalized 256-dim centroid (LE f32, 1024 bytes).
+    pub embedding_bytes: Vec<u8>,
+    /// Samples the consensus kept.
+    pub inliers: u32,
+    /// Samples the consensus considered.
+    pub total: u32,
+    /// Samples dropped as outliers or unreadable.
+    pub skipped: u32,
+}
+
+/// Payload of one extracted tape-cluster voiceprint awaiting its profile
+/// save ("Remember this voice", ADR-0011 Slice 3/3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeVoiceSample {
+    /// Capture carrying the cluster.
+    pub capture_id: String,
+    /// Cluster the voiceprint belongs to.
+    pub cluster_id: u32,
+    /// Cluster label used as the profile display name.
+    pub label: String,
+    /// Linked profile id to update via running average (`None` creates a new one).
+    pub existing_profile_id: Option<String>,
+    /// L2-normalized 256-dim voiceprint (LE f32, 1024 bytes).
+    pub embedding_bytes: Vec<u8>,
+}
+
+/// Payload of one landed tape speaker write (rename / merge / link).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeSpeakerUpdatedData {
+    /// Capture the write belongs to.
+    pub capture_id: String,
+    /// Re-materialized attributed transcript.
+    pub transcript: String,
+    /// Updated attributed segments.
+    pub segments: Vec<TapeSegmentData>,
+}
+
+/// Live state of the "Capture 10 seconds" sample recorder panel
+/// (`Settings > Tape`, ADR-0011 Slice 3). `None` in [`super::AppState`]
+/// means the panel is closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoiceSampleState {
+    /// `true` while the mic records.
+    pub recording: bool,
+    /// `true` while the voiceprint extraction runs.
+    pub busy: bool,
+    /// Started at least once (drives Start vs Record again).
+    pub started: bool,
+    /// Honest status line after a finished pass.
+    pub status: Option<String>,
+    /// Honest error line (too short, mic failure, extraction failure).
+    pub error: Option<String>,
+}
+
 /// App-domain payload of a fully processed capture (mapped from the
 /// service-layer [`CapturePipelineOutput`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -835,6 +978,8 @@ pub struct AiProcessedCapture {
     pub extracted_tasks: Vec<AiExtractedTask>,
     /// Normalized topical tags produced by the pipeline.
     pub tags: Vec<String>,
+    /// Optional speaker-attributed Tape segments from diarization.
+    pub tape_segments: Vec<TapeSegmentData>,
 }
 
 impl From<CapturePipelineOutput> for AiProcessedCapture {
@@ -854,6 +999,19 @@ impl From<CapturePipelineOutput> for AiProcessedCapture {
                 .map(AiExtractedTask::from)
                 .collect(),
             tags: output.tags,
+            tape_segments: output
+                .tape_segments
+                .into_iter()
+                .map(|s| TapeSegmentData {
+                    seq: s.seq,
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    cluster_id: s.cluster_id,
+                    speaker_profile_id: s.speaker_profile_id,
+                    speaker_label: s.speaker_label,
+                    text: s.text,
+                })
+                .collect(),
         }
     }
 }
@@ -1583,6 +1741,12 @@ pub struct LocalWorkspaceData {
     pub extra_dark_preferred: bool,
     /// Persisted icon pack selection (Classic or Dot Matrix).
     pub icon_pack: IconPack,
+    /// Persisted `Default tape type` override (`Auto` by default).
+    pub tape_kind_default: TapeKindPreference,
+    /// Persisted `Identify speakers` toggle (`false` by default).
+    pub tape_diarization_enabled: bool,
+    /// Active saved voice profiles loaded from SQLite (`Settings > Tape`).
+    pub speaker_profiles: Vec<SpeakerProfileSummary>,
     /// Persisted sidebar layout (never `Overlay` — hover peeks are not stored).
     pub sidebar_mode: SidebarMode,
     /// Persisted reduced-motion preference.
@@ -1626,6 +1790,19 @@ impl LocalWorkspaceData {
             theme: ThemeMode::from_label(&data.preferences.theme),
             extra_dark_preferred: data.preferences.extra_dark,
             icon_pack: IconPack::parse(&data.preferences.icon_pack),
+            tape_kind_default: TapeKindPreference::parse(&data.preferences.tape_kind_default),
+            tape_diarization_enabled: data.preferences.tape_diarization_enabled,
+            speaker_profiles: data
+                .speaker_profiles
+                .into_iter()
+                .map(|p| SpeakerProfileSummary {
+                    id: p.id,
+                    display_name: p.display_name,
+                    is_self: p.is_self,
+                    sample_count: p.sample_count,
+                    updated_at: p.updated_at,
+                })
+                .collect(),
             sidebar_mode: SidebarMode::from_label(&data.preferences.sidebar_mode),
             reduced_motion: data.preferences.reduced_motion,
             clipboard_suggest_enabled: data.preferences.clipboard_suggest_enabled,

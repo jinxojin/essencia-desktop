@@ -1115,7 +1115,7 @@ async fn migration_0007_drops_seeded_smart_collections_only() {
         .expect("0007 upgrades a database that already ran 0006");
     assert_eq!(
         migration_versions(&pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
 
     let survivors = sqlx::query_scalar::<_, String>(
@@ -1140,7 +1140,7 @@ async fn migration_0002_applies_on_fresh_database() {
     let db = mem_db().await;
     assert_eq!(
         migration_versions(db.pool()).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
     for (table, column) in [
         ("captures", "created_at"),
@@ -1209,7 +1209,7 @@ async fn migration_0002_upgrades_a_database_that_only_ran_0001() {
         .expect("0002 upgrades an already-migrated 0001 database");
     assert_eq!(
         migration_versions(&pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
 
     let db = crate::database::Database {

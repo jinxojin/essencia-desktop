@@ -620,15 +620,15 @@ fn body_marker_pills_dedup_twins_and_gate_on_audio() {
     let body = "[00:12] Intro\n[00:12] Intro twin\n[01:05] Outro";
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
         let pills =
-            body_marker_pills(mode, &capture, body).expect("seekable capture renders pills");
+            body_marker_pills(mode, &capture, body, &[]).expect("seekable capture renders pills");
         let _element: Element<'_, AppMessage> = pills;
     }
     // Audio-less captures never offer dead seek pills.
     let mut silent = capture.clone();
     silent.audio_path = None;
-    assert!(body_marker_pills(ThemeMode::Light, &silent, body).is_none());
+    assert!(body_marker_pills(ThemeMode::Light, &silent, body, &[]).is_none());
     // Marker-less bodies render no pill row.
-    assert!(body_marker_pills(ThemeMode::Light, &capture, "plain prose").is_none());
+    assert!(body_marker_pills(ThemeMode::Light, &capture, "plain prose", &[]).is_none());
 }
 
 #[test]
@@ -664,4 +664,96 @@ fn is_tape_capture_badges_tagged_voice_only() {
     let capture = app::selected_capture(&state).unwrap();
     assert!(is_tape_capture(capture));
     let _element: Element<'_, AppMessage> = inspector(&state, capture);
+}
+
+#[test]
+fn inspector_speaker_chip_strip_and_actions_construct_for_tapes() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let mut state = boot_with_theme(mode);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectCapture("cap-voice-1".to_owned())),
+        );
+        let capture_id = "cap-voice-1".to_owned();
+        // Plain voice memo: no speaker strip.
+        {
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+
+        // Tape-tagged with loaded segments: the chip strip renders.
+        state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == capture_id)
+            .expect("boot has cap-voice-1")
+            .tags
+            .push("tape".to_owned());
+        state.tape_segments.insert(
+            capture_id.clone(),
+            vec![
+                crate::app::TapeSegmentData {
+                    seq: 0,
+                    start_ms: 0,
+                    end_ms: 5_000,
+                    cluster_id: 1,
+                    speaker_profile_id: None,
+                    speaker_label: "Speaker 1".to_owned(),
+                    text: "Kickoff notes.".to_owned(),
+                },
+                crate::app::TapeSegmentData {
+                    seq: 1,
+                    start_ms: 35_000,
+                    end_ms: 40_000,
+                    cluster_id: 2,
+                    speaker_profile_id: None,
+                    speaker_label: "Speaker 2".to_owned(),
+                    text: "Budget update.".to_owned(),
+                },
+            ],
+        );
+        {
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+
+        // Open the actions panel on chip 1 (rename draft + merge targets).
+        update(
+            &mut state,
+            AppMessage::SelectSpeakerChip {
+                capture_id: capture_id.clone(),
+                cluster_id: 1,
+            },
+        );
+        {
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+
+        // Busy + honest error shapes still construct.
+        state.speaker_action_busy = true;
+        state.speaker_action_error = Some("Could not save this voice. Try again.".to_owned());
+        {
+            let capture = app::selected_capture(&state).unwrap();
+            let _element: Element<'_, AppMessage> = inspector(&state, capture);
+        }
+    }
+}
+
+#[test]
+fn resolve_marker_seek_ms_snaps_bare_tap_and_keeps_labeled() {
+    let segments = vec![app::TapeSegmentData {
+        seq: 0,
+        start_ms: 10_000,
+        end_ms: 18_000,
+        cluster_id: 0,
+        speaker_profile_id: None,
+        speaker_label: "Speaker 1".to_owned(),
+        text: "Key point".to_owned(),
+    }];
+    assert_eq!(
+        app::resolve_marker_seek_ms(15_000, false, &segments),
+        10_000
+    );
+    assert_eq!(app::resolve_marker_seek_ms(15_000, true, &segments), 15_000);
 }

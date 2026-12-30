@@ -467,6 +467,7 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
             status: TaskStatus::Upcoming,
         }],
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     let fx = update_with_effects(
         &mut state,
@@ -488,7 +489,7 @@ fn ai_processed_updates_capture_and_persists_extracted_tasks() {
     assert_eq!(task.due_label, "tomorrow");
     assert!(fx.iter().any(|e| matches!(
         e,
-        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { capture, tasks })
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { capture, tasks, .. })
             if capture.id == capture_id && tasks.len() == 1
     )));
 }
@@ -524,6 +525,7 @@ fn ai_processed_tape_tags_land_on_the_capture_with_tape_leading() {
         // Tape Mode slice 1: the canonical tag leads; the legacy spelling
         // never rides along.
         tags: vec!["tape".to_owned(), "roadmap".to_owned()],
+        tape_segments: Vec::new(),
     };
     let fx = update_with_effects(
         &mut state,
@@ -580,6 +582,7 @@ fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     update_with_effects(
         &mut state,
@@ -619,6 +622,7 @@ fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     update_with_effects(
         &mut long_state,
@@ -661,6 +665,7 @@ fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     update_with_effects(
         &mut short_state,
@@ -697,6 +702,7 @@ fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: vec!["tape".to_owned()],
+        tape_segments: Vec::new(),
     };
     update_with_effects(
         &mut clean,
@@ -1153,6 +1159,7 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
                 whisper_state: crate::services::EngineRunState::Idle,
                 presets: Vec::new(),
                 custom_ready: false,
+                diarization_models_installed: false,
             }),
         ))),
     );
@@ -1224,6 +1231,8 @@ fn effect_predicates_route_media_and_ai_effects() {
             managed: Box::new(ManagedAiConfigData::default()),
             is_meeting: false,
             existing_transcript: None,
+            tape_kind_default: TapeKindPreference::Auto,
+            tape_diarization_enabled: false,
         })
         .is_ai()
     );
@@ -1288,6 +1297,7 @@ fn ai_capture_tags_propagate_and_auto_related_linking_ranks_top_three() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: vec!["design".to_owned(), "meeting".to_owned()],
+        tape_segments: Vec::new(),
     };
     let fx = update_with_effects(
         &mut state,
@@ -1339,6 +1349,7 @@ fn ai_capture_fallback_tags_keep_existing_tags_and_add_no_links() {
         ai_discarded_image: true,
         extracted_tasks: Vec::new(),
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     update_with_effects(
         &mut state,
@@ -1512,6 +1523,7 @@ fn cancelled_ai_output_is_discarded_and_untracked() {
             status: TaskStatus::Upcoming,
         }],
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     let fx = update_with_effects(
         &mut state,
@@ -1554,6 +1566,7 @@ fn trashed_capture_never_overwrites_late_ai_output() {
         ai_discarded_image: false,
         extracted_tasks: Vec::new(),
         tags: Vec::new(),
+        tape_segments: Vec::new(),
     };
     let fx = update_with_effects(
         &mut state,

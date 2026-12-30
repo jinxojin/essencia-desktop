@@ -2496,3 +2496,640 @@ fn trash_days_remaining_counts_down_the_30_day_window() {
     assert_eq!(trash_days_remaining(None, now), None);
     assert_eq!(trash_days_remaining(Some("garbage"), now), None);
 }
+
+// ---- ADR-0011 Slice 3: Tape inspector speaker chips ----
+
+fn tape_test_segments() -> Vec<TapeSegmentData> {
+    vec![
+        TapeSegmentData {
+            seq: 0,
+            start_ms: 0,
+            end_ms: 5_000,
+            cluster_id: 1,
+            speaker_profile_id: None,
+            speaker_label: "Speaker 1".to_owned(),
+            text: "Kickoff notes.".to_owned(),
+        },
+        TapeSegmentData {
+            seq: 1,
+            start_ms: 35_000,
+            end_ms: 40_000,
+            cluster_id: 2,
+            speaker_profile_id: None,
+            speaker_label: "Speaker 2".to_owned(),
+            text: "Budget update.".to_owned(),
+        },
+    ]
+}
+
+#[test]
+fn tape_selection_lazy_loads_segments_and_chip_actions_flow() {
+    let mut state = boot();
+    let capture_id = "cap-voice-1".to_owned();
+    {
+        let capture = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == capture_id)
+            .expect("boot has cap-voice-1");
+        capture.kind = CaptureKind::Voice;
+        capture.tags = vec!["tape".to_owned()];
+        capture.audio_path = Some("/tmp/tape.wav".to_owned());
+    }
+
+    // Selecting a tape with no loaded segments lazy-loads them.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(capture_id.clone())),
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreLoadTapeSegments { capture_id: id } if *id == capture_id
+    )));
+    update(
+        &mut state,
+        AppMessage::StoreTapeSegmentsLoaded {
+            capture_id: capture_id.clone(),
+            result: Ok(tape_test_segments()),
+        },
+    );
+    assert_eq!(state.tape_segments.get(&capture_id).map(Vec::len), Some(2));
+
+    // Tapping a chip seeds the rename draft from the cluster's label.
+    update(
+        &mut state,
+        AppMessage::SelectSpeakerChip {
+            capture_id: capture_id.clone(),
+            cluster_id: 1,
+        },
+    );
+    assert_eq!(state.speaker_rename_draft, "Speaker 1");
+    assert_eq!(state.speaker_chip, Some((capture_id.clone(), 1)));
+
+    // A blank rename is rejected honestly; a real one emits the store write.
+    state.speaker_rename_draft = "   ".to_owned();
+    let fx = update_with_effects(&mut state, AppMessage::CommitSpeakerRename);
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.speaker_action_error.as_deref(),
+        Some("Enter a speaker name.")
+    );
+    state.speaker_rename_draft = "Alicia".to_owned();
+    let fx = update_with_effects(&mut state, AppMessage::CommitSpeakerRename);
+    assert!(state.speaker_action_busy);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreRenameTapeSpeaker { label, .. } if label == "Alicia"
+    )));
+
+    // The landed write updates transcript + segments and closes the panel.
+    update(
+        &mut state,
+        AppMessage::TapeSpeakerUpdated(Ok(TapeSpeakerUpdatedData {
+            capture_id: capture_id.clone(),
+            transcript: "[00:00] Alicia: Kickoff notes.\n[00:35] Speaker 2: Budget update."
+                .to_owned(),
+            segments: vec![
+                TapeSegmentData {
+                    seq: 0,
+                    start_ms: 0,
+                    end_ms: 5_000,
+                    cluster_id: 1,
+                    speaker_profile_id: None,
+                    speaker_label: "Alicia".to_owned(),
+                    text: "Kickoff notes.".to_owned(),
+                },
+                TapeSegmentData {
+                    seq: 1,
+                    start_ms: 35_000,
+                    end_ms: 40_000,
+                    cluster_id: 2,
+                    speaker_profile_id: None,
+                    speaker_label: "Speaker 2".to_owned(),
+                    text: "Budget update.".to_owned(),
+                },
+            ],
+        })),
+    );
+    assert!(!state.speaker_action_busy);
+    assert!(state.speaker_chip.is_none());
+    assert_eq!(
+        state
+            .captures
+            .iter()
+            .find(|c| c.id == capture_id)
+            .and_then(|c| c.transcript.as_deref()),
+        Some("[00:00] Alicia: Kickoff notes.\n[00:35] Speaker 2: Budget update.")
+    );
+
+    // Merge: the open chip folds into the tapped target cluster.
+    update(
+        &mut state,
+        AppMessage::SelectSpeakerChip {
+            capture_id: capture_id.clone(),
+            cluster_id: 1,
+        },
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::MergeTapeSpeakerInto {
+            capture_id: capture_id.clone(),
+            target_cluster_id: 2,
+        },
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreMergeTapeSpeakers {
+            source_cluster_id: 1,
+            target_cluster_id: 2,
+            ..
+        }
+    )));
+    update(
+        &mut state,
+        AppMessage::TapeSpeakerUpdated(Err("Merge failed. Try again.".to_owned())),
+    );
+    assert!(!state.speaker_action_busy);
+    assert_eq!(
+        state.speaker_action_error.as_deref(),
+        Some("Merge failed. Try again.")
+    );
+
+    // Remember this voice: honors unsaved draft rename + linked profile id,
+    // arms the pending link with the chosen label, and chains the link write.
+    state.speaker_action_error = None;
+    state
+        .tape_segments
+        .get_mut(&capture_id)
+        .expect("segments present")
+        .iter_mut()
+        .filter(|s| s.cluster_id == 1)
+        .for_each(|s| s.speaker_profile_id = Some("sp-existing".to_owned()));
+    update(
+        &mut state,
+        AppMessage::SelectSpeakerChip {
+            capture_id: capture_id.clone(),
+            cluster_id: 1,
+        },
+    );
+    update(
+        &mut state,
+        AppMessage::SpeakerRenameDraftChanged("Norman".to_owned()),
+    );
+    let fx = update_with_effects(&mut state, AppMessage::RememberTapeSpeakerVoice);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiRememberTapeSpeaker {
+            cluster_id: 1,
+            label,
+            existing_profile_id: Some(profile_id),
+            ..
+        }) if label == "Norman" && profile_id == "sp-existing"
+    )));
+    assert_eq!(
+        state.pending_tape_link,
+        Some((capture_id.clone(), 1, "Norman".to_owned()))
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::TapeVoiceRemembered(Ok(TapeVoiceSample {
+            capture_id: capture_id.clone(),
+            cluster_id: 1,
+            label: "Norman".to_owned(),
+            existing_profile_id: Some("sp-existing".to_owned()),
+            embedding_bytes: vec![3u8; 1024],
+        })),
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreRememberTapeSpeaker {
+            existing_profile_id: Some(profile_id),
+            display_name,
+            is_self: false,
+            ..
+        } if profile_id == "sp-existing" && display_name == "Norman"
+    )));
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::SpeakerProfileRemembered(Ok("sp-existing".to_owned())),
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreLinkTapeSpeakerProfile {
+            profile_id,
+            label,
+            ..
+        } if profile_id == "sp-existing" && label == "Norman"
+    )));
+    assert!(state.pending_tape_link.is_none());
+    // The link write lands: busy clears and the panel closes.
+    update(
+        &mut state,
+        AppMessage::TapeSpeakerUpdated(Ok(TapeSpeakerUpdatedData {
+            capture_id: capture_id.clone(),
+            transcript: "[00:00] Alicia: Kickoff notes.\n[00:35] Speaker 2: Budget update."
+                .to_owned(),
+            segments: tape_test_segments(),
+        })),
+    );
+
+    // A tape without local audio cannot "Remember this voice".
+    state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == capture_id)
+        .expect("boot has cap-voice-1")
+        .audio_path = None;
+    update(
+        &mut state,
+        AppMessage::SelectSpeakerChip {
+            capture_id: capture_id.clone(),
+            cluster_id: 1,
+        },
+    );
+    let fx = update_with_effects(&mut state, AppMessage::RememberTapeSpeakerVoice);
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.speaker_action_error.as_deref(),
+        Some("This tape has no local audio to learn from.")
+    );
+}
+
+// ---- ADR-0012 Slice 1: SelectCaptureAt citation seek ----
+
+#[test]
+fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
+    let mut state = boot();
+    let capture_id = "cap-voice-1".to_owned();
+    {
+        let capture = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == capture_id)
+            .expect("boot has cap-voice-1");
+        capture.kind = CaptureKind::Voice;
+        capture.tags = vec!["tape".to_owned()];
+        capture.audio_path = Some("/tmp/tape.wav".to_owned());
+    }
+
+    // Citation tap: select + lazy-load segments + marker-open at seek_ms.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: capture_id.clone(),
+            seek_ms: 65_000,
+        }),
+    );
+    assert_eq!(state.selected_capture.as_deref(), Some(capture_id.as_str()));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreLoadTapeSegments { capture_id: id } if *id == capture_id
+    )));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioPlayAt { path, start_position_ms })
+            if path == "/tmp/tape.wav" && *start_position_ms == 65_000
+    )));
+    assert_eq!(
+        state.audio_playback.capture_id.as_deref(),
+        Some(capture_id.as_str())
+    );
+    assert_eq!(state.audio_playback.position_ms, 65_000);
+    assert!(state.audio_playback.is_playing());
+
+    // Segments arrive through the usual lazy-load reply.
+    update(
+        &mut state,
+        AppMessage::StoreTapeSegmentsLoaded {
+            capture_id: capture_id.clone(),
+            result: Ok(tape_test_segments()),
+        },
+    );
+    assert_eq!(state.tape_segments.get(&capture_id).map(Vec::len), Some(2));
+
+    // Second citation tap on the loaded player: seek in place, never reload.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: capture_id.clone(),
+            seek_ms: 5_000,
+        }),
+    );
+    assert!(
+        !fx.iter().any(|effect| matches!(
+            effect,
+            AppEffect::Capture(CaptureEffect::MediaAudioPlayAt { .. })
+        )),
+        "loaded player must seek in place, never reload"
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioSeekMs { position_ms })
+            if *position_ms == 5_000
+    )));
+    assert_eq!(state.audio_playback.position_ms, 5_000);
+
+    // Unknown ids are honest no-ops.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: "nope".to_owned(),
+            seek_ms: 1_000,
+        }),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(state.selected_capture.as_deref(), Some(capture_id.as_str()));
+    assert_eq!(state.audio_playback.position_ms, 5_000);
+}
+
+#[test]
+fn select_capture_at_stops_another_capture_player_before_seeking() {
+    let mut state = boot();
+    let tape_id = "cap-voice-1".to_owned();
+    let memo_id = "cap-note-2".to_owned();
+    {
+        let tape = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == tape_id)
+            .expect("boot has cap-voice-1");
+        tape.kind = CaptureKind::Voice;
+        tape.tags = vec!["tape".to_owned()];
+        tape.audio_path = Some("/tmp/tape.wav".to_owned());
+        let memo = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == memo_id)
+            .expect("boot has cap-note-2");
+        memo.audio_path = Some("/tmp/memo.wav".to_owned());
+    }
+
+    // Load the other memo's player first.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AudioTogglePlay {
+            capture_id: memo_id.clone(),
+            path: "/tmp/memo.wav".to_owned(),
+        }),
+    );
+    assert_eq!(
+        state.audio_playback.capture_id.as_deref(),
+        Some(memo_id.as_str())
+    );
+
+    // Citation tap on the tape: the other player stops, then marker-open.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: tape_id.clone(),
+            seek_ms: 30_000,
+        }),
+    );
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Capture(CaptureEffect::MediaAudioStop))),
+        "the other capture's player stops first"
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioPlayAt { start_position_ms, .. })
+            if *start_position_ms == 30_000
+    )));
+    assert_eq!(state.selected_capture.as_deref(), Some(tape_id.as_str()));
+    assert_eq!(
+        state.audio_playback.capture_id.as_deref(),
+        Some(tape_id.as_str())
+    );
+    assert_eq!(state.audio_playback.position_ms, 30_000);
+}
+
+#[test]
+fn select_capture_at_without_memo_just_selects() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: "cap-note-3".to_owned(),
+            seek_ms: 12_000,
+        }),
+    );
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-note-3"));
+    assert!(
+        !fx.iter().any(|effect| matches!(
+            effect,
+            AppEffect::Capture(CaptureEffect::MediaAudioPlayAt { .. })
+                | AppEffect::Capture(CaptureEffect::MediaAudioSeekMs { .. })
+        )),
+        "no memo means no seek effect"
+    );
+}
+
+fn make_tape_with_memo(state: &mut AppState, path: &str) -> String {
+    let tape_id = "cap-voice-1".to_owned();
+    let capture = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == tape_id)
+        .expect("boot has cap-voice-1");
+    capture.kind = CaptureKind::Voice;
+    capture.tags = vec!["tape".to_owned()];
+    capture.audio_path = Some(path.to_owned());
+    tape_id
+}
+
+#[test]
+fn select_capture_at_clamps_and_resumes_when_paused() {
+    let mut state = boot();
+    let tape_id = make_tape_with_memo(&mut state, "/tmp/clamp-tape.wav");
+    state.audio_playback.capture_id = Some(tape_id.clone());
+    state.audio_playback.path = Some("/tmp/clamp-tape.wav".to_owned());
+    state.audio_playback.duration_ms = 45_000;
+    state.audio_playback.position_ms = 10_000;
+    state.audio_playback.playing = false;
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: tape_id,
+            seek_ms: 99_000,
+        }),
+    );
+    assert_eq!(state.audio_playback.position_ms, 45_000);
+    assert!(state.audio_playback.playing);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+            position_ms: 45_000
+        })
+    )));
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Capture(CaptureEffect::MediaAudioResume)))
+    );
+}
+
+#[test]
+fn tape_ask_lifecycle_citations_cancel_clear_and_reset() {
+    let mut state = boot();
+    let tape_id = make_tape_with_memo(&mut state, "/tmp/ask-tape.wav");
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(tape_id.clone())),
+    );
+    assert!(!state.tape_ask.expanded);
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleTapeAsk),
+    );
+    assert!(state.tape_ask.expanded);
+
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeAskDraftChanged(
+            "What did we decide?".to_owned(),
+        )),
+    );
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SubmitTapeAsk),
+    );
+    assert!(state.tape_ask.busy);
+    let seq = state.tape_ask.seq;
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiAskTape { capture_id, seq: s, .. })
+            if *capture_id == tape_id && *s == seq
+    )));
+
+    // Stale seq is discarded.
+    update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::TapeAskFinished {
+            capture_id: tape_id.clone(),
+            seq: seq.wrapping_sub(1),
+            result: Ok("Stale [00:10]".to_owned()),
+        }),
+    );
+    assert!(state.tape_ask.busy);
+    assert!(state.tape_ask.answer.is_none());
+
+    // Matching seq lands answer + parsed citations.
+    update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::TapeAskFinished {
+            capture_id: tape_id.clone(),
+            seq,
+            result: Ok("Launch approved at [00:29].".to_owned()),
+        }),
+    );
+    assert!(!state.tape_ask.busy);
+    assert_eq!(state.tape_ask.cited_timestamps_ms, vec![29_000]);
+    assert_eq!(state.tape_ask.turns.len(), 1);
+
+    // Cancel while busy emits AiCancelTapeAsk.
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeAskDraftChanged("Follow up?".to_owned())),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SubmitTapeAsk),
+    );
+    let cancel_fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::CancelTapeAsk),
+    );
+    assert!(!state.tape_ask.busy);
+    assert!(
+        cancel_fx
+            .iter()
+            .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiCancelTapeAsk)))
+    );
+
+    // Clear resets answer and turns while keeping disclosure expanded.
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClearTapeAsk),
+    );
+    assert!(state.tape_ask.expanded);
+    assert!(state.tape_ask.answer.is_none());
+    assert!(state.tape_ask.turns.is_empty());
+
+    // DeselectCapture resets tape_ask disclosure and bumps seq.
+    let seq_before = state.tape_ask.seq;
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeselectCapture),
+    );
+    assert!(!state.tape_ask.expanded);
+    assert_eq!(state.tape_ask.seq, seq_before.wrapping_add(1));
+}
+
+#[test]
+fn reset_inspector_disclosure_cancels_busy_tape_ask() {
+    let mut state = boot();
+    let tape_id = make_tape_with_memo(&mut state, "/tmp/cancel-tape.wav");
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(tape_id.clone())),
+    );
+    state.tape_ask.busy = true;
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::DeselectCapture),
+    );
+    assert!(!state.tape_ask.busy);
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiCancelTapeAsk)))
+    );
+
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture(tape_id)),
+    );
+    state.tape_ask.busy = true;
+    let switch_fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCapture("cap-note-3".to_owned())),
+    );
+    assert!(!state.tape_ask.busy);
+    assert!(
+        switch_fx
+            .iter()
+            .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiCancelTapeAsk)))
+    );
+}
+
+#[test]
+fn audio_seek_relative_ms_clamps_to_duration_bounds() {
+    let mut state = boot();
+    let tape_id = make_tape_with_memo(&mut state, "/tmp/rel-seek.wav");
+    state.audio_playback.capture_id = Some(tape_id);
+    state.audio_playback.path = Some("/tmp/rel-seek.wav".to_owned());
+    state.audio_playback.duration_ms = 25_000;
+    state.audio_playback.position_ms = 12_000;
+    state.audio_playback.playing = true;
+
+    let fwd = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs { delta_ms: 20_000 }),
+    );
+    assert_eq!(state.audio_playback.position_ms, 25_000);
+    assert!(fwd.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+            position_ms: 25_000
+        })
+    )));
+
+    let back = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs { delta_ms: -40_000 }),
+    );
+    assert_eq!(state.audio_playback.position_ms, 0);
+    assert!(back.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioSeekMs { position_ms: 0 })
+    )));
+}

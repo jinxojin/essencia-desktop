@@ -26,6 +26,7 @@ use crate::database::queries::{
     AiEnrichment, DbCapture, META_DEVICE_ID, META_LAST_HLC, NewCapture, NewCollection, NewEvent,
     NewLink, NewSyncEvent, NewTask, SyncMeta,
 };
+pub use crate::database::speakers::{DbSpeakerProfile, DbTapeSegment};
 use crate::database::{Database, DbError, SYNC_STATE_LOCAL_ONLY, SYNC_STATE_PENDING_PUSH};
 pub use crate::database::{DbError as StoreError, LOCAL_SOURCE_ID};
 #[cfg(test)]
@@ -41,6 +42,11 @@ use super::ai::AiConfig;
 use super::ai_supervisor::ManagedAiConfig;
 use super::blobs::{BlobStore, is_blob_hash};
 use super::core::{
+    diarization::{
+        AttributedSegment, decode_embedding, encode_embedding, format_attributed_transcript,
+        l2_normalize, merge_embedding_running_avg, merge_speaker_clusters,
+        rename_speaker_in_segments,
+    },
     domain::{
         AiStamp, Capture, CaptureKind, CaptureLink, Collection, CollectionKind, SpaceEvent,
         SyncPrefs, SyncStamp, Task, TaskStatus,
@@ -48,6 +54,7 @@ use super::core::{
     hlc::{Hlc, HlcClock},
     ids::{DeviceId, EntityId},
     sync::{EntityKind, SyncEvent},
+    tape_ask::{TapeAskPrompt, TapeAskTurn, build_tape_ask_prompt},
 };
 use super::datetime;
 use super::{
@@ -71,6 +78,11 @@ pub const SETTING_REDUCED_MOTION: &str = "reduced_motion";
 pub const SETTING_EXTRA_DARK: &str = "extra_dark";
 /// Settings key for the persisted icon pack label (`"classic"` / `"dot_matrix"`).
 pub const SETTING_ICON_PACK: &str = "icon_pack";
+/// Settings key for the persisted default tape type (`"auto"` / `"meeting"` /
+/// `"lecture"` / `"interview"` / `"general"`).
+pub const SETTING_TAPE_KIND_DEFAULT: &str = "tape_kind_default";
+/// Settings key for automatic on-device speaker separation (`"1"` / `"0"`).
+pub const SETTING_TAPE_DIARIZATION_ENABLED: &str = "tape_diarization_enabled";
 /// Settings key for the clipboard auto-detect suggestion toggle.
 pub const SETTING_CLIPBOARD_SUGGEST: &str = "clipboard_suggest_enabled";
 /// Settings key for the opt-in task due reminders toggle (`"1"` / `"0"`;
@@ -122,6 +134,8 @@ pub const SETTING_AI_CUSTOM_WHISPER_MODEL: &str = "ai_custom_whisper_model";
 pub const DEFAULT_THEME: &str = "light";
 /// Default icon pack label when no setting exists.
 pub const DEFAULT_ICON_PACK: &str = "classic";
+/// Default tape kind preference when no setting exists.
+pub const DEFAULT_TAPE_KIND: &str = "auto";
 /// Default sidebar layout label when no setting exists.
 pub const DEFAULT_SIDEBAR_MODE: &str = "docked";
 /// Sidebar layout label for a fully collapsed sidebar.
@@ -240,6 +254,14 @@ pub struct WorkspacePreferences {
     /// Snapshots written before this field existed deserialize as `"classic"`.
     #[serde(default = "icon_pack_default")]
     pub icon_pack: String,
+    /// Default tape type override (`"auto"` / `"meeting"` / `"lecture"` /
+    /// `"interview"` / `"general"`). Snapshots written before this field
+    /// existed deserialize as `"auto"`.
+    #[serde(default = "tape_kind_default")]
+    pub tape_kind_default: String,
+    /// Automatic on-device speaker separation toggle (`Settings > Tape`).
+    #[serde(default)]
+    pub tape_diarization_enabled: bool,
     /// Sidebar layout label; `"overlay"` is collapsed to `"hidden"`.
     pub sidebar_mode: String,
     /// `true` when motion reduction is on.
@@ -308,6 +330,11 @@ fn icon_pack_default() -> String {
     DEFAULT_ICON_PACK.to_owned()
 }
 
+/// Default tape type falls back to Auto for older preference payloads.
+fn tape_kind_default() -> String {
+    DEFAULT_TAPE_KIND.to_owned()
+}
+
 impl Default for WorkspacePreferences {
     fn default() -> Self {
         let ai = AiConfig::default();
@@ -316,6 +343,8 @@ impl Default for WorkspacePreferences {
             theme: DEFAULT_THEME.to_owned(),
             extra_dark: false,
             icon_pack: DEFAULT_ICON_PACK.to_owned(),
+            tape_kind_default: DEFAULT_TAPE_KIND.to_owned(),
+            tape_diarization_enabled: false,
             sidebar_mode: DEFAULT_SIDEBAR_MODE.to_owned(),
             reduced_motion: false,
             clipboard_suggest_enabled: true,
@@ -359,6 +388,9 @@ pub struct WorkspaceData {
     /// Hidden from `captures` and from search until restored or purged.
     #[serde(default)]
     pub trashed_captures: Vec<CaptureRecord>,
+    /// Active saved voice profiles for `Settings > Tape` (ADR-0011).
+    #[serde(default)]
+    pub speaker_profiles: Vec<DbSpeakerProfile>,
     /// Persisted UI preferences.
     pub preferences: WorkspacePreferences,
 }
@@ -1828,6 +1860,8 @@ impl SpaceStore {
             })
             .collect();
 
+        let speaker_profiles = self.db.list_speaker_profiles().await?;
+
         Ok(WorkspaceData {
             captures,
             events,
@@ -1835,6 +1869,7 @@ impl SpaceStore {
             collections,
             clipboard: None,
             trashed_captures,
+            speaker_profiles,
             preferences: self.load_preferences().await?,
         })
     }
@@ -2794,6 +2829,389 @@ impl SpaceStore {
         self.db.set_setting(SETTING_ICON_PACK, pack).await
     }
 
+    /// Persist the default tape type override (`"auto"` / `"meeting"` /
+    /// `"lecture"` / `"interview"` / `"general"`).
+    pub async fn save_tape_kind_default(&self, preference: &str) -> Result<(), DbError> {
+        self.db
+            .set_setting(SETTING_TAPE_KIND_DEFAULT, preference)
+            .await
+    }
+
+    /// Persist the `Identify speakers` toggle (`Settings > Tape`, ADR-0011).
+    pub async fn save_tape_diarization_enabled(&self, enabled: bool) -> Result<(), DbError> {
+        self.db
+            .set_setting(
+                SETTING_TAPE_DIARIZATION_ENABLED,
+                if enabled { "1" } else { "0" },
+            )
+            .await
+    }
+
+    // ---- Tape speaker profiles & attributed segments (ADR-0011) ----
+
+    /// Lists active (`deleted = 0`) saved voice profiles.
+    pub async fn list_speaker_profiles(&self) -> Result<Vec<DbSpeakerProfile>, DbError> {
+        self.db.list_speaker_profiles().await
+    }
+
+    /// Inserts or updates a saved voice profile (clears prior `is_self` when
+    /// `is_self` is true).
+    pub async fn upsert_speaker_profile(
+        &self,
+        id: &str,
+        display_name: &str,
+        is_self: bool,
+        embedding_bytes: &[u8],
+        sample_count: u32,
+        now: &str,
+    ) -> Result<(), DbError> {
+        self.db
+            .upsert_speaker_profile(
+                id,
+                display_name,
+                is_self,
+                embedding_bytes,
+                sample_count,
+                now,
+            )
+            .await
+    }
+
+    /// Trims and updates an active speaker profile's display name.
+    pub async fn rename_speaker_profile(
+        &self,
+        id: &str,
+        new_display_name: &str,
+        now: &str,
+    ) -> Result<bool, DbError> {
+        self.db
+            .rename_speaker_profile(id, new_display_name, now)
+            .await
+    }
+
+    /// Soft-deletes a speaker profile and zeroes its voiceprint bytes (`X''`).
+    pub async fn delete_speaker_profile(&self, id: &str, now: &str) -> Result<bool, DbError> {
+        self.db.delete_speaker_profile(id, now).await
+    }
+
+    /// Replaces all attributed segments for one capture transactionally.
+    pub async fn replace_tape_segments(
+        &self,
+        capture_id: &str,
+        segments: &[AttributedSegment],
+    ) -> Result<(), DbError> {
+        let rows: Vec<DbTapeSegment> = segments
+            .iter()
+            .map(|s| DbTapeSegment {
+                seq: s.seq,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                cluster_id: s.cluster_id,
+                speaker_profile_id: s.speaker_profile_id.clone(),
+                speaker_label: s.speaker_label.clone(),
+                text: s.text.clone(),
+            })
+            .collect();
+        self.db.replace_tape_segments(capture_id, &rows).await
+    }
+
+    /// Lists attributed segments for one capture ordered by `seq ASC`.
+    pub async fn list_tape_segments(
+        &self,
+        capture_id: &str,
+    ) -> Result<Vec<AttributedSegment>, DbError> {
+        Ok(self
+            .db
+            .list_tape_segments(capture_id)
+            .await?
+            .into_iter()
+            .map(|s| AttributedSegment {
+                seq: s.seq,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                cluster_id: s.cluster_id,
+                speaker_profile_id: s.speaker_profile_id,
+                speaker_label: s.speaker_label,
+                text: s.text,
+            })
+            .collect())
+    }
+
+    /// Builds the tape-grounded Ask Vault prompt for one capture
+    /// (ADR-0012, mobile ADR-0113 mirror): fetches the source-scoped
+    /// capture row plus its speaker-attributed `tape_segments` and
+    /// delegates excerpt selection, budgeting, and the honesty rule to
+    /// the pure `essencia_core::tape_ask` contract. `prior_turns` are
+    /// `(question, answer)` pairs of the live session — only the last
+    /// two survive into the prompt. An unknown capture id is an honest
+    /// error; no new query or schema surface is added.
+    pub async fn build_tape_ask_prompt(
+        &self,
+        capture_id: &str,
+        question: &str,
+        prior_turns: &[(String, String)],
+        max_context_chars: usize,
+    ) -> Result<TapeAskPrompt, DbError> {
+        let db_capture = self
+            .db
+            .get_capture(LOCAL_SOURCE_ID, capture_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::from(sqlx::Error::Protocol(format!(
+                    "tape ask: unknown capture {capture_id}"
+                )))
+            })?;
+        let segments = self.list_tape_segments(capture_id).await?;
+        let turns: Vec<TapeAskTurn> = prior_turns
+            .iter()
+            .map(|(question, answer)| TapeAskTurn {
+                question: question.clone(),
+                answer: answer.clone(),
+            })
+            .collect();
+        let date = db_capture
+            .created_at
+            .as_deref()
+            .map(|stamp| stamp.chars().take(10).collect::<String>());
+        Ok(build_tape_ask_prompt(
+            question,
+            &db_capture.title,
+            date.as_deref(),
+            &db_capture.summary,
+            &db_capture.body,
+            db_capture.transcript.as_deref(),
+            &segments,
+            &turns,
+            max_context_chars,
+        ))
+    }
+
+    /// Renames a speaker cluster on one capture, replaces `tape_segments`,
+    /// re-materializes `captures.transcript`, and rebuilds its `0009` FTS5
+    /// row inside a single transaction.
+    pub async fn rename_tape_speaker(
+        &self,
+        capture_id: &str,
+        cluster_id: u32,
+        new_label: &str,
+        profile_id: Option<&str>,
+    ) -> Result<String, DbError> {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "speaker label is blank".to_owned(),
+            )));
+        }
+        let mut tx = self.db.pool().begin().await?;
+        let mut segments: Vec<AttributedSegment> = self
+            .db
+            .list_tape_segments_tx(&mut tx, capture_id)
+            .await?
+            .into_iter()
+            .map(|s| AttributedSegment {
+                seq: s.seq,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                cluster_id: s.cluster_id,
+                speaker_profile_id: s.speaker_profile_id,
+                speaker_label: s.speaker_label,
+                text: s.text,
+            })
+            .collect();
+        rename_speaker_in_segments(
+            &mut segments,
+            cluster_id,
+            trimmed,
+            profile_id.map(str::to_owned),
+        );
+        let rows: Vec<DbTapeSegment> = segments
+            .iter()
+            .map(|s| DbTapeSegment {
+                seq: s.seq,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                cluster_id: s.cluster_id,
+                speaker_profile_id: s.speaker_profile_id.clone(),
+                speaker_label: s.speaker_label.clone(),
+                text: s.text.clone(),
+            })
+            .collect();
+        self.db
+            .replace_tape_segments_tx(&mut tx, capture_id, &rows)
+            .await?;
+        let transcript = format_attributed_transcript(&segments);
+        self.db
+            .set_capture_transcript_tx(&mut tx, capture_id, &transcript)
+            .await?;
+        tx.commit().await?;
+        Ok(transcript)
+    }
+
+    /// Merges one speaker cluster on one capture into another: source segments
+    /// take the target's cluster id, label, and profile id (core
+    /// `merge_speaker_clusters` semantics), then `tape_segments`,
+    /// `captures.transcript`, and the `0009` FTS5 row commit atomically.
+    pub async fn merge_tape_speakers(
+        &self,
+        capture_id: &str,
+        source_cluster_id: u32,
+        target_cluster_id: u32,
+    ) -> Result<String, DbError> {
+        if source_cluster_id == target_cluster_id {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "source and target cluster are the same".to_owned(),
+            )));
+        }
+        let mut segments = self.list_tape_segments(capture_id).await?;
+        if !segments
+            .iter()
+            .any(|seg| seg.cluster_id == source_cluster_id)
+        {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "source cluster has no segments on this capture".to_owned(),
+            )));
+        }
+        if !segments
+            .iter()
+            .any(|seg| seg.cluster_id == target_cluster_id)
+        {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "target cluster has no segments on this capture".to_owned(),
+            )));
+        }
+        merge_speaker_clusters(&mut segments, source_cluster_id, target_cluster_id);
+        let transcript = format_attributed_transcript(&segments);
+        let rows: Vec<DbTapeSegment> = segments
+            .iter()
+            .map(|s| DbTapeSegment {
+                seq: s.seq,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                cluster_id: s.cluster_id,
+                speaker_profile_id: s.speaker_profile_id.clone(),
+                speaker_label: s.speaker_label.clone(),
+                text: s.text.clone(),
+            })
+            .collect();
+        self.db
+            .replace_tape_segments_with_transcript(capture_id, &rows, &transcript)
+            .await?;
+        Ok(transcript)
+    }
+
+    /// Links one tape cluster to a saved voice profile: renames every segment
+    /// of the cluster to `label` (or the profile's display name when blank/omitted)
+    /// and records the profile id (the second step of "Remember this voice",
+    /// ADR-0011 Slice 3/3.1).
+    pub async fn link_tape_speaker_profile(
+        &self,
+        capture_id: &str,
+        cluster_id: u32,
+        profile_id: &str,
+        label: Option<&str>,
+    ) -> Result<String, DbError> {
+        let profile = self
+            .db
+            .list_speaker_profiles()
+            .await?
+            .into_iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| {
+                DbError::from(sqlx::Error::Protocol(
+                    "speaker profile not found".to_owned(),
+                ))
+            })?;
+        let target_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&profile.display_name);
+        self.rename_tape_speaker(capture_id, cluster_id, target_label, Some(&profile.id))
+            .await
+    }
+
+    /// Saves a consensus-enrolled self voice profile with its exact inlier
+    /// `sample_count`, replacing any prior self centroid cleanly (ADR-0011
+    /// Slice 3.1). Returns the profile id.
+    pub async fn save_self_voice_profile(
+        &self,
+        existing_profile_id: Option<&str>,
+        display_name: &str,
+        embedding_bytes: &[u8],
+        sample_count: u32,
+        now: &str,
+    ) -> Result<String, DbError> {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "speaker display name is blank".to_owned(),
+            )));
+        }
+        let sample = decode_embedding(embedding_bytes)
+            .map_err(|e| DbError::from(sqlx::Error::Protocol(e.to_string())))?;
+        let sample = l2_normalize(&sample)
+            .ok_or_else(|| DbError::from(sqlx::Error::Protocol("embedding is zero".to_owned())))?;
+        let blob = encode_embedding(&sample)
+            .map_err(|e| DbError::from(sqlx::Error::Protocol(e.to_string())))?;
+        let id = match existing_profile_id.map(str::trim) {
+            Some(id) if !id.is_empty() => id.to_owned(),
+            _ => EntityId::new().to_string(),
+        };
+        self.db
+            .upsert_speaker_profile(&id, trimmed, true, &blob, sample_count.max(1), now)
+            .await?;
+        Ok(id)
+    }
+
+    /// Saves one voiceprint sample as a speaker profile (ADR-0011 Slice 3
+    /// "Remember this voice" / "Your voice" enrollment): decodes and
+    /// L2-normalizes the 256-dim sample, merges it into an existing active
+    /// profile with the running-average centroid when `existing_profile_id`
+    /// resolves, and upserts the profile. Returns the profile id.
+    pub async fn remember_speaker_voice(
+        &self,
+        existing_profile_id: Option<&str>,
+        display_name: &str,
+        is_self: bool,
+        embedding_bytes: &[u8],
+        now: &str,
+    ) -> Result<String, DbError> {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "speaker display name is blank".to_owned(),
+            )));
+        }
+        let sample = decode_embedding(embedding_bytes)
+            .map_err(|e| DbError::from(sqlx::Error::Protocol(e.to_string())))?;
+        let sample = l2_normalize(&sample)
+            .ok_or_else(|| DbError::from(sqlx::Error::Protocol("embedding is zero".to_owned())))?;
+        let id = match existing_profile_id.map(str::trim) {
+            Some(id) if !id.is_empty() => id.to_owned(),
+            _ => EntityId::new().to_string(),
+        };
+        let mut sample_count = 1_u32;
+        let mut centroid = sample;
+        if let Some(existing) = self
+            .db
+            .list_speaker_profiles()
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            && let Ok(existing_vec) = decode_embedding(&existing.embedding_blob)
+            && let Some(merged) =
+                merge_embedding_running_avg(&existing_vec, existing.sample_count, &centroid)
+        {
+            centroid = merged;
+            sample_count = existing.sample_count.saturating_add(1);
+        }
+        let blob = encode_embedding(&centroid)
+            .map_err(|e| DbError::from(sqlx::Error::Protocol(e.to_string())))?;
+        self.db
+            .upsert_speaker_profile(&id, trimmed, is_self, &blob, sample_count, now)
+            .await?;
+        Ok(id)
+    }
+
     /// Persist the clipboard auto-detect suggestion toggle.
     pub async fn save_clipboard_suggest(&self, on: bool) -> Result<(), DbError> {
         self.save_bool_setting(SETTING_CLIPBOARD_SUGGEST, on).await
@@ -2907,6 +3325,10 @@ impl SpaceStore {
             icon_pack: value(SETTING_ICON_PACK)
                 .map(str::to_owned)
                 .unwrap_or(defaults.icon_pack),
+            tape_kind_default: value(SETTING_TAPE_KIND_DEFAULT)
+                .map(str::to_owned)
+                .unwrap_or(defaults.tape_kind_default),
+            tape_diarization_enabled: value(SETTING_TAPE_DIARIZATION_ENABLED) == Some("1"),
             sidebar_mode: value(SETTING_SIDEBAR_MODE)
                 .map(str::to_owned)
                 .unwrap_or(defaults.sidebar_mode),

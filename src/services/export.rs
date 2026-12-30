@@ -439,6 +439,7 @@ mod tests {
             collections: vec![fixture_collection()],
             clipboard: None,
             trashed_captures: Vec::new(),
+            speaker_profiles: Vec::new(),
             preferences: Default::default(),
         }
     }

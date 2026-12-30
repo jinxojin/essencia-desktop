@@ -83,9 +83,18 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     }));
             // One guarded transaction commits the enriched capture AND its
             // tasks together; a deleted/trashed row rejects the whole write.
+            // The inspector's speaker chip strip reads segments from state,
+            // so freshly diarized tape output lands here too (Slice 3).
+            if !processed.tape_segments.is_empty() {
+                state.tape_segments.insert(
+                    processed.capture_id.clone(),
+                    processed.tape_segments.clone(),
+                );
+            }
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
                 capture: Box::new(capture.clone()),
                 tasks: tasks.into_iter().map(Box::new).collect(),
+                tape_segments: processed.tape_segments,
             }));
             debug!(capture_id = %processed.capture_id, "AI capture processed");
             if tape_fallback {
@@ -187,6 +196,13 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             }));
         }
         AiMessage::AiManagedStatusLoaded(status) => {
+            let diarization_installed = status.snapshot.diarization_models_installed;
+            state.diarization_models_installed = diarization_installed;
+            if !diarization_installed && state.tape_diarization_enabled {
+                // Honesty rule (ADR-0011): missing models turn Identify speakers OFF.
+                state.tape_diarization_enabled = false;
+                effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false });
+            }
             state.managed_ai.managed_ai_status = Some(*status);
         }
         AiMessage::AiDownloadPresetRequested(preset) => {
@@ -271,6 +287,38 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 LocalAiSection::ManageFiles => {
                     state.managed_ai.manage_files_expanded =
                         !state.managed_ai.manage_files_expanded;
+                }
+            }
+        }
+        AiMessage::TapeAskFinished {
+            capture_id,
+            seq,
+            result,
+        } => {
+            if state.tape_ask.seq != seq
+                || state.selected_capture.as_deref() != Some(capture_id.as_str())
+            {
+                return effects;
+            }
+            state.tape_ask.busy = false;
+            let pending_question = state.tape_ask.pending_question.take();
+            match result {
+                Ok(reply) => {
+                    let cited =
+                        crate::services::core::tape_ask::extract_cited_timestamps_ms(&reply);
+                    if let Some(question) = pending_question {
+                        state.tape_ask.turns.push((question, reply.clone()));
+                        if state.tape_ask.turns.len() > 3 {
+                            let drop_count = state.tape_ask.turns.len() - 3;
+                            state.tape_ask.turns.drain(0..drop_count);
+                        }
+                    }
+                    state.tape_ask.answer = Some(reply);
+                    state.tape_ask.cited_timestamps_ms = cited;
+                    state.tape_ask.error = None;
+                }
+                Err(err) => {
+                    state.tape_ask.error = Some(err);
                 }
             }
         }

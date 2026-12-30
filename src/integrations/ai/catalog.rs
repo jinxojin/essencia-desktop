@@ -114,6 +114,8 @@ pub enum ArtifactKind {
     Mmproj,
     /// Whisper.cpp ggml model binary.
     Whisper,
+    /// Standalone opt-in speaker diarization ONNX models (ADR-0011).
+    Diarization,
     /// Engine runtime executable.
     Binary,
 }
@@ -172,6 +174,85 @@ const QWEN_4B_Q4_SHA256: &str = "00fe7986ff5f6b463e62455821146049db6f9313603938a
 const QWEN_4B_MMPROJ_BYTES: u64 = 672_423_616;
 const QWEN_4B_MMPROJ_SHA256: &str =
     "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864";
+
+/// Standalone opt-in speaker diarization model pack (Desktop ADR-0011 /
+/// Mobile ADR-0112) — verified live upstream bytes on 2026-12-30. Never part
+/// of `artifacts_for_preset`.
+pub const DIARIZATION_SEG_ID: &str = "diarization-pyannote-seg-3";
+pub const DIARIZATION_SEG_FILENAME: &str = "sherpa-onnx-pyannote-segmentation-3-0.onnx";
+pub const DIARIZATION_SEG_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx";
+pub const DIARIZATION_SEG_BYTES: u64 = 5_992_913;
+pub const DIARIZATION_SEG_SHA256: &str =
+    "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079";
+
+pub const DIARIZATION_EMB_ID: &str = "diarization-wespeaker-resnet34";
+pub const DIARIZATION_EMB_FILENAME: &str = "wespeaker_en_voxceleb_resnet34_LM.onnx";
+pub const DIARIZATION_EMB_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
+pub const DIARIZATION_EMB_BYTES: u64 = 26_530_589;
+pub const DIARIZATION_EMB_SHA256: &str =
+    "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b";
+
+pub const DIARIZATION_TOTAL_BYTES: u64 = DIARIZATION_SEG_BYTES + DIARIZATION_EMB_BYTES;
+
+/// Standalone opt-in speaker diarization artifacts (never part of any preset).
+pub fn diarization_artifacts() -> Vec<ModelArtifact> {
+    vec![
+        ModelArtifact {
+            id: DIARIZATION_SEG_ID,
+            display_name: "Pyannote Segmentation 3.0 (ONNX)",
+            filename: DIARIZATION_SEG_FILENAME,
+            url: DIARIZATION_SEG_URL,
+            size_mb: DIARIZATION_SEG_BYTES.div_ceil(1_048_576),
+            sha256: Some(DIARIZATION_SEG_SHA256),
+            kind: ArtifactKind::Diarization,
+        },
+        ModelArtifact {
+            id: DIARIZATION_EMB_ID,
+            display_name: "WeSpeaker ResNet34-LM (ONNX)",
+            filename: DIARIZATION_EMB_FILENAME,
+            url: DIARIZATION_EMB_URL,
+            size_mb: DIARIZATION_EMB_BYTES.div_ceil(1_048_576),
+            sha256: Some(DIARIZATION_EMB_SHA256),
+            kind: ArtifactKind::Diarization,
+        },
+    ]
+}
+
+/// Destination paths `(segmentation_onnx, embedding_onnx)` under `models_dir`.
+pub fn diarization_model_paths(models_dir: &Path) -> (PathBuf, PathBuf) {
+    (
+        models_dir.join(DIARIZATION_SEG_FILENAME),
+        models_dir.join(DIARIZATION_EMB_FILENAME),
+    )
+}
+
+/// True when both speaker diarization ONNX models are present and non-empty.
+pub fn diarization_models_installed(models_dir: &Path) -> bool {
+    let (seg, emb) = diarization_model_paths(models_dir);
+    [seg, emb].iter().all(|path| {
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && meta.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+/// Removes both speaker diarization ONNX files (and any `.part` staging files).
+pub fn delete_diarization_models(models_dir: &Path) -> Result<(), std::io::Error> {
+    let (seg, emb) = diarization_model_paths(models_dir);
+    for path in [seg, emb] {
+        for candidate in [
+            path.clone(),
+            PathBuf::from(format!("{}.part", path.display())),
+        ] {
+            match std::fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Lite LLM filename retired when Lite moved from Q4_K_M to Q6_K. An
 /// already-downloaded copy is still recognized (see
@@ -931,5 +1012,43 @@ mod tests {
         for source in upstream_runtime_release_urls("windows", "x86_64") {
             assert!(source.latest_api_url.starts_with("https://api.github.com/"));
         }
+    }
+
+    #[test]
+    fn diarization_artifacts_stay_standalone_and_verified() {
+        let artifacts = diarization_artifacts();
+        assert_eq!(artifacts.len(), 2);
+        assert!(
+            artifacts
+                .iter()
+                .all(|a| a.kind == ArtifactKind::Diarization)
+        );
+        assert!(artifacts.iter().all(|a| a.sha256.is_some()));
+        for preset in [
+            ModelPreset::Lite,
+            ModelPreset::Balanced,
+            ModelPreset::Quality,
+            ModelPreset::Custom,
+        ] {
+            assert!(
+                artifacts_for_preset(preset)
+                    .iter()
+                    .all(|a| a.kind != ArtifactKind::Diarization)
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("essencia-diar-cat-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!diarization_models_installed(&dir));
+        let (seg, emb) = diarization_model_paths(&dir);
+        std::fs::write(&seg, b"seg").unwrap();
+        assert!(!diarization_models_installed(&dir));
+        std::fs::write(&emb, b"emb").unwrap();
+        assert!(diarization_models_installed(&dir));
+        let part = dir.join(format!("{DIARIZATION_EMB_FILENAME}.part"));
+        std::fs::write(&part, b"partial").unwrap();
+        delete_diarization_models(&dir).unwrap();
+        assert!(!diarization_models_installed(&dir));
+        assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

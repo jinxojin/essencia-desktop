@@ -13,6 +13,7 @@
 
 pub mod fts;
 pub mod queries;
+pub mod speakers;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -93,6 +94,13 @@ const MIGRATION_0008_SQL: sqlx::SqlStr =
 const MIGRATION_0009_SQL: sqlx::SqlStr =
     sqlx::SqlStr::from_static(include_str!("../../migrations/0009_local_search_index.sql"));
 
+/// Migration 0010 SQL — desktop-owned schema (ADR-0011 / Mobile ADR-0112):
+/// local Voice ID `speaker_profiles` and per-tape `tape_segments`.
+/// Byte-parity against the sibling copy is asserted by
+/// `migration_0010_matches_mobile_sibling_byte_for_byte` below.
+const MIGRATION_0010_SQL: sqlx::SqlStr =
+    sqlx::SqlStr::from_static(include_str!("../../migrations/0010_tape_speakers.sql"));
+
 /// The embedded migration set — equivalent to `sqlx::migrate!("./migrations")`
 /// but built without the sqlx `macros` feature. Built once per process.
 fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
@@ -160,6 +168,13 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
                 std::borrow::Cow::Borrowed("0009_local_search_index"),
                 sqlx::migrate::MigrationType::Simple,
                 MIGRATION_0009_SQL.clone(),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                10,
+                std::borrow::Cow::Borrowed("0010_tape_speakers"),
+                sqlx::migrate::MigrationType::Simple,
+                MIGRATION_0010_SQL.clone(),
                 false,
             ),
         ])
@@ -370,13 +385,13 @@ mod migration_tests {
     }
 
     #[tokio::test]
-    async fn fresh_database_migrates_through_0009() {
+    async fn fresh_database_migrates_through_0010() {
         let db = Database::connect_in_memory().await.unwrap();
         let pool = db.pool();
         assert_eq!(
             migration_versions(pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-            "fresh DB runs migrations 0001..0009"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "fresh DB runs migrations 0001..0010"
         );
 
         for table in [
@@ -384,6 +399,8 @@ mod migration_tests {
             "paired_devices",
             "vault_meta",
             "capture_embeddings",
+            "speaker_profiles",
+            "tape_segments",
         ] {
             assert!(has_table(pool, table).await, "missing table: {table}");
         }
@@ -445,12 +462,12 @@ mod migration_tests {
             .unwrap();
 
         // The embedded full migrator sees 0001..0007 already applied and adds
-        // only 0008/0009 — the real desktop upgrade path.
+        // only 0008..0010 — the real desktop upgrade path.
         embedded_migrations().run(&pool).await.unwrap();
         assert_eq!(
             migration_versions(&pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-            "upgrade lands migration version 9"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "upgrade lands migration version 10"
         );
 
         let kept: Option<String> =
@@ -523,6 +540,24 @@ mod migration_tests {
             embedded.as_bytes(),
             raw.as_bytes(),
             "desktop migrations/0009_local_search_index.sql drifted from the mobile core source"
+        );
+    }
+
+    #[test]
+    fn migration_0010_matches_mobile_sibling_byte_for_byte() {
+        // ADR-0011 / Mobile ADR-0112: 0010 is desktop-owned and copied
+        // verbatim to the mobile core.
+        let sibling = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../essencia-mobile/crates/essencia-core/migrations/0010_tape_speakers.sql");
+        let Ok(raw) = std::fs::read_to_string(&sibling) else {
+            eprintln!("skipping 0010 byte-parity: sibling migration not found at {sibling:?}");
+            return;
+        };
+        let embedded = include_str!("../../migrations/0010_tape_speakers.sql");
+        assert_eq!(
+            embedded.as_bytes(),
+            raw.as_bytes(),
+            "desktop migrations/0010_tape_speakers.sql drifted from the mobile core copy"
         );
     }
 
@@ -607,12 +642,12 @@ mod migration_tests {
         .unwrap();
 
         // The embedded full migrator sees 0001..0008 already applied and adds
-        // only 0009 — the real desktop upgrade path.
+        // only 0009/0010 — the real desktop upgrade path.
         embedded_migrations().run(&pool).await.unwrap();
         assert_eq!(
             migration_versions(&pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-            "upgrade lands migration version 9"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "upgrade lands migration version 10"
         );
 
         let indexed: Vec<String> = sqlx::query_scalar::<_, String>(

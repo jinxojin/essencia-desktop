@@ -12,6 +12,7 @@ mod hotkeys;
 mod local_ai;
 mod peer_sync;
 mod storage;
+mod tape;
 
 use crate::app::{AppMessage, AppState, IconPack, SettingsTab, ThemeMode};
 use crate::ui::components::adw;
@@ -28,6 +29,51 @@ use super::section_label;
 const SETTINGS_RAIL_WIDTH: f32 = 220.0;
 /// Readable maximum width of the Settings detail column beside the rail.
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 660.0;
+const DOWNLOAD_BAR_HEIGHT: f32 = 7.0;
+const DOWNLOAD_BAR_PORTIONS: u16 = 200;
+
+/// Clean Essential Yellow streaming-model download bar shared by Local AI and Tape tabs.
+pub(super) fn download_progress_bar(
+    mode: ThemeMode,
+    fraction: f32,
+) -> Element<'static, AppMessage> {
+    let filled = ((fraction.clamp(0.0, 1.0) * DOWNLOAD_BAR_PORTIONS as f32).round() as u16)
+        .min(DOWNLOAD_BAR_PORTIONS);
+    let remaining = DOWNLOAD_BAR_PORTIONS - filled;
+    let mut children: Vec<Element<'static, AppMessage>> = Vec::new();
+    let inner_height = (DOWNLOAD_BAR_HEIGHT - 1.0).max(4.0);
+    if filled > 0 {
+        children.push(
+            container(
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(inner_height)),
+            )
+            .width(Length::FillPortion(filled))
+            .height(Length::Fixed(inner_height))
+            .style(styles::download_progress_fill_style(mode))
+            .into(),
+        );
+    }
+    if remaining > 0 {
+        children.push(
+            container(
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(inner_height)),
+            )
+            .width(Length::FillPortion(remaining))
+            .height(Length::Fixed(inner_height))
+            .into(),
+        );
+    }
+    container(Row::with_children(children))
+        .width(Length::Fill)
+        .height(Length::Fixed(DOWNLOAD_BAR_HEIGHT + 1.0))
+        .padding(1.0)
+        .style(styles::download_progress_track_style(mode))
+        .into()
+}
 
 /// Plain busy readout while a backup or sync request is in flight.
 fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage> {
@@ -44,6 +90,7 @@ fn tab_icon(tab: SettingsTab) -> UiIcon {
         SettingsTab::Appearance => UiIcon::Appearance,
         SettingsTab::LocalAi => UiIcon::Brain,
         SettingsTab::Hotkeys => UiIcon::Capture,
+        SettingsTab::Tape => UiIcon::Microphone,
         SettingsTab::Storage => UiIcon::Floppy,
         SettingsTab::PeerSync => UiIcon::Sync,
         SettingsTab::About => UiIcon::About,
@@ -122,6 +169,7 @@ pub fn settings_with_motion_and_mascot<'a>(
                             SettingsTab::Appearance,
                             SettingsTab::LocalAi,
                             SettingsTab::Hotkeys,
+                            SettingsTab::Tape,
                         ],
                     ),
                     Space::new().height(spacing::SM),
@@ -162,6 +210,7 @@ pub fn settings_with_motion_and_mascot<'a>(
         SettingsTab::Appearance => appearance::appearance_section(state, motion).into(),
         SettingsTab::LocalAi => local_ai::local_ai_section(state),
         SettingsTab::Hotkeys => hotkeys::hotkeys_section(state, mode),
+        SettingsTab::Tape => tape::tape_section(state),
         SettingsTab::Storage => storage::local_storage_section(state),
         SettingsTab::PeerSync => peer_sync::peer_sync_section_with_mascot(state, mascot_frame),
         SettingsTab::About => {

@@ -268,10 +268,10 @@ pub const QUICK_CAPTURE_THUMB_HEIGHT: f32 = 120.0;
 pub const RMS_METER_SEGMENTS: usize = 12;
 
 /// Width of one RMS meter segment.
-const RMS_SEGMENT_WIDTH: f32 = 6.0;
+pub const RMS_SEGMENT_WIDTH: f32 = 6.0;
 
 /// Height of one RMS meter segment.
-const RMS_SEGMENT_HEIGHT: f32 = 14.0;
+pub const RMS_SEGMENT_HEIGHT: f32 = 14.0;
 
 /// Lit segment count for a live input RMS level (`0.0..=1.0`). Pure and
 /// total: out-of-range levels clamp, so the meter never over- or under-fills.

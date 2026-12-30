@@ -62,6 +62,109 @@ fn icon_pack_parses_persists_and_defaults_to_classic() {
 }
 
 #[test]
+fn tape_kind_default_parses_persists_and_defaults_to_auto() {
+    assert_eq!(TapeKindPreference::default(), TapeKindPreference::Auto);
+    assert_eq!(TapeKindPreference::Auto.as_str(), "auto");
+    assert_eq!(TapeKindPreference::Meeting.as_str(), "meeting");
+    assert_eq!(TapeKindPreference::Lecture.as_str(), "lecture");
+    assert_eq!(TapeKindPreference::Interview.as_str(), "interview");
+    assert_eq!(TapeKindPreference::General.as_str(), "general");
+    for pref in TapeKindPreference::ALL {
+        assert_eq!(TapeKindPreference::parse(pref.as_str()), pref);
+    }
+    assert_eq!(
+        TapeKindPreference::parse("unknown"),
+        TapeKindPreference::Auto
+    );
+
+    let mut state = boot();
+    assert_eq!(state.tape_kind_default, TapeKindPreference::Auto);
+    let effects = update_with_effects(
+        &mut state,
+        AppMessage::SetTapeKindDefault(TapeKindPreference::Lecture),
+    );
+    assert_eq!(state.tape_kind_default, TapeKindPreference::Lecture);
+    assert_eq!(
+        effects,
+        vec![AppEffect::StoreSaveTapeKindDefault {
+            preference: TapeKindPreference::Lecture,
+        }]
+    );
+
+    let mut loaded = sample_local_data();
+    loaded.tape_kind_default = TapeKindPreference::Interview;
+    loaded.speaker_profiles = vec![SpeakerProfileSummary {
+        id: "p-1".to_owned(),
+        display_name: "Alice".to_owned(),
+        is_self: true,
+        sample_count: 2,
+        updated_at: "2026-12-30T10:00:00".to_owned(),
+    }];
+    let mut fresh = boot();
+    update(
+        &mut fresh,
+        AppMessage::WorkspaceLoaded(Ok(Box::new(loaded))),
+    );
+    assert_eq!(fresh.tape_kind_default, TapeKindPreference::Interview);
+    assert_eq!(fresh.speaker_profiles.len(), 1);
+    assert_eq!(fresh.speaker_profiles[0].display_name, "Alice");
+
+    // Confirmation-gated forget and tab-switch cleanup.
+    let fx = update_with_effects(
+        &mut fresh,
+        AppMessage::ConfirmDeleteSpeaker("p-1".to_owned()),
+    );
+    assert!(fx.is_empty(), "confirm without request is inert");
+    assert_eq!(fresh.speaker_profiles.len(), 1);
+    update(
+        &mut fresh,
+        AppMessage::RequestDeleteSpeaker("p-1".to_owned()),
+    );
+    assert_eq!(fresh.confirming_delete_speaker_id.as_deref(), Some("p-1"));
+    update(
+        &mut fresh,
+        AppMessage::SelectSettingsTab(Some(SettingsTab::Appearance)),
+    );
+    assert!(fresh.confirming_delete_speaker_id.is_none());
+    let fx = update_with_effects(
+        &mut fresh,
+        AppMessage::SelectSettingsTab(Some(SettingsTab::Tape)),
+    );
+    assert!(fx.contains(&AppEffect::StoreLoadSpeakerProfiles));
+}
+
+#[test]
+fn tape_diarization_toggle_downloads_and_delete_resets_it() {
+    let mut state = boot();
+    assert!(!state.tape_diarization_enabled);
+    assert!(!state.diarization_models_installed);
+
+    // Toggling ON without models downloads first and stays honestly OFF.
+    let fx = update_with_effects(&mut state, AppMessage::ToggleTapeDiarization(true));
+    assert!(!state.tape_diarization_enabled);
+    assert!(state.diarization_download_active.is_some());
+    assert!(state.diarization_enable_on_complete);
+    assert!(fx.contains(&AppEffect::Ai(AiEffect::AiDownloadDiarizationModels)));
+
+    // Download completion auto-enables and persists `true`.
+    let fx = update_with_effects(&mut state, AppMessage::DiarizationDownloadCompleted(Ok(())));
+    assert!(state.diarization_models_installed);
+    assert!(state.tape_diarization_enabled);
+    assert!(state.diarization_download_active.is_none());
+    assert!(fx.contains(&AppEffect::StoreSaveTapeDiarizationEnabled { enabled: true }));
+
+    // Deleting speaker models resets the toggle to `false`.
+    update(&mut state, AppMessage::RequestDeleteDiarizationModels);
+    assert!(state.confirming_delete_diarization_models);
+    let fx = update_with_effects(&mut state, AppMessage::ConfirmDeleteDiarizationModels);
+    assert!(fx.contains(&AppEffect::Ai(AiEffect::AiDeleteDiarizationModels)));
+    let fx = update_with_effects(&mut state, AppMessage::DiarizationDeleteCompleted(Ok(())));
+    assert!(!state.diarization_models_installed);
+    assert!(!state.tape_diarization_enabled);
+    assert!(fx.contains(&AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false }));
+}
+
+#[test]
 fn extra_dark_tier_switches_under_dark_and_persists_both() {
     let mut state = boot();
     update(&mut state, AppMessage::ToggleTheme);
@@ -932,4 +1035,255 @@ fn global_hotkey_status_portal_and_niri_messages_flow() {
             .contains("failed"),
         "apply failure copy surfaces on the Hotkeys row"
     );
+}
+
+// ---- ADR-0011 Slice 3: "Your voice" enrollment + 10-second sample ----
+
+#[test]
+fn self_voice_enrollment_collects_non_tape_voice_notes_and_reports_counts() {
+    let mut state = boot();
+    // Boot voice memo without audio: no enrollable notes, honest status, no
+    // effect (the runtime never runs on an empty candidate list).
+    let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.self_voice_status.as_deref(),
+        Some("No voice notes yet. Record a sample instead.")
+    );
+
+    // Two voice notes with local audio (and one tagged tape, excluded).
+    {
+        let voice = state
+            .captures
+            .iter_mut()
+            .find(|c| c.id == "cap-voice-1")
+            .expect("boot has cap-voice-1");
+        voice.audio_path = Some("/tmp/note-1.wav".to_owned());
+        voice.tags.push("tape".to_owned());
+    }
+    let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
+    // cap-voice-1 is now tape-tagged: still no enrollable notes.
+    assert!(fx.is_empty());
+    assert_eq!(
+        state.self_voice_status.as_deref(),
+        Some("No voice notes yet. Record a sample instead.")
+    );
+
+    // Untag it: candidates collected, busy set, effect emitted.
+    state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "cap-voice-1")
+        .expect("boot has cap-voice-1")
+        .tags
+        .retain(|tag| tag != "tape");
+    let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
+    assert!(state.self_voice_busy);
+    assert!(fx.iter().any(|effect| match effect {
+        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }) => {
+            candidates.len() == 1
+                && candidates[0].0 == "cap-voice-1"
+                && candidates[0].1 == "/tmp/note-1.wav"
+        }
+        _ => false,
+    }));
+
+    // Consensus success: honest counts + self-profile save effect replacing
+    // sample_count directly and preserving custom display names.
+    state.speaker_profiles = vec![SpeakerProfileSummary {
+        id: "self-1".to_owned(),
+        display_name: "Custom Me".to_owned(),
+        is_self: true,
+        sample_count: 2,
+        updated_at: "2026-12-30T10:00:00".to_owned(),
+    }];
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::SelfVoiceEnrolled(Ok(SelfVoiceEnrollOutcome {
+            embedding_bytes: vec![7u8; 1024],
+            inliers: 3,
+            total: 4,
+            skipped: 1,
+        })),
+    );
+    assert!(!state.self_voice_busy);
+    assert_eq!(
+        state.self_voice_status.as_deref(),
+        Some("Enrolled from 3 of 4 samples (1 skipped).")
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreSaveSelfVoice {
+            existing_profile_id: Some(id),
+            display_name,
+            sample_count: 3,
+            ..
+        } if id == "self-1" && display_name == "Custom Me"
+    )));
+
+    // First-time consensus enrollment defaults to "You".
+    state.speaker_profiles.clear();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::SelfVoiceEnrolled(Ok(SelfVoiceEnrollOutcome {
+            embedding_bytes: vec![5u8; 1024],
+            inliers: 2,
+            total: 2,
+            skipped: 0,
+        })),
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreSaveSelfVoice {
+            existing_profile_id: None,
+            display_name,
+            sample_count: 2,
+            ..
+        } if display_name == "You"
+    )));
+
+    // Audio-less voice notes do not consume slots in ENROLL_MAX_NOTES (8).
+    let base = state
+        .captures
+        .iter()
+        .find(|c| c.id == "cap-voice-1")
+        .expect("boot has cap-voice-1")
+        .clone();
+    let mut no_audio = Vec::new();
+    for i in 0..10 {
+        let mut c = base.clone();
+        c.id = format!("cap-empty-{i}");
+        c.audio_path = None;
+        no_audio.push(c);
+    }
+    let mut with_audio = base.clone();
+    with_audio.id = "cap-valid-late".to_owned();
+    with_audio.audio_path = Some("/tmp/late.wav".to_owned());
+    state.captures = no_audio;
+    state.captures.push(with_audio);
+    let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
+    assert!(fx.iter().any(|effect| match effect {
+        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }) => {
+            candidates.len() == 1
+                && candidates[0].0 == "cap-valid-late"
+                && candidates[0].1 == "/tmp/late.wav"
+        }
+        _ => false,
+    }));
+
+    // Honest failure surfaces verbatim, never a fake enrollment.
+    update(
+        &mut state,
+        AppMessage::SelfVoiceEnrolled(Err("The samples disagree. Record a new sample.".to_owned())),
+    );
+    assert_eq!(
+        state.self_voice_status.as_deref(),
+        Some("The samples disagree. Record a new sample.")
+    );
+}
+
+#[test]
+fn voice_sample_recorder_start_stop_length_check_and_enroll() {
+    let mut state = boot();
+    let fx = update_with_effects(&mut state, AppMessage::OpenVoiceSampleRecorder);
+    assert!(fx.is_empty());
+    let sample = state.voice_sample.as_ref().expect("panel open");
+    assert!(!sample.recording && !sample.started && !sample.busy);
+
+    // Start: live recorder stem + recording flag.
+    let fx = update_with_effects(&mut state, AppMessage::ToggleVoiceSampleRecording);
+    assert!(state.voice_sample.as_ref().unwrap().recording);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaStartVoice { stem })
+            if stem.starts_with("voice-sample-")
+    )));
+
+    // Stop under 6 s: honest error, no capture, no extraction.
+    let before = state.captures.len();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::VoiceRecordingStopped {
+            result: Ok(Box::new(RecordedVoiceClip {
+                path: "/tmp/voice-sample-1.wav".to_owned(),
+                duration_ms: 4_000,
+            })),
+            discard: false,
+        }),
+    );
+    assert_eq!(
+        state.captures.len(),
+        before,
+        "sample never becomes a capture"
+    );
+    assert!(!state.voice_sample.as_ref().unwrap().recording);
+    assert_eq!(
+        state.voice_sample.as_ref().unwrap().error.as_deref(),
+        Some("Too short. Capture at least 6 seconds.")
+    );
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiEmbedVoiceSample { .. })))
+    );
+
+    // Record again and stop at 6.5 s: extraction runs on the sample WAV.
+    update_with_effects(&mut state, AppMessage::ToggleVoiceSampleRecording);
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::VoiceRecordingStopped {
+            result: Ok(Box::new(RecordedVoiceClip {
+                path: "/tmp/voice-sample-2.wav".to_owned(),
+                duration_ms: 6_500,
+            })),
+            discard: false,
+        }),
+    );
+    assert!(state.voice_sample.as_ref().unwrap().busy);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiEmbedVoiceSample { path }) if path == "/tmp/voice-sample-2.wav"
+    )));
+
+    // Extraction success: honest status + self-profile save (fresh id).
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::VoiceSampleEmbedded(Ok(vec![9u8; 1024])),
+    );
+    assert_eq!(
+        state.voice_sample.as_ref().unwrap().status.as_deref(),
+        Some("Voice sample enrolled.")
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreRememberTapeSpeaker {
+            existing_profile_id: None,
+            is_self: true,
+            ..
+        }
+    )));
+
+    // Close clears the panel; a busy panel is never abandoned.
+    let fx = update_with_effects(&mut state, AppMessage::CloseVoiceSampleRecorder);
+    assert!(state.voice_sample.is_none());
+    assert!(fx.is_empty());
+}
+
+#[test]
+fn voice_sample_close_discards_live_recording_and_busy_panel_stays() {
+    let mut state = boot();
+    update_with_effects(&mut state, AppMessage::OpenVoiceSampleRecorder);
+    update_with_effects(&mut state, AppMessage::ToggleVoiceSampleRecording);
+    let fx = update_with_effects(&mut state, AppMessage::CloseVoiceSampleRecorder);
+    assert!(state.voice_sample.is_none());
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaStopVoice { discard: true })
+    )));
+
+    // A running extraction keeps the panel open (no half-finished state).
+    update_with_effects(&mut state, AppMessage::OpenVoiceSampleRecorder);
+    state.voice_sample.as_mut().unwrap().busy = true;
+    let fx = update_with_effects(&mut state, AppMessage::CloseVoiceSampleRecorder);
+    assert!(state.voice_sample.as_ref().unwrap().busy);
+    assert!(fx.is_empty());
 }

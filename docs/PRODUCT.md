@@ -222,6 +222,13 @@ byte-compatible.
   saved verbatim; twin stamps in one formatted second collapse to the
   first) and the transcript hides behind a collapsed-by-default
   `Show transcript` disclosure whose seek buttons appear only expanded.
+  Diarized tapes add a wrapped `Speakers` chip strip above the disclosure:
+  tapping a chip opens tape-local actions — rename for this tape, remember
+  this voice (saves a linked voice profile from the cluster's audio), and
+  merge with another speaker — each write re-materializing transcript and
+  search index atomically. `Settings > Tape > Your voice` enrolls the user
+  from recent voice notes (medoid consensus, honest enrolled/skipped counts)
+  or a 10-second sample (≥6 s, deleted after extraction).
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.
@@ -229,7 +236,9 @@ byte-compatible.
   Extra Dark, motion, clipboard auto-detect, opt-in task due reminders),
   **Local AI** (hardware readout,
   presets, Download, compute target, custom GGUF kind badges), **Hotkeys**
-  (in-app keys + trigger CLI + copyable Niri bind), **Storage** (database
+  (in-app keys + trigger CLI + copyable Niri bind), **Tape** (Identify
+  speakers + ~32 MB model pack, default tape type, Your voice enrollment,
+  saved voices), **Storage** (database
   location, reset/clear, **Export backup** with an `Include media files`
   toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,
   paste-to-pair, vault conflict, Sync now, LAN listener, media sync,

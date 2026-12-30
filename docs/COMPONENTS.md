@@ -197,8 +197,8 @@ never adds a second floating surface.
 ## DrillDownSettings
 
 Mobile-style drill-down settings: one tab per screen from `SettingsTab::ALL`
-(Appearance, Local AI, Hotkeys, Storage, Peer Sync, About) —
-six tabs — never a long scroll of stacked sections. Anatomy: back header
+(Appearance, Local AI, Hotkeys, Tape, Storage, Peer Sync, About) —
+never a long scroll of stacked sections. Anatomy: back header
 (Ghost back button + tab
 name `UI_FONT_SEMIBOLD` md=18), tab rows body 14 semibold with one-line
 description small `text_secondary`, selected row surface_raised.
@@ -282,6 +282,23 @@ inline closures), and a `MONO_FONT` caption `MM:SS / MM:SS` elapsed/total
 readout `text_muted`. State mirrors `AppState::audio_playback` reconciled
 against live cpal telemetry; slider drags send `AppMessage::AudioSeek`.
 Row layout: control left, bar `Length::Fill`, readout right.
+
+## Tape speaker chips & Your voice (ADR-0011 Slice 3)
+
+Tape captures with diarized segments render a wrapped `Speakers` chip strip
+(one `clickable_chip` per unique cluster, `spacing::XS`, sorted by cluster id)
+above the collapsible transcript. Tapping a chip opens the inline actions
+panel: `styles::input_style` rename draft (`Name for this tape`), `Save name`
+(Primary) and `Remember this voice` (Secondary, needs local tape audio), a
+`Merge with another speaker` row of other-cluster chips, plus honest
+`Working…` / error lines — no modal, zero inline `.style(` closures. The
+segment list loads lazily on selection (`StoreLoadTapeSegments`) and every
+write re-materializes transcript + FTS5 in one transaction before the strip
+refreshes. `Settings > Tape` gains a `Your voice` group above `Saved voices`:
+`Enroll from voice notes` (medoid consensus over up to 8 recent non-tape
+voice notes, honest enrolled/skipped status line) and `Capture 10 seconds`
+(inline recorder panel sharing the quick-capture RMS meter, ≥6 s honest
+length check, single-use WAV deleted after extraction).
 
 ## ImageLightboxModal
 

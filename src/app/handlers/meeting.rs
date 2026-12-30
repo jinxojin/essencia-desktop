@@ -32,6 +32,7 @@ pub(super) fn is_meeting_message(message: &CaptureMessage) -> bool {
             | CaptureMessage::MeetingRecordingStarted(_)
             | CaptureMessage::MeetingRecordingStopped { .. }
             | CaptureMessage::AudioSeekToMs { .. }
+            | CaptureMessage::AudioSeekRelativeMs { .. }
     )
 }
 
@@ -323,7 +324,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 capture: Box::new(capture),
             }));
             state.selected_capture = Some(id.clone());
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
             state.meeting.reset();
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
@@ -334,8 +335,22 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: true,
                 existing_transcript: None,
+                tape_kind_default: state.tape_kind_default,
+                tape_diarization_enabled: state.tape_diarization_enabled,
             }));
             debug!("tape recording stopped: tape capture queued for AI");
+        }
+        CaptureMessage::AudioSeekRelativeMs { delta_ms } => {
+            if !state.audio_playback.is_active() || state.audio_playback.duration_ms == 0 {
+                return effects;
+            }
+            let max_ms = state.audio_playback.duration_ms as i64;
+            let current = state.audio_playback.position_ms as i64;
+            let target = (current.saturating_add(delta_ms)).clamp(0, max_ms) as u64;
+            state.audio_playback.position_ms = target;
+            effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+                position_ms: target,
+            }));
         }
         CaptureMessage::AudioSeekToMs {
             capture_id,

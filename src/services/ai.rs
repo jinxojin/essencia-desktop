@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
+pub use crate::integrations::ai::ask::complete_tape_ask;
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{AiError, ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
@@ -933,6 +934,16 @@ pub struct CapturePipelineInput {
     /// Live stage-progress observer (`"transcribe"`/`"map"`/`"reduce"`,
     /// completed, total) — the runtime mirrors it into the inspector badge.
     pub progress: Option<AiProgressObserver>,
+    /// Optional `Default tape type` override from `Settings > Tape`
+    /// (Desktop ADR-0011). When `Some(kind)`, skips `TAPE_CLASSIFY_PROMPT`
+    /// and routes straight into that kind's Map/Reduce prompts.
+    pub tape_kind_override: Option<TapeKind>,
+    /// Automatic on-device speaker separation toggle (`Settings > Tape`).
+    pub tape_diarization_enabled: bool,
+    /// Directory containing optional speaker diarization ONNX models.
+    pub diarization_models_dir: Option<std::path::PathBuf>,
+    /// Active saved voice profiles loaded from SQLite for cluster matching.
+    pub speaker_profiles: Vec<essencia_core::diarization::SpeakerProfileRef>,
 }
 
 /// Live pipeline progress callback: `(stage, completed, total)` ticks the
@@ -976,6 +987,8 @@ pub struct CapturePipelineOutput {
     pub tags: Vec<String>,
     /// Structured task candidates with resolved due dates.
     pub extracted_tasks: Vec<ExtractedTaskSpec>,
+    /// Speaker-attributed transcript segments produced by Tape diarization.
+    pub tape_segments: Vec<essencia_core::diarization::AttributedSegment>,
 }
 
 /// Shared interface for every capture-intelligence backend: the local AI
@@ -1037,15 +1050,13 @@ impl CaptureProcessor for LocalAiProcessor {
         if cancelled(&input) {
             return fallback_output(&input, &input.text, None, now);
         }
+        let mut tape_segments: Vec<essencia_core::diarization::AttributedSegment> = Vec::new();
         let transcript = match input.existing_transcript.as_deref() {
             // Re-process: a stored transcript is reused verbatim — the audio
             // file never changes between runs, so Whisper never re-runs.
             Some(existing) if !existing.trim().is_empty() => Some(existing.to_owned()),
             _ => match input.audio_path.as_deref() {
                 Some(path) => {
-                    // Meeting Mode (ADR-0111 parity): long recordings decode
-                    // window-by-window through the chunked facade so only one
-                    // window is ever resident; every window reports progress.
                     let cancel = input.cancellation.clone().unwrap_or_default();
                     let progress = input.progress.clone();
                     let mut callback = move |done: u64, total: u64| {
@@ -1053,15 +1064,124 @@ impl CaptureProcessor for LocalAiProcessor {
                             progress("transcribe", done, total);
                         }
                     };
-                    whisper::transcribe_wav_chunked(
-                        &self.config,
-                        Path::new(path),
-                        ocr_seed.as_deref(),
-                        &cancel,
-                        Some(&mut callback),
-                    )
-                    .await
-                    .ok()
+                    let diarization_models =
+                        input.diarization_models_dir.as_deref().filter(|dir| {
+                            crate::integrations::ai::catalog::diarization_models_installed(dir)
+                        });
+                    if input.is_meeting
+                        && input.tape_diarization_enabled
+                        && let Some(models_dir) = diarization_models
+                    {
+                        match whisper::transcribe_wav_chunked_timed(
+                            &self.config,
+                            Path::new(path),
+                            ocr_seed.as_deref(),
+                            &cancel,
+                            Some(&mut callback),
+                        )
+                        .await
+                        {
+                            Ok(timed_segments)
+                                if !timed_segments.is_empty() && !cancelled(&input) =>
+                            {
+                                report_progress(&input, "diarize", 0, 1);
+                                let (seg_path, emb_path) =
+                                    crate::integrations::ai::catalog::diarization_model_paths(
+                                        models_dir,
+                                    );
+                                let wav_buf = std::path::PathBuf::from(path);
+                                let diarize_res = tokio::task::spawn_blocking(move || {
+                                    crate::integrations::ai::diarization::diarize_wav(
+                                        &seg_path, &emb_path, &wav_buf, 4,
+                                    )
+                                })
+                                .await;
+                                report_progress(&input, "diarize", 1, 1);
+                                match diarize_res {
+                                    Ok(Ok(out)) if !out.turns.is_empty() => {
+                                        let matches =
+                                            essencia_core::diarization::match_clusters_to_profiles(
+                                                &out.clusters,
+                                                &input.speaker_profiles,
+                                                essencia_core::diarization::DEFAULT_VOICE_MATCH_THRESHOLD,
+                                            );
+                                        let attributed =
+                                            essencia_core::diarization::align_transcript_with_turns(
+                                                &timed_segments,
+                                                &out.turns,
+                                                &matches,
+                                            );
+                                        let formatted =
+                                            essencia_core::diarization::format_attributed_transcript(
+                                                &attributed,
+                                            );
+                                        tape_segments = attributed;
+                                        Some(formatted)
+                                    }
+                                    Ok(Ok(_)) => {
+                                        tracing::warn!(
+                                            "ai: speaker diarization returned 0 turns — falling back to plain transcript"
+                                        );
+                                        let marker_ms = user_marker_timestamps_ms(&input.text);
+                                        Some(whisper::format_plain_timed_segments_with_markers(
+                                            &timed_segments,
+                                            &marker_ms,
+                                        ))
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(%err, "ai: speaker diarization failed — falling back to plain transcript");
+                                        let marker_ms = user_marker_timestamps_ms(&input.text);
+                                        Some(whisper::format_plain_timed_segments_with_markers(
+                                            &timed_segments,
+                                            &marker_ms,
+                                        ))
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "ai: speaker diarization task panicked — falling back to plain transcript");
+                                        let marker_ms = user_marker_timestamps_ms(&input.text);
+                                        Some(whisper::format_plain_timed_segments_with_markers(
+                                            &timed_segments,
+                                            &marker_ms,
+                                        ))
+                                    }
+                                }
+                            }
+                            Ok(_) if cancelled(&input) => None,
+                            Ok(_) => None,
+                            Err(err) if cancelled(&input) => {
+                                tracing::debug!(%err, "ai: timed transcription cancelled");
+                                None
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "ai: timed whisper failed — falling back to standard chunked transcribe");
+                                let progress2 = input.progress.clone();
+                                let mut callback2 = move |done: u64, total: u64| {
+                                    if let Some(progress) = &progress2 {
+                                        progress("transcribe", done, total);
+                                    }
+                                };
+                                whisper::transcribe_wav_chunked(
+                                    &self.config,
+                                    Path::new(path),
+                                    ocr_seed.as_deref(),
+                                    &cancel,
+                                    Some(&mut callback2),
+                                )
+                                .await
+                                .ok()
+                            }
+                        }
+                    } else {
+                        whisper::transcribe_wav_chunked(
+                            &self.config,
+                            Path::new(path),
+                            ocr_seed.as_deref(),
+                            &cancel,
+                            Some(&mut callback),
+                        )
+                        .await
+                        .ok()
+                    }
                 }
                 None => None,
             },
@@ -1078,16 +1198,17 @@ impl CaptureProcessor for LocalAiProcessor {
                 .is_some_and(|text| text.chars().count() > MEETING_SINGLE_PASS_CHARS);
         if meeting {
             if cancelled(&input) {
-                return meeting_fallback(&input, transcript, now);
+                return meeting_fallback(&input, transcript, tape_segments, now);
             }
-            if let Some(out) =
+            if let Some(mut out) =
                 run_meeting_map_reduce(&input, &self.config, transcript.clone(), now).await
             {
+                out.tape_segments = tape_segments;
                 return out;
             }
             // Cancelled or every stage failed: keep the honest deterministic
             // result rather than dropping the transcript or the markers.
-            return meeting_fallback(&input, transcript, now);
+            return meeting_fallback(&input, transcript, tape_segments, now);
         }
         let stage2_utterance = sanitize_stage2_utterance(&input.text, &utterance, had_image);
         if cancelled(&input) {
@@ -1247,6 +1368,7 @@ fn fallback_output(
         ai_discarded_image: false,
         tags: Vec::new(),
         extracted_tasks,
+        tape_segments: Vec::new(),
     }
 }
 
@@ -1303,12 +1425,16 @@ async fn run_meeting_map_reduce(
         return None;
     }
 
-    // Classify before Map (Tape Mode slice 1): the kind picks the Map/
-    // Reduce prompt variant and the summary heading. Marker-agnostic
-    // input; fail-open to General on any error.
-    report_progress(input, "classify", 0, 1);
-    let kind = run_tape_classify(config, &transcript).await;
-    report_progress(input, "classify", 1, 1);
+    // Classify before Map unless Settings > Tape pins a fixed tape type
+    // (ADR-0011). Marker-agnostic input; fail-open to General on any error.
+    let kind = if let Some(forced) = input.tape_kind_override {
+        forced
+    } else {
+        report_progress(input, "classify", 0, 1);
+        let classified = run_tape_classify(config, &transcript).await;
+        report_progress(input, "classify", 1, 1);
+        classified
+    };
 
     // Marker emphasis: the user's `[MM:SS]` body markers are injected
     // per chunk as a "Marked moments:" header — never into the Reduce
@@ -1465,6 +1591,7 @@ async fn run_meeting_map_reduce(
         ai_discarded_image: false,
         tags: tape_tags(&reduce.tags),
         extracted_tasks,
+        tape_segments: Vec::new(),
     })
 }
 
@@ -1493,6 +1620,7 @@ async fn run_tape_classify(config: &AiConfig, transcript: &str) -> TapeKind {
 fn meeting_fallback(
     input: &CapturePipelineInput,
     transcript: Option<String>,
+    tape_segments: Vec<essencia_core::diarization::AttributedSegment>,
     now: NaiveDateTime,
 ) -> CapturePipelineOutput {
     let utterance = transcript
@@ -1513,6 +1641,7 @@ fn meeting_fallback(
     // user's body either — it travels in `transcript`.
     out.body = input.text.trim().to_owned();
     out.tags = vec![TAPE_TAG.to_owned()];
+    out.tape_segments = tape_segments;
     out
 }
 
@@ -1673,6 +1802,7 @@ async fn from_extraction(
         ai_discarded_image: discarded,
         tags,
         extracted_tasks,
+        tape_segments: Vec::new(),
     }
 }
 
@@ -1793,6 +1923,40 @@ pub async fn check_ai_health(config: &AiConfig) -> AiHealthStatus {
         whisper_ok,
         whisper_detail,
     }
+}
+
+// ---- Layer-5 voiceprint wrappers (ADR-0011 Slice 3) ----
+// The Layer-1 app runtime reaches speaker-embedding extraction exclusively
+// through these `crate::services` functions — it never imports
+// `crate::integrations` directly (strict 5-layer boundary).
+
+/// Decode one WAV and report its length in seconds at the canonical 16 kHz
+/// mono rate (`None` when the file does not decode).
+pub fn wav_duration_secs(wav_path: &Path) -> Option<f64> {
+    crate::integrations::ai::diarization::decode_wav_16k_mono(wav_path)
+        .ok()
+        .map(|samples| {
+            samples.len() as f64
+                / f64::from(crate::integrations::ai::diarization::DIARIZATION_SAMPLE_RATE)
+        })
+}
+
+/// Extract one L2-normalized 256-dim voiceprint from a single WAV file
+/// ("Enroll from voice notes" / 10-second sample).
+pub fn extract_voiceprint(emb_model: &Path, wav_path: &Path) -> Result<Vec<f32>, String> {
+    crate::integrations::ai::diarization::extract_voice_embedding(emb_model, wav_path, 4)
+        .map_err(|err| err.to_string())
+}
+
+/// Extract one L2-normalized 256-dim voiceprint for a single speaker cluster
+/// from a tape WAV over the cluster's turn window ("Remember this voice").
+pub fn extract_cluster_voiceprint(
+    emb_model: &Path,
+    wav_path: &Path,
+    turns: &[crate::services::core::diarization::SpeakerTurn],
+) -> Result<Vec<f32>, String> {
+    crate::integrations::ai::diarization::extract_cluster_embedding(emb_model, wav_path, turns, 4)
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

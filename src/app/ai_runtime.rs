@@ -12,6 +12,7 @@
 //! `crate::platform`, `crate::integrations`, `crate::database`, or `iced`.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,15 +22,15 @@ use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
     CaptureProcessor, ClipboardProbePayload, CustomPathFilter, LocalAiProcessor, ManagedAiConfig,
     MeetingRecorderHandle, VoiceRecorderHandle, capture_screen_file, check_ai_health,
-    open_external_url, open_voice_player, open_voice_player_at, pick_backup_file,
-    pick_custom_path_file, pick_recovery_key_file, pick_recovery_save_file, probe_clipboard,
-    read_clipboard_media,
+    extract_cluster_voiceprint, extract_voiceprint, open_external_url, open_voice_player,
+    open_voice_player_at, pick_backup_file, pick_custom_path_file, pick_recovery_key_file,
+    pick_recovery_save_file, probe_clipboard, read_clipboard_media, wav_duration_secs,
 };
 use tracing::debug;
 
 use super::domain::{
     AiCustomPathField, AiHealthData, AiProcessedCapture, ClipboardAttach, ClipboardProbeData,
-    ManagedAiStatusData, RecordedVoiceClip,
+    ManagedAiStatusData, RecordedVoiceClip, SelfVoiceEnrollOutcome, TapeVoiceSample,
 };
 use super::{
     AiEffect, AiMessage, AppEffect, AppMessage, BackupEffect, BackupMessage, CaptureEffect,
@@ -57,6 +58,8 @@ pub struct AiRuntime {
     /// `(stage, completed, total)` written by the pipeline's progress hook
     /// and polled by the inspector badge; entries die with the job token.
     progress: Arc<Mutex<LiveAiProgressMap>>,
+    /// Cancellation slot for the active inline "Ask this tape" request.
+    tape_ask_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 /// Per-capture live AI progress tick: `(stage, completed, total)`.
@@ -100,6 +103,7 @@ impl AiRuntime {
             supervisor: crate::services::AiSupervisor::new(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             progress: Arc::new(Mutex::new(HashMap::new())),
+            tape_ask_cancel: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -500,7 +504,11 @@ impl AiRuntime {
     /// Execute one [`AiEffect`] effect (capture pipeline processing,
     /// endpoint health probe) and map to an [`AppMessage`]. Foreign-family
     /// effects return `None`.
-    pub async fn execute_ai(self, effect: AppEffect) -> Option<AppMessage> {
+    pub async fn execute_ai(
+        self,
+        effect: AppEffect,
+        store: Option<super::StoreRuntime>,
+    ) -> Option<AppMessage> {
         let AppEffect::Ai(effect) = effect else {
             return None;
         };
@@ -514,6 +522,8 @@ impl AiRuntime {
                 managed,
                 is_meeting,
                 existing_transcript,
+                tape_kind_default,
+                tape_diarization_enabled,
             } => {
                 let base = AiConfig::from(&*config);
                 // Managed mode launches engines on demand before the
@@ -558,6 +568,59 @@ impl AiRuntime {
                             guard.insert(progress_id.clone(), (stage.to_owned(), completed, total));
                         }
                     });
+                let tape_kind_override = match tape_kind_default {
+                    super::domain::TapeKindPreference::Auto => None,
+                    super::domain::TapeKindPreference::Meeting => {
+                        Some(crate::services::TapeKind::Meeting)
+                    }
+                    super::domain::TapeKindPreference::Lecture => {
+                        Some(crate::services::TapeKind::Lecture)
+                    }
+                    super::domain::TapeKindPreference::Interview => {
+                        Some(crate::services::TapeKind::Interview)
+                    }
+                    super::domain::TapeKindPreference::General => {
+                        Some(crate::services::TapeKind::General)
+                    }
+                };
+                let speaker_profiles = if tape_diarization_enabled
+                    && is_meeting
+                    && audio_path.is_some()
+                {
+                    match store.as_ref() {
+                        Some(rt) => match rt.store_arc().await {
+                            Ok(st) => st
+                                .list_speaker_profiles()
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|p| {
+                                    let embedding =
+                                        crate::services::core::diarization::decode_embedding(
+                                            &p.embedding_blob,
+                                        )
+                                        .ok()?;
+                                    Some(crate::services::core::diarization::SpeakerProfileRef {
+                                        id: p.id,
+                                        display_name: p.display_name,
+                                        is_self: p.is_self,
+                                        embedding,
+                                        sample_count: p.sample_count,
+                                    })
+                                })
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let diarization_models_dir = if tape_diarization_enabled && is_meeting {
+                    Some(crate::services::default_models_dir())
+                } else {
+                    None
+                };
                 let output = pipeline
                     .process(CapturePipelineInput {
                         capture_id,
@@ -568,6 +631,10 @@ impl AiRuntime {
                         is_meeting,
                         existing_transcript,
                         progress: Some(progress),
+                        tape_kind_override,
+                        tape_diarization_enabled,
+                        diarization_models_dir,
+                        speaker_profiles,
                     })
                     .await;
                 // Only remove the entry when it is still this job's token:
@@ -601,6 +668,90 @@ impl AiRuntime {
                 }
                 None
             }
+            AiEffect::AiCancelTapeAsk => {
+                if let Some(flag) = self.tape_ask_cancel.lock().await.take() {
+                    flag.store(true, Ordering::SeqCst);
+                    debug!("tape ask cancellation requested");
+                }
+                None
+            }
+            AiEffect::AiAskTape {
+                capture_id,
+                seq,
+                question,
+                prior_turns,
+                config,
+                managed,
+            } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut slot = self.tape_ask_cancel.lock().await;
+                    if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+                        prev.store(true, Ordering::SeqCst);
+                    }
+                }
+                let prompt = match store {
+                    Some(store_rt) => match store_rt.store_arc().await {
+                        Ok(st) => st
+                            .build_tape_ask_prompt(&capture_id, &question, &prior_turns, 6_400)
+                            .await
+                            .map_err(|err| err.to_string()),
+                        Err(err) => Err(err),
+                    },
+                    None => Err("workspace store is not available".to_owned()),
+                };
+                let prompt = match prompt {
+                    Ok(prompt) => prompt,
+                    Err(err) => {
+                        let mut slot = self.tape_ask_cancel.lock().await;
+                        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                            *slot = None;
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        return Some(AppMessage::Ai(AiMessage::TapeAskFinished {
+                            capture_id,
+                            seq,
+                            result: Err(err),
+                        }));
+                    }
+                };
+                let base = AiConfig::from(&*config);
+                let effective = match self
+                    .supervisor
+                    .ensure_engines_for_capture(&ManagedAiConfig::from(&*managed), &base, false)
+                    .await
+                {
+                    Ok(effective) => effective,
+                    Err(err) => {
+                        debug!(error = %err, "managed engines unavailable for tape ask — using base endpoint");
+                        base
+                    }
+                };
+                let _in_flight = self.supervisor.begin_inference();
+                let res = crate::services::complete_tape_ask(
+                    &effective,
+                    &prompt.system_prompt,
+                    &prompt.user_prompt,
+                    Some(&cancel),
+                )
+                .await;
+                {
+                    let mut slot = self.tape_ask_cancel.lock().await;
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                        *slot = None;
+                    }
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return None;
+                }
+                Some(AppMessage::Ai(AiMessage::TapeAskFinished {
+                    capture_id,
+                    seq,
+                    result: res.map_err(|err| err.to_string()),
+                }))
+            }
             AiEffect::AiCheckHealth { config } => {
                 let status = check_ai_health(&AiConfig::from(&*config)).await;
                 Some(AppMessage::Ai(AiMessage::AiHealthChecked(Ok(Box::new(
@@ -633,6 +784,14 @@ impl AiRuntime {
                 self.supervisor.cancel_download();
                 None
             }
+            AiEffect::AiDownloadDiarizationModels => {
+                Some(AppMessage::DiarizationDownloadCompleted(
+                    self.supervisor.download_diarization_models().await,
+                ))
+            }
+            AiEffect::AiDeleteDiarizationModels => Some(AppMessage::DiarizationDeleteCompleted(
+                self.supervisor.delete_diarization_models().await,
+            )),
             AiEffect::AiDeletePreset { preset } => Some(AppMessage::Ai(
                 AiMessage::AiDownloadCompleted(self.supervisor.delete_preset(preset).await),
             )),
@@ -670,9 +829,141 @@ impl AiRuntime {
                 debug!(keep_warm = enabled, "managed keep_warm mirrored");
                 None
             }
+            AiEffect::AiEnrollSelfVoice { candidates } => {
+                let outcome =
+                    tokio::task::spawn_blocking(move || enroll_self_voice(candidates)).await;
+                Some(AppMessage::SelfVoiceEnrolled(match outcome {
+                    Ok(result) => result,
+                    Err(err) => Err(err.to_string()),
+                }))
+            }
+            AiEffect::AiEmbedVoiceSample { path } => {
+                let result = tokio::task::spawn_blocking(move || embed_voice_sample(path)).await;
+                Some(AppMessage::VoiceSampleEmbedded(match result {
+                    Ok(result) => result,
+                    Err(err) => Err(err.to_string()),
+                }))
+            }
+            AiEffect::AiRememberTapeSpeaker {
+                capture_id,
+                cluster_id,
+                label,
+                existing_profile_id,
+                wav_path,
+                turns,
+            } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    remember_tape_voice(
+                        capture_id,
+                        cluster_id,
+                        label,
+                        existing_profile_id,
+                        wav_path,
+                        turns,
+                    )
+                })
+                .await;
+                Some(AppMessage::TapeVoiceRemembered(match result {
+                    Ok(result) => result,
+                    Err(err) => Err(err.to_string()),
+                }))
+            }
             _ => None,
         }
     }
+}
+
+/// Resolve the WeSpeaker embedding model shipped with the speaker model
+/// pack (`None` while the ~32 MB pack is not installed).
+fn diarization_embedding_model() -> Option<std::path::PathBuf> {
+    let (_seg, emb) =
+        crate::services::diarization_model_paths(&crate::services::default_models_dir());
+    emb.is_file().then_some(emb)
+}
+
+/// "Enroll from voice notes" (ADR-0011 Slice 3): one voiceprint per usable
+/// candidate (>= 5 s decoded audio), then the medoid enrollment consensus.
+/// Honest errors carry the exact reason — no usable notes or disagreeing
+/// samples — and are never reported as a successful enrollment.
+fn enroll_self_voice(candidates: Vec<(String, String)>) -> Result<SelfVoiceEnrollOutcome, String> {
+    use crate::services::core::diarization::{
+        EnrollmentCandidate, encode_embedding, select_enrollment_centroid,
+    };
+    let emb_model = diarization_embedding_model()
+        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let mut enrolled: Vec<EnrollmentCandidate> = Vec::new();
+    let mut usable = 0usize;
+    for (capture_id, wav_path) in &candidates {
+        let path = Path::new(wav_path);
+        if wav_duration_secs(path).unwrap_or(0.0) < 5.0 {
+            continue;
+        }
+        usable += 1;
+        if let Ok(embedding) = extract_voiceprint(&emb_model, path) {
+            enrolled.push(EnrollmentCandidate {
+                embedding,
+                capture_id: capture_id.clone(),
+            });
+        }
+    }
+    if usable == 0 {
+        return Err("No voice notes of 5 seconds or more yet. Record a sample instead.".to_owned());
+    }
+    let consensus = select_enrollment_centroid(&enrolled, None)
+        .ok_or_else(|| "The samples disagree. Record a new sample.".to_owned())?;
+    let embedding_bytes = encode_embedding(&consensus.centroid).map_err(|err| err.to_string())?;
+    Ok(SelfVoiceEnrollOutcome {
+        embedding_bytes,
+        inliers: consensus.inlier_count as u32,
+        total: enrolled.len() as u32,
+        skipped: consensus.skipped_count as u32,
+    })
+}
+
+/// 10-second sample voiceprint: the single-use WAV is deleted whatever the
+/// outcome (mobile parity); the encoded centroid bytes feed the self-profile
+/// save.
+fn embed_voice_sample(path: String) -> Result<Vec<u8>, String> {
+    use crate::services::core::diarization::encode_embedding;
+    let emb_model = diarization_embedding_model()
+        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let wav = Path::new(&path);
+    let result = extract_voiceprint(&emb_model, wav);
+    let _ = std::fs::remove_file(wav);
+    let embedding = result?;
+    encode_embedding(&embedding).map_err(|err| err.to_string())
+}
+
+/// "Remember this voice": one cluster voiceprint from the tape over the
+/// cluster's segment turns; the label becomes the profile display name.
+fn remember_tape_voice(
+    capture_id: String,
+    cluster_id: u32,
+    label: String,
+    existing_profile_id: Option<String>,
+    wav_path: String,
+    turns: Vec<(u64, u64)>,
+) -> Result<TapeVoiceSample, String> {
+    use crate::services::core::diarization::{SpeakerTurn, encode_embedding};
+    let emb_model = diarization_embedding_model()
+        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let speaker_turns: Vec<SpeakerTurn> = turns
+        .into_iter()
+        .map(|(start_ms, end_ms)| SpeakerTurn {
+            start_ms,
+            end_ms,
+            cluster_id,
+        })
+        .collect();
+    let embedding = extract_cluster_voiceprint(&emb_model, Path::new(&wav_path), &speaker_turns)?;
+    let embedding_bytes = encode_embedding(&embedding).map_err(|err| err.to_string())?;
+    Ok(TapeVoiceSample {
+        capture_id,
+        cluster_id,
+        label,
+        existing_profile_id,
+        embedding_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -699,9 +990,12 @@ mod tests {
 
         let message = runtime
             .clone()
-            .execute_ai(AppEffect::Ai(AiEffect::AiCancelProcessing {
-                capture_id: "cap-x".to_owned(),
-            }))
+            .execute_ai(
+                AppEffect::Ai(AiEffect::AiCancelProcessing {
+                    capture_id: "cap-x".to_owned(),
+                }),
+                None,
+            )
             .await;
 
         assert!(message.is_none(), "cancellation emits no app message");
@@ -717,9 +1011,12 @@ mod tests {
         // Unknown ids stay harmless.
         let message = runtime
             .clone()
-            .execute_ai(AppEffect::Ai(AiEffect::AiCancelProcessing {
-                capture_id: "cap-unknown".to_owned(),
-            }))
+            .execute_ai(
+                AppEffect::Ai(AiEffect::AiCancelProcessing {
+                    capture_id: "cap-unknown".to_owned(),
+                }),
+                None,
+            )
             .await;
         assert!(message.is_none());
     }
@@ -786,7 +1083,10 @@ mod tests {
         );
         let message = runtime
             .clone()
-            .execute_ai(AppEffect::Ai(AiEffect::AiSetKeepWarm { enabled: true }))
+            .execute_ai(
+                AppEffect::Ai(AiEffect::AiSetKeepWarm { enabled: true }),
+                None,
+            )
             .await;
         assert!(
             message.is_none(),

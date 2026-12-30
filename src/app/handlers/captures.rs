@@ -128,7 +128,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
             debug!("quick capture saved");
         }
         CaptureMessage::CaptureClipboard => {
@@ -193,9 +193,94 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
                 }
                 state.selected_capture = Some(id.clone());
-                super::reset_inspector_disclosure(state);
+                super::reset_inspector_disclosure(state, &mut effects);
+                // Lazy-load attributed segments for tape captures so the
+                // inspector's speaker chip strip works from real data
+                // (ADR-0011 Slice 3); a loaded strip is never re-fetched.
+                if let Some(capture) = state.captures.iter().find(|c| c.id == id)
+                    && super::is_tape_capture(capture)
+                    && !state.tape_segments.contains_key(&capture.id)
+                {
+                    effects.push(AppEffect::StoreLoadTapeSegments {
+                        capture_id: capture.id.clone(),
+                    });
+                }
                 debug!("capture selected for inspector");
             }
+        }
+        CaptureMessage::SelectCaptureAt { id, seek_ms } => {
+            if !state.captures.iter().any(|c| c.id == id) {
+                return effects;
+            }
+            if state.selected_capture.as_deref() != Some(id.as_str()) {
+                super::push_nav_history(state);
+            }
+            // Same player hygiene as SelectCapture: switching to another
+            // capture stops the inline memo player first — the citation
+            // seek below then owns the player slot.
+            if state.audio_playback.is_active()
+                && state.audio_playback.capture_id.as_deref() != Some(id.as_str())
+            {
+                state.audio_playback.clear();
+                effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
+            }
+            state.selected_capture = Some(id.clone());
+            super::reset_inspector_disclosure(state, &mut effects);
+            // Lazy-load attributed segments for tape captures (same gate
+            // as SelectCapture): the Ask grounding needs the real turns.
+            if let Some(capture) = state.captures.iter().find(|c| c.id == id)
+                && super::is_tape_capture(capture)
+                && !state.tape_segments.contains_key(&capture.id)
+            {
+                effects.push(AppEffect::StoreLoadTapeSegments {
+                    capture_id: capture.id.clone(),
+                });
+            }
+            // Land the seek without racing audio startup: a player already
+            // loaded for THIS capture seeks in place; otherwise the memo
+            // opens through the marker path (`open_voice_player_at` seeds
+            // the cursor at open). Captures without a memo just select.
+            if let Some(path) = state
+                .captures
+                .iter()
+                .find(|capture| capture.id == id)
+                .and_then(|capture| capture.audio_path.clone())
+            {
+                if state.audio_playback.capture_id.as_deref() == Some(id.as_str())
+                    && state.audio_playback.is_active()
+                {
+                    let clamped = if state.audio_playback.duration_ms > 0 {
+                        seek_ms.min(state.audio_playback.duration_ms)
+                    } else {
+                        seek_ms
+                    };
+                    let was_paused = !state.audio_playback.playing;
+                    state.audio_playback.position_ms = clamped;
+                    state.audio_playback.playing = true;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+                        position_ms: clamped,
+                    }));
+                    if was_paused {
+                        effects.push(AppEffect::Capture(CaptureEffect::MediaAudioResume));
+                    }
+                    debug!(
+                        seek_ms = clamped,
+                        was_paused, "citation seek on loaded tape player"
+                    );
+                } else {
+                    state.audio_playback.clear();
+                    state.audio_playback.capture_id = Some(id.clone());
+                    state.audio_playback.path = Some(path.clone());
+                    state.audio_playback.playing = true;
+                    state.audio_playback.position_ms = seek_ms;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioPlayAt {
+                        path,
+                        start_position_ms: seek_ms,
+                    }));
+                    debug!(seek_ms, "tape opened at citation seek");
+                }
+            }
+            debug!("capture selected at tape seek");
         }
         CaptureMessage::DeselectCapture => {
             if state.selected_capture.is_some() {
@@ -209,10 +294,64 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             }
             state.image_lightbox = None;
             state.selected_capture = None;
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
         }
         CaptureMessage::ToggleInspectorTranscript => {
             state.inspector_transcript_expanded = !state.inspector_transcript_expanded;
+        }
+        CaptureMessage::ToggleTapeAsk => {
+            state.tape_ask.expanded = !state.tape_ask.expanded;
+        }
+        CaptureMessage::TapeAskDraftChanged(draft) => {
+            state.tape_ask.draft = draft;
+        }
+        CaptureMessage::SubmitTapeAsk => {
+            let Some(capture_id) = state.selected_capture.clone() else {
+                return effects;
+            };
+            let question = state.tape_ask.draft.trim().to_owned();
+            if question.is_empty() || state.tape_ask.busy {
+                return effects;
+            }
+            let seq = state.tape_ask.seq.wrapping_add(1);
+            let prior_turns = state.tape_ask.turns.clone();
+            state.tape_ask.seq = seq;
+            state.tape_ask.busy = true;
+            state.tape_ask.capture_id = Some(capture_id.clone());
+            state.tape_ask.pending_question = Some(question.clone());
+            state.tape_ask.draft.clear();
+            state.tape_ask.answer = None;
+            state.tape_ask.cited_timestamps_ms.clear();
+            state.tape_ask.error = None;
+            effects.push(AppEffect::Ai(AiEffect::AiAskTape {
+                capture_id,
+                seq,
+                question,
+                prior_turns,
+                config: Box::new(state.managed_ai.ai_config.clone()),
+                managed: Box::new(state.managed_ai.config.clone()),
+            }));
+        }
+        CaptureMessage::CancelTapeAsk => {
+            if state.tape_ask.busy {
+                state.tape_ask.seq = state.tape_ask.seq.wrapping_add(1);
+                state.tape_ask.busy = false;
+                state.tape_ask.pending_question = None;
+                effects.push(AppEffect::Ai(AiEffect::AiCancelTapeAsk));
+            }
+        }
+        CaptureMessage::ClearTapeAsk => {
+            let was_busy = state.tape_ask.busy;
+            let expanded = state.tape_ask.expanded;
+            let next_seq = state.tape_ask.seq.wrapping_add(1);
+            state.tape_ask = TapeAskState {
+                expanded,
+                seq: next_seq,
+                ..TapeAskState::default()
+            };
+            if was_busy {
+                effects.push(AppEffect::Ai(AiEffect::AiCancelTapeAsk));
+            }
         }
         CaptureMessage::ToggleTaskComplete(id) => {
             let mut toggled_status: Option<TaskStatus> = None;
@@ -412,6 +551,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     managed: Box::new(state.managed_ai.config.clone()),
                     is_meeting: false,
                     existing_transcript: None,
+                    tape_kind_default: state.tape_kind_default,
+                    tape_diarization_enabled: false,
                 }));
                 debug!("clipboard image captured and queued for AI");
             }
@@ -489,7 +630,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
-                super::reset_inspector_disclosure(state);
+                super::reset_inspector_disclosure(state, &mut effects);
             }
             effects.push(AppEffect::Capture(CaptureEffect::StoreDeleteCapture {
                 capture_id: id,
@@ -517,7 +658,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.trashed_captures.insert(0, trashed);
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
-                super::reset_inspector_disclosure(state);
+                super::reset_inspector_disclosure(state, &mut effects);
             }
             cancel_inline_edit(state);
             close_context_menu_for(state, &ContextMenuTarget::Capture(id.clone()));
@@ -603,6 +744,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 managed: Box::new(managed),
                 is_meeting,
                 existing_transcript,
+                tape_kind_default: state.tape_kind_default,
+                tape_diarization_enabled: state.tape_diarization_enabled,
             }));
             debug!(capture_id = %id, "capture re-queued for local AI processing");
         }
@@ -664,7 +807,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 .retain(|task| task.capture_id.as_deref() != Some(id.as_str()));
             if state.selected_capture.as_deref() == Some(id.as_str()) {
                 state.selected_capture = None;
-                super::reset_inspector_disclosure(state);
+                super::reset_inspector_disclosure(state, &mut effects);
             }
             cancel_inline_edit(state);
             if state.trashed_captures.is_empty() {
@@ -720,7 +863,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 super::push_nav_history(state);
             }
             state.selected_capture = Some(id.clone());
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
             state.inline_edit.editing_capture_id = Some(id.clone());
             state.inline_edit.edit_title_draft = title;
             state.inline_edit.edit_body_draft = body;
@@ -978,6 +1121,31 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture.voice_mode = VoiceCaptureMode::Idle;
             state.quick_capture.voice_rms = 0.0;
             state.quick_capture.voice_elapsed_ms = 0;
+            // The 10-second enrollment sample owns the recorder while its
+            // panel is open: honest minimum-length check, then voiceprint
+            // extraction (never a quick-capture capture in this mode).
+            if let Some(sample) = &mut state.voice_sample {
+                sample.recording = false;
+                if discard {
+                    return effects;
+                }
+                match result {
+                    Err(err) => sample.error = Some(err),
+                    Ok(clip) => {
+                        if clip.duration_ms < super::VOICE_SAMPLE_MIN_ACTIVE_MS {
+                            sample.error =
+                                Some("Too short. Capture at least 6 seconds.".to_owned());
+                        } else {
+                            sample.busy = true;
+                            sample.status = None;
+                            effects.push(AppEffect::Ai(AiEffect::AiEmbedVoiceSample {
+                                path: clip.path.clone(),
+                            }));
+                        }
+                    }
+                }
+                return effects;
+            }
             if discard {
                 return effects;
             }
@@ -1031,7 +1199,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: note,
@@ -1041,6 +1209,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: false,
                 existing_transcript: None,
+                tape_kind_default: state.tape_kind_default,
+                tape_diarization_enabled: false,
             }));
             debug!("voice recording stopped: capture queued for AI");
         }
@@ -1170,7 +1340,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.quick_capture_field = QuickCaptureField::Title;
             state.quick_capture_open = false;
             state.selected_capture = Some(id.clone());
-            super::reset_inspector_disclosure(state);
+            super::reset_inspector_disclosure(state, &mut effects);
             effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
                 capture_id: id,
                 text: ai_text,
@@ -1180,6 +1350,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 managed: Box::new(state.managed_ai.config.clone()),
                 is_meeting: false,
                 existing_transcript: None,
+                tape_kind_default: state.tape_kind_default,
+                tape_diarization_enabled: false,
             }));
             debug!("quick capture submitted: capture queued for AI");
         }
@@ -1198,7 +1370,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         | CaptureMessage::CancelMeetingDiscard
         | CaptureMessage::MeetingRecordingStarted(_)
         | CaptureMessage::MeetingRecordingStopped { .. }
-        | CaptureMessage::AudioSeekToMs { .. } => {}
+        | CaptureMessage::AudioSeekToMs { .. }
+        | CaptureMessage::AudioSeekRelativeMs { .. } => {}
     }
     effects
 }

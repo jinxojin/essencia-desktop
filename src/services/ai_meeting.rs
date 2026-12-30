@@ -1098,44 +1098,14 @@ fn chunk_first_stamp_ms(chunk: &str) -> Option<u64> {
     None
 }
 
-/// Assigns each user marker timestamp to a transcript chunk (Tape Mode
-/// slice 1 marker emphasis). A chunk's first inline stamp is its start; a
-/// marker belongs to the last chunk whose start is at most
-/// [`MARKER_CHUNK_TOLERANCE_MS`] after the marker moment. A single chunk,
-/// no stamps anywhere, or no markers yields everything in chunk 0. The
-/// result has one entry per chunk, in chunk order.
+/// Assigns each user marker timestamp bidirectionally to every chunk span
+/// overlapping `[moment - 12s, moment + 10s]` via `essencia_core::tape_markers`.
 pub fn markers_for_chunks(marker_ms: &[u64], chunks: &[String]) -> Vec<Vec<u64>> {
-    let mut assigned: Vec<Vec<u64>> = vec![Vec::new(); chunks.len()];
-    if marker_ms.is_empty() || chunks.is_empty() {
-        return assigned;
-    }
-    if chunks.len() == 1 {
-        assigned[0] = marker_ms.to_vec();
-        return assigned;
-    }
     let starts: Vec<Option<u64>> = chunks
         .iter()
         .map(|chunk| chunk_first_stamp_ms(chunk))
         .collect();
-    let stamped: Vec<(usize, u64)> = starts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, start)| start.map(|start| (index, start)))
-        .collect();
-    if stamped.is_empty() {
-        assigned[0] = marker_ms.to_vec();
-        return assigned;
-    }
-    for &moment in marker_ms {
-        let index = stamped
-            .iter()
-            .take_while(|(_, start)| *start <= moment.saturating_add(MARKER_CHUNK_TOLERANCE_MS))
-            .last()
-            .map(|(index, _)| *index)
-            .unwrap_or(0);
-        assigned[index].push(moment);
-    }
-    assigned
+    crate::services::core::tape_markers::assign_markers_to_chunk_spans(marker_ms, &starts)
 }
 
 /// Renders one chunk for the Map/Reduce stage with its user markers:
@@ -2267,17 +2237,21 @@ mod tests {
             markers_for_chunks(&[41_000], &unstamped),
             vec![vec![41_000], Vec::new()]
         );
-        // Stamped chunks: a marker follows the last chunk whose first
-        // stamp starts within 15 s after it (tolerance covers markers
-        // placed just inside a chunk edge).
+        // Stamped chunks: bidirectional [-12s, +10s] window attaches seam
+        // taps (01:04 late, 00:56 proactive) to both adjacent chunks while
+        // mid-chunk taps stay in their single chunk.
         let chunks = vec![
             "[00:00] opening words".to_owned(),
             "[01:00] middle words".to_owned(),
             "[02:00] closing words".to_owned(),
         ];
         assert_eq!(
-            markers_for_chunks(&[10_000, 65_000, 100_000, 121_000], &chunks),
-            vec![vec![10_000], vec![65_000, 100_000], vec![121_000]]
+            markers_for_chunks(&[30_000, 56_000, 64_000, 100_000, 121_000], &chunks),
+            vec![
+                vec![30_000, 56_000, 64_000],
+                vec![56_000, 64_000, 100_000, 121_000],
+                vec![121_000],
+            ]
         );
         // A marker before the first stamp defaults to chunk 0.
         assert_eq!(

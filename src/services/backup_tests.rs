@@ -437,6 +437,7 @@ async fn import_backup_merge_is_idempotent_for_tasks_on_trashed_captures() {
             }],
             collections: Vec::new(),
             clipboard: None,
+            speaker_profiles: Vec::new(),
             preferences: crate::services::WorkspacePreferences::default(),
         },
     };

@@ -71,6 +71,7 @@ nothing from them is linked into the desktop binary. The MPL-2.0 review for the
 |---|---|---|---|---|
 | arboard | 3.7.0 | MIT OR Apache-2.0 | 1.71 | clipboard read/write |
 | cpal | 0.15.3 | Apache-2.0 | 1.70 | microphone capture for local STT |
+| sherpa-onnx | 2.0.4 | Apache-2.0 | 1.70 | offline speaker diarization and voice embedding extraction (ADR-0011; statically links prebuilt ONNX Runtime, MIT) |
 | global-hotkey | 0.11.0 | Apache-2.0 OR MIT | 1.77 | X11/Wayland/macOS/Windows global shortcuts (ADR-0007) |
 | ashpd | 0.14.3 | MIT | 1.89 | Linux target only; `tokio` + `global_shortcuts` + `screenshot` + `file_chooser` (ADR-0007 Tier 2) |
 | qrcode | 0.14.1 | MIT OR Apache-2.0 | 1.67 | `svg` only, `default-features = false` — pairing QR |
@@ -122,6 +123,7 @@ inspected; `src/ui/theme/fonts.rs` uses the exact embedded family names.
 | NThing-UI | Visual inspiration only | **No license / all rights reserved.** Zero code or asset reuse; nothing from it is copied, ported, or bundled |
 | `assets/branding`, `assets/icons`, `assets/samples` | `assets/icons/*.svg` are our own geometric SVGs; `assets/samples/*` are local sample media; `assets/branding/essencia.svg` is the dot-matrix Pica logo | Original work / local fixtures | Our own GPL-3.0-or-later material; no third-party artwork |
 | Nothing OS / Nothing marks | Referenced in docs as inspiration only | Not affiliated with Nothing; no Nothing code, assets, or trademarks are shipped |
+| Optional speaker models (user-downloaded, never bundled) | `sherpa-onnx-pyannote-segmentation-3-0.onnx` (MIT) and `wespeaker_en_voxceleb_resnet34_LM.onnx` (Apache-2.0) | <https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0> / <https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models> | MIT / Apache-2.0 | Verified SHA-256 catalog downloads for Tape speaker separation (ADR-0011). |
 
 Source-code availability (GPL-3.0 §6 / Apache-2.0 §4): this project's own source
 is the public repository at each release tag, and `Cargo.lock` pins the exact
