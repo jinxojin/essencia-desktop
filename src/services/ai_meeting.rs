@@ -584,7 +584,9 @@ pub struct MeetingReduceNotes {
 /// canonical tag is inserted.
 pub fn tape_tags(model_tags: &[String]) -> Vec<String> {
     let mut tags = normalize_capture_tags(model_tags);
-    tags.retain(|tag| !tag.eq_ignore_ascii_case(MEETING_TAG));
+    tags.retain(|tag| {
+        !tag.eq_ignore_ascii_case(MEETING_TAG) && !tag.eq_ignore_ascii_case("meetings")
+    });
     match tags
         .iter()
         .position(|tag| tag.eq_ignore_ascii_case(TAPE_TAG))
@@ -757,6 +759,76 @@ fn content_tokens(text: &str) -> HashSet<String> {
 /// content-token near-duplicate suppression, section caps 8/5/5, leaked
 /// overview label trim). The heading follows the classifier verdict (Tape
 /// Mode slice 1); raw `[MM:SS]` markers never appear here.
+/// True when a bullet is empty-state filler emitted by a model instead of
+/// returning `[]` (e.g. `"No open items identified."`).
+fn is_placeholder_bullet(text: &str) -> bool {
+    let norm = text
+        .trim()
+        .to_lowercase()
+        .trim_end_matches(['.', '!', ';', ':'])
+        .trim()
+        .to_owned();
+    if norm.is_empty() {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "none",
+        "n/a",
+        "na",
+        "nil",
+        "nothing",
+        "none stated",
+        "none identified",
+        "none mentioned",
+        "none explicitly stated",
+        "none raised",
+        "no open items",
+        "no unresolved questions",
+        "no highlights",
+        "no key points",
+        "no decisions",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "no open items",
+        "no specific open items",
+        "no other unresolved",
+        "no unresolved ",
+        "no explicit open items",
+        "no further open items",
+        "no additional open items",
+        "none explicitly stated",
+        "none identified",
+        "none mentioned",
+        "nothing unresolved",
+    ];
+    PREFIXES.iter().any(|prefix| norm.starts_with(prefix))
+}
+
+/// Capitalize the leading character when a title is entirely lowercase,
+/// preserving mixed-case technical names like `iOS` or `gRPC`.
+pub fn normalize_tape_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().any(char::is_uppercase) {
+        return trimmed.to_owned();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(trimmed.len());
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
 pub fn assemble_meeting_summary(
     kind: TapeKind,
     overview: &str,
@@ -785,7 +857,7 @@ pub fn assemble_meeting_summary(
                 continue;
             }
             let cleaned = clean_summary_text(trimmed);
-            if cleaned.is_empty() {
+            if cleaned.is_empty() || is_placeholder_bullet(&cleaned) {
                 continue;
             }
             let normalized = normalize_for_dedup(&cleaned);
@@ -1230,7 +1302,6 @@ pub fn sanitize_tape_tasks(
     transcript: &str,
     marker_timestamps_ms: &[u64],
 ) -> Vec<ExtractedTaskCandidate> {
-    let mut out = dedupe_task_candidates(candidates);
     let stripped_transcript = strip_inline_timestamps(transcript);
     let mut marker_stamps: HashSet<String> = HashSet::new();
     for &ms in marker_timestamps_ms {
@@ -1244,42 +1315,78 @@ pub fn sanitize_tape_tasks(
         marker_stamps.insert(inner);
     }
 
-    for task in &mut out {
-        task.due_text = task.due_text.as_deref().and_then(|raw| {
-            let due = strip_due_prefix(raw);
-            if due.is_empty() || due.chars().count() > 60 || due.split_whitespace().count() > 8 {
+    let sanitize_due = |raw: &str| -> Option<String> {
+        let due = strip_due_prefix(raw);
+        if due.is_empty() || due.chars().count() > 60 || due.split_whitespace().count() > 8 {
+            return None;
+        }
+        let is_bracketed = due.starts_with('[') && due.ends_with(']');
+        let unbracketed = if is_bracketed {
+            due[1..due.len() - 1].trim()
+        } else {
+            due
+        };
+        if is_bracketed && parse_timestamp_ms(unbracketed).is_some() {
+            return None;
+        }
+        if marker_stamps.contains(due) || marker_stamps.contains(unbracketed) {
+            return None;
+        }
+        if is_pure_digits_colon(unbracketed)
+            && parse_timestamp_ms(unbracketed).is_some_and(|ms| marker_timestamps_ms.contains(&ms))
+        {
+            return None;
+        }
+        if is_zero_recording_stamp(unbracketed)
+            && !contains_standalone_digits_token(&stripped_transcript, unbracketed)
+        {
+            return None;
+        }
+        if has_hallucinated_year(due, transcript) {
+            return None;
+        }
+        Some(due.to_owned())
+    };
+
+    let mut out: Vec<ExtractedTaskCandidate> = Vec::new();
+    let mut seen_norm: Vec<String> = Vec::new();
+    let mut seen_tokens: Vec<HashSet<String>> = Vec::new();
+
+    for candidate in dedupe_task_candidates(candidates) {
+        let cleaned_due = candidate.due_text.as_deref().and_then(sanitize_due);
+        let norm = normalize_for_dedup(&candidate.title);
+        if norm.is_empty() {
+            continue;
+        }
+        let tokens = content_tokens(&candidate.title);
+
+        let dup_idx = seen_norm.iter().position(|prev| prev == &norm).or_else(|| {
+            if tokens.len() < 3 {
                 return None;
             }
-            let is_bracketed = due.starts_with('[') && due.ends_with(']');
-            let unbracketed = if is_bracketed {
-                due[1..due.len() - 1].trim()
-            } else {
-                due
-            };
-            if is_bracketed && parse_timestamp_ms(unbracketed).is_some() {
-                return None;
-            }
-            if marker_stamps.contains(due) || marker_stamps.contains(unbracketed) {
-                return None;
-            }
-            if is_pure_digits_colon(unbracketed)
-                && parse_timestamp_ms(unbracketed)
-                    .is_some_and(|ms| marker_timestamps_ms.contains(&ms))
-            {
-                return None;
-            }
-            if is_zero_recording_stamp(unbracketed)
-                && !contains_standalone_digits_token(&stripped_transcript, unbracketed)
-            {
-                return None;
-            }
-            if has_hallucinated_year(due, transcript) {
-                return None;
-            }
-            Some(due.to_owned())
+            seen_tokens.iter().position(|prev_tokens| {
+                let min_len = tokens.len().min(prev_tokens.len());
+                min_len >= 3 && tokens.intersection(prev_tokens).count() * 5 >= min_len * 4
+            })
         });
+
+        if let Some(idx) = dup_idx {
+            if out[idx].due_text.is_none() && cleaned_due.is_some() {
+                out[idx].due_text = cleaned_due;
+            }
+            continue;
+        }
+
+        seen_norm.push(norm);
+        seen_tokens.push(tokens);
+        out.push(ExtractedTaskCandidate {
+            title: candidate.title,
+            due_text: cleaned_due,
+        });
+        if out.len() >= MAX_TAPE_TASKS {
+            break;
+        }
     }
-    out.truncate(MAX_TAPE_TASKS);
     out
 }
 
@@ -1406,13 +1513,16 @@ pub fn meeting_reduce_user_text(source: &str, merged: &MeetingReduceNotes) -> St
             out.push('\n');
         }
         if !merged.tasks.is_empty() {
-            let titles: Vec<&str> = merged
+            let formatted: Vec<String> = merged
                 .tasks
                 .iter()
-                .map(|task| task.title.as_str())
+                .map(|task| match task.due_text.as_deref().map(str::trim) {
+                    Some(due) if !due.is_empty() => format!("{} (due: {due})", task.title),
+                    _ => task.title.clone(),
+                })
                 .collect();
             out.push_str("Tasks: ");
-            out.push_str(&titles.join("; "));
+            out.push_str(&formatted.join("; "));
         }
     }
     out
@@ -2179,5 +2289,63 @@ mod tests {
         assert!(text.starts_with("Notes:\n"));
         assert!(!text.contains("User markers:"));
         assert!(text.contains("Key points: Ship Friday"));
+    }
+
+    #[test]
+    fn wave_a_preserves_due_drops_placeholders_and_meetings_dedupes_tasks_and_normalizes_title() {
+        let merged = MeetingReduceNotes {
+            tasks: vec![
+                ExtractedTaskCandidate {
+                    title: "Submit lab report".to_owned(),
+                    due_text: Some("Thursday".to_owned()),
+                },
+                ExtractedTaskCandidate {
+                    title: "Read chapter 3".to_owned(),
+                    due_text: None,
+                },
+            ],
+            ..MeetingReduceNotes::default()
+        };
+        let text = meeting_reduce_user_text("overview", &merged);
+        assert!(text.contains("Tasks: Submit lab report (due: Thursday); Read chapter 3"));
+
+        let summary = assemble_meeting_summary(
+            TapeKind::Meeting,
+            "Overview line.",
+            &["Ship checkout config".to_owned()],
+            &[
+                "No open items identified.".to_owned(),
+                "No other unresolved questions were raised".to_owned(),
+                "None explicitly stated.".to_owned(),
+            ],
+            &[],
+        );
+        assert!(!summary.contains("Open items:"), "{summary}");
+
+        let tags = tape_tags(&["Meetings".to_owned(), "backend".to_owned()]);
+        assert_eq!(tags, vec!["tape", "backend"]);
+
+        let deduped = sanitize_tape_tasks(
+            &[
+                ExtractedTaskCandidate {
+                    title: "Ship CI explain check".to_owned(),
+                    due_text: None,
+                },
+                ExtractedTaskCandidate {
+                    title: "Ship CI explain check runner".to_owned(),
+                    due_text: Some("next Wednesday".to_owned()),
+                },
+            ],
+            "Ship CI explain check next Wednesday.",
+            &[],
+        );
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].due_text.as_deref(), Some("next Wednesday"));
+
+        assert_eq!(
+            normalize_tape_title("weekly student success meeting"),
+            "Weekly student success meeting"
+        );
+        assert_eq!(normalize_tape_title("iOS sync check"), "iOS sync check");
     }
 }

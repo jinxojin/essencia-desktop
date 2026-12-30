@@ -22,8 +22,8 @@ use crate::services::ai_meeting::{
     assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
     dedupe_highlights, first_transcript_sentence, format_chunk_with_markers, format_timestamp_ms,
     is_body_marker_line, map_chunk_char_budget, markers_for_chunks, meeting_reduce_user_text,
-    merge_map_notes, parse_map_notes, parse_reduce_notes, parse_tape_kind, sanitize_tape_tasks,
-    split_transcript_chunks, tape_tags, user_marker_timestamps_ms,
+    merge_map_notes, normalize_tape_title, parse_map_notes, parse_reduce_notes, parse_tape_kind,
+    sanitize_tape_tasks, split_transcript_chunks, tape_tags, user_marker_timestamps_ms,
 };
 use crate::services::datetime::{
     format_local_iso, format_relative_label, is_overdue, now_local, parse_due_input,
@@ -1433,7 +1433,7 @@ async fn run_meeting_map_reduce(
             truncate_label(sentence, 80)
         }
     } else {
-        strip_narrator_prefix(reduce.title.trim())
+        normalize_tape_title(&strip_narrator_prefix(reduce.title.trim()))
     };
     // Highlights stay clean prose: no raw marker prepending.
     let highlights = dedupe_highlights(&reduce.highlights);
