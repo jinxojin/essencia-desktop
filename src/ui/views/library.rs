@@ -4,7 +4,8 @@
 //! a tall screenshot card never leaves an empty vertical gap beside a short
 //! one, matching the mobile app's independent vertical alignment.
 
-use iced::widget::{Column, Row, Space, button, column, container, image, text};
+use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
+use iced::widget::{Column, Row, Space, button, column, container, image, scrollable, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use crate::app::{
@@ -14,7 +15,9 @@ use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, chip, clickable_chip, clickable_pill_with_count, svg_icon,
 };
-use crate::ui::components::surfaces::adw_media_frame;
+use crate::ui::components::surfaces::{
+    adw_media_frame, filter_rail_scroll_edges, horizontal_edge_faded_rail,
+};
 use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::motion::AI_PROCESSING_STATUS;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -308,11 +311,34 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
         .collect::<Vec<Element<AppMessage>>>(),
     )
     .align_y(Alignment::Center)
-    .spacing(spacing::SM)
-    .wrap();
+    .spacing(spacing::SM);
+    let pills_row = container(pills).padding(Padding::ZERO.bottom(spacing::XS));
+    let rail = scrollable(pills_row)
+        .direction(ScrollDirection::Horizontal(
+            Scrollbar::new().width(3).scroller_width(3).spacing(0),
+        ))
+        .width(Length::Fill)
+        .height(Length::Shrink)
+        .style(styles::scrollable_style(mode))
+        .on_scroll(|viewport| {
+            let bounds = viewport.bounds();
+            let content = viewport.content_bounds();
+            let relative = viewport.relative_offset();
+            let (can_scroll_left, can_scroll_right) =
+                filter_rail_scroll_edges(bounds.width, content.width, relative.x);
+            AppMessage::SetLibraryFilterScrollEdges {
+                can_scroll_left,
+                can_scroll_right,
+            }
+        });
+    let rail = horizontal_edge_faded_rail(
+        mode,
+        rail,
+        state.library_can_scroll_left,
+        state.library_can_scroll_right,
+    );
     let pinned_pills = container(
-        container(pills)
-            .padding(Padding::ZERO.bottom(spacing::XS))
+        container(rail)
             .width(Length::Fill)
             .max_width(LIBRARY_MAX_WIDTH),
     )
@@ -558,5 +584,29 @@ mod tests {
             state.captures.push(voice);
             let _lib = library_with_mascot(&state, 1);
         }
+    }
+
+    #[test]
+    fn library_filter_scroll_edges_state_drives_edge_fades() {
+        let mut state = boot_state(ThemeMode::Dark);
+        assert!(!state.library_can_scroll_left && !state.library_can_scroll_right);
+        update(
+            &mut state,
+            AppMessage::SetLibraryFilterScrollEdges {
+                can_scroll_left: false,
+                can_scroll_right: true,
+            },
+        );
+        assert!(!state.library_can_scroll_left);
+        assert!(state.library_can_scroll_right);
+        let _: Element<'static, AppMessage> = library(&state);
+        update(
+            &mut state,
+            AppMessage::SetLibraryFilterScrollEdges {
+                can_scroll_left: true,
+                can_scroll_right: false,
+            },
+        );
+        let _: Element<'static, AppMessage> = library(&state);
     }
 }

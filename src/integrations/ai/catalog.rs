@@ -105,6 +105,44 @@ impl ComputeTarget {
     }
 }
 
+/// Active source for speaker diarization models (Desktop ADR-0011 /
+/// Mobile ADR-0112 Pass 1.7): the downloaded built-in ONNX pair or
+/// user-selected custom ONNX files (with per-slot built-in fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiarizationModelMode {
+    /// Downloaded Pyannote 3.0 + WeSpeaker ResNet34-LM pair.
+    #[default]
+    BuiltIn,
+    /// User-selected ONNX paths falling back per slot to built-ins.
+    Custom,
+}
+
+impl DiarizationModelMode {
+    /// Stable settings id used in SQLite persistence.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "built_in",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Map a settings id back; unknown ids become [`DiarizationModelMode::BuiltIn`].
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "custom" => Self::Custom,
+            _ => Self::BuiltIn,
+        }
+    }
+
+    /// Short display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Built-in",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 /// Artifact role inside a preset install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {

@@ -1,20 +1,18 @@
-//! Settings → Tape tab (Desktop ADR-0011): ships only real, wired controls.
-//! 1. Speaker separation: `Identify speakers` switch + ~32 MB model pack
-//!    download / progress / cancel / confirmation-gated delete.
-//! 2. Processing: `Default tape type` pill selector (non-Auto skips
-//!    `TAPE_CLASSIFY_PROMPT`).
-//! 3. Your voice: voice-note enrollment + 10-second sample recorder
-//!    (Slice 3, honest counts only).
+//! Settings → Tape tab (Desktop ADR-0011, cleaned up Pass 1.7): ships only
+//! real, wired controls. Speaker-model download/import lives in Settings >
+//! Local Models; this page keeps four crisp groups:
+//! 1. Speaker separation: `Identify speakers` switch + Local Models prompt.
+//! 2. Default tape type: `TapeKindPreference` pills directly in the card.
+//! 3. Your voice: stacked full-width enrollment actions + honest counts.
 //! 4. Saved voices: live list over `speaker_profiles` with inline Rename and
 //!    confirmation-gated Forget. Zero inline `.style(` closures.
 
-use crate::app::{AppMessage, AppState, TapeKindPreference};
+use crate::app::{AppMessage, AppState, SettingsTab, TapeKindPreference};
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, chip, clickable_chip, compact_action_button,
+    ButtonVariant, action_button, action_button_fill, chip, clickable_chip, compact_action_button,
 };
-use crate::ui::components::feedback::{confirmation_banner, copyable_error_banner};
-use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use iced::widget::{Column, Row, Space, column, container, text, text_input};
 use iced::{Alignment, Element, Length};
@@ -23,7 +21,6 @@ use super::super::modals::{
     RMS_METER_SEGMENTS, RMS_SEGMENT_HEIGHT, RMS_SEGMENT_WIDTH, format_voice_duration,
     rms_active_segments,
 };
-use super::download_progress_bar;
 
 pub(super) fn tape_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
@@ -32,136 +29,39 @@ pub(super) fn tape_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mut speaker_rows: Vec<Element<'a, AppMessage>> = vec![adw::switch_row(
         mode,
         "Identify speakers",
-        Some("Separates voices into speakers locally on-device (~32 MB models).".into()),
+        None,
         state.tape_diarization_enabled,
         None,
         true,
         AppMessage::ToggleTapeDiarization,
     )];
-
-    let mut model_col = Column::new().spacing(spacing::SM).width(Length::Fill);
-    let model_header = if let Some((_, fraction)) = &state.diarization_download_active {
-        Row::with_children(vec![
-            column![
-                text("Speaker models")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary)),
-                text("pyannote-segmentation-3.0 + WeSpeaker ResNet34-LM (~32 MB)")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary)),
-            ]
-            .spacing(spacing::XS)
-            .width(Length::Fill)
-            .into(),
-            text(format!(
-                "{}%",
-                (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
-            ))
-            .font(MONO_FONT)
-            .size(typography::CAPTION)
-            .color(parse_hex(tokens.text_secondary))
-            .into(),
-            compact_action_button(
-                mode,
-                ButtonVariant::Ghost,
-                "Cancel",
-                Some(AppMessage::CancelDiarizationDownloadRequested),
-            )
-            .into(),
-        ])
-        .spacing(spacing::SM)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-    } else if state.diarization_models_installed {
-        let mut right: Vec<Element<'a, AppMessage>> = vec![chip(mode, "Installed", false)];
-        if !state.confirming_delete_diarization_models {
-            right.push(
-                compact_action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "Delete",
-                    Some(AppMessage::RequestDeleteDiarizationModels),
-                )
-                .into(),
-            );
-        }
-        Row::with_children(vec![
-            column![
-                text("Speaker models")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary)),
-                text("pyannote-segmentation-3.0 + WeSpeaker ResNet34-LM (~32 MB)")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary)),
-            ]
-            .spacing(spacing::XS)
-            .width(Length::Fill)
-            .into(),
-            Row::with_children(right)
-                .spacing(spacing::XS)
+    if !state.diarization_models_installed {
+        speaker_rows.push(
+            container(
+                Row::with_children(vec![
+                    text("Speaker models required")
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill)
+                        .into(),
+                    compact_action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Local Models",
+                        Some(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi))),
+                    )
+                    .into(),
+                ])
+                .spacing(spacing::SM)
                 .align_y(Alignment::Center)
-                .into(),
-        ])
-        .spacing(spacing::SM)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-    } else {
-        let dl_msg = state
-            .managed_ai
-            .ai_download_active
-            .is_none()
-            .then_some(AppMessage::DownloadDiarizationModelsRequested);
-        Row::with_children(vec![
-            column![
-                text("Speaker models")
-                    .font(UI_FONT_SEMIBOLD)
-                    .size(typography::BODY)
-                    .color(parse_hex(tokens.text_primary)),
-                text("pyannote-segmentation-3.0 + WeSpeaker ResNet34-LM (~32 MB)")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary)),
-            ]
-            .spacing(spacing::XS)
-            .width(Length::Fill)
-            .into(),
-            compact_action_button(mode, ButtonVariant::Secondary, "Download", dl_msg).into(),
-        ])
-        .spacing(spacing::SM)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-    };
-    model_col = model_col.push(model_header);
-    if let Some((_, fraction)) = &state.diarization_download_active {
-        model_col = model_col.push(download_progress_bar(mode, *fraction));
-    }
-    if state.confirming_delete_diarization_models {
-        model_col = model_col.push(confirmation_banner(
-            mode,
-            "Delete speaker models?",
-            "Removes the downloaded speaker models (~32 MB) and turns off Identify speakers. You can download them again later.",
-            "Delete",
-            AppMessage::ConfirmDeleteDiarizationModels,
-            AppMessage::CancelDeleteDiarizationModels,
-        ));
-    }
-    if let Some(err) = &state.diarization_error {
-        model_col = model_col.push(copyable_error_banner(
-            mode,
-            err,
-            AppMessage::CopyToClipboard(err.clone()),
-        ));
-    }
-    speaker_rows.push(
-        container(model_col)
+                .width(Length::Fill),
+            )
             .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
             .width(Length::Fill)
             .into(),
-    );
+        );
+    }
     let speaker_group =
         adw::preferences_group(mode, "Speaker separation", None, None, speaker_rows);
 
@@ -177,35 +77,24 @@ pub(super) fn tape_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         })
         .collect();
 
-    let processing_row = container(
-        column![
-            text("Default tape type")
-                .font(UI_FONT_SEMIBOLD)
-                .size(typography::BODY)
-                .color(parse_hex(tokens.text_primary)),
-            text("Auto detects meetings, lectures, and interviews. Choose a fixed type to skip classification.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary)),
-            Row::with_children(pills)
-                .spacing(spacing::SM)
-                .wrap(),
-        ]
-        .spacing(spacing::SM)
-        .width(Length::Fill),
-    )
-    .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-    .width(Length::Fill);
+    let processing_row = container(Row::with_children(pills).spacing(spacing::SM).wrap())
+        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+        .width(Length::Fill);
 
-    let processing_group =
-        adw::preferences_group(mode, "Processing", None, None, vec![processing_row.into()]);
+    let processing_group = adw::preferences_group(
+        mode,
+        "Default tape type",
+        None,
+        None,
+        vec![processing_row.into()],
+    );
 
     let your_voice_group = your_voice_section(state);
 
     let voice_rows: Vec<Element<'a, AppMessage>> = if state.speaker_profiles.is_empty() {
         vec![
             container(
-                text("No saved voices yet. Named speakers from your tapes appear here.")
+                text("No saved voices yet.")
                     .font(UI_FONT)
                     .size(typography::SMALL)
                     .color(parse_hex(tokens.text_secondary)),
@@ -357,13 +246,6 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
 
     let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
-    col = col.push(
-        text("Teach Essencia your voice from recent voice notes, or capture a 10-second sample.")
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
-    );
     let self_profile = state.speaker_profiles.iter().find(|p| p.is_self);
     if state.self_voice_busy {
         col = col.push(
@@ -379,24 +261,15 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         } else {
             format!("{} samples", profile.sample_count)
         };
-        let enrolled_chip = container(
-            text("Enrolled")
-                .font(UI_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_secondary)),
-        )
-        .padding([spacing::XS, spacing::SM])
-        .style(styles::chip_style(mode));
         col = col.push(
             Row::with_children(vec![
-                enrolled_chip.into(),
-                text(count_label)
+                text(format!("Enrolled · {count_label}"))
                     .font(MONO_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_secondary))
                     .into(),
                 Space::new().width(Length::Fill).into(),
-                action_button(
+                compact_action_button(
                     mode,
                     ButtonVariant::Ghost,
                     "Forget",
@@ -409,20 +282,32 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .width(Length::Fill),
         );
         if state.diarization_models_installed {
+            col = col.push(action_button_fill(
+                mode,
+                ButtonVariant::Secondary,
+                "Re-enroll from voice notes",
+                Some(AppMessage::EnrollSelfVoice),
+            ));
+            col = col.push(action_button_fill(
+                mode,
+                ButtonVariant::Ghost,
+                "Record 10s sample again",
+                Some(AppMessage::OpenVoiceSampleRecorder),
+            ));
+        } else {
             col = col.push(
                 Row::with_children(vec![
-                    action_button(
-                        mode,
-                        ButtonVariant::Secondary,
-                        "Re-enroll",
-                        Some(AppMessage::EnrollSelfVoice),
-                    )
-                    .into(),
-                    action_button(
+                    text("Install speaker models in Local Models.")
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_secondary))
+                        .width(Length::Fill)
+                        .into(),
+                    compact_action_button(
                         mode,
                         ButtonVariant::Ghost,
-                        "Capture again",
-                        Some(AppMessage::OpenVoiceSampleRecorder),
+                        "Local Models",
+                        Some(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi))),
                     )
                     .into(),
                 ])
@@ -430,38 +315,21 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
             );
-        } else {
-            col = col.push(
-                text("Install the speaker models above to re-enroll.")
-                    .font(UI_FONT)
-                    .size(typography::SMALL)
-                    .color(parse_hex(tokens.text_secondary))
-                    .width(Length::Fill),
-            );
         }
     } else if !state.diarization_models_installed {
         col = col.push(
-            text("Install the speaker models above, then enroll your voice.")
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
-        );
-    } else {
-        col = col.push(
             Row::with_children(vec![
-                action_button(
-                    mode,
-                    ButtonVariant::Primary,
-                    "Enroll from voice notes",
-                    Some(AppMessage::EnrollSelfVoice),
-                )
-                .into(),
-                action_button(
+                text("Install speaker models in Local Models.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill)
+                    .into(),
+                compact_action_button(
                     mode,
                     ButtonVariant::Ghost,
-                    "Capture 10 seconds",
-                    Some(AppMessage::OpenVoiceSampleRecorder),
+                    "Local Models",
+                    Some(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi))),
                 )
                 .into(),
             ])
@@ -469,6 +337,19 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             .align_y(Alignment::Center)
             .width(Length::Fill),
         );
+    } else {
+        col = col.push(action_button_fill(
+            mode,
+            ButtonVariant::Secondary,
+            "Enroll from voice notes",
+            Some(AppMessage::EnrollSelfVoice),
+        ));
+        col = col.push(action_button_fill(
+            mode,
+            ButtonVariant::Ghost,
+            "Record 10s voice sample",
+            Some(AppMessage::OpenVoiceSampleRecorder),
+        ));
     }
     if let Some(status) = &state.self_voice_status {
         col = col.push(
@@ -584,6 +465,29 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tape_page_is_cleaned_and_points_speaker_models_to_local_models() {
+        let source = include_str!("tape.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("tape.rs has a production section before tests");
+        assert!(production.contains("Default tape type"));
+        assert!(production.contains("Speaker models required"));
+        assert!(production.contains("Local Models"));
+        assert!(production.contains("Record 10s voice sample"));
+        assert!(production.contains("Enroll from voice notes"));
+        assert!(production.contains("No saved voices yet."));
+        assert!(
+            !production.contains("download_progress_bar"),
+            "speaker download progress lives in Local Models now"
+        );
+        assert!(
+            !production.contains("Teach Essencia your voice"),
+            "old enrollment intro copy is replaced by direct actions"
+        );
+    }
     use crate::app::{SpeakerProfileSummary, ThemeMode, VoiceSampleState, boot_with_theme};
 
     #[test]

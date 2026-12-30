@@ -46,8 +46,9 @@ pub use crate::platform::global_hotkeys::{
 };
 
 pub use crate::integrations::ai::catalog::{
-    ComputeTarget, DIARIZATION_TOTAL_BYTES, ModelPreset, delete_diarization_models,
-    diarization_artifacts, diarization_model_paths, diarization_models_installed,
+    ComputeTarget, DIARIZATION_TOTAL_BYTES, DiarizationModelMode, ModelPreset,
+    delete_diarization_models, diarization_artifacts, diarization_model_paths,
+    diarization_models_installed,
 };
 pub use crate::integrations::peer_sync::{MemorySyncSecretStore, SyncIdentity, SyncSecretStore};
 /// Transport session stats/error re-exported so Layer 1 (`src/app`)
@@ -67,7 +68,8 @@ pub use ai_catalog::{
 pub use ai_meeting::TapeKind;
 pub use ai_supervisor::{
     AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,
-    PresetStatusSummary, llama_server_args, port_from_base_url, resolve_ngl, whisper_server_args,
+    PresetStatusSummary, llama_server_args, port_from_base_url, resolve_diarization_model_paths,
+    resolve_ngl, whisper_server_args,
 };
 pub use backup::{
     BackupExportOptions, BackupExportSummary, BackupImportSummary, MEDIA_DIR,

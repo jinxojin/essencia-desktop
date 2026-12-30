@@ -129,6 +129,13 @@ pub const SETTING_AI_CUSTOM_MMPROJ_MODEL: &str = "ai_custom_mmproj_model";
 /// STT model path (empty = unset; unset means the Custom preset runs
 /// without speech-to-text).
 pub const SETTING_AI_CUSTOM_WHISPER_MODEL: &str = "ai_custom_whisper_model";
+/// Settings key for the active speaker diarization model source
+/// (`"built_in"` / `"custom"`).
+pub const SETTING_AI_CUSTOM_DIARIZATION_MODE: &str = "ai_custom_diarization_mode";
+/// Settings key for the optional custom speaker segmentation `.onnx` path.
+pub const SETTING_AI_CUSTOM_DIARIZATION_SEG_MODEL: &str = "ai_custom_diarization_seg_model";
+/// Settings key for the optional custom speaker embedding `.onnx` path.
+pub const SETTING_AI_CUSTOM_DIARIZATION_EMB_MODEL: &str = "ai_custom_diarization_emb_model";
 
 /// Default theme label when no setting exists.
 pub const DEFAULT_THEME: &str = "light";
@@ -316,6 +323,15 @@ pub struct WorkspacePreferences {
     /// Optional Custom-preset whisper.cpp GGML `.bin` STT model path
     /// (empty row = unset; unset means the Custom preset runs without STT).
     pub ai_custom_whisper_model: Option<String>,
+    /// Active speaker diarization model source (`"built_in"` / `"custom"`).
+    #[serde(default = "diarization_mode_default")]
+    pub ai_custom_diarization_mode: String,
+    /// Optional custom speaker segmentation `.onnx` path.
+    #[serde(default)]
+    pub ai_custom_diarization_seg_model: Option<String>,
+    /// Optional custom speaker embedding `.onnx` path.
+    #[serde(default)]
+    pub ai_custom_diarization_emb_model: Option<String>,
 }
 
 /// Clipboard auto-detect defaults to on for preference payloads written
@@ -333,6 +349,13 @@ fn icon_pack_default() -> String {
 /// Default tape type falls back to Auto for older preference payloads.
 fn tape_kind_default() -> String {
     DEFAULT_TAPE_KIND.to_owned()
+}
+
+/// Speaker diarization mode defaults to Built-in for older preference payloads.
+fn diarization_mode_default() -> String {
+    crate::services::DiarizationModelMode::BuiltIn
+        .id()
+        .to_owned()
 }
 
 impl Default for WorkspacePreferences {
@@ -366,6 +389,9 @@ impl Default for WorkspacePreferences {
             ai_custom_llm_model: managed.custom_llm_model,
             ai_custom_mmproj_model: managed.custom_mmproj_model,
             ai_custom_whisper_model: managed.custom_whisper_model,
+            ai_custom_diarization_mode: managed.custom_diarization_mode.id().to_owned(),
+            ai_custom_diarization_seg_model: managed.custom_diarization_seg_model,
+            ai_custom_diarization_emb_model: managed.custom_diarization_emb_model,
         }
     }
 }
@@ -3302,6 +3328,18 @@ impl SpaceStore {
                 SETTING_AI_CUSTOM_WHISPER_MODEL,
                 config.custom_whisper_model.as_deref().unwrap_or(""),
             ),
+            (
+                SETTING_AI_CUSTOM_DIARIZATION_MODE,
+                config.custom_diarization_mode.id(),
+            ),
+            (
+                SETTING_AI_CUSTOM_DIARIZATION_SEG_MODEL,
+                config.custom_diarization_seg_model.as_deref().unwrap_or(""),
+            ),
+            (
+                SETTING_AI_CUSTOM_DIARIZATION_EMB_MODEL,
+                config.custom_diarization_emb_model.as_deref().unwrap_or(""),
+            ),
         ])
         .await
     }
@@ -3381,6 +3419,15 @@ impl SpaceStore {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
             ai_custom_whisper_model: value(SETTING_AI_CUSTOM_WHISPER_MODEL)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_custom_diarization_mode: value(SETTING_AI_CUSTOM_DIARIZATION_MODE)
+                .map(str::to_owned)
+                .unwrap_or_else(diarization_mode_default),
+            ai_custom_diarization_seg_model: value(SETTING_AI_CUSTOM_DIARIZATION_SEG_MODEL)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ai_custom_diarization_emb_model: value(SETTING_AI_CUSTOM_DIARIZATION_EMB_MODEL)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
         })

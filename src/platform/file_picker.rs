@@ -337,6 +337,8 @@ pub enum CustomPathFilter {
     WhisperModel,
     /// Executable engine binary (`llama-server`, `whisper-cli`, etc.).
     EngineBinary,
+    /// Speaker diarization ONNX model (`.onnx`).
+    OnnxModel,
 }
 
 /// Open a native file dialog to pick a custom AI model or engine binary path.
@@ -362,6 +364,14 @@ pub async fn pick_custom_path_file(filter: CustomPathFilter) -> Result<Option<Pa
         }
         CustomPathFilter::EngineBinary => {
             pick_file("Select engine binary", "All files", &["*"]).await
+        }
+        CustomPathFilter::OnnxModel => {
+            pick_file(
+                "Select ONNX model (.onnx)",
+                "ONNX model (*.onnx)",
+                &["*.onnx"],
+            )
+            .await
         }
     }
 }

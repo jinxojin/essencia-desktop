@@ -676,6 +676,12 @@ pub struct ManagedAiConfigData {
     /// `ModelPreset::Custom`: optional whisper.cpp GGML `.bin` STT
     /// model; blank means the Custom preset runs without speech-to-text.
     pub custom_whisper_model: Option<String>,
+    /// Active speaker diarization model source (`BuiltIn` / `Custom`).
+    pub custom_diarization_mode: crate::services::DiarizationModelMode,
+    /// Optional custom speaker segmentation `.onnx` path.
+    pub custom_diarization_seg_model: Option<String>,
+    /// Optional custom speaker embedding `.onnx` path.
+    pub custom_diarization_emb_model: Option<String>,
 }
 
 impl Default for ManagedAiConfigData {
@@ -697,6 +703,9 @@ impl From<&ManagedAiConfigData> for ManagedAiConfig {
             custom_llm_model: config.custom_llm_model.clone(),
             custom_mmproj_model: config.custom_mmproj_model.clone(),
             custom_whisper_model: config.custom_whisper_model.clone(),
+            custom_diarization_mode: config.custom_diarization_mode,
+            custom_diarization_seg_model: config.custom_diarization_seg_model.clone(),
+            custom_diarization_emb_model: config.custom_diarization_emb_model.clone(),
         }
     }
 }
@@ -714,6 +723,9 @@ impl From<ManagedAiConfig> for ManagedAiConfigData {
             custom_llm_model: config.custom_llm_model,
             custom_mmproj_model: config.custom_mmproj_model,
             custom_whisper_model: config.custom_whisper_model,
+            custom_diarization_mode: config.custom_diarization_mode,
+            custom_diarization_seg_model: config.custom_diarization_seg_model,
+            custom_diarization_emb_model: config.custom_diarization_emb_model,
         }
     }
 }
@@ -743,6 +755,12 @@ pub enum AiCustomPathField {
     /// (`AiConfigData::whisper_cli_path`). Buffered like every other path
     /// field but persisted into the external `AiConfig`, not the managed one.
     ExternalWhisperCli,
+    /// Custom speaker segmentation `.onnx` path
+    /// (`ManagedAiConfigData::custom_diarization_seg_model`).
+    CustomDiarizationSegModel,
+    /// Custom speaker embedding `.onnx` path
+    /// (`ManagedAiConfigData::custom_diarization_emb_model`).
+    CustomDiarizationEmbModel,
 }
 
 /// App-domain mirror of the service-layer [`GgufKind`] probe outcome for a
@@ -1830,6 +1848,17 @@ impl LocalWorkspaceData {
                 custom_llm_model: data.preferences.ai_custom_llm_model.clone(),
                 custom_mmproj_model: data.preferences.ai_custom_mmproj_model.clone(),
                 custom_whisper_model: data.preferences.ai_custom_whisper_model.clone(),
+                custom_diarization_mode: crate::services::DiarizationModelMode::from_id(
+                    &data.preferences.ai_custom_diarization_mode,
+                ),
+                custom_diarization_seg_model: data
+                    .preferences
+                    .ai_custom_diarization_seg_model
+                    .clone(),
+                custom_diarization_emb_model: data
+                    .preferences
+                    .ai_custom_diarization_emb_model
+                    .clone(),
             },
             db_location,
         }

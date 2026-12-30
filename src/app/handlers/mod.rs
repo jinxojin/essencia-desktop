@@ -388,7 +388,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     Some("No voice notes yet. Record a sample instead.".to_owned());
             } else {
                 state.self_voice_busy = true;
-                effects.push(AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }));
+                effects.push(AppEffect::Ai(AiEffect::AiEnrollSelfVoice {
+                    candidates,
+                    managed: Box::new(state.managed_ai.config.clone()),
+                }));
             }
         }
         AppMessage::SelfVoiceEnrolled(result) => {
@@ -599,6 +602,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 existing_profile_id,
                 wav_path,
                 turns,
+                managed: Box::new(state.managed_ai.config.clone()),
             }));
         }
         AppMessage::MergeTapeSpeakerInto {
@@ -790,6 +794,20 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 Some(bucket)
             };
             debug!(bucket = ?bucket, filtered = ?state.for_you_bucket, "for-you filter pill toggled");
+        }
+        AppMessage::SetForYouFilterScrollEdges {
+            can_scroll_left,
+            can_scroll_right,
+        } => {
+            state.for_you_can_scroll_left = can_scroll_left;
+            state.for_you_can_scroll_right = can_scroll_right;
+        }
+        AppMessage::SetLibraryFilterScrollEdges {
+            can_scroll_left,
+            can_scroll_right,
+        } => {
+            state.library_can_scroll_left = can_scroll_left;
+            state.library_can_scroll_right = can_scroll_right;
         }
         AppMessage::ToggleSearch => {
             if state.search_overlay.search_open {

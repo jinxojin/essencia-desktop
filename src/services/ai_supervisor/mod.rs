@@ -28,9 +28,10 @@ use tokio::process::Child;
 use tokio::sync::Notify;
 
 use crate::integrations::ai::catalog::{
-    ArtifactKind, ComputeTarget, DIARIZATION_TOTAL_BYTES, LEGACY_LITE_LLM_FILENAME, ModelPreset,
-    artifacts_for_preset, delete_diarization_models, diarization_artifacts,
-    diarization_models_installed, discover_binaries, inspect_preset_install, present_llm_path,
+    ArtifactKind, ComputeTarget, DIARIZATION_TOTAL_BYTES, DiarizationModelMode,
+    LEGACY_LITE_LLM_FILENAME, ModelPreset, artifacts_for_preset, delete_diarization_models,
+    diarization_artifacts, diarization_model_paths, diarization_models_installed,
+    discover_binaries, inspect_preset_install, present_llm_path,
 };
 use crate::integrations::ai::downloader::{DownloadProgress, delete_file, download_file};
 use crate::platform::hardware::{HardwareTier, SystemHardware, probe_hardware, recommend_hardware};
@@ -179,6 +180,12 @@ pub struct ManagedAiConfig {
     /// Whisper); blank means the Custom preset runs without speech-to-
     /// text and STT startup is skipped rather than an error.
     pub custom_whisper_model: Option<String>,
+    /// Active speaker diarization model source (`Built-in` by default).
+    pub custom_diarization_mode: DiarizationModelMode,
+    /// Optional custom speaker segmentation `.onnx` path (Pass 1.7).
+    pub custom_diarization_seg_model: Option<String>,
+    /// Optional custom speaker embedding `.onnx` path (Pass 1.7).
+    pub custom_diarization_emb_model: Option<String>,
 }
 
 impl Default for ManagedAiConfig {
@@ -194,6 +201,9 @@ impl Default for ManagedAiConfig {
             custom_llm_model: None,
             custom_mmproj_model: None,
             custom_whisper_model: None,
+            custom_diarization_mode: DiarizationModelMode::BuiltIn,
+            custom_diarization_seg_model: None,
+            custom_diarization_emb_model: None,
         }
     }
 }
@@ -270,8 +280,10 @@ pub struct ManagedAiSnapshot {
     /// set and present on disk, plus the vision projector when configured
     /// (see [`custom_llm_ready`]).
     pub custom_ready: bool,
-    /// `true` when both standalone speaker diarization ONNX files exist.
+    /// `true` when the active speaker diarization model pair resolves on disk.
     pub diarization_models_installed: bool,
+    /// `true` when both downloaded built-in speaker ONNX files exist.
+    pub diarization_builtin_installed: bool,
 }
 
 /// Resolve the effective `llama-server -ngl` value for a compute target.
@@ -487,6 +499,85 @@ pub fn resolve_custom_llm_paths(
 /// Custom readiness surfaced in [`ManagedAiSnapshot::custom_ready`].
 pub fn custom_llm_ready(cfg: &ManagedAiConfig) -> bool {
     resolve_custom_llm_paths(cfg).is_ok()
+}
+
+/// Validate a custom ONNX speaker model path: non-empty `.onnx` filename
+/// and an existing non-empty file. Returns an actionable error pointing at
+/// Settings -> Local Models.
+fn validate_custom_onnx_slot(label: &str, raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw.trim());
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "{label} path is blank - pick a .onnx file in Settings -> Local Models"
+        ));
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+    {
+        return Err(format!(
+            "{label} must be a .onnx model file: {} - pick a valid .onnx file in Settings -> Local Models",
+            path.display()
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "{label} not found on disk: {} - fix or clear the path in Settings -> Local Models",
+            path.display()
+        ));
+    }
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() == 0)
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "{label} is empty: {} - pick a valid .onnx file in Settings -> Local Models",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Single shared speaker-model resolver (Desktop Pass 1.7): `BuiltIn` mode
+/// requires both downloaded catalog files; `Custom` mode prefers each
+/// configured custom `.onnx` slot and falls back per slot to an installed
+/// built-in file, so users can replace either one model or both. Returns
+/// `Ok(None)` when the built-in pair is simply not downloaded yet, and an
+/// actionable `Err` when a configured custom path is invalid/missing.
+pub fn resolve_diarization_model_paths(
+    cfg: &ManagedAiConfig,
+    models_dir: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let (builtin_seg, builtin_emb) = diarization_model_paths(models_dir);
+    let builtin_seg = builtin_seg.is_file().then_some(builtin_seg);
+    let builtin_emb = builtin_emb.is_file().then_some(builtin_emb);
+    match cfg.custom_diarization_mode {
+        DiarizationModelMode::BuiltIn => {
+            if !diarization_models_installed(models_dir) {
+                return Ok(None);
+            }
+            Ok(Some((builtin_seg.unwrap(), builtin_emb.unwrap())))
+        }
+        DiarizationModelMode::Custom => {
+            let seg = match cfg.custom_diarization_seg_model.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => Some(validate_custom_onnx_slot(
+                    "Speaker segmentation model",
+                    raw,
+                )?),
+                _ => builtin_seg,
+            };
+            let emb = match cfg.custom_diarization_emb_model.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    Some(validate_custom_onnx_slot("Speaker embedding model", raw)?)
+                }
+                _ => builtin_emb,
+            };
+            match (seg, emb) {
+                (Some(seg), Some(emb)) => Ok(Some((seg, emb))),
+                _ => Ok(None),
+            }
+        }
+    }
 }
 
 /// Idle auto-unload timeout for engines when `keep_warm` is off.
@@ -987,7 +1078,11 @@ impl AiSupervisor {
             .map(|preset| preset_status(preset, &models_dir))
             .collect(),
             custom_ready: custom_llm_ready(cfg),
-            diarization_models_installed: diarization_models_installed(&models_dir),
+            diarization_models_installed: matches!(
+                resolve_diarization_model_paths(cfg, &models_dir),
+                Ok(Some(_))
+            ),
+            diarization_builtin_installed: diarization_models_installed(&models_dir),
         }
     }
 

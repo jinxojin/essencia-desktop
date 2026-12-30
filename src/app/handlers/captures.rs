@@ -1211,6 +1211,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                             sample.status = None;
                             effects.push(AppEffect::Ai(AiEffect::AiEmbedVoiceSample {
                                 path: clip.path.clone(),
+                                managed: Box::new(state.managed_ai.config.clone()),
                             }));
                         }
                     }

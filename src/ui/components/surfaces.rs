@@ -1,7 +1,8 @@
 //! Structural surfaces: dividers, panels, sidebar navigation, and data rows.
 //!
-//! Flat surfaces only: hairline borders, token backgrounds, zero shadows,
-//! zero gradients (design/TOKENS.toml `motion`).
+//! Flat surfaces only: hairline borders, token backgrounds, zero shadows.
+//! The only gradient is the Pass 1.7 scroll-overflow edge fade mask, painted
+//! with page-background tokens by `styles::edge_fade_style`.
 
 use crate::app::{AppMessage, IconPack, ThemeMode};
 use crate::ui::components::controls::{COMPACT_CLOSE_SIZE, svg_icon};
@@ -17,6 +18,63 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use std::borrow::Cow;
+
+/// Pure scroll-edge rule shared by the For You and Library filter rails
+/// (Pass 1.7): a horizontal track overflows only when its content is wider
+/// than the viewport by more than a pixel; the left/right edge fades appear
+/// only when the viewport sits away from that edge. Kept as a pure helper so
+/// the viewport math is testable without constructing an iced `Viewport`.
+pub fn filter_rail_scroll_edges(
+    bounds_width: f32,
+    content_width: f32,
+    relative_x: f32,
+) -> (bool, bool) {
+    let overflows = content_width > bounds_width + 1.0;
+    (
+        overflows && relative_x > 0.01,
+        overflows && relative_x < 0.99,
+    )
+}
+
+/// Scrollable filter rail with mobile-parity theme-aware edge fades. Layers
+/// `fade_left`/`fade_right` 24px strips over the rail only when the track has
+/// content hidden in that direction; zero overlays are added when neither side
+/// overflows, keeping the base rail interactive and unmodified.
+pub fn horizontal_edge_faded_rail<'a, Message: 'a>(
+    mode: ThemeMode,
+    rail: impl Into<Element<'a, Message>>,
+    fade_left: bool,
+    fade_right: bool,
+) -> Element<'a, Message> {
+    let rail = rail.into();
+    match (fade_left, fade_right) {
+        (false, false) => rail,
+        (true, false) => stack![rail, edge_fade_layer(mode, true)].into(),
+        (false, true) => stack![rail, edge_fade_layer(mode, false)].into(),
+        (true, true) => stack![
+            rail,
+            edge_fade_layer(mode, true),
+            edge_fade_layer(mode, false)
+        ]
+        .into(),
+    }
+}
+
+fn edge_fade_layer<'a, Message: 'a>(mode: ThemeMode, left: bool) -> Element<'a, Message> {
+    let strip = container(Space::new())
+        .width(Length::Fixed(styles::EDGE_FADE_WIDTH))
+        .height(Length::Fill)
+        .style(styles::edge_fade_style(mode, left));
+    container(strip)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(if left {
+            Alignment::Start
+        } else {
+            Alignment::End
+        })
+        .into()
+}
 
 /// Hairline separator in `divider_subtle`.
 pub fn divider_subtle<'a>(mode: ThemeMode) -> iced::widget::Rule<'a> {
@@ -930,5 +988,19 @@ mod tests {
                     );
             }
         }
+    }
+
+    #[test]
+    fn filter_rail_scroll_edges_only_fade_overflowing_sides() {
+        // No overflow (or a sub-pixel rounding difference): no fades.
+        assert_eq!(filter_rail_scroll_edges(320.0, 320.0, 0.0), (false, false));
+        assert_eq!(filter_rail_scroll_edges(320.0, 321.0, 0.5), (false, false));
+        // Overflowing track at the start / middle / end.
+        assert_eq!(filter_rail_scroll_edges(320.0, 640.0, 0.0), (false, true));
+        assert_eq!(filter_rail_scroll_edges(320.0, 640.0, 0.5), (true, true));
+        assert_eq!(filter_rail_scroll_edges(320.0, 640.0, 1.0), (true, false));
+        // Tiny epsilon at either end stays at one fade.
+        assert_eq!(filter_rail_scroll_edges(320.0, 640.0, 0.005), (false, true));
+        assert_eq!(filter_rail_scroll_edges(320.0, 640.0, 0.995), (true, false));
     }
 }

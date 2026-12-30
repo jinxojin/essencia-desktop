@@ -7,8 +7,8 @@
 
 use crate::app::{
     AiConfigData, AiCustomPathField, AiMessage, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
-    EngineRunState, GgufKindData, LocalAiSection, ManagedAiConfigData, ModelPreset,
-    PresetStatusSummary, ThemeMode,
+    DIARIZATION_TOTAL_BYTES, DiarizationModelMode, EngineRunState, GgufKindData, LocalAiSection,
+    ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
@@ -1274,6 +1274,275 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     )
 }
 
+/// Status line for one custom speaker ONNX slot (Pass 1.7): shows the
+/// configured file name and size, an honest missing/wrong-extension verdict,
+/// the built-in fallback when blank, or `Required` when neither exists.
+fn speaker_custom_slot_status(path: Option<&str>, builtin_installed: bool) -> String {
+    match path.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let path = Path::new(raw);
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(raw);
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+            {
+                format!("{name} · not an .onnx file")
+            } else if !path.is_file() {
+                format!("{name} · missing")
+            } else {
+                let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+                format!("{name} · {}", format_bytes(bytes))
+            }
+        }
+        None if builtin_installed => "Uses built-in".to_owned(),
+        None => "Required".to_owned(),
+    }
+}
+
+/// Row 3 inside `Models` (visible in Built-in and External modes): unified
+/// `adw::expander_row` for speaker diarization models. Built-in downloads
+/// the pinned Pyannote 3.0 + WeSpeaker pair; Custom swaps either `.onnx` slot
+/// with per-slot built-in fallback (Pass 1.7).
+fn speaker_models_card<'a>(
+    state: &'a AppState,
+    corners: adw::RowCorners,
+) -> Element<'a, AppMessage> {
+    let mode = state.theme;
+    let pack = state.icon_pack;
+    let tokens = tokens_for(mode);
+    let managed = &state.managed_ai.config;
+    let expanded = state.managed_ai.speaker_picker_expanded;
+    let snapshot = state
+        .managed_ai
+        .managed_ai_status
+        .as_ref()
+        .map(|status| &status.snapshot);
+    let builtin_installed = snapshot.is_some_and(|status| status.diarization_builtin_installed);
+    let resolved_installed = state.diarization_models_installed;
+    let active_mode = managed.custom_diarization_mode;
+
+    let (subtitle, trailing) = match active_mode {
+        DiarizationModelMode::BuiltIn => {
+            let subtitle = if let Some((_, fraction)) = &state.diarization_download_active {
+                format!("Downloading {}%", (fraction * 100.0).round() as u32)
+            } else if builtin_installed {
+                "Pyannote 3.0 + WeSpeaker · Ready".to_owned()
+            } else {
+                "Not installed".to_owned()
+            };
+            let trailing = if resolved_installed {
+                "Built-in"
+            } else {
+                "Off"
+            };
+            (subtitle, trailing.to_owned())
+        }
+        DiarizationModelMode::Custom => {
+            let subtitle = if resolved_installed {
+                "Custom ONNX · Ready".to_owned()
+            } else {
+                "Custom (missing model)".to_owned()
+            };
+            (subtitle, "Custom".to_owned())
+        }
+    };
+
+    let mut nested: Vec<Element<'a, AppMessage>> = Vec::new();
+
+    let mut builtin_next = managed.clone();
+    builtin_next.custom_diarization_mode = DiarizationModelMode::BuiltIn;
+    nested.push(picker_option_row(
+        mode,
+        pack,
+        "Built-in",
+        None,
+        format!(
+            "Pyannote 3.0 + WeSpeaker · {}",
+            format_bytes(DIARIZATION_TOTAL_BYTES)
+        ),
+        active_mode == DiarizationModelMode::BuiltIn,
+        adw::RowCorners::None,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(builtin_next))),
+    ));
+
+    if let Some((label, fraction)) = &state.diarization_download_active {
+        nested.push(
+            container(
+                column![
+                    ai_processing_badge(mode, "DOWNLOADING"),
+                    text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
+                        .font(MONO_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                    download_progress_bar(mode, *fraction),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "Cancel",
+                        Some(AppMessage::CancelDiarizationDownloadRequested),
+                    ),
+                ]
+                .spacing(spacing::SM),
+            )
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    } else if builtin_installed {
+        if state.confirming_delete_diarization_models {
+            nested.push(
+                container(confirmation_banner(
+                    mode,
+                    "Delete speaker models?",
+                    "Removes the downloaded built-in speaker models (~32 MB). Identify speakers turns off until you download or import them again.",
+                    "Delete",
+                    AppMessage::ConfirmDeleteDiarizationModels,
+                    AppMessage::CancelDeleteDiarizationModels,
+                ))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+            );
+        } else {
+            nested.push(
+                container(
+                    column![
+                        mono_line("Installed".to_owned(), mode),
+                        action_button(
+                            mode,
+                            ButtonVariant::Ghost,
+                            "Delete",
+                            Some(AppMessage::RequestDeleteDiarizationModels),
+                        ),
+                    ]
+                    .spacing(spacing::SM),
+                )
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+    } else {
+        nested.push(
+            container(action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Download",
+                Some(AppMessage::DownloadDiarizationModelsRequested),
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    let mut custom_next = managed.clone();
+    custom_next.custom_diarization_mode = DiarizationModelMode::Custom;
+    nested.push(picker_option_row(
+        mode,
+        pack,
+        "Custom ONNX",
+        None,
+        "Swap segmentation or embedding · 256-dim float32".to_owned(),
+        active_mode == DiarizationModelMode::Custom,
+        adw::RowCorners::None,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next))),
+    ));
+
+    if active_mode == DiarizationModelMode::Custom {
+        let mut fields: Vec<Element<'a, AppMessage>> = vec![
+            draft_path_field(
+                state,
+                AiCustomPathField::CustomDiarizationSegModel,
+                "Segmentation model (.onnx)",
+                "/home/user/models/segmentation.onnx",
+                managed.custom_diarization_seg_model.as_ref(),
+            ),
+            mono_line(
+                speaker_custom_slot_status(
+                    managed.custom_diarization_seg_model.as_deref(),
+                    builtin_installed,
+                ),
+                mode,
+            ),
+            draft_path_field(
+                state,
+                AiCustomPathField::CustomDiarizationEmbModel,
+                "Embedding model (.onnx) · 256-dim float32 ONNX (WeSpeaker / ERes2Net)",
+                "/home/user/models/embedding.onnx",
+                managed.custom_diarization_emb_model.as_ref(),
+            ),
+            mono_line(
+                speaker_custom_slot_status(
+                    managed.custom_diarization_emb_model.as_deref(),
+                    builtin_installed,
+                ),
+                mode,
+            ),
+        ];
+        if let Some(button) = apply_paths_button(
+            state,
+            "Apply custom paths",
+            &[
+                AiCustomPathField::CustomDiarizationSegModel,
+                AiCustomPathField::CustomDiarizationEmbModel,
+            ],
+        ) {
+            fields.push(button);
+        }
+        nested.push(
+            container(Column::with_children(fields).spacing(spacing::SM))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    let mut extras: Vec<Element<'a, AppMessage>> = Vec::new();
+    if let Some(err) = &state.diarization_error {
+        extras.push(
+            container(copyable_error_banner(
+                mode,
+                err,
+                AppMessage::CopyToClipboard(err.clone()),
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+
+    let expander = adw::expander_row(
+        mode,
+        pack,
+        "Speaker models",
+        Some(subtitle.into()),
+        Some(trailing.into()),
+        expanded,
+        corners,
+        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+            LocalAiSection::SpeakerPicker,
+        )),
+        nested,
+    );
+    if extras.is_empty() {
+        return expander;
+    }
+    let mut rows = vec![expander];
+    for extra in extras {
+        rows.push(divider_subtle(mode).into());
+        rows.push(extra);
+    }
+    Column::with_children(rows)
+        .spacing(0.0)
+        .width(Length::Fill)
+        .into()
+}
+
 /// Expander row 2 inside `Diagnostics & storage` (Built-in mode only).
 fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
@@ -1344,6 +1613,116 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         }
     }
 
+    let builtin_speaker_installed =
+        snapshot.is_some_and(|status| status.diarization_builtin_installed);
+    if builtin_speaker_installed {
+        let confirming_delete = state.confirming_delete_diarization_models;
+        let action = if confirming_delete {
+            None
+        } else {
+            Some(
+                action_button(
+                    mode,
+                    ButtonVariant::Destructive,
+                    "Delete",
+                    Some(AppMessage::RequestDeleteDiarizationModels),
+                )
+                .into(),
+            )
+        };
+        let row = adw::action_row(
+            mode,
+            "Speaker models",
+            Some(
+                format!(
+                    "Pyannote 3.0 + WeSpeaker · {} · MIT / Apache-2.0",
+                    format_bytes(DIARIZATION_TOTAL_BYTES)
+                )
+                .into(),
+            ),
+            None,
+            action,
+        );
+        if confirming_delete {
+            nested.push(
+                column![
+                    row,
+                    container(confirmation_banner(
+                        mode,
+                        "Delete speaker models?",
+                        "Removes the downloaded built-in speaker models (~32 MB). Identify speakers turns off until you download or import them again.",
+                        "Delete",
+                        AppMessage::ConfirmDeleteDiarizationModels,
+                        AppMessage::CancelDeleteDiarizationModels,
+                    ))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: adw::ROW_PAD_X,
+                        bottom: adw::ROW_PAD_Y,
+                        left: adw::ROW_PAD_X,
+                    })
+                    .width(Length::Fill),
+                ]
+                .spacing(0.0)
+                .width(Length::Fill)
+                .into(),
+            );
+        } else {
+            nested.push(row);
+        }
+    }
+    let managed = &state.managed_ai.config;
+    for (meta_prefix, path, clear_seg) in [
+        (
+            "SPEAKER SEG · ONNX",
+            managed.custom_diarization_seg_model.as_deref(),
+            true,
+        ),
+        (
+            "SPEAKER EMB · ONNX",
+            managed.custom_diarization_emb_model.as_deref(),
+            false,
+        ),
+    ] {
+        let Some(raw) = path.map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let name = Path::new(raw)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(raw)
+            .to_owned();
+        let status = speaker_custom_slot_status(Some(raw), false);
+        let detail = status
+            .strip_prefix(&format!("{name} · "))
+            .unwrap_or(&status)
+            .to_owned();
+        let mut next = managed.clone();
+        if clear_seg {
+            next.custom_diarization_seg_model = None;
+        } else {
+            next.custom_diarization_emb_model = None;
+        }
+        let action = Some(
+            compact_action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Remove",
+                Some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                    next,
+                )))),
+            )
+            .into(),
+        );
+        nested.push(adw::action_row(
+            mode,
+            name,
+            Some(format!("{meta_prefix} · {detail}").into()),
+            None,
+            action,
+        ));
+    }
+
     adw::expander_row(
         mode,
         pack,
@@ -1362,7 +1741,14 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     if state.managed_ai.config.mode == AiRuntimeMode::External {
-        return column![engine_hardware_card(state)]
+        let models_group = adw::preferences_group(
+            mode,
+            "Models",
+            None,
+            None,
+            vec![speaker_models_card(state, adw::RowCorners::Both)],
+        );
+        return column![engine_hardware_card(state), models_group]
             .spacing(spacing::LG)
             .width(Length::Fill)
             .into();
@@ -1375,6 +1761,7 @@ pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessag
         vec![
             text_vision_model_card(state),
             speech_recognition_card(state),
+            speaker_models_card(state, adw::RowCorners::Bottom),
         ],
     );
     let run_check = compact_action_button(

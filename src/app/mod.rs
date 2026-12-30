@@ -78,8 +78,8 @@ pub use meeting::{MeetingPhase, MeetingState};
 // Model Manager (Milestone C3) dispatches preset/download messages whose
 // payloads are these service enums, without importing `crate::services`.
 pub use crate::services::{
-    AiRuntimeMode, ComputeTarget, EngineRunState, ManagedAiSnapshot, ModelPreset,
-    PresetStatusSummary,
+    AiRuntimeMode, ComputeTarget, DIARIZATION_TOTAL_BYTES, DiarizationModelMode, EngineRunState,
+    ManagedAiSnapshot, ModelPreset, PresetStatusSummary,
 };
 
 use crate::services::{
@@ -1000,6 +1000,22 @@ pub enum AppMessage {
     /// the selected pill clears back to the full partitioned home.
     /// Presentation-only: never mutates workspace data.
     ToggleForYouBucket(ForYouBucket),
+    /// Live horizontal-scroll viewport edges for the For You filter rail.
+    /// Presentation-only: drives the Pass 1.7 edge fades.
+    SetForYouFilterScrollEdges {
+        /// Track can scroll toward the left edge.
+        can_scroll_left: bool,
+        /// Track can scroll toward the right edge.
+        can_scroll_right: bool,
+    },
+    /// Live horizontal-scroll viewport edges for the Library filter rail.
+    /// Presentation-only: drives the Pass 1.7 edge fades.
+    SetLibraryFilterScrollEdges {
+        /// Track can scroll toward the left edge.
+        can_scroll_left: bool,
+        /// Track can scroll toward the right edge.
+        can_scroll_right: bool,
+    },
     /// Open or close the centered Search command-palette dialog.
     ToggleSearch,
     /// Open the Search overlay (if closed) and prefill it with the given tag
@@ -1382,12 +1398,16 @@ pub enum AiEffect {
     AiEnrollSelfVoice {
         /// `(capture_id, wav_path)` candidates in list order, max 8.
         candidates: Vec<(String, String)>,
+        /// Managed AI configuration snapshot (speaker model resolution).
+        managed: Box<ManagedAiConfigData>,
     },
     /// Extract the voiceprint of the just-recorded 10-second sample; the
     /// single-use WAV is deleted whatever the outcome.
     AiEmbedVoiceSample {
         /// WAV path of the recorded sample.
         path: String,
+        /// Managed AI configuration snapshot (speaker model resolution).
+        managed: Box<ManagedAiConfigData>,
     },
     /// "Remember this voice": extract one cluster voiceprint from the tape
     /// audio over the cluster's segment turns.
@@ -1404,6 +1424,8 @@ pub enum AiEffect {
         wav_path: String,
         /// `(start_ms, end_ms)` of every segment in the cluster.
         turns: Vec<(u64, u64)>,
+        /// Managed AI configuration snapshot (speaker model resolution).
+        managed: Box<ManagedAiConfigData>,
     },
     /// Open the native OS file picker for a custom model path slot.
     PickCustomModelFile {
@@ -2049,6 +2071,8 @@ pub enum LocalAiSection {
     TextPicker,
     /// Speech model picker dropdown.
     SpeechPicker,
+    /// Speaker models picker dropdown (Pass 1.7).
+    SpeakerPicker,
     /// Engine configuration / diagnostics details card.
     DiagnosticsDetails,
     /// Manage downloaded model files section.
@@ -2079,6 +2103,8 @@ pub struct ManagedAiState {
     pub text_picker_expanded: bool,
     /// `true` while the speech model picker dropdown is expanded.
     pub speech_picker_expanded: bool,
+    /// `true` while the speaker models picker dropdown is expanded.
+    pub speaker_picker_expanded: bool,
     /// `true` while the manage downloaded model files section is expanded.
     pub manage_files_expanded: bool,
     /// Raw (untrimmed) text typed into a custom-AI path field while the user
@@ -2301,9 +2327,17 @@ pub struct AppState {
     /// captures whose tags match the invariant tape tag (`is_tape_tag` —
     /// canonical `tape` or the legacy `meeting` read-compat spelling).
     pub library_tape_filter: bool,
+    /// Library filter rail can scroll toward the left (edge fade, Pass 1.7).
+    pub library_can_scroll_left: bool,
+    /// Library filter rail can scroll toward the right (edge fade, Pass 1.7).
+    pub library_can_scroll_right: bool,
     /// For You filter pill (`None` = the full partitioned home: Overdue,
     /// Today, Upcoming). A selected bucket shows only that bucket's section.
     pub for_you_bucket: Option<ForYouBucket>,
+    /// For You filter rail can scroll toward the left (edge fade, Pass 1.7).
+    pub for_you_can_scroll_left: bool,
+    /// For You filter rail can scroll toward the right (edge fade, Pass 1.7).
+    pub for_you_can_scroll_right: bool,
     /// Whether the Quick Capture modal dialog is open.
     pub quick_capture_open: bool,
     /// Layout mode of the navigation sidebar (boots Docked).
@@ -2524,7 +2558,11 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         search_overlay: SearchOverlayState::default(),
         library_filter: None,
         library_tape_filter: false,
+        library_can_scroll_left: false,
+        library_can_scroll_right: false,
         for_you_bucket: None,
+        for_you_can_scroll_left: false,
+        for_you_can_scroll_right: false,
         quick_capture_open: false,
         sidebar_mode: SidebarMode::Docked,
         reduced_motion: false,
@@ -2610,6 +2648,12 @@ fn commit_custom_path_draft(state: &mut AppState, field: AiCustomPathField, draf
         AiCustomPathField::CustomWhisperBin => state.managed_ai.config.custom_whisper_bin = value,
         AiCustomPathField::ExternalWhisperCli => {
             state.managed_ai.ai_config.whisper_cli_path = value
+        }
+        AiCustomPathField::CustomDiarizationSegModel => {
+            state.managed_ai.config.custom_diarization_seg_model = value
+        }
+        AiCustomPathField::CustomDiarizationEmbModel => {
+            state.managed_ai.config.custom_diarization_emb_model = value
         }
     }
 }

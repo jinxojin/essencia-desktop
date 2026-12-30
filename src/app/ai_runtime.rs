@@ -207,6 +207,8 @@ impl AiRuntime {
                         CustomPathFilter::GgufModel
                     }
                     AiCustomPathField::CustomWhisperModel => CustomPathFilter::WhisperModel,
+                    AiCustomPathField::CustomDiarizationSegModel
+                    | AiCustomPathField::CustomDiarizationEmbModel => CustomPathFilter::OnnxModel,
                     AiCustomPathField::CustomLlamaBin
                     | AiCustomPathField::CustomWhisperBin
                     | AiCustomPathField::ExternalWhisperCli => CustomPathFilter::EngineBinary,
@@ -624,8 +626,13 @@ impl AiRuntime {
                 } else {
                     Vec::new()
                 };
-                let diarization_models_dir = if tape_diarization_enabled && is_meeting {
-                    Some(crate::services::default_models_dir())
+                let diarization_model_paths = if tape_diarization_enabled && is_meeting {
+                    crate::services::resolve_diarization_model_paths(
+                        &ManagedAiConfig::from(&*managed),
+                        &crate::services::default_models_dir(),
+                    )
+                    .ok()
+                    .flatten()
                 } else {
                     None
                 };
@@ -641,7 +648,7 @@ impl AiRuntime {
                         progress: Some(progress),
                         tape_kind_override,
                         tape_diarization_enabled,
-                        diarization_models_dir,
+                        diarization_model_paths,
                         speaker_profiles,
                     })
                     .await;
@@ -837,16 +844,22 @@ impl AiRuntime {
                 debug!(keep_warm = enabled, "managed keep_warm mirrored");
                 None
             }
-            AiEffect::AiEnrollSelfVoice { candidates } => {
+            AiEffect::AiEnrollSelfVoice {
+                candidates,
+                managed,
+            } => {
+                let cfg = ManagedAiConfig::from(&*managed);
                 let outcome =
-                    tokio::task::spawn_blocking(move || enroll_self_voice(candidates)).await;
+                    tokio::task::spawn_blocking(move || enroll_self_voice(candidates, &cfg)).await;
                 Some(AppMessage::SelfVoiceEnrolled(match outcome {
                     Ok(result) => result,
                     Err(err) => Err(err.to_string()),
                 }))
             }
-            AiEffect::AiEmbedVoiceSample { path } => {
-                let result = tokio::task::spawn_blocking(move || embed_voice_sample(path)).await;
+            AiEffect::AiEmbedVoiceSample { path, managed } => {
+                let cfg = ManagedAiConfig::from(&*managed);
+                let result =
+                    tokio::task::spawn_blocking(move || embed_voice_sample(path, &cfg)).await;
                 Some(AppMessage::VoiceSampleEmbedded(match result {
                     Ok(result) => result,
                     Err(err) => Err(err.to_string()),
@@ -859,7 +872,9 @@ impl AiRuntime {
                 existing_profile_id,
                 wav_path,
                 turns,
+                managed,
             } => {
+                let cfg = ManagedAiConfig::from(&*managed);
                 let result = tokio::task::spawn_blocking(move || {
                     remember_tape_voice(
                         capture_id,
@@ -868,6 +883,7 @@ impl AiRuntime {
                         existing_profile_id,
                         wav_path,
                         turns,
+                        &cfg,
                     )
                 })
                 .await;
@@ -881,24 +897,28 @@ impl AiRuntime {
     }
 }
 
-/// Resolve the WeSpeaker embedding model shipped with the speaker model
-/// pack (`None` while the ~32 MB pack is not installed).
-fn diarization_embedding_model() -> Option<std::path::PathBuf> {
-    let (_seg, emb) =
-        crate::services::diarization_model_paths(&crate::services::default_models_dir());
-    emb.is_file().then_some(emb)
+/// Resolve the active speaker embedding model through the shared Pass 1.7
+/// Built-in/custom resolver (`None` until a resolved pair exists on disk).
+fn diarization_embedding_model(cfg: &ManagedAiConfig) -> Option<std::path::PathBuf> {
+    crate::services::resolve_diarization_model_paths(cfg, &crate::services::default_models_dir())
+        .ok()
+        .flatten()
+        .map(|(_seg, emb)| emb)
 }
 
 /// "Enroll from voice notes" (ADR-0011 Slice 3): one voiceprint per usable
 /// candidate (>= 5 s decoded audio), then the medoid enrollment consensus.
 /// Honest errors carry the exact reason — no usable notes or disagreeing
 /// samples — and are never reported as a successful enrollment.
-fn enroll_self_voice(candidates: Vec<(String, String)>) -> Result<SelfVoiceEnrollOutcome, String> {
+fn enroll_self_voice(
+    candidates: Vec<(String, String)>,
+    cfg: &ManagedAiConfig,
+) -> Result<SelfVoiceEnrollOutcome, String> {
     use crate::services::core::diarization::{
         EnrollmentCandidate, encode_embedding, select_enrollment_centroid,
     };
-    let emb_model = diarization_embedding_model()
-        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let emb_model = diarization_embedding_model(cfg)
+        .ok_or_else(|| "Install speaker models in Local Models.".to_owned())?;
     let mut enrolled: Vec<EnrollmentCandidate> = Vec::new();
     let mut usable = 0usize;
     for (capture_id, wav_path) in &candidates {
@@ -931,10 +951,10 @@ fn enroll_self_voice(candidates: Vec<(String, String)>) -> Result<SelfVoiceEnrol
 /// 10-second sample voiceprint: the single-use WAV is deleted whatever the
 /// outcome (mobile parity); the encoded centroid bytes feed the self-profile
 /// save.
-fn embed_voice_sample(path: String) -> Result<Vec<u8>, String> {
+fn embed_voice_sample(path: String, cfg: &ManagedAiConfig) -> Result<Vec<u8>, String> {
     use crate::services::core::diarization::encode_embedding;
-    let emb_model = diarization_embedding_model()
-        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let emb_model = diarization_embedding_model(cfg)
+        .ok_or_else(|| "Install speaker models in Local Models.".to_owned())?;
     let wav = Path::new(&path);
     let result = extract_voiceprint(&emb_model, wav);
     let _ = std::fs::remove_file(wav);
@@ -951,10 +971,11 @@ fn remember_tape_voice(
     existing_profile_id: Option<String>,
     wav_path: String,
     turns: Vec<(u64, u64)>,
+    cfg: &ManagedAiConfig,
 ) -> Result<TapeVoiceSample, String> {
     use crate::services::core::diarization::{SpeakerTurn, encode_embedding};
-    let emb_model = diarization_embedding_model()
-        .ok_or_else(|| "Speaker models are not installed.".to_owned())?;
+    let emb_model = diarization_embedding_model(cfg)
+        .ok_or_else(|| "Install speaker models in Local Models.".to_owned())?;
     let speaker_turns: Vec<SpeakerTurn> = turns
         .into_iter()
         .map(|(start_ms, end_ms)| SpeakerTurn {

@@ -940,8 +940,9 @@ pub struct CapturePipelineInput {
     pub tape_kind_override: Option<TapeKind>,
     /// Automatic on-device speaker separation toggle (`Settings > Tape`).
     pub tape_diarization_enabled: bool,
-    /// Directory containing optional speaker diarization ONNX models.
-    pub diarization_models_dir: Option<std::path::PathBuf>,
+    /// Resolved optional speaker diarization ONNX paths
+    /// `(segmentation, embedding)` for the active Built-in/custom setup.
+    pub diarization_model_paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Active saved voice profiles loaded from SQLite for cluster matching.
     pub speaker_profiles: Vec<essencia_core::diarization::SpeakerProfileRef>,
 }
@@ -1064,13 +1065,9 @@ impl CaptureProcessor for LocalAiProcessor {
                             progress("transcribe", done, total);
                         }
                     };
-                    let diarization_models =
-                        input.diarization_models_dir.as_deref().filter(|dir| {
-                            crate::integrations::ai::catalog::diarization_models_installed(dir)
-                        });
                     if input.is_meeting
                         && input.tape_diarization_enabled
-                        && let Some(models_dir) = diarization_models
+                        && let Some((seg_path, emb_path)) = input.diarization_model_paths.clone()
                     {
                         match whisper::transcribe_wav_chunked_timed(
                             &self.config,
@@ -1085,10 +1082,6 @@ impl CaptureProcessor for LocalAiProcessor {
                                 if !timed_segments.is_empty() && !cancelled(&input) =>
                             {
                                 report_progress(&input, "diarize", 0, 1);
-                                let (seg_path, emb_path) =
-                                    crate::integrations::ai::catalog::diarization_model_paths(
-                                        models_dir,
-                                    );
                                 let wav_buf = std::path::PathBuf::from(path);
                                 let diarize_res = tokio::task::spawn_blocking(move || {
                                     crate::integrations::ai::diarization::diarize_wav(

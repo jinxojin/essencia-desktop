@@ -25,6 +25,7 @@ use crate::app::{
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{checkbox_glyph_animated_pack, clickable_pill_with_count};
+use crate::ui::components::surfaces::{filter_rail_scroll_edges, horizontal_edge_faded_rail};
 use crate::ui::icons::PicaPose;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -224,14 +225,30 @@ fn filter_pills(
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
     let pills_row = container(pills).padding(Padding::ZERO.bottom(spacing::SM));
-    scrollable(pills_row)
+    let rail = scrollable(pills_row)
         .direction(ScrollDirection::Horizontal(
             Scrollbar::new().width(3).scroller_width(3).spacing(0),
         ))
         .width(Length::Fill)
         .height(Length::Shrink)
         .style(styles::scrollable_style(mode))
-        .into()
+        .on_scroll(|viewport| {
+            let bounds = viewport.bounds();
+            let content = viewport.content_bounds();
+            let relative = viewport.relative_offset();
+            let (can_scroll_left, can_scroll_right) =
+                filter_rail_scroll_edges(bounds.width, content.width, relative.x);
+            AppMessage::SetForYouFilterScrollEdges {
+                can_scroll_left,
+                can_scroll_right,
+            }
+        });
+    horizontal_edge_faded_rail(
+        mode,
+        rail,
+        state.for_you_can_scroll_left,
+        state.for_you_can_scroll_right,
+    )
 }
 
 /// The pending-task hero (mobile `PendingTasksHero`): deliberately no section
@@ -835,5 +852,29 @@ mod tests {
         assert_eq!(humanize_date_label("Tomorrow 09:30"), "Tomorrow 09:30");
         assert_eq!(humanize_date_label("Yesterday 15:00"), "Yesterday 15:00");
         assert_eq!(humanize_date_label("just now"), "just now");
+    }
+
+    #[test]
+    fn for_you_filter_scroll_edges_state_drives_edge_fades() {
+        let mut state = boot_with_theme(ThemeMode::Dark);
+        assert!(!state.for_you_can_scroll_left && !state.for_you_can_scroll_right);
+        update(
+            &mut state,
+            AppMessage::SetForYouFilterScrollEdges {
+                can_scroll_left: false,
+                can_scroll_right: true,
+            },
+        );
+        assert!(!state.for_you_can_scroll_left);
+        assert!(state.for_you_can_scroll_right);
+        let _: Element<'static, AppMessage> = for_you(&state);
+        update(
+            &mut state,
+            AppMessage::SetForYouFilterScrollEdges {
+                can_scroll_left: true,
+                can_scroll_right: false,
+            },
+        );
+        let _: Element<'static, AppMessage> = for_you(&state);
     }
 }

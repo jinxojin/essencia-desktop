@@ -44,6 +44,39 @@ pub struct DiarizationOutput {
     pub clusters: Vec<ClusterEmbedding>,
 }
 
+/// Honest extension + existence validation for a speaker ONNX model path
+/// (Pass 1.7): rejects non-`.onnx` names with a clear actionable error.
+pub fn validate_speaker_onnx_file(label: &str, path: &Path) -> Result<(), AiError> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+    {
+        return Err(AiError::Parse(format!(
+            "{label} must be a .onnx model file (got {}).",
+            path.display()
+        )));
+    }
+    if !path.is_file() {
+        return Err(AiError::Unavailable(format!(
+            "{label} not found at {}.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Honest 256-dim voiceprint contract guard (Pass 1.7):
+/// `essencia_core::diarization::EMBEDDING_DIM` little-endian f32 values.
+pub fn validate_embedding_dim(raw: &[f32]) -> Result<(), AiError> {
+    if raw.len() != EMBEDDING_DIM {
+        return Err(AiError::Parse(format!(
+            "Custom speaker embedding model must output 256-dim vectors (got {}).",
+            raw.len()
+        )));
+    }
+    Ok(())
+}
+
 fn clamp_threads(requested: i32) -> i32 {
     let available = std::thread::available_parallelism()
         .map(|n| n.get() as i32)
@@ -225,18 +258,20 @@ pub(crate) fn collect_cluster_slices<'a>(
 fn extract_slice_embedding(
     extractor: &SpeakerEmbeddingExtractor,
     slice: &[f32],
-) -> Option<Vec<f32>> {
-    let stream = extractor.create_stream()?;
+) -> Result<Option<Vec<f32>>, AiError> {
+    let Some(stream) = extractor.create_stream() else {
+        return Ok(None);
+    };
     stream.accept_waveform(DIARIZATION_SAMPLE_RATE as i32, slice);
     stream.input_finished();
     if !extractor.is_ready(&stream) {
-        return None;
+        return Ok(None);
     }
-    let raw = extractor.compute(&stream)?;
-    if raw.len() != EMBEDDING_DIM {
-        return None;
-    }
-    l2_normalize(&raw)
+    let Some(raw) = extractor.compute(&stream) else {
+        return Ok(None);
+    };
+    validate_embedding_dim(&raw)?;
+    Ok(l2_normalize(&raw))
 }
 
 /// Runs offline speaker diarization and per-cluster voiceprint extraction.
@@ -258,6 +293,8 @@ pub fn diarize_wav(
             "diarization embedding model not installed".to_owned(),
         ));
     }
+    validate_speaker_onnx_file("Speaker segmentation model", seg_model)?;
+    validate_speaker_onnx_file("Speaker embedding model", emb_model)?;
     let threads = clamp_threads(num_threads);
     let samples = decode_wav_16k_mono(wav_path)?;
     if samples.is_empty() {
@@ -349,7 +386,7 @@ pub fn diarize_wav(
                 if slice.len() < MIN_EMBED_SLICE_SAMPLES {
                     continue;
                 }
-                if let Some(vec) = extract_slice_embedding(&extractor, slice) {
+                if let Some(vec) = extract_slice_embedding(&extractor, slice)? {
                     centroid = match centroid {
                         None => {
                             count = 1;
@@ -370,7 +407,7 @@ pub fn diarize_wav(
                 for slice in &slices {
                     combined.extend_from_slice(slice);
                 }
-                centroid = extract_slice_embedding(&extractor, &combined);
+                centroid = extract_slice_embedding(&extractor, &combined)?;
             }
             if let Some(embedding) = centroid {
                 clusters.push(ClusterEmbedding {
@@ -404,6 +441,7 @@ pub fn extract_voice_embedding(
             "diarization embedding model not installed".to_owned(),
         ));
     }
+    validate_speaker_onnx_file("Speaker embedding model", emb_model)?;
     let samples = decode_wav_16k_mono(wav_path)?;
     if samples.is_empty() {
         return Err(AiError::Parse("WAV file carries no audio".to_owned()));
@@ -417,7 +455,7 @@ pub fn extract_voice_embedding(
     let extractor = SpeakerEmbeddingExtractor::create(&config).ok_or_else(|| {
         AiError::Unavailable("failed to initialize speaker embedding extractor".to_owned())
     })?;
-    extract_slice_embedding(&extractor, &samples).ok_or_else(|| {
+    extract_slice_embedding(&extractor, &samples)?.ok_or_else(|| {
         AiError::Unavailable("speaker embedding extraction returned no vector".to_owned())
     })
 }
@@ -438,6 +476,7 @@ pub fn extract_cluster_embedding(
             "diarization embedding model not installed".to_owned(),
         ));
     }
+    validate_speaker_onnx_file("Speaker embedding model", emb_model)?;
     let samples = decode_wav_16k_mono(wav_path)?;
     if samples.is_empty() {
         return Err(AiError::Parse("WAV file carries no audio".to_owned()));
@@ -464,7 +503,7 @@ pub fn extract_cluster_embedding(
     if combined.len() < MIN_EMBED_SLICE_SAMPLES {
         combined = samples.clone();
     }
-    extract_slice_embedding(&extractor, &combined).ok_or_else(|| {
+    extract_slice_embedding(&extractor, &combined)?.ok_or_else(|| {
         AiError::Unavailable("cluster embedding extraction returned no vector".to_owned())
     })
 }
@@ -553,6 +592,48 @@ mod tests {
         )
         .expect_err("missing emb model must return Err");
         assert!(matches!(cluster_err, AiError::Unavailable(_)));
+    }
+
+    #[test]
+    fn speaker_onnx_validation_requires_extension_and_present_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "essencia-onnx-validation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let good = dir.join("speaker.ONNX");
+        let wrong = dir.join("speaker.bin");
+        std::fs::write(&good, b"onnx").expect("write onnx");
+        std::fs::write(&wrong, b"bin").expect("write wrong extension");
+
+        assert!(validate_speaker_onnx_file("Speaker embedding model", &good).is_ok());
+        let err = validate_speaker_onnx_file("Speaker embedding model", &wrong)
+            .expect_err("wrong extension must be rejected");
+        assert!(matches!(err, AiError::Parse(_)));
+        assert!(err.to_string().contains(".onnx"));
+        let missing = dir.join("missing.onnx");
+        let err = validate_speaker_onnx_file("Speaker segmentation model", &missing)
+            .expect_err("missing file must be rejected");
+        assert!(matches!(err, AiError::Unavailable(_)));
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn embedding_dimension_guard_requires_core_256_dim_voiceprint() {
+        assert!(validate_embedding_dim(&vec![0.1f32; EMBEDDING_DIM]).is_ok());
+        let err = validate_embedding_dim(&vec![0.1f32; EMBEDDING_DIM - 1])
+            .expect_err("255-dim output must be rejected honestly");
+        assert!(matches!(err, AiError::Parse(_)));
+        assert!(
+            err.to_string()
+                .contains("Custom speaker embedding model must output 256-dim vectors (got 255).")
+        );
+        let err = validate_embedding_dim(&[0.1f32; 512]).expect_err("512-dim must be rejected");
+        assert!(err.to_string().contains("(got 512)"));
     }
 
     #[test]

@@ -301,7 +301,36 @@ refreshes. `Settings > Tape` gains a `Your voice` group above `Saved voices`:
 `Enroll from voice notes` (medoid consensus over up to 8 recent non-tape
 voice notes, honest enrolled/skipped status line) and `Capture 10 seconds`
 (inline recorder panel sharing the quick-capture RMS meter, ≥6 s honest
-length check, single-use WAV deleted after extraction).
+length check, single-use WAV deleted after extraction). Pass 1.7
+(2026-12-30) cleaned `Settings > Tape`: speaker-model download/delete lives
+in `Settings > Local AI > Models > Speaker models`; Tape keeps `Identify
+speakers` with a compact `Speaker models required` + `Local Models` jump
+when nothing resolves, `Default tape type` pills directly in the group,
+stacked full-width `Your voice` actions (`Enroll from voice notes` /
+`Record 10s voice sample`; re-enroll / `Record 10s sample again`; no-model
+`Install speaker models in Local Models.` + `Local Models`), and `Saved
+voices` empty copy `No saved voices yet.`.
+
+## Speaker models (Settings → Local AI, Pass 1.7)
+
+`local_ai::speaker_models_card` is an expandable row in the `Models` group
+(third after Text/Vision and Speech in Built-in mode; standalone `Models`
+group in External mode). Built-in option downloads the pinned Pyannote 3.0
+segmentation + WeSpeaker ResNet34-LM embedding ONNX pair with progress and
+Ghost Cancel; installed shows Delete with an inline confirmation banner
+(`RequestDeleteDiarizationModels` / `ConfirmDeleteDiarizationModels`).
+Custom ONNX option exposes `Segmentation model (.onnx)` and `Embedding
+model (.onnx) · 256-dim float32 ONNX (WeSpeaker / ERes2Net)` path fields
+with native Browse (`CustomPathFilter::OnnxModel`), honest slot status
+(`name · size`, `missing`, `not an .onnx file`, `Uses built-in`, `Required`),
+and `Apply custom paths`. Mode and paths persist in SQLite
+(`ai_custom_diarization_mode`, `ai_custom_diarization_seg_model`,
+`ai_custom_diarization_emb_model`); `resolve_diarization_model_paths`
+enforces `.onnx`/non-empty files and falls back per slot to built-in files,
+and `integrations/ai/diarization.rs` validates `EMBEDDING_DIM = 256`
+(`Custom speaker embedding model must output 256-dim vectors (got N).`).
+`Manage model files` lists the built-in speaker pack and configured custom
+speaker files with Remove.
 
 ## ImageLightboxModal
 

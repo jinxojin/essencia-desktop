@@ -1,10 +1,13 @@
 //! Layer 2 — reusable Iced 0.14 widget styles.
 //!
 //! Every color, radius and border here derives from the design tokens via
-//! [`super::tokens_for`]; there are no hex literals, drop shadows, gradients,
-//! or glassmorphism anywhere in this module (design/TOKENS.toml `motion`
-//! forbids them). Hover feedback follows the token rule: opacity 0.8 or a
-//! switch to `surface_raised`.
+//! [`super::tokens_for`]; there are no hex literals, drop shadows, decorative
+//! gradients, or glassmorphism anywhere in this module (design/TOKENS.toml
+//! `motion` forbids them). The one gradient is the Pass 1.7 horizontal
+//! scroll-overflow edge fade ([`edge_fade_style`]), a clipped-track mask that
+//! paints the page background token from opaque to transparent. Hover
+//! feedback follows the token rule: opacity 0.8 or a switch to
+//! `surface_raised`.
 
 mod adw;
 mod buttons;
@@ -20,7 +23,7 @@ pub use overlays::*;
 
 use iced::widget::button::{self, Status as ButtonStatus};
 use iced::widget::container;
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Degrees, Shadow, Theme, Vector, gradient};
 
 use crate::app::ThemeMode;
 
@@ -81,6 +84,38 @@ pub(crate) fn no_shadow() -> Shadow {
         color: Color::TRANSPARENT,
         offset: Vector::new(0.0, 0.0),
         blur_radius: 0.0,
+    }
+}
+
+/// Horizontal edge-fade strip width (px) for scrollable filter rails — matches
+/// the mobile `horizontalScrollEdgeFade` visual language.
+pub const EDGE_FADE_WIDTH: f32 = 24.0;
+
+/// Theme-aware edge fade for horizontally scrollable filter rails. The 24px
+/// strip paints `tokens.background` from opaque on the outer edge (left when
+/// `fade_on_left`, right otherwise) to fully transparent inward, hiding the
+/// clipped pill edge without a hard wall. Zero shadows; token-derived only.
+pub fn edge_fade_style(
+    mode: ThemeMode,
+    fade_on_left: bool,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let ink = parse_hex(tokens.background);
+    let clear = with_alpha(ink, 0.0);
+    let (start, end) = if fade_on_left {
+        (ink, clear)
+    } else {
+        (clear, ink)
+    };
+    let fade = gradient::Linear::new(Degrees(90.0))
+        .add_stop(0.0, start)
+        .add_stop(1.0, end);
+    move |_| container::Style {
+        background: Some(Background::Gradient(fade.into())),
+        text_color: None,
+        border: Border::default(),
+        shadow: no_shadow(),
+        snap: false,
     }
 }
 

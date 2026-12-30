@@ -235,16 +235,21 @@ byte-compatible.
   merge with another speaker — each write re-materializing transcript and
   search index atomically. `Settings > Tape > Your voice` enrolls the user
   from recent voice notes (medoid consensus, honest enrolled/skipped counts)
-  or a 10-second sample (≥6 s, deleted after extraction).
+  or a 10-second sample (≥6 s, deleted after extraction). Speaker model
+  management lives in `Settings > Local AI > Models > Speaker models`: the
+  built-in Pyannote 3.0 + WeSpeaker ONNX pair downloads there, and Custom
+  ONNX swaps either segmentation or embedding `.onnx` with per-slot built-in
+  fallback (256-dim embedding validation).
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.
 - **Settings** — mobile-style drill-down tabs: **Appearance** (Light/Dark/
   Extra Dark, motion, clipboard auto-detect, opt-in task due reminders),
   **Local AI** (hardware readout,
-  presets, Download, compute target, custom GGUF kind badges), **Hotkeys**
+  presets, Download, compute target, custom GGUF kind badges, speaker models
+  Built-in/Custom ONNX), **Hotkeys**
   (in-app keys + trigger CLI + copyable Niri bind), **Tape** (Identify
-  speakers + ~32 MB model pack, default tape type, Your voice enrollment,
+  speakers with Local Models jump, default tape type, Your voice enrollment,
   saved voices), **Storage** (database
   location, reset/clear, **Export backup** with an `Include media files`
   toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,

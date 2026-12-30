@@ -2,6 +2,45 @@
 
 use super::super::*;
 
+fn is_speaker_path_field(field: AiCustomPathField) -> bool {
+    matches!(
+        field,
+        AiCustomPathField::CustomDiarizationSegModel | AiCustomPathField::CustomDiarizationEmbModel
+    )
+}
+
+/// Re-evaluate the active speaker-model pair through the shared Pass 1.7
+/// resolver after a Built-in/custom mode or path edit, surface an honest
+/// validation error, turn Identify speakers off when nothing resolves, and
+/// queue a live status refresh so the card and Tape tab stay in sync.
+fn refresh_speaker_model_state(state: &mut AppState, effects: &mut Vec<AppEffect>) {
+    let cfg = crate::services::ManagedAiConfig::from(&state.managed_ai.config);
+    match crate::services::resolve_diarization_model_paths(
+        &cfg,
+        &crate::services::default_models_dir(),
+    ) {
+        Ok(Some(_)) => {
+            state.diarization_models_installed = true;
+            state.diarization_error = None;
+        }
+        Ok(None) => {
+            state.diarization_models_installed = false;
+            state.diarization_error = None;
+        }
+        Err(err) => {
+            state.diarization_models_installed = false;
+            state.diarization_error = Some(err);
+        }
+    }
+    if !state.diarization_models_installed && state.tape_diarization_enabled {
+        state.tape_diarization_enabled = false;
+        effects.push(AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false });
+    }
+    effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
+        config: Box::new(state.managed_ai.config.clone()),
+    }));
+}
+
 pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     match message {
@@ -137,10 +176,19 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 state.managed_ai.text_picker_expanded = false;
                 state.managed_ai.speech_picker_expanded = false;
             }
+            let speaker_config_changed = config.custom_diarization_mode
+                != state.managed_ai.config.custom_diarization_mode
+                || config.custom_diarization_seg_model
+                    != state.managed_ai.config.custom_diarization_seg_model
+                || config.custom_diarization_emb_model
+                    != state.managed_ai.config.custom_diarization_emb_model;
             state.managed_ai.config = *config;
             // Freshly persisted values supersede any half-typed draft text.
             state.managed_ai.ai_path_drafts.clear();
             persist_managed_ai_config(state, &mut effects);
+            if speaker_config_changed {
+                refresh_speaker_model_state(state, &mut effects);
+            }
         }
         AiMessage::AiCustomPathDraftEdited { field, value } => {
             // Per-keystroke draft buffering: keep the raw text verbatim (so
@@ -152,6 +200,9 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             if let Some(draft) = state.managed_ai.ai_path_drafts.remove(&field) {
                 commit_custom_path_draft(state, field, &draft);
                 persist_committed_path_drafts(state, &[field], &mut effects);
+                if is_speaker_path_field(field) {
+                    refresh_speaker_model_state(state, &mut effects);
+                }
             }
         }
         AiMessage::AiCustomPathDraftsApplied => {
@@ -162,10 +213,15 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             if !drafts.is_empty() {
                 let fields: Vec<AiCustomPathField> =
                     drafts.iter().map(|(field, _)| *field).collect();
+                let speaker_fields_changed =
+                    fields.iter().any(|field| is_speaker_path_field(*field));
                 for (field, draft) in drafts {
                     commit_custom_path_draft(state, field, &draft);
                 }
                 persist_committed_path_drafts(state, &fields, &mut effects);
+                if speaker_fields_changed {
+                    refresh_speaker_model_state(state, &mut effects);
+                }
             }
         }
         AiMessage::BrowseCustomModelFileRequested(field) => {
@@ -183,6 +239,9 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     state.managed_ai.ai_path_drafts.remove(&field);
                     commit_custom_path_draft(state, field, &path);
                     persist_committed_path_drafts(state, &[field], &mut effects);
+                    if is_speaker_path_field(field) {
+                        refresh_speaker_model_state(state, &mut effects);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -280,6 +339,10 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 LocalAiSection::SpeechPicker => {
                     state.managed_ai.speech_picker_expanded =
                         !state.managed_ai.speech_picker_expanded;
+                }
+                LocalAiSection::SpeakerPicker => {
+                    state.managed_ai.speaker_picker_expanded =
+                        !state.managed_ai.speaker_picker_expanded;
                 }
                 LocalAiSection::DiagnosticsDetails => {
                     state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
