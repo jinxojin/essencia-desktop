@@ -774,6 +774,37 @@ fn inspector_has_pinned_band_gates_trailing_divider() {
 }
 
 #[test]
+fn thinking_indicator_cycles_dots_and_pulses_smoothly() {
+    // Dot cycle: one dot per 400 ms, wrapping after three steps.
+    assert_eq!(thinking_indicator_text(0).0, "Thinking.");
+    assert_eq!(thinking_indicator_text(399).0, "Thinking.");
+    assert_eq!(thinking_indicator_text(400).0, "Thinking..");
+    assert_eq!(thinking_indicator_text(799).0, "Thinking..");
+    assert_eq!(thinking_indicator_text(800).0, "Thinking...");
+    assert_eq!(thinking_indicator_text(1199).0, "Thinking...");
+    assert_eq!(thinking_indicator_text(1200).0, "Thinking.");
+    // Cosine pulse: peaks at step boundaries, troughs mid-step, and stays
+    // inside 0.45..=1.0 across two full cycles.
+    for ms in (0..=2_400_u64).step_by(13) {
+        let alpha = thinking_indicator_text(ms).1;
+        assert!(
+            (0.45..=1.0).contains(&alpha),
+            "alpha {alpha} out of range at {ms} ms"
+        );
+    }
+    assert!((thinking_indicator_text(0).1 - 1.0).abs() < 1e-6);
+    assert!((thinking_indicator_text(200).1 - 0.45).abs() < 1e-3);
+    assert!((thinking_indicator_text(400).1 - 1.0).abs() < 1e-6);
+    // Smoothness: a 10 ms sample moves alpha by less than 0.05 (the cosine
+    // derivative is bounded), so the label never snaps.
+    for ms in (0..2_400_u64).step_by(10) {
+        let a = thinking_indicator_text(ms).1;
+        let b = thinking_indicator_text(ms + 10).1;
+        assert!((a - b).abs() < 0.05, "alpha jumps at {ms} ms");
+    }
+}
+
+#[test]
 fn tape_ask_tab_shows_pending_question_while_busy_over_missing_audio() {
     // A busy Ask tab renders the in-flight question above `Thinking…`,
     // and the inspector stays honest when the memo WAV is missing.
@@ -795,11 +826,13 @@ fn tape_ask_tab_shows_pending_question_while_busy_over_missing_audio() {
         .expect("tape selected");
     {
         let _element: Element<'_, AppMessage> = inspector(&state, &capture);
-        let _ask: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+        let _ask: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
     }
     // Blank pending questions stay hidden (no empty line above Thinking…).
     state.tape_ask.pending_question = Some("   ".to_owned());
-    let _blank: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+    let _blank: Element<'_, AppMessage> =
+        tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
 }
 
 #[test]
@@ -822,7 +855,8 @@ fn tape_ask_tab_option_a_chat_layout_covers_idle_turns_and_citation_rail() {
         .expect("tape selected");
     // Idle: the calm offline prompt while nothing exists yet.
     {
-        let _idle: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+        let _idle: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
     }
     // Completed turn: user bubble above the frameless answer.
     state.tape_ask.turns.push((
@@ -830,13 +864,15 @@ fn tape_ask_tab_option_a_chat_layout_covers_idle_turns_and_citation_rail() {
         "We decided to ship.".to_owned(),
     ));
     {
-        let _turn: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+        let _turn: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
     }
     // Live in-flight turn: pending question bubble + Thinking… line.
     state.tape_ask.busy = true;
     state.tape_ask.pending_question = Some("And the budget?".to_owned());
     {
-        let _busy: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+        let _busy: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
     }
     state.tape_ask.busy = false;
     state.tape_ask.pending_question = None;
@@ -846,8 +882,66 @@ fn tape_ask_tab_option_a_chat_layout_covers_idle_turns_and_citation_rail() {
     state.tape_ask.cited_timestamps_ms = vec![5_000, 12_000];
     {
         let _muted: Element<'_, AppMessage> =
-            tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
-        let _seek: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, true);
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
+        let _seek: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, true);
+    }
+}
+
+#[test]
+fn tape_ask_new_vocabulary_and_copy_gates_match_mobile_parity() {
+    // Vocabulary parity: resetting the Ask session is New, never Clear.
+    assert_eq!(TAPE_ASK_NEW_LABEL, "New");
+    assert_ne!(TAPE_ASK_NEW_LABEL, "Clear");
+    assert_eq!(TAPE_ASK_COPY_TOOLTIP, "Copy answer");
+    // Empty session hides New; a turn, answer, or error reveals it.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    assert!(!tape_ask_has_chat(&state.tape_ask));
+    state.tape_ask.turns.push(("Q".to_owned(), "A".to_owned()));
+    assert!(tape_ask_has_chat(&state.tape_ask));
+    state.tape_ask.turns.clear();
+    state.tape_ask.answer = Some("A".to_owned());
+    assert!(tape_ask_has_chat(&state.tape_ask));
+    state.tape_ask.answer = None;
+    state.tape_ask.error = Some("failed".to_owned());
+    assert!(tape_ask_has_chat(&state.tape_ask));
+    // Copy is hidden while busy or for a blank answer, visible when settled.
+    assert!(tape_ask_copy_available(false, "Ship Friday."));
+    assert!(!tape_ask_copy_available(true, "Ship Friday."));
+    assert!(!tape_ask_copy_available(false, "   "));
+    assert!(!tape_ask_copy_available(false, ""));
+}
+
+#[test]
+fn tape_ask_tab_renders_settled_copy_and_hides_it_while_busy() {
+    // Settled turns + citations route through the quiet Copy action;
+    // busy keeps every Copy hidden (no actions on a streaming turn).
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.tags = vec!["tape".to_owned()];
+        capture.transcript = Some("typed tape transcript".to_owned());
+    }
+    let capture = app::selected_capture(&state)
+        .cloned()
+        .expect("tape selected");
+    state.tape_ask.turns.push((
+        "What did we decide?".to_owned(),
+        "We decided to ship.".to_owned(),
+    ));
+    state.tape_ask.answer = Some("We decided to ship.".to_owned());
+    state.tape_ask.cited_timestamps_ms = vec![5_000, 12_000];
+    {
+        let _settled: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
+    }
+    state.tape_ask.busy = true;
+    {
+        let _busy: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, IconPack::Classic, &state, &capture, false);
     }
 }
 
