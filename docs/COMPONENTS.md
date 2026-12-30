@@ -275,23 +275,26 @@ and no hex literals — everything goes through `styles::*` tokens.
 
 ## AudioPlayerBar
 
-Inline voice-memo player (`voice_memo_player`), rendered only for captures
-with a locally saved WAV — never fabricated playback: Play/Pause button,
-seekable scrub slider (style exclusively `styles::audio_seek_style`, no
-inline closures), and a `MONO_FONT` caption `MM:SS / MM:SS` elapsed/total
-readout `text_muted`. State mirrors `AppState::audio_playback` reconciled
-against live cpal telemetry; slider drags send `AppMessage::AudioSeek`.
-Row layout: control left, bar `Length::Fill`, readout right.
+Inline voice-memo player (`voice_memo_player`), rendered pinned below the
+inspector's action bar for captures with a locally saved, playable WAV —
+never fabricated playback. Two-row geometry: Row 1 the full-width seekable
+scrub slider (style exclusively `styles::audio_seek_style`, no inline
+closures); Row 2 the centered transport (`-10s` / `+10s` ghost buttons
+flanking a pack-aware `Play`/`Pause` `UiIcon` glyph button,
+`ButtonVariant::Secondary`, tooltip) balanced between a left fill space and
+the right-aligned `MONO_FONT` `MM:SS / MM:SS` elapsed/total readout
+`text_muted`. State mirrors `AppState::audio_playback` reconciled against
+live cpal telemetry; slider drags send `AppMessage::AudioSeek`.
 
 ## Tape speaker chips & Your voice (ADR-0011 Slice 3)
 
 Tape captures with diarized segments render a wrapped `Speakers` chip strip
 (one `clickable_chip` per unique cluster, `spacing::XS`, sorted by cluster id)
 above the collapsible transcript. Tapping a chip opens the inline actions
-panel: `styles::input_style` rename draft (`Name for this tape`), `Save name`
-(Primary) and `Remember this voice` (Secondary, needs local tape audio), a
+panel: `styles::input_style` rename draft (`Name for this speaker`), `Save name`
+(Primary) and `Save voice` (Secondary, needs local tape audio), a
 `Merge with another speaker` row of other-cluster chips, plus honest
-`Working…` / error lines — no modal, zero inline `.style(` closures. The
+`Working…` / `tokens.error` error lines — no modal, zero inline `.style(` closures. The
 segment list loads lazily on selection (`StoreLoadTapeSegments`) and every
 write re-materializes transcript + FTS5 in one transaction before the strip
 refreshes. `Settings > Tape` gains a `Your voice` group above `Saved voices`:
@@ -380,23 +383,46 @@ width inside surface panels), so no single-row multi-column cramping:
   to this capture." line, never a hollow header-only card.
 - Smart-collection rule metadata (`rule '…' · N live · read-only`) stacks
   below the collection name instead of sharing one row.
-- The voice player is two rows: Play/Pause + `MM:SS / MM:SS` readout on
-  Row 1, full-width seek slider on Row 2.
+- The voice player is two rows: full-width seek slider on Row 1, centered
+  `-10s` / `Play` / `+10s` transport with the right-aligned `MM:SS / MM:SS`
+  readout on Row 2.
 - Tape captures render their body `[MM:SS]` markers as a `Markers`
-  seek-pill row (`body_marker_pills` → `AudioSeekToMs`) above the plain
-  body, with raw marker lines stripped from the plain display
-  (`body_without_marker_lines`) — the saved data keeps them verbatim;
-  audio-less captures keep every line plain, never a dead seek pill.
-  Legacy twin `[MM:SS]` lines in the same formatted second collapse to
-  the first (`dedup_body_markers`, display-only dedup), and the pill row
-  wraps with `vertical_spacing(spacing::XS)`.
+  pill row (`body_marker_pills`) above the plain body, with raw marker
+  lines stripped from the plain display (`body_without_marker_lines`) —
+  the saved data keeps them verbatim; captures without playable audio keep
+  every line plain, never a dead seek pill. Each pill is seek-only
+  (`AudioSeekToMs { auto_play: false }` — tapping never auto-plays); every
+  marker arms the inline relabel editor (`StartEditMarker` → draft input +
+  Save/Cancel → `SaveMarkerLabel`, rewritten through the core
+  `update_marker_label_in_body` contract, ADR-0111 Invariant 1) — labeled
+  markers via the tappable label, bare stamps via a muted edit icon — and
+  saving an empty draft clears the label back to a bare stamp. Legacy
+  twin `[MM:SS]` lines in the same formatted second collapse to the first
+  (`dedup_body_markers`, display-only dedup), and the pill row wraps with
+  `vertical_spacing(spacing::XS)`.
+- Tape captures with spoken content get a stadium-capsule Overview | Ask
+  segment switcher (`SelectInspectorTab`; both segments ride one rounded
+  `surface_inset` track styled by `styles::segmented_capsule_track_style` /
+  `segmented_capsule_item_style`): Ask swaps the scroll body for the
+  dedicated grounded Q&A tab (`tape_ask_tab`) in minimal chat grammar —
+  right-aligned monochrome user bubbles (`240.0` max width,
+  `styles::boxed_list_style` fill/hairline) above frameless left-aligned
+  assistant replies, a left-aligned `Thinking…` line under the pending
+  question bubble while a request is in flight, the calm idle prompt
+  ("Ask anything about this recording. Answers stay completely offline.")
+  while no history exists yet, a single-row horizontal scrollable citation
+  rail (`ScrollDirection::Horizontal`, `auto_play: false` seeks, seekable
+  only when the memo audio is playable, muted text otherwise), an honest
+  error line, and the question input bar pinned below a divider — no
+  "Open in Ask Vault" on Desktop. The tab resets to Overview whenever the
+  selected capture changes.
   The Summary group renders structured blocks (`parse_summary_blocks` →
   `render_summary_blocks`): Tape Mode `Key decisions:`-style headings are
   semibold primary ink, bullets hang under a muted `•` slot, plain prose
   stays paragraphs. The transcript is a collapsed-by-default disclosure
   row (`Show`/`Hide transcript` + chevron, `ToggleInspectorTranscript`);
   per-line seek chips (`marker_button_lines` → `AudioSeekToMs`) render
-  only while expanded and only when the capture has local audio.
+  only while expanded and only when the capture has playable audio.
 - Footer states the persistence truth (`local SQLite · …` or session-only
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash

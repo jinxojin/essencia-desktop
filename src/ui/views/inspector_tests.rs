@@ -618,17 +618,282 @@ fn dedup_body_markers_keeps_first_per_formatted_stamp() {
 fn body_marker_pills_dedup_twins_and_gate_on_audio() {
     let capture = memo_capture();
     let body = "[00:12] Intro\n[00:12] Intro twin\n[01:05] Outro";
+    let idle_edit = crate::app::MarkerEditState::default();
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
-        let pills =
-            body_marker_pills(mode, &capture, body, &[]).expect("seekable capture renders pills");
-        let _element: Element<'_, AppMessage> = pills;
+        for pack in [IconPack::Classic, IconPack::DotMatrix] {
+            let pills = body_marker_pills(mode, pack, &capture, body, &[], &idle_edit, true)
+                .expect("seekable capture renders pills");
+            let _element: Element<'_, AppMessage> = pills;
+        }
     }
-    // Audio-less captures never offer dead seek pills.
+    // Unplayable captures never offer dead seek pills.
     let mut silent = capture.clone();
     silent.audio_path = None;
-    assert!(body_marker_pills(ThemeMode::Light, &silent, body, &[]).is_none());
+    assert!(
+        body_marker_pills(
+            ThemeMode::Light,
+            IconPack::Classic,
+            &silent,
+            body,
+            &[],
+            &idle_edit,
+            false
+        )
+        .is_none()
+    );
     // Marker-less bodies render no pill row.
-    assert!(body_marker_pills(ThemeMode::Light, &capture, "plain prose", &[]).is_none());
+    assert!(
+        body_marker_pills(
+            ThemeMode::Light,
+            IconPack::Classic,
+            &capture,
+            "plain prose",
+            &[],
+            &idle_edit,
+            true
+        )
+        .is_none()
+    );
+    // An armed marker on this capture appends the inline label editor.
+    let armed = crate::app::MarkerEditState {
+        editing_capture_id: Some(capture.id.clone()),
+        editing_marker_ms: 12_000,
+        draft: "Intro".to_owned(),
+    };
+    let with_editor = body_marker_pills(
+        ThemeMode::Light,
+        IconPack::Classic,
+        &capture,
+        body,
+        &[],
+        &armed,
+        true,
+    )
+    .expect("pills + editor");
+    let _element: Element<'_, AppMessage> = with_editor;
+    // An armed marker on another capture stays inert here.
+    let mut other = capture.clone();
+    other.id = "other-capture".to_owned();
+    let other_pills = body_marker_pills(
+        ThemeMode::Light,
+        IconPack::Classic,
+        &other,
+        body,
+        &[],
+        &armed,
+        true,
+    )
+    .expect("pills only");
+    let _element: Element<'_, AppMessage> = other_pills;
+}
+
+#[test]
+fn body_marker_pills_bare_stamp_arms_editor_and_empty_draft_clears() {
+    // Bare `[MM:SS]` stamps ride a muted edit affordance alongside the
+    // seek chip (no label text to tap), and arming the bare marker seeds
+    // an empty draft whose Save clears the label back to a bare stamp.
+    let capture = memo_capture();
+    let body = "[00:29]\nplain prose";
+    let idle_edit = crate::app::MarkerEditState::default();
+    let pills = body_marker_pills(
+        ThemeMode::Light,
+        IconPack::Classic,
+        &capture,
+        body,
+        &[],
+        &idle_edit,
+        true,
+    )
+    .expect("bare stamp renders pills");
+    let _element: Element<'_, AppMessage> = pills;
+    // Arming the bare marker seeds an empty draft; the editor's Save stays
+    // enabled (the empty-draft save clears the label back to a bare stamp).
+    let armed = crate::app::MarkerEditState {
+        editing_capture_id: Some(capture.id.clone()),
+        editing_marker_ms: 29_000,
+        draft: String::new(),
+    };
+    let editor = marker_label_editor(ThemeMode::Light, &armed);
+    let _element: Element<'_, AppMessage> = editor.into();
+    let pills_with_editor = body_marker_pills(
+        ThemeMode::Light,
+        IconPack::DotMatrix,
+        &capture,
+        body,
+        &[],
+        &armed,
+        true,
+    )
+    .expect("bare stamp + editor");
+    let _element: Element<'_, AppMessage> = pills_with_editor;
+}
+
+#[test]
+fn capture_audio_playable_gates_missing_loaded_and_real_files() {
+    let mut state = with_selection(ThemeMode::Light, "cap-voice-1");
+    let mut capture = app::selected_capture(&state)
+        .expect("voice selected")
+        .clone();
+    // Missing file, nothing loaded -> not playable.
+    capture.audio_path = Some("/tmp/opencode/definitely-missing-memo.wav".to_owned());
+    assert!(capture_audio_playable(&state, &capture).is_none());
+    // No path at all -> not playable.
+    capture.audio_path = None;
+    assert!(capture_audio_playable(&state, &capture).is_none());
+    // Loaded playback of this capture's memo -> playable even when the
+    // file itself is gone (the player still holds it).
+    capture.audio_path = Some("/tmp/opencode/loaded-memo.wav".to_owned());
+    state.audio_playback.path = Some("/tmp/opencode/loaded-memo.wav".to_owned());
+    state.audio_playback.capture_id = Some(capture.id.clone());
+    assert_eq!(
+        capture_audio_playable(&state, &capture),
+        Some("/tmp/opencode/loaded-memo.wav")
+    );
+    // A real temp file on disk -> playable.
+    let path = std::env::temp_dir().join("essencia_inspector_audio_playable_test.wav");
+    std::fs::write(&path, b"").expect("write temp wav");
+    let path_str = path.to_string_lossy().into_owned();
+    capture.audio_path = Some(path_str.clone());
+    state.audio_playback = crate::app::AudioPlaybackState::default();
+    assert_eq!(
+        capture_audio_playable(&state, &capture),
+        Some(path_str.as_str())
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn inspector_has_pinned_band_gates_trailing_divider() {
+    // No playable audio and no Ask tab -> no pinned band, no trailing
+    // divider (no double divider under the action bar).
+    assert!(!inspector_has_pinned_band(false, false));
+    // Either band alone carries the trailing divider.
+    assert!(inspector_has_pinned_band(true, false));
+    assert!(inspector_has_pinned_band(false, true));
+    assert!(inspector_has_pinned_band(true, true));
+}
+
+#[test]
+fn tape_ask_tab_shows_pending_question_while_busy_over_missing_audio() {
+    // A busy Ask tab renders the in-flight question above `Thinking…`,
+    // and the inspector stays honest when the memo WAV is missing.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.tags = vec!["tape".to_owned()];
+        capture.transcript = Some("typed tape transcript".to_owned());
+        capture.audio_path = Some("/tmp/opencode/missing-ask-memo.wav".to_owned());
+    }
+    state.tape_ask.busy = true;
+    state.tape_ask.pending_question = Some("What did we decide?".to_owned());
+    state.inspector_tab = crate::app::InspectorTab::Ask;
+    let capture = app::selected_capture(&state)
+        .cloned()
+        .expect("tape selected");
+    {
+        let _element: Element<'_, AppMessage> = inspector(&state, &capture);
+        let _ask: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+    }
+    // Blank pending questions stay hidden (no empty line above Thinking…).
+    state.tape_ask.pending_question = Some("   ".to_owned());
+    let _blank: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+}
+
+#[test]
+fn tape_ask_tab_option_a_chat_layout_covers_idle_turns_and_citation_rail() {
+    // Option A minimal chat grammar: idle prompt, completed turn (user
+    // bubble above frameless answer), live busy turn, and the single-row
+    // horizontal citation rail in both playable and non-playable states.
+    let mut state = with_selection(ThemeMode::Dark, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+    if let Some(capture) = state
+        .captures
+        .iter_mut()
+        .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+    {
+        capture.tags = vec!["tape".to_owned()];
+        capture.transcript = Some("typed tape transcript".to_owned());
+        capture.audio_path = Some("/tmp/opencode/missing-chat-memo.wav".to_owned());
+    }
+    let capture = app::selected_capture(&state)
+        .cloned()
+        .expect("tape selected");
+    // Idle: the calm offline prompt while nothing exists yet.
+    {
+        let _idle: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+    }
+    // Completed turn: user bubble above the frameless answer.
+    state.tape_ask.turns.push((
+        "What did we decide?".to_owned(),
+        "We decided to ship.".to_owned(),
+    ));
+    {
+        let _turn: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+    }
+    // Live in-flight turn: pending question bubble + Thinking… line.
+    state.tape_ask.busy = true;
+    state.tape_ask.pending_question = Some("And the budget?".to_owned());
+    {
+        let _busy: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+    }
+    state.tape_ask.busy = false;
+    state.tape_ask.pending_question = None;
+    // Standalone answer + citations: the horizontal rail renders seek-only
+    // chips when playable and muted text otherwise.
+    state.tape_ask.answer = Some("It rides the 00:12 take.".to_owned());
+    state.tape_ask.cited_timestamps_ms = vec![5_000, 12_000];
+    {
+        let _muted: Element<'_, AppMessage> =
+            tape_ask_tab(ThemeMode::Dark, &state, &capture, false);
+        let _seek: Element<'_, AppMessage> = tape_ask_tab(ThemeMode::Dark, &state, &capture, true);
+    }
+}
+
+#[test]
+fn tape_citation_chip_label_prefers_start_second_then_containment() {
+    fn seg(seq: u32, start_ms: u64, end_ms: u64, label: &str) -> crate::app::TapeSegmentData {
+        crate::app::TapeSegmentData {
+            seq,
+            start_ms,
+            end_ms,
+            cluster_id: seq,
+            speaker_profile_id: None,
+            speaker_label: label.to_owned(),
+            text: String::new(),
+        }
+    }
+    // Adjacent segments: the cite at a boundary second belongs to the
+    // speaker whose segment starts there, never the one ending there.
+    let adjacent = vec![
+        seg(0, 0, 12_000, "Speaker 1"),
+        seg(1, 12_000, 21_000, "Norman"),
+    ];
+    assert_eq!(
+        tape_citation_chip_label(12_000, &adjacent),
+        "Norman · 00:12"
+    );
+    // Overlapping segments: start-second still wins over the earlier
+    // segment that merely contains the cite.
+    let overlapping = vec![
+        seg(0, 0, 12_200, "Speaker 1"),
+        seg(1, 12_300, 21_000, "Norman"),
+    ];
+    assert_eq!(
+        tape_citation_chip_label(12_000, &overlapping),
+        "Norman · 00:12"
+    );
+    // Half-open containment wins when no start-second match exists.
+    assert_eq!(
+        tape_citation_chip_label(13_000, &adjacent),
+        "Norman · 00:13"
+    );
+    // Closest start within 2,000 ms is the last resort.
+    let gap = vec![seg(0, 10_000, 10_500, "Speaker 1")];
+    assert_eq!(tape_citation_chip_label(11_500, &gap), "Speaker 1 · 00:11");
+    // No segments at all: plain stamp.
+    assert_eq!(tape_citation_chip_label(65_000, &[]), "01:05");
 }
 
 #[test]

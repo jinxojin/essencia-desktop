@@ -224,6 +224,10 @@ pub enum CaptureMessage {
         id: String,
         /// Seek offset in ms from the recording head.
         seek_ms: u64,
+        /// `true` starts playback when the memo opens (and resumes a paused
+        /// loaded player); `false` is seek-only — an unloaded memo opens
+        /// paused at `seek_ms` and a loaded player keeps its play state.
+        auto_play: bool,
     },
     /// Clear the selected capture.
     DeselectCapture,
@@ -231,8 +235,9 @@ pub enum CaptureMessage {
     /// transcript). The flag resets to collapsed whenever the selected
     /// capture changes (select, replace, or clear).
     ToggleInspectorTranscript,
-    /// Toggle the inspector's inline "Ask this tape" disclosure (ADR-0012 Slice 2).
-    ToggleTapeAsk,
+    /// Switch the inspector's Overview | Ask tab (ADR-0012 Slice 2 Option A
+    /// layout). Resets to Overview whenever the selected capture changes.
+    SelectInspectorTab(InspectorTab),
     /// Edit the inline "Ask this tape" question draft.
     TapeAskDraftChanged(String),
     /// Submit the current "Ask this tape" question against the selected tape.
@@ -301,6 +306,22 @@ pub enum CaptureMessage {
     SaveCaptureEdit,
     /// Leave inline edit mode and discard the drafts.
     CancelCaptureEdit,
+    /// Arm the inline marker-label editor for the `[MM:SS]` marker line at
+    /// `marker_ms` in the selected capture's body (seeded from the existing
+    /// label). Ignored when the capture is unknown.
+    StartEditMarker {
+        /// Capture identifier.
+        capture_id: String,
+        /// Raw marker position in ms of the line being relabeled.
+        marker_ms: u64,
+    },
+    /// Edit the inline marker-label draft.
+    MarkerLabelDraftChanged(String),
+    /// Save the inline marker label: rewrite the marker line via
+    /// `update_marker_label_in_body` and persist the body.
+    SaveMarkerLabel,
+    /// Leave the inline marker-label editor and discard the draft.
+    CancelMarkerLabel,
     /// Copy a capture as plain text or Markdown. The formatted text is built
     /// by [`format_capture_share_text`] here in the pure core; the actual
     /// clipboard write runs in the UI shell via `iced::clipboard::write`.
@@ -493,6 +514,10 @@ pub enum CaptureMessage {
         capture_id: String,
         /// Target position in ms from the start of the memo.
         position_ms: u64,
+        /// `true` starts playback when an unloaded memo opens; `false` is
+        /// seek-only — the memo opens paused at `position_ms` and a loaded
+        /// player keeps its play state (marker pills never auto-play).
+        auto_play: bool,
     },
     /// Relative seek (`-10_000` / `+10_000`) on the loaded voice memo player.
     AudioSeekRelativeMs {
@@ -521,6 +546,15 @@ pub fn resolve_marker_seek_ms(
         })
         .collect();
     crate::services::core::tape_markers::resolve_marker_seek_ms(marker_ms, has_label, &mapped)
+}
+
+/// Layer-1 bridge to `essencia_core::tape_markers::update_marker_label_in_body`
+/// so Layer 2 (`src/ui`) never imports `crate::services` directly: rewrites
+/// the label of the first marker line whose stamp parses to `marker_ms`,
+/// preserving the original stamp token, every other line, and all line
+/// endings verbatim (ADR-0111 Invariant 1).
+pub fn update_marker_label_in_body(body: &str, marker_ms: u64, new_label: &str) -> String {
+    crate::services::core::tape_markers::update_marker_label_in_body(body, marker_ms, new_label)
 }
 
 /// Ai-domain message payloads.
@@ -1230,13 +1264,16 @@ pub enum CaptureEffect {
         /// `true` drops the draft instead of keeping it.
         discard: bool,
     },
-    /// Open a saved WAV memo and start playback from `start_position_ms` —
-    /// the marker-seek path that survives the open-race worker seed.
+    /// Open a saved WAV memo from `start_position_ms` — the marker-seek
+    /// path that survives the open-race worker seed. `auto_play = false`
+    /// opens the memo paused at the seed (seek-only marker taps).
     MediaAudioPlayAt {
         /// WAV path to open.
         path: String,
         /// Playback start position in ms.
         start_position_ms: u64,
+        /// `true` starts output immediately; `false` opens paused.
+        auto_play: bool,
     },
     /// Jump the active memo player to an absolute position in ms.
     MediaAudioSeekMs {
@@ -2063,12 +2100,35 @@ pub struct ManagedAiState {
     pub browsing_custom_path: Option<AiCustomPathField>,
 }
 
+/// Inspector content tab (ADR-0012 Slice 2 Option A): Overview shows the
+/// standard capture sections; Ask shows the grounded tape Q&A. Resets to
+/// Overview whenever the selected capture changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    /// Standard capture detail sections.
+    #[default]
+    Overview,
+    /// Grounded "Ask this tape" conversation.
+    Ask,
+}
+
+/// Inline marker-label editing state: which `(capture_id, marker position)`
+/// pair is being relabeled and the current draft text. Resets whenever the
+/// selected capture changes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MarkerEditState {
+    /// Capture whose marker line is being edited (`None` when idle).
+    pub editing_capture_id: Option<String>,
+    /// Raw marker position in ms of the line being relabeled.
+    pub editing_marker_ms: u64,
+    /// Draft label text for the marker line.
+    pub draft: String,
+}
+
 /// Ephemeral inline "Ask this tape" state inside the Tape Inspector
 /// (ADR-0012 Slice 2). Resets whenever the selected capture changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TapeAskState {
-    /// Whether the collapsible "Ask this tape" disclosure is expanded.
-    pub expanded: bool,
     /// Current question input draft.
     pub draft: String,
     /// `true` while a generation request is in flight.
@@ -2186,6 +2246,14 @@ pub struct AppState {
     /// expanded (`false` = collapsed default; reset whenever the selected
     /// capture changes, mobile inspector parity).
     pub inspector_transcript_expanded: bool,
+    /// Active inspector content tab (ADR-0012 Slice 2 Option A): Overview
+    /// shows the standard sections, Ask the grounded tape conversation.
+    /// Resets to Overview whenever the selected capture changes.
+    pub inspector_tab: InspectorTab,
+    /// Inline marker-label editor state (ADR-0111 Invariant 1 relabel):
+    /// which marker line is armed and its draft text. Resets whenever the
+    /// selected capture changes.
+    pub marker_edit: MarkerEditState,
     /// Ephemeral inline "Ask this tape" session state (ADR-0012 Slice 2).
     pub tape_ask: TapeAskState,
     /// Tasks across upcoming, overdue, and completed.
@@ -2429,6 +2497,8 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         captures: service.captures().into_iter().map(Capture::from).collect(),
         selected_capture: None,
         inspector_transcript_expanded: false,
+        inspector_tab: InspectorTab::default(),
+        marker_edit: MarkerEditState::default(),
         tape_ask: TapeAskState::default(),
         tasks: service.tasks().into_iter().map(SpaceTask::from).collect(),
         events: service.events().into_iter().map(SpaceEvent::from).collect(),
@@ -2678,6 +2748,43 @@ fn cancel_inline_edit(state: &mut AppState) {
     state.inline_edit.editing_capture_id = None;
     state.inline_edit.edit_title_draft = String::new();
     state.inline_edit.edit_body_draft = String::new();
+}
+
+/// The label of the first `[MM:SS]` / `[H:MM:SS]` marker line whose stamp
+/// parses to `marker_ms` (trimmed; empty for bare stamps), or `""` when no
+/// line matches. Same stamp grammar as [`crate::app::meeting::
+/// body_marker_stamps`] — used to seed the inline marker-label editor.
+fn marker_label_at(body: &str, marker_ms: u64) -> String {
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = rest.find(']') else {
+            continue;
+        };
+        let stamp = &rest[..close];
+        if stamp.is_empty() || !stamp.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            continue;
+        }
+        let parts: Vec<&str> = stamp.split(':').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            continue;
+        }
+        let mut ms: u64 = 0;
+        let mut valid = true;
+        for part in &parts {
+            let Ok(value) = part.parse::<u64>() else {
+                valid = false;
+                break;
+            };
+            ms = ms.saturating_mul(60).saturating_add(value);
+        }
+        if valid && ms * 1000 == marker_ms {
+            return rest[close + 1..].trim().to_owned();
+        }
+    }
+    String::new()
 }
 
 /// Close the context menu when it is open on the given target.

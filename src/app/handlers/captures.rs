@@ -208,7 +208,11 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 debug!("capture selected for inspector");
             }
         }
-        CaptureMessage::SelectCaptureAt { id, seek_ms } => {
+        CaptureMessage::SelectCaptureAt {
+            id,
+            seek_ms,
+            auto_play,
+        } => {
             if !state.captures.iter().any(|c| c.id == id) {
                 return effects;
             }
@@ -240,6 +244,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             // loaded for THIS capture seeks in place; otherwise the memo
             // opens through the marker path (`open_voice_player_at` seeds
             // the cursor at open). Captures without a memo just select.
+            // `auto_play = false` is seek-only: a loaded player keeps its
+            // play state and an unloaded memo opens paused at the seek.
             if let Some(path) = state
                 .captures
                 .iter()
@@ -256,28 +262,35 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                     };
                     let was_paused = !state.audio_playback.playing;
                     state.audio_playback.position_ms = clamped;
-                    state.audio_playback.playing = true;
-                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
-                        position_ms: clamped,
-                    }));
-                    if was_paused {
-                        effects.push(AppEffect::Capture(CaptureEffect::MediaAudioResume));
+                    if auto_play {
+                        state.audio_playback.playing = true;
+                        effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+                            position_ms: clamped,
+                        }));
+                        if was_paused {
+                            effects.push(AppEffect::Capture(CaptureEffect::MediaAudioResume));
+                        }
+                    } else {
+                        effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+                            position_ms: clamped,
+                        }));
                     }
                     debug!(
                         seek_ms = clamped,
-                        was_paused, "citation seek on loaded tape player"
+                        auto_play, "citation seek on loaded tape player"
                     );
                 } else {
                     state.audio_playback.clear();
                     state.audio_playback.capture_id = Some(id.clone());
                     state.audio_playback.path = Some(path.clone());
-                    state.audio_playback.playing = true;
+                    state.audio_playback.playing = auto_play;
                     state.audio_playback.position_ms = seek_ms;
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioPlayAt {
                         path,
                         start_position_ms: seek_ms,
+                        auto_play,
                     }));
-                    debug!(seek_ms, "tape opened at citation seek");
+                    debug!(seek_ms, auto_play, "tape opened at citation seek");
                 }
             }
             debug!("capture selected at tape seek");
@@ -299,8 +312,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::ToggleInspectorTranscript => {
             state.inspector_transcript_expanded = !state.inspector_transcript_expanded;
         }
-        CaptureMessage::ToggleTapeAsk => {
-            state.tape_ask.expanded = !state.tape_ask.expanded;
+        CaptureMessage::SelectInspectorTab(tab) => {
+            state.inspector_tab = tab;
         }
         CaptureMessage::TapeAskDraftChanged(draft) => {
             state.tape_ask.draft = draft;
@@ -342,10 +355,8 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         }
         CaptureMessage::ClearTapeAsk => {
             let was_busy = state.tape_ask.busy;
-            let expanded = state.tape_ask.expanded;
             let next_seq = state.tape_ask.seq.wrapping_add(1);
             state.tape_ask = TapeAskState {
-                expanded,
                 seq: next_seq,
                 ..TapeAskState::default()
             };
@@ -911,6 +922,64 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::CancelCaptureEdit => {
             cancel_inline_edit(state);
         }
+        CaptureMessage::StartEditMarker {
+            capture_id,
+            marker_ms,
+        } => {
+            // Arm the inline label editor seeded from the marker line's
+            // existing label (bare stamps seed an empty draft).
+            let Some(capture) = state.captures.iter().find(|c| c.id == capture_id) else {
+                return effects;
+            };
+            state.marker_edit = MarkerEditState {
+                editing_capture_id: Some(capture_id),
+                editing_marker_ms: marker_ms,
+                draft: marker_label_at(&capture.body, marker_ms),
+            };
+            debug!(marker_ms, "marker label editor armed");
+        }
+        CaptureMessage::MarkerLabelDraftChanged(draft) => {
+            if state.marker_edit.editing_capture_id.is_some() {
+                state.marker_edit.draft = draft;
+            }
+        }
+        CaptureMessage::SaveMarkerLabel => {
+            let Some(id) = state.marker_edit.editing_capture_id.clone() else {
+                return effects;
+            };
+            let marker_ms = state.marker_edit.editing_marker_ms;
+            let label = state.marker_edit.draft.clone();
+            let edited = if let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) {
+                // The core rewrite keeps the original stamp token, every
+                // other line, and all line endings verbatim (ADR-0111
+                // Invariant 1) — only the matched line's label changes.
+                let body = update_marker_label_in_body(&capture.body, marker_ms, &label);
+                capture.body = body;
+                true
+            } else {
+                false
+            };
+            if edited {
+                let (title, body) = state
+                    .captures
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| (c.title.clone(), c.body.clone()))
+                    .expect("capture just edited");
+                effects.push(AppEffect::Capture(
+                    CaptureEffect::StoreUpdateCaptureContent {
+                        capture_id: id,
+                        title,
+                        body,
+                    },
+                ));
+            }
+            state.marker_edit = MarkerEditState::default();
+            debug!(marker_ms, "marker label saved");
+        }
+        CaptureMessage::CancelMarkerLabel => {
+            state.marker_edit = MarkerEditState::default();
+        }
         CaptureMessage::CopyCaptureAs { capture_id, format } => {
             let found = state
                 .captures
@@ -1273,7 +1342,9 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::AudioPlaybackReady(result) => match result {
             Ok(duration_ms) => {
                 state.audio_playback.duration_ms = duration_ms;
-                state.audio_playback.playing = true;
+                // The play intent was already recorded by the dispatching
+                // handler (`AudioTogglePlay` → true, seek-only marker open →
+                // false), so the ready reply only fills in the duration.
             }
             Err(reason) => {
                 state.audio_playback.clear();

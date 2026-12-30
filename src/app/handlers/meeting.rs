@@ -355,9 +355,12 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::AudioSeekToMs {
             capture_id,
             position_ms,
+            auto_play,
         } => {
             // Clickable `[MM:SS]` marker: seek the loaded memo when it is
             // the same capture, else open it at the marker position.
+            // `auto_play = false` is seek-only: a loaded player keeps its
+            // play state and an unloaded memo opens paused at the stamp.
             let path = state
                 .captures
                 .iter()
@@ -369,11 +372,16 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if state.audio_playback.capture_id.as_deref() == Some(capture_id.as_str())
                 && state.audio_playback.is_active()
             {
+                let was_paused = !state.audio_playback.playing;
                 state.audio_playback.position_ms = position_ms;
                 effects.push(AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
                     position_ms,
                 }));
-                debug!(position_ms, "voice memo seeked to marker");
+                if auto_play && was_paused {
+                    state.audio_playback.playing = true;
+                    effects.push(AppEffect::Capture(CaptureEffect::MediaAudioResume));
+                }
+                debug!(position_ms, auto_play, "voice memo seeked to marker");
             } else {
                 if state.audio_playback.is_active() {
                     effects.push(AppEffect::Capture(CaptureEffect::MediaAudioStop));
@@ -381,13 +389,14 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
                 state.audio_playback.clear();
                 state.audio_playback.capture_id = Some(capture_id);
                 state.audio_playback.path = Some(path.clone());
-                state.audio_playback.playing = true;
+                state.audio_playback.playing = auto_play;
                 state.audio_playback.position_ms = position_ms;
                 effects.push(AppEffect::Capture(CaptureEffect::MediaAudioPlayAt {
                     path,
                     start_position_ms: position_ms,
+                    auto_play,
                 }));
-                debug!(position_ms, "voice memo opened at marker");
+                debug!(position_ms, auto_play, "voice memo opened at marker");
             }
         }
         _ => return Vec::new(),

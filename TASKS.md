@@ -400,3 +400,36 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   these tasks were workspace-only, so the mobile repo was not touched).
 - [ ] On-device phone↔desktop smoke test for tape tags, classifier, and
   marker seek — pending device attachment.
+
+## Pass 1 polish — inspector Option A, seek-only markers, speaker sheet — ✅ done (2026-12-30)
+
+(`task_desktop_pass1_polish_v1`, mirrors the mobile Pass 1 log in
+`../essencia-mobile/docs/DESIGN_SYNC.md`.)
+
+- [x] Tape-marker re-exports: `essencia_core::tape_markers` rides the
+  Layer-5 `services::core` re-export, and Layer 1 bridges
+  `update_marker_label_in_body` (`src/app/mod.rs`) so `src/ui` never
+  imports `crate::services` (boundaries 19/19 green).
+- [x] Tighter audio row: `AUDIO_TOGGLE_WIDTH` 96 → 82, transport buttons
+  at `spacing::XS`; the player is pinned below the inspector action bar
+  (Option A layout) instead of riding the scroll body.
+- [x] Option A inspector: `InspectorTab` (Overview default / Ask),
+  `SelectInspectorTab`, and a dedicated `tape_ask_tab` — scrollable
+  turns history, `Thinking…` indicator, seek-only citation chips, honest
+  error line, pinned question bar. The collapsible "Ask this tape"
+  disclosure (`ToggleTapeAsk`, `tape_ask.expanded`) is retired; the tab
+  resets on capture change.
+- [x] Speaker sheet: "Name for this speaker" placeholder, "Save voice"
+  button, `tokens.error` error ink.
+- [x] Seek-only markers: `AudioSeekToMs` / `SelectCaptureAt` /
+  `MediaAudioPlayAt` carry `auto_play` — marker/citation taps seek
+  without ever starting or resuming playback (loaded players keep their
+  play state; unloaded memos open paused at the stamp); labeled markers
+  add a tappable label that arms an inline relabel editor
+  (`StartEditMarker` → draft → `SaveMarkerLabel` via the core
+  `update_marker_label_in_body`, ADR-0111 invariant 1).
+- [x] Verified: fmt, clippy `-D warnings`, 1228 lib tests + boundaries
+  19/19, release build; `llm.rs` untouched. Docs synced
+  (`docs/COMPONENTS.md`, `docs/PRODUCT.md`, `README.md`);
+  `docs/assets/screen-inspector.png` shows an image capture whose layout
+  is unchanged, so no retake needed.

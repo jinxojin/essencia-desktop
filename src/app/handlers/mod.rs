@@ -134,15 +134,18 @@ fn clear_pending_confirmations(state: &mut AppState) {
     state.renaming_speaker_draft.clear();
 }
 
-/// Reset the inspector's transcript disclosure and speaker-chip state
-/// whenever the selected capture changes (select, replace, or clear), so a
-/// freshly inspected capture never inherits the previous capture's expanded
-/// transcript or open speaker actions (mobile parity).
+/// Reset the inspector's transcript disclosure, tab, marker editor, and
+/// speaker-chip state whenever the selected capture changes (select,
+/// replace, or clear), so a freshly inspected capture never inherits the
+/// previous capture's expanded transcript, open speaker actions, or armed
+/// marker label (mobile parity).
 pub(super) fn reset_inspector_disclosure(state: &mut AppState, effects: &mut Vec<AppEffect>) {
     if state.tape_ask.busy {
         effects.push(AppEffect::Ai(AiEffect::AiCancelTapeAsk));
     }
     state.inspector_transcript_expanded = false;
+    state.inspector_tab = InspectorTab::default();
+    state.marker_edit = MarkerEditState::default();
     state.speaker_chip = None;
     state.speaker_rename_draft.clear();
     state.speaker_action_error = None;

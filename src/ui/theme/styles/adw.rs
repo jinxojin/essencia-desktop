@@ -336,6 +336,75 @@ pub fn adw_toggle_group_item_style(
     }
 }
 
+/// Stadium capsule track for the inspector's segmented Overview | Ask
+/// switch: recessed [`surface_inset`] fill, `1px` `divider_subtle` hairline,
+/// full pill radius — one rounded band hugging its segment pills.
+pub fn segmented_capsule_track_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let bg = surface_inset(mode);
+    let border = parse_hex(tokens.divider_subtle);
+    move |_| flat_container(None, Some(bg), border, 1.0, radius::PILL)
+}
+
+/// Segment pill inside [`segmented_capsule_track_style`]: active fills
+/// [`highlight_fill`] / [`highlight_ink`]; inactive stays a transparent ghost
+/// with the shared subtle hover/press fills. Pill radius both ways.
+pub fn segmented_capsule_item_style(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let sel_fill = highlight_fill(mode);
+    let sel_ink = highlight_ink(mode);
+    let inset = surface_inset(mode);
+    let strong = parse_hex(tokens.divider_strong);
+    let hover_fill = mix_colors(inset, strong, 0.25);
+    let pressed_fill = mix_colors(inset, strong, 0.4);
+    let idle_ink = parse_hex(tokens.text_secondary);
+    let primary_ink = parse_hex(tokens.text_primary);
+    move |_, status| {
+        if selected {
+            let (fill, text_color) = match status {
+                ButtonStatus::Active => (sel_fill, sel_ink),
+                ButtonStatus::Hovered => (with_alpha(sel_fill, motion::HOVER_OPACITY), sel_ink),
+                ButtonStatus::Pressed => (mix_colors(sel_fill, sel_ink, 0.12), sel_ink),
+                ButtonStatus::Disabled => (with_alpha(sel_fill, 0.5), with_alpha(sel_ink, 0.5)),
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        } else {
+            let (background, text_color) = match status {
+                ButtonStatus::Active => (None, idle_ink),
+                ButtonStatus::Hovered => (Some(Background::Color(hover_fill)), primary_ink),
+                ButtonStatus::Pressed => (Some(Background::Color(pressed_fill)), primary_ink),
+                ButtonStatus::Disabled => (None, with_alpha(idle_ink, 0.5)),
+            };
+            button::Style {
+                background,
+                text_color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: radius::PILL.into(),
+                },
+                shadow: no_shadow(),
+                snap: false,
+            }
+        }
+    }
+}
+
 /// Unified GNOME-style navigation row for both the main sidebar and Settings
 /// category rail (`ADW_NAV_RADIUS = 8px`).
 pub fn adw_nav_row_style(

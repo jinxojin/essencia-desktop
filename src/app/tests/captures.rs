@@ -2778,6 +2778,7 @@ fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: capture_id.clone(),
             seek_ms: 65_000,
+            auto_play: true,
         }),
     );
     assert_eq!(state.selected_capture.as_deref(), Some(capture_id.as_str()));
@@ -2787,8 +2788,11 @@ fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
     )));
     assert!(fx.iter().any(|effect| matches!(
         effect,
-        AppEffect::Capture(CaptureEffect::MediaAudioPlayAt { path, start_position_ms })
-            if path == "/tmp/tape.wav" && *start_position_ms == 65_000
+        AppEffect::Capture(CaptureEffect::MediaAudioPlayAt {
+            path,
+            start_position_ms,
+            auto_play: true
+        }) if path == "/tmp/tape.wav" && *start_position_ms == 65_000
     )));
     assert_eq!(
         state.audio_playback.capture_id.as_deref(),
@@ -2813,6 +2817,7 @@ fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: capture_id.clone(),
             seek_ms: 5_000,
+            auto_play: false,
         }),
     );
     assert!(
@@ -2828,6 +2833,11 @@ fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
             if *position_ms == 5_000
     )));
     assert_eq!(state.audio_playback.position_ms, 5_000);
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Capture(CaptureEffect::MediaAudioResume))),
+        "seek-only citation taps never resume playback"
+    );
 
     // Unknown ids are honest no-ops.
     let fx = update_with_effects(
@@ -2835,6 +2845,7 @@ fn select_capture_at_selects_seeks_and_lazy_loads_tape_segments() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: "nope".to_owned(),
             seek_ms: 1_000,
+            auto_play: false,
         }),
     );
     assert!(fx.is_empty());
@@ -2883,6 +2894,7 @@ fn select_capture_at_stops_another_capture_player_before_seeking() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: tape_id.clone(),
             seek_ms: 30_000,
+            auto_play: true,
         }),
     );
     assert!(
@@ -2911,6 +2923,7 @@ fn select_capture_at_without_memo_just_selects() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: "cap-note-3".to_owned(),
             seek_ms: 12_000,
+            auto_play: false,
         }),
     );
     assert_eq!(state.selected_capture.as_deref(), Some("cap-note-3"));
@@ -2952,6 +2965,7 @@ fn select_capture_at_clamps_and_resumes_when_paused() {
         AppMessage::Capture(CaptureMessage::SelectCaptureAt {
             id: tape_id,
             seek_ms: 99_000,
+            auto_play: true,
         }),
     );
     assert_eq!(state.audio_playback.position_ms, 45_000);
@@ -2969,6 +2983,39 @@ fn select_capture_at_clamps_and_resumes_when_paused() {
 }
 
 #[test]
+fn select_capture_at_seek_only_keeps_the_paused_player_paused() {
+    let mut state = boot();
+    let tape_id = make_tape_with_memo(&mut state, "/tmp/seek-only-tape.wav");
+    state.audio_playback.capture_id = Some(tape_id.clone());
+    state.audio_playback.path = Some("/tmp/seek-only-tape.wav".to_owned());
+    state.audio_playback.duration_ms = 45_000;
+    state.audio_playback.position_ms = 10_000;
+    state.audio_playback.playing = false;
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SelectCaptureAt {
+            id: tape_id,
+            seek_ms: 30_000,
+            auto_play: false,
+        }),
+    );
+    assert_eq!(state.audio_playback.position_ms, 30_000);
+    assert!(!state.audio_playback.playing);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Capture(CaptureEffect::MediaAudioSeekMs {
+            position_ms: 30_000
+        })
+    )));
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Capture(CaptureEffect::MediaAudioResume))),
+        "seek-only never resumes"
+    );
+}
+
+#[test]
 fn tape_ask_lifecycle_citations_cancel_clear_and_reset() {
     let mut state = boot();
     let tape_id = make_tape_with_memo(&mut state, "/tmp/ask-tape.wav");
@@ -2976,12 +3023,12 @@ fn tape_ask_lifecycle_citations_cancel_clear_and_reset() {
         &mut state,
         AppMessage::Capture(CaptureMessage::SelectCapture(tape_id.clone())),
     );
-    assert!(!state.tape_ask.expanded);
+    assert_eq!(state.inspector_tab, InspectorTab::Overview);
     update_with_effects(
         &mut state,
-        AppMessage::Capture(CaptureMessage::ToggleTapeAsk),
+        AppMessage::Capture(CaptureMessage::SelectInspectorTab(InspectorTab::Ask)),
     );
-    assert!(state.tape_ask.expanded);
+    assert_eq!(state.inspector_tab, InspectorTab::Ask);
 
     update_with_effects(
         &mut state,
@@ -3046,22 +3093,22 @@ fn tape_ask_lifecycle_citations_cancel_clear_and_reset() {
             .any(|effect| matches!(effect, AppEffect::Ai(AiEffect::AiCancelTapeAsk)))
     );
 
-    // Clear resets answer and turns while keeping disclosure expanded.
+    // Clear resets answer and turns while keeping the Ask tab active.
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::ClearTapeAsk),
     );
-    assert!(state.tape_ask.expanded);
+    assert_eq!(state.inspector_tab, InspectorTab::Ask);
     assert!(state.tape_ask.answer.is_none());
     assert!(state.tape_ask.turns.is_empty());
 
-    // DeselectCapture resets tape_ask disclosure and bumps seq.
+    // DeselectCapture resets the inspector tab and bumps seq.
     let seq_before = state.tape_ask.seq;
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::DeselectCapture),
     );
-    assert!(!state.tape_ask.expanded);
+    assert_eq!(state.inspector_tab, InspectorTab::Overview);
     assert_eq!(state.tape_ask.seq, seq_before.wrapping_add(1));
 }
 

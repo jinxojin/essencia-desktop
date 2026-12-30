@@ -440,24 +440,29 @@ fn marker_seek_opens_at_position_or_seeks_the_loaded_player() {
         created_at: None,
         deleted_at: None,
     });
-    // Idle player: open the memo AT the marker position.
+    // Idle player: open the memo AT the marker position, paused (the
+    // seek-only marker path never auto-plays).
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AudioSeekToMs {
             capture_id: "cap-meet".to_owned(),
             position_ms: 12_000,
+            auto_play: false,
         }),
     );
     assert!(fx.iter().any(|effect| matches!(
         effect,
         AppEffect::Capture(CaptureEffect::MediaAudioPlayAt {
             start_position_ms: 12_000,
+            auto_play: false,
             ..
         })
     )));
     assert_eq!(state.audio_playback.position_ms, 12_000);
+    assert!(!state.audio_playback.is_playing());
 
-    // Loaded player for the same capture: a live absolute seek.
+    // Loaded player for the same capture: a live absolute seek that keeps
+    // the paused player paused.
     state.audio_playback.capture_id = Some("cap-meet".to_owned());
     state.audio_playback.path = Some("/tmp/meeting.wav".to_owned());
     state.audio_playback.duration_ms = 90_000;
@@ -466,6 +471,7 @@ fn marker_seek_opens_at_position_or_seeks_the_loaded_player() {
         AppMessage::Capture(CaptureMessage::AudioSeekToMs {
             capture_id: "cap-meet".to_owned(),
             position_ms: 45_000,
+            auto_play: false,
         }),
     );
     assert!(fx.iter().any(|effect| matches!(
@@ -475,6 +481,11 @@ fn marker_seek_opens_at_position_or_seeks_the_loaded_player() {
         })
     )));
     assert_eq!(state.audio_playback.position_ms, 45_000);
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, AppEffect::Capture(CaptureEffect::MediaAudioResume))),
+        "seek-only marker taps never resume playback"
+    );
 }
 
 #[test]

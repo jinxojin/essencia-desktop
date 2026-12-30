@@ -459,9 +459,12 @@ impl AiRuntime {
             CaptureEffect::MediaAudioPlayAt {
                 path,
                 start_position_ms,
+                auto_play,
             } => {
                 // Marker-seek open: the worker seeds the cursor at
-                // `start_position_ms` (the seek-on-open race fix).
+                // `start_position_ms` (the seek-on-open race fix). A
+                // seek-only tap (`auto_play = false`) opens the memo paused
+                // at the seed — no output until an explicit resume.
                 if let Some(previous) = self.player.lock().await.take() {
                     previous.stop();
                 }
@@ -472,9 +475,14 @@ impl AiRuntime {
                 match opened {
                     Ok(Ok(handle)) => {
                         let duration_ms = handle.duration_ms();
-                        handle.play_or_resume();
+                        if auto_play {
+                            handle.play_or_resume();
+                        }
                         *self.player.lock().await = Some(handle);
-                        debug!("voice memo playback started at {start_position_ms}ms");
+                        debug!(
+                            start_position_ms,
+                            auto_play, "voice memo opened at position"
+                        );
                         Some(AppMessage::Capture(CaptureMessage::AudioPlaybackReady(Ok(
                             duration_ms,
                         ))))

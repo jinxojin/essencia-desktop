@@ -19,13 +19,14 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, ShareFormat,
-    TaskStatus, ThemeMode, format_mm_ss,
+    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, InspectorTab,
+    ShareFormat, TaskStatus, ThemeMode, format_mm_ss,
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated_pack,
-    clickable_chip, icon_label_button, labeled_input, svg_icon, svg_icon_button,
+    ButtonVariant, COMPACT_BUTTON_HEIGHT, action_button, button_with_tooltip,
+    checkbox_glyph_animated_pack, clickable_chip, icon_label_button, labeled_input, svg_icon,
+    svg_icon_button,
 };
 use crate::ui::components::feedback::ai_processing_badge;
 use crate::ui::components::surfaces::{adw_media_frame, divider_subtle};
@@ -35,9 +36,6 @@ use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
 use super::{AI_PROCESSING_STATUS, kind_title, meta_row, owned_row};
-
-/// Fixed width for the Play/Pause button so toggling never shifts the row.
-const AUDIO_TOGGLE_WIDTH: f32 = 96.0;
 
 /// Sentence-case title fallback for untitled captures.
 fn display_capture_title(title: &str) -> String {
@@ -82,10 +80,10 @@ pub fn inspector<'a>(state: &'a AppState, capture: &'a Capture) -> Element<'a, A
 }
 
 /// Inline voice memo player stacked in two rows for the 340px inspector:
-/// Row 1 carries a pack-aware `Play`/`Pause` button (fixed width, consistent
-/// `Secondary` variant — zero weight flicker!) and monospace `MM:SS / MM:SS`,
-/// Row 2 the full-width seek slider. Falls back honestly when the audio file
-/// is missing and not currently loaded.
+/// Row 1 the full-width seek slider, Row 2 the centered transport (`-10s`,
+/// pack-aware `Play`/`Pause` glyph button, `+10s`) balanced between a left
+/// fill space and the right-aligned monospace `MM:SS / MM:SS` timer. Falls
+/// back honestly when the audio file is missing and not currently loaded.
 fn voice_memo_player(
     mode: ThemeMode,
     pack: IconPack,
@@ -139,53 +137,6 @@ fn voice_memo_player(
         .spacing(spacing::SM)
         .width(Length::Fill)
         .push(
-            Row::with_children(vec![
-                icon_label_button(
-                    mode,
-                    pack,
-                    if playing { UiIcon::Pause } else { UiIcon::Play },
-                    if playing { "Pause" } else { "Play" },
-                    ButtonVariant::Secondary,
-                    Some(AppMessage::Capture(CaptureMessage::AudioTogglePlay {
-                        capture_id: capture.id.clone(),
-                        path: path.to_owned(),
-                    })),
-                )
-                .width(Length::Fixed(AUDIO_TOGGLE_WIDTH))
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "-10s",
-                    (loaded && state.audio_playback.duration_ms > 0).then_some(
-                        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
-                            delta_ms: -10_000,
-                        }),
-                    ),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Ghost,
-                    "+10s",
-                    (loaded && state.audio_playback.duration_ms > 0).then_some(
-                        AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
-                            delta_ms: 10_000,
-                        }),
-                    ),
-                )
-                .into(),
-                Space::new().width(Length::Fill).into(),
-                text(format!("{elapsed_label} / {total_label}"))
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM),
-        )
-        .push(
             slider(0.0f32..=1.0f32, fraction, |fraction| {
                 AppMessage::Capture(CaptureMessage::AudioSeek { fraction })
             })
@@ -193,6 +144,85 @@ fn voice_memo_player(
             .style(styles::audio_seek_style(mode))
             .width(Length::Fill),
         )
+        .push(
+            Row::with_children(vec![
+                Space::new().width(Length::Fill).into(),
+                Row::with_children(vec![
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "-10s",
+                        (loaded && state.audio_playback.duration_ms > 0).then_some(
+                            AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
+                                delta_ms: -10_000,
+                            }),
+                        ),
+                    )
+                    .into(),
+                    button_with_tooltip(
+                        mode,
+                        svg_icon_button(
+                            mode,
+                            pack,
+                            if playing { UiIcon::Pause } else { UiIcon::Play },
+                            false,
+                            14.0,
+                            ButtonVariant::Secondary,
+                            Some(AppMessage::Capture(CaptureMessage::AudioTogglePlay {
+                                capture_id: capture.id.clone(),
+                                path: path.to_owned(),
+                            })),
+                        ),
+                        if playing { "Pause" } else { "Play" },
+                    ),
+                    action_button(
+                        mode,
+                        ButtonVariant::Ghost,
+                        "+10s",
+                        (loaded && state.audio_playback.duration_ms > 0).then_some(
+                            AppMessage::Capture(CaptureMessage::AudioSeekRelativeMs {
+                                delta_ms: 10_000,
+                            }),
+                        ),
+                    )
+                    .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(spacing::XS)
+                .into(),
+                container(
+                    text(format!("{elapsed_label} / {total_label}"))
+                        .font(MONO_FONT)
+                        .size(typography::CAPTION)
+                        .color(parse_hex(tokens.text_muted)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::End)
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::XS),
+        )
+}
+
+/// Pure playback gate: the capture's audio counts as playable only when
+/// its path is present AND either the inline player currently holds this
+/// capture's memo at that exact path or the file exists on disk. Drives
+/// the pinned voice memo player and the honest Overview audio cues so a
+/// missing WAV never renders a dead player (the player itself falls back
+/// to the same honest "Audio file unavailable" line).
+fn capture_audio_playable<'a>(state: &AppState, capture: &'a Capture) -> Option<&'a str> {
+    let path = capture.audio_path.as_deref()?;
+    let loaded = state.audio_playback.path.as_deref() == Some(path)
+        && state.audio_playback.capture_id.as_deref() == Some(capture.id.as_str());
+    (loaded || Path::new(path).exists()).then_some(path)
+}
+
+/// Pure band gate: a pinned band rides below the action bar only when at
+/// least one band exists (playable memo audio and/or the Overview | Ask
+/// switcher), so captures with neither never render a double divider.
+fn inspector_has_pinned_band(playable_audio: bool, ask_available: bool) -> bool {
+    playable_audio || ask_available
 }
 
 /// Parse a `[MM:SS]` / `[H:MM:SS]` marker line into `(stamp, remainder,
@@ -224,18 +254,20 @@ fn parse_marker_line(line: &str) -> Option<(String, String, u64)> {
 
 /// Render one body/transcript block: lines headed by a `[MM:SS]` stamp
 /// become a clickable seek chip (emitting `AudioSeekToMs`) plus the rest of
-/// the line; every other line renders as plain text. Captures without audio
-/// keep every line plain — a seek chip with nowhere to seek would lie.
-/// Used for the transcript block; the capture body renders through
-/// [`body_marker_pills`] + [`body_without_marker_lines`] instead (slice 4).
+/// the line; every other line renders as plain text. Captures without
+/// playable audio keep every line plain — a seek chip with nowhere to seek
+/// would lie. Used for the transcript block; the capture body renders
+/// through [`body_marker_pills`] + [`body_without_marker_lines`] instead
+/// (slice 4).
 fn marker_button_lines(
     mode: ThemeMode,
     capture: &Capture,
     body: &str,
     size: f32,
+    playable: bool,
 ) -> Column<'static, AppMessage> {
     let tokens = tokens_for(mode);
-    let seekable = capture.audio_path.is_some();
+    let seekable = playable;
     let mut column = Column::new().spacing(spacing::XS).width(Length::Fill);
     for line in body.lines() {
         let line = line.trim();
@@ -254,6 +286,7 @@ fn marker_button_lines(
                             AppMessage::Capture(CaptureMessage::AudioSeekToMs {
                                 capture_id: capture.id.clone(),
                                 position_ms,
+                                auto_play: false,
                             }),
                         ),
                         text(rest)
@@ -280,46 +313,140 @@ fn marker_button_lines(
     column
 }
 
-/// The body's `[MM:SS]` seek pills (Tape Mode slice 4, mobile inspector
-/// parity): `Some` only when the capture is seekable (audio present — a
+/// The body's `[MM:SS]` markers (Tape Mode slice 4, mobile inspector
+/// parity): `Some` only when the capture is seekable (playable audio — a
 /// seek chip with nowhere to seek would lie) and its body carries at least
-/// one marker line. Bare `[MM:SS]` stamps and legacy `[MM:SS] label` lines
-/// both ride as time-only pills; tapping one seeks the loaded memo or
-/// opens it at the marker position. Twin stamps in the same formatted
-/// second collapse to the first via [`dedup_body_markers`].
+/// one marker line. Each marker rides as a `[MM:SS]` / `[MM:SS] label`
+/// seek-only pill (tapping never auto-plays) plus a label affordance that
+/// arms the inline relabel editor — labeled markers keep the tappable
+/// text label, bare stamps get a muted edit icon — so every marker, bare
+/// or labeled, can arm the editor; twin stamps in the same formatted
+/// second collapse to the first via [`dedup_body_markers`]. When the armed
+/// marker belongs to this capture, the inline editor (draft input +
+/// Save/Cancel) renders under the pill row.
 fn body_marker_pills(
     mode: ThemeMode,
+    pack: IconPack,
     capture: &Capture,
     body: &str,
     segments: &[crate::app::TapeSegmentData],
+    marker_edit: &crate::app::MarkerEditState,
+    playable: bool,
 ) -> Option<Element<'static, AppMessage>> {
-    capture.audio_path.as_ref()?;
-    let pills: Vec<Element<'static, AppMessage>> = dedup_body_markers(body)
-        .into_iter()
-        .map(|(stamp, rest, position_ms)| {
-            let resolved_ms =
-                crate::app::resolve_marker_seek_ms(position_ms, !rest.is_empty(), segments);
-            clickable_chip(
-                mode,
-                stamp,
-                false,
-                AppMessage::Capture(CaptureMessage::AudioSeekToMs {
-                    capture_id: capture.id.clone(),
-                    position_ms: resolved_ms,
-                }),
+    if !playable {
+        return None;
+    }
+    let mut pills: Vec<Element<'static, AppMessage>> = Vec::new();
+    for (stamp, rest, position_ms) in dedup_body_markers(body) {
+        let resolved_ms =
+            crate::app::resolve_marker_seek_ms(position_ms, !rest.is_empty(), segments);
+        let seek = AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+            capture_id: capture.id.clone(),
+            position_ms: resolved_ms,
+            auto_play: false,
+        });
+        let is_editing_this = marker_edit.editing_capture_id.as_deref()
+            == Some(capture.id.as_str())
+            && marker_edit.editing_marker_ms == position_ms;
+        let mut row: Row<'static, AppMessage> =
+            Row::new().spacing(spacing::XS).align_y(Alignment::Center);
+        row = row.push(clickable_chip(mode, stamp, is_editing_this, seek));
+        if !rest.is_empty() {
+            let label: Element<'static, AppMessage> = button(
+                text(rest.clone())
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens_for(mode).text_secondary)),
             )
-        })
-        .collect();
+            .padding([0.0, spacing::XS])
+            .width(Length::Shrink)
+            .style(styles::list_row_button_style(mode, false))
+            .on_press(AppMessage::Capture(CaptureMessage::StartEditMarker {
+                capture_id: capture.id.clone(),
+                marker_ms: position_ms,
+            }))
+            .into();
+            row = row.push(label);
+        } else {
+            // Bare `[MM:SS]` stamp: the muted edit icon arms the inline
+            // label editor with an empty draft (a save of an empty draft
+            // clears the label back to a bare stamp).
+            row = row.push(button_with_tooltip(
+                mode,
+                button(svg_icon(
+                    pack,
+                    UiIcon::Edit,
+                    false,
+                    12.0,
+                    parse_hex(tokens_for(mode).text_muted),
+                ))
+                .padding([2.0, spacing::XS])
+                .width(Length::Shrink)
+                .style(styles::list_row_button_style(mode, is_editing_this))
+                .on_press(AppMessage::Capture(CaptureMessage::StartEditMarker {
+                    capture_id: capture.id.clone(),
+                    marker_ms: position_ms,
+                }))
+                .into(),
+                "Label marker",
+            ));
+        }
+        pills.push(row.into());
+    }
     if pills.is_empty() {
         return None;
     }
-    Some(
+    let mut column = Column::new().spacing(spacing::XS).width(Length::Fill).push(
         Row::with_children(pills)
-            .spacing(spacing::XS)
+            .spacing(spacing::SM)
             .wrap()
-            .vertical_spacing(spacing::XS)
-            .into(),
-    )
+            .vertical_spacing(spacing::XS),
+    );
+    if marker_edit.editing_capture_id.as_deref() == Some(capture.id.as_str()) {
+        column = column.push(marker_label_editor(mode, marker_edit));
+    }
+    Some(column.into())
+}
+
+/// Inline marker-label editor under the pill row: draft input (Enter
+/// saves) and Save (Primary, always enabled — saving an empty draft
+/// clears the label back to a bare stamp, matching Enter) plus Cancel.
+/// Saving rewrites only the matched marker line's label through the core
+/// `update_marker_label_in_body` contract (ADR-0111 Invariant 1).
+fn marker_label_editor(
+    mode: ThemeMode,
+    marker_edit: &crate::app::MarkerEditState,
+) -> Column<'static, AppMessage> {
+    let save = Some(AppMessage::Capture(CaptureMessage::SaveMarkerLabel));
+    Column::new()
+        .spacing(spacing::XS)
+        .width(Length::Fill)
+        .push(
+            text_input("Label for this marker", &marker_edit.draft)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .padding([spacing::XS, spacing::SM])
+                .style(styles::input_style(mode))
+                .on_input(|val| AppMessage::Capture(CaptureMessage::MarkerLabelDraftChanged(val)))
+                .on_submit(AppMessage::Capture(CaptureMessage::SaveMarkerLabel))
+                .width(Length::Fill),
+        )
+        .push(
+            owned_row(vec![
+                Space::new().width(Length::Fill).into(),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    Some(AppMessage::Capture(CaptureMessage::CancelMarkerLabel)),
+                )
+                .into(),
+                action_button(mode, ButtonVariant::Primary, "Save", save).into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM)
+            .width(Length::Fill),
+        )
 }
 
 /// Display-only marker dedup (mobile `inspectorDisplayMarkers` parity):
@@ -561,7 +688,7 @@ fn tape_clusters(segments: &[crate::app::TapeSegmentData]) -> Vec<(u32, String)>
 }
 
 /// Wrapped speaker chip strip + conditional actions panel for tape captures:
-/// "Rename for this tape", "Remember this voice", and "Merge with another
+/// "Rename for this tape", "Save voice", and "Merge with another
 /// speaker" (mobile `CaptureInspector.kt` speaker menu parity).
 fn speaker_chip_strip<'a>(
     mode: ThemeMode,
@@ -627,18 +754,23 @@ fn format_tape_ask_stamp(ms: u64) -> String {
 }
 
 /// Resolve a cited timestamp to `Speaker · MM:SS` when matched to a real
-/// `tape_segments` turn (exact span or closest start within 2,000 ms), else
-/// plain `MM:SS`.
+/// `tape_segments` turn, else plain `MM:SS`. Priority: (1) the segment whose
+/// *start second* equals the cited second — a `12_000` ms cite belongs to
+/// the speaker starting in that second, never the previous segment merely
+/// ending there; (2) half-open containment `[start, end)`; (3) closest
+/// segment start within 2,000 ms.
 fn tape_citation_chip_label(ms: u64, segments: &[crate::app::TapeSegmentData]) -> String {
-    let exact = segments
+    let start_second = segments
         .iter()
-        .find(|seg| ms >= seg.start_ms && ms <= seg.end_ms);
-    let matched = exact.or_else(|| {
-        segments
-            .iter()
-            .filter(|seg| seg.start_ms.abs_diff(ms) <= 2_000)
-            .min_by_key(|seg| seg.start_ms.abs_diff(ms))
-    });
+        .find(|seg| seg.start_ms / 1_000 == ms / 1_000);
+    let contained = segments
+        .iter()
+        .find(|seg| ms >= seg.start_ms && ms < seg.end_ms);
+    let closest = segments
+        .iter()
+        .filter(|seg| seg.start_ms.abs_diff(ms) <= 2_000)
+        .min_by_key(|seg| seg.start_ms.abs_diff(ms));
+    let matched = start_second.or(contained).or(closest);
     let stamp = format_tape_ask_stamp(ms);
     match matched.map(|seg| seg.speaker_label.trim()) {
         Some(speaker) if !speaker.is_empty() => format!("{speaker} · {stamp}"),
@@ -646,14 +778,149 @@ fn tape_citation_chip_label(ms: u64, segments: &[crate::app::TapeSegmentData]) -
     }
 }
 
-/// Expanded inline "Ask this tape" panel (ADR-0012 Slice 2).
-fn tape_ask_panel<'a>(
+/// The dedicated "Ask" inspector tab (ADR-0012 Slice 2 Option A): the
+/// grounded Q&A conversation in minimal chat grammar — right-aligned user
+/// bubbles above frameless assistant replies, a `Thinking…` line under the
+/// pending question while a request is in flight, a calm idle prompt while
+/// the tape has no history yet, a single-row horizontal citation rail over
+/// the latest answer (seek chips only when the memo audio is playable), an
+/// honest error line, and the question input bar pinned at the bottom below
+/// a divider. No "Open in Ask Vault" — Desktop has no separate full-screen
+/// Ask Vault tab.
+fn tape_ask_tab<'a>(
     mode: ThemeMode,
     state: &'a AppState,
     capture: &'a Capture,
+    playable: bool,
 ) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
-    let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
+    let mut history = Column::new().spacing(spacing::MD).width(Length::Fill);
+    // Calm idle prompt while the tape has no turns, live request, answer,
+    // or error yet.
+    if state.tape_ask.turns.is_empty()
+        && !state.tape_ask.busy
+        && state.tape_ask.answer.is_none()
+        && state.tape_ask.error.is_none()
+    {
+        history = history.push(
+            text("Ask anything about this recording. Answers stay completely offline.")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .width(Length::Fill),
+        );
+    }
+    // Turns history: every completed `(question, answer)` pair, oldest
+    // first (capped at 3 by the handler) — the question rides as a user
+    // bubble above the frameless answer.
+    for (question, answer) in &state.tape_ask.turns {
+        history = history.push(
+            Column::new()
+                .spacing(spacing::XS)
+                .width(Length::Fill)
+                .push(ask_user_bubble(mode, question.clone()))
+                .push(
+                    text(answer.clone())
+                        .font(UI_FONT)
+                        .size(typography::SMALL)
+                        .color(parse_hex(tokens.text_primary))
+                        .width(Length::Fill),
+                ),
+        );
+    }
+    // Live in-flight turn: the pending question bubble plus the
+    // left-aligned `Thinking…` line ride one spacing::XS column (matching
+    // the completed turns' intra-turn gap).
+    if state.tape_ask.busy {
+        let mut live = Column::new().spacing(spacing::XS).width(Length::Fill);
+        if let Some(question) = state
+            .tape_ask
+            .pending_question
+            .as_deref()
+            .filter(|q| !q.trim().is_empty())
+        {
+            live = live.push(ask_user_bubble(mode, question.to_owned()));
+        }
+        live = live.push(
+            text("Thinking…")
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_muted)),
+        );
+        history = history.push(live);
+    }
+    if let Some(answer) = state.tape_ask.answer.as_deref() {
+        // Skip re-rendering the latest answer when it already rides the
+        // turns history (the common settled path).
+        let in_history = state
+            .tape_ask
+            .turns
+            .last()
+            .is_some_and(|(_, last)| last == answer);
+        if !in_history {
+            history = history.push(
+                text(answer)
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+            );
+        }
+        if !state.tape_ask.cited_timestamps_ms.is_empty() {
+            let segments = state
+                .tape_segments
+                .get(&capture.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let chips: Vec<Element<'a, AppMessage>> = state
+                .tape_ask
+                .cited_timestamps_ms
+                .iter()
+                .map(|&ms| {
+                    let label = tape_citation_chip_label(ms, segments);
+                    if playable {
+                        clickable_chip(
+                            mode,
+                            label,
+                            false,
+                            AppMessage::Capture(CaptureMessage::AudioSeekToMs {
+                                capture_id: capture.id.clone(),
+                                position_ms: ms,
+                                auto_play: false,
+                            }),
+                        )
+                    } else {
+                        text(label)
+                            .font(MONO_FONT)
+                            .size(typography::CAPTION)
+                            .color(parse_hex(tokens.text_muted))
+                            .into()
+                    }
+                })
+                .collect();
+            history = history.push(
+                scrollable(
+                    Row::with_children(chips)
+                        .spacing(spacing::XS)
+                        .align_y(Alignment::Center),
+                )
+                .direction(ScrollDirection::Horizontal(styles::thin_scrollbar()))
+                .style(styles::scrollable_style(mode))
+                .width(Length::Fill),
+            );
+        }
+    }
+    if let Some(err) = state.tape_ask.error.as_deref() {
+        history = history.push(
+            text(err)
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.error))
+                .width(Length::Fill),
+        );
+    }
+    // Question input bar: draft input + Ask/Stop, with Clear once a turn
+    // exists.
     let action_btn = if state.tape_ask.busy {
         action_button(
             mode,
@@ -691,76 +958,28 @@ fn tape_ask_panel<'a>(
             Some(AppMessage::Capture(CaptureMessage::ClearTapeAsk)),
         ));
     }
-    col = col.push(controls);
-    if state.tape_ask.busy {
-        col = col.push(
-            text("Thinking…")
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.text_muted)),
-        );
-    }
-    if let Some(answer) = state.tape_ask.answer.as_deref() {
-        col = col.push(
-            text(answer)
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_primary))
+    Column::new()
+        .spacing(0.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(
+            scrollable(container(history).padding(spacing::MD).width(Length::Fill))
+                .direction(ScrollDirection::Vertical(styles::thin_scrollbar()))
+                .style(styles::scrollable_style(mode))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .push(divider_subtle(mode))
+        .push(
+            container(controls)
+                .padding([spacing::SM, spacing::MD])
                 .width(Length::Fill),
-        );
-        if !state.tape_ask.cited_timestamps_ms.is_empty() {
-            let segments = state
-                .tape_segments
-                .get(&capture.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let chips: Vec<Element<'a, AppMessage>> = state
-                .tape_ask
-                .cited_timestamps_ms
-                .iter()
-                .map(|&ms| {
-                    let label = tape_citation_chip_label(ms, segments);
-                    if capture.audio_path.is_some() {
-                        clickable_chip(
-                            mode,
-                            label,
-                            false,
-                            AppMessage::Capture(CaptureMessage::AudioSeekToMs {
-                                capture_id: capture.id.clone(),
-                                position_ms: ms,
-                            }),
-                        )
-                    } else {
-                        text(label)
-                            .font(MONO_FONT)
-                            .size(typography::CAPTION)
-                            .color(parse_hex(tokens.text_muted))
-                            .into()
-                    }
-                })
-                .collect();
-            col = col.push(
-                Row::with_children(chips)
-                    .spacing(spacing::XS)
-                    .wrap()
-                    .vertical_spacing(spacing::XS),
-            );
-        }
-    }
-    if let Some(err) = state.tape_ask.error.as_deref() {
-        col = col.push(
-            text(err)
-                .font(MONO_FONT)
-                .size(typography::CAPTION)
-                .color(parse_hex(tokens.error))
-                .width(Length::Fill),
-        );
-    }
-    col.into()
+        )
+        .into()
 }
 
 /// The actions panel under the selected chip: tape-local rename input,
-/// "Remember this voice" (needs local tape audio), merge targets, honest
+/// "Save voice" (needs local tape audio), merge targets, honest
 /// busy/error lines.
 fn speaker_actions<'a>(
     mode: ThemeMode,
@@ -771,7 +990,7 @@ fn speaker_actions<'a>(
 ) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
     let mut col = Column::new().spacing(spacing::SM).width(Length::Fill);
-    let input = text_input("Speaker name", &state.speaker_rename_draft)
+    let input = text_input("Name for this speaker", &state.speaker_rename_draft)
         .on_input(AppMessage::SpeakerRenameDraftChanged)
         .on_submit(AppMessage::CommitSpeakerRename)
         .font(UI_FONT)
@@ -789,13 +1008,7 @@ fn speaker_actions<'a>(
     col = col.push(
         Row::with_children(vec![
             action_button(mode, ButtonVariant::Primary, "Save name", save_msg).into(),
-            action_button(
-                mode,
-                ButtonVariant::Secondary,
-                "Remember this voice",
-                remember_msg,
-            )
-            .into(),
+            action_button(mode, ButtonVariant::Secondary, "Save voice", remember_msg).into(),
         ])
         .spacing(spacing::SM)
         .align_y(Alignment::Center)
@@ -844,11 +1057,56 @@ fn speaker_actions<'a>(
             text(error.clone())
                 .font(UI_FONT)
                 .size(typography::SMALL)
-                .color(parse_hex(tokens.accent_ink))
+                .color(parse_hex(tokens.error))
                 .width(Length::Fill),
         );
     }
     col.into()
+}
+
+/// One segment pill inside the stadium Overview | Ask capsule track
+/// ([`styles::segmented_capsule_item_style`]) — compact height, shared
+/// semibold-small grammar, pack-independent text ink from the style.
+fn capsule_segment(
+    mode: ThemeMode,
+    label: &'static str,
+    selected: bool,
+    on_press: AppMessage,
+) -> Element<'static, AppMessage> {
+    button(
+        text(label)
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SMD])
+    .style(styles::segmented_capsule_item_style(mode, selected))
+    .on_press(on_press)
+    .into()
+}
+
+/// Option A minimal chat grammar: the user's question rides as a
+/// right-aligned monochrome bubble (padded [`styles::boxed_list_style`]
+/// container, `240.0` max width) balanced by a leading fill space against
+/// the assistant's frameless reply below.
+fn ask_user_bubble<'a>(mode: ThemeMode, question: String) -> Element<'a, AppMessage> {
+    Row::with_children(vec![
+        Space::new().width(Length::Fill).into(),
+        container(
+            text(question)
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens_for(mode).text_primary)),
+        )
+        .padding([spacing::XS, spacing::SM])
+        .max_width(240.0)
+        .style(styles::boxed_list_style(mode))
+        .into(),
+    ])
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// The inspector body with spring-animated linked-task checkboxes driven by
@@ -862,6 +1120,10 @@ pub fn inspector_with_motion<'a>(
     let mode = state.theme;
     let pack = state.icon_pack;
     let tokens = tokens_for(mode);
+    // Single playability probe per render (the inspector re-renders at frame
+    // rate during playback): the pinned band, the Overview audio cues, and
+    // the trailing divider gate all share it.
+    let playable_audio = capture_audio_playable(state, capture);
     let editing = state.inline_edit.editing_capture_id.as_deref() == Some(capture.id.as_str());
     let title_text = display_capture_title(&capture.title);
 
@@ -1113,7 +1375,15 @@ pub fn inspector_with_motion<'a>(
                 .get(&capture.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if let Some(pills) = body_marker_pills(mode, capture, body_text, marker_segments) {
+            if let Some(pills) = body_marker_pills(
+                mode,
+                pack,
+                capture,
+                body_text,
+                marker_segments,
+                &state.marker_edit,
+                playable_audio.is_some(),
+            ) {
                 original_body = original_body.push(
                     text("Markers")
                         .font(UI_FONT_SEMIBOLD)
@@ -1143,8 +1413,8 @@ pub fn inspector_with_motion<'a>(
         }
         // Speaker chip strip (ADR-0011 Slice 3, mobile `CaptureInspector.kt`
         // parity): one chip per unique cluster on this tape; tapping opens
-        // the actions panel (tape-local rename, "Remember this voice", merge
-        // with another speaker). Segments load lazily on selection.
+        // the actions panel (tape-local rename, "Save voice", merge with
+        // another speaker). Segments load lazily on selection.
         if is_tape_capture(capture)
             && state
                 .tape_segments
@@ -1153,54 +1423,6 @@ pub fn inspector_with_motion<'a>(
         {
             original_body = original_body.push(divider_subtle(mode));
             original_body = original_body.push(speaker_chip_strip(mode, state, capture));
-        }
-        // Inline "Ask this tape" (ADR-0012 Slice 2, mobile parity): shown on
-        // Tape captures with spoken content, collapsed by default between
-        // Speakers and Show transcript.
-        let has_spoken_content = state
-            .tape_segments
-            .get(&capture.id)
-            .is_some_and(|segments| !segments.is_empty())
-            || capture
-                .transcript
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty());
-        if is_tape_capture(capture) && has_spoken_content {
-            original_body = original_body.push(divider_subtle(mode));
-            let ask_expanded = state.tape_ask.expanded;
-            original_body = original_body.push(
-                button(
-                    owned_row(vec![
-                        text("Ask this tape")
-                            .font(UI_FONT_SEMIBOLD)
-                            .size(typography::SMALL)
-                            .color(parse_hex(tokens.text_primary))
-                            .width(Length::Fill)
-                            .into(),
-                        svg_icon(
-                            pack,
-                            if ask_expanded {
-                                UiIcon::ChevronDown
-                            } else {
-                                UiIcon::ChevronRight
-                            },
-                            false,
-                            14.0,
-                            parse_hex(tokens.text_muted),
-                        ),
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(spacing::XS)
-                    .width(Length::Fill),
-                )
-                .padding([spacing::XS, spacing::SM])
-                .width(Length::Fill)
-                .style(styles::list_row_button_style(mode, false))
-                .on_press(AppMessage::Capture(CaptureMessage::ToggleTapeAsk)),
-            );
-            if ask_expanded {
-                original_body = original_body.push(tape_ask_panel(mode, state, capture));
-            }
         }
         if let Some(transcript) = capture.transcript.as_deref()
             && !transcript.trim().is_empty()
@@ -1252,11 +1474,12 @@ pub fn inspector_with_motion<'a>(
                     capture,
                     transcript.trim(),
                     typography::SMALL,
+                    playable_audio.is_some(),
                 ));
             }
         }
         if let Some(duration) = &capture.audio_duration {
-            let cue = if capture.audio_path.is_some() {
+            let cue = if playable_audio.is_some() {
                 format!("{duration} voice memo · saved locally")
             } else {
                 format!("{duration} voice memo · audio unavailable")
@@ -1269,8 +1492,19 @@ pub fn inspector_with_motion<'a>(
                     .width(Length::Fill),
             );
         }
-        if let Some(path) = &capture.audio_path {
-            original_body = original_body.push(voice_memo_player(mode, pack, state, capture, path));
+        // No duration cue to carry the honesty line: a stored audio path
+        // whose file is gone (and not loaded) gets a quiet caption.
+        if capture.audio_duration.is_none()
+            && capture.audio_path.is_some()
+            && playable_audio.is_none()
+        {
+            original_body = original_body.push(
+                text("Audio file unavailable")
+                    .font(MONO_FONT)
+                    .size(typography::CAPTION)
+                    .color(parse_hex(tokens.text_muted))
+                    .width(Length::Fill),
+            );
         }
         if let Some(trigger) = image_preview_trigger(capture)
             && let Some(handle) = capture
@@ -1627,12 +1861,77 @@ pub fn inspector_with_motion<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
+    // Option A layout (ADR-0012 Slice 2): the voice memo player is pinned
+    // below the action bar, and Tape captures with spoken content get an
+    // Overview | Ask segment switcher — the Ask segment swaps the scroll
+    // body for the dedicated grounded Q&A tab.
+    let has_spoken_content = state
+        .tape_segments
+        .get(&capture.id)
+        .is_some_and(|segments| !segments.is_empty())
+        || capture
+            .transcript
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+    let ask_available = is_tape_capture(capture) && has_spoken_content;
+    let active_tab = if ask_available {
+        state.inspector_tab
+    } else {
+        InspectorTab::Overview
+    };
     let mut shell = column![header].spacing(0.0);
     if !editing {
         shell = shell.push(action_bar).push(divider_subtle(mode));
+        let pinned_audio = playable_audio;
+        if let Some(path) = pinned_audio {
+            shell = shell.push(
+                container(voice_memo_player(mode, pack, state, capture, path))
+                    .padding([spacing::SM, spacing::MD])
+                    .width(Length::Fill),
+            );
+        }
+        if ask_available {
+            shell = shell.push(
+                container(
+                    container(
+                        owned_row(vec![
+                            capsule_segment(
+                                mode,
+                                "Overview",
+                                active_tab == InspectorTab::Overview,
+                                AppMessage::Capture(CaptureMessage::SelectInspectorTab(
+                                    InspectorTab::Overview,
+                                )),
+                            ),
+                            capsule_segment(
+                                mode,
+                                "Ask",
+                                active_tab == InspectorTab::Ask,
+                                AppMessage::Capture(CaptureMessage::SelectInspectorTab(
+                                    InspectorTab::Ask,
+                                )),
+                            ),
+                        ])
+                        .spacing(spacing::XS)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(spacing::XS)
+                    .style(styles::segmented_capsule_track_style(mode)),
+                )
+                .padding([spacing::SM, spacing::MD])
+                .width(Length::Fill),
+            );
+        }
+        if inspector_has_pinned_band(pinned_audio.is_some(), ask_available) {
+            shell = shell.push(divider_subtle(mode));
+        }
     }
+    let body: Element<'a, AppMessage> = match active_tab {
+        InspectorTab::Overview => scroll.into(),
+        InspectorTab::Ask => tape_ask_tab(mode, state, capture, playable_audio.is_some()),
+    };
     shell
-        .push(scroll)
+        .push(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

@@ -218,13 +218,20 @@ byte-compatible.
   body line, then `"Tape"` — never a bare `[MM:SS]` stamp. A calm toast
   ("Local Tape processing fell back — kept transcript and markers.")
   reports the fallback; a completed pass stays quiet. In the inspector, the take's markers ride above the plain body
-  as clickable seek pills (raw marker lines stripped from the display,
-  saved verbatim; twin stamps in one formatted second collapse to the
-  first) and the transcript hides behind a collapsed-by-default
-  `Show transcript` disclosure whose seek buttons appear only expanded.
-  Diarized tapes add a wrapped `Speakers` chip strip above the disclosure:
-  tapping a chip opens tape-local actions — rename for this tape, remember
-  this voice (saves a linked voice profile from the cluster's audio), and
+  as seek-only `[MM:SS]` pills (tapping never auto-plays; both bare and
+  labeled markers arm an inline relabel editor — labeled markers via the
+  tappable label, bare stamps via a muted edit affordance — and saving an
+  empty draft clears the label back to a bare stamp; raw marker lines
+  stripped from the display, saved verbatim; twin stamps in one formatted
+  second collapse to the first) and the transcript hides behind
+  a collapsed-by-default `Show transcript` disclosure whose seek buttons
+  appear only expanded. Tape captures with spoken content switch between
+  an `Overview` and a dedicated `Ask` tab through a stadium-capsule segment
+  switcher — the grounded tape Q&A in minimal chat grammar: right-aligned
+  question bubbles above frameless answers, a live `Thinking…` line, a calm
+  offline-only idle prompt, a single-row citation rail, and a pinned
+  question bar. Diarized tapes add a wrapped `Speakers` chip strip above the disclosure:
+  tapping a chip opens tape-local actions — save name, save voice (saves a linked voice profile from the cluster's audio), and
   merge with another speaker — each write re-materializing transcript and
   search index atomically. `Settings > Tape > Your voice` enrolls the user
   from recent voice notes (medoid consensus, honest enrolled/skipped counts)
