@@ -1080,7 +1080,7 @@ fn self_voice_enrollment_collects_non_tape_voice_notes_and_reports_counts() {
     let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
     assert!(state.self_voice_busy);
     assert!(fx.iter().any(|effect| match effect {
-        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }) => {
+        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates, .. }) => {
             candidates.len() == 1
                 && candidates[0].0 == "cap-voice-1"
                 && candidates[0].1 == "/tmp/note-1.wav"
@@ -1163,7 +1163,7 @@ fn self_voice_enrollment_collects_non_tape_voice_notes_and_reports_counts() {
     state.captures.push(with_audio);
     let fx = update_with_effects(&mut state, AppMessage::EnrollSelfVoice);
     assert!(fx.iter().any(|effect| match effect {
-        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates }) => {
+        AppEffect::Ai(AiEffect::AiEnrollSelfVoice { candidates, .. }) => {
             candidates.len() == 1
                 && candidates[0].0 == "cap-valid-late"
                 && candidates[0].1 == "/tmp/late.wav"
@@ -1241,7 +1241,7 @@ fn voice_sample_recorder_start_stop_length_check_and_enroll() {
     assert!(state.voice_sample.as_ref().unwrap().busy);
     assert!(fx.iter().any(|effect| matches!(
         effect,
-        AppEffect::Ai(AiEffect::AiEmbedVoiceSample { path }) if path == "/tmp/voice-sample-2.wav"
+        AppEffect::Ai(AiEffect::AiEmbedVoiceSample { path, .. }) if path == "/tmp/voice-sample-2.wav"
     )));
 
     // Extraction success: honest status + self-profile save (fresh id).
@@ -1286,4 +1286,142 @@ fn voice_sample_close_discards_live_recording_and_busy_panel_stays() {
     let fx = update_with_effects(&mut state, AppMessage::CloseVoiceSampleRecorder);
     assert!(state.voice_sample.as_ref().unwrap().busy);
     assert!(fx.is_empty());
+}
+
+// ---- Pass 1.7: speaker models custom ONNX config + readiness ----
+
+#[test]
+fn speaker_model_custom_mode_validates_resolves_and_guards_tape_toggle() {
+    let dir = std::env::temp_dir().join(format!(
+        "essencia-app-speaker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let seg = dir.join("seg.onnx");
+    let emb = dir.join("emb.onnx");
+    let bad = dir.join("bad.bin");
+    std::fs::write(&seg, b"seg-bytes").expect("write seg");
+    std::fs::write(&emb, b"emb-bytes").expect("write emb");
+    std::fs::write(&bad, b"bad").expect("write bad");
+
+    let mut state = boot();
+    state.tape_diarization_enabled = true;
+    let base = state.managed_ai.config.clone();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                custom_diarization_mode: DiarizationModelMode::Custom,
+                custom_diarization_seg_model: Some(seg.to_string_lossy().into_owned()),
+                custom_diarization_emb_model: Some(emb.to_string_lossy().into_owned()),
+                ..base
+            },
+        ))),
+    );
+    assert!(state.diarization_models_installed);
+    assert_eq!(state.diarization_error, None);
+    assert!(state.tape_diarization_enabled);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+    )));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })
+    )));
+
+    // A configured non-.onnx slot becomes an honest error and turns Identify
+    // speakers off (never silently using a broken file).
+    let base = state.managed_ai.config.clone();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                custom_diarization_seg_model: Some(bad.to_string_lossy().into_owned()),
+                ..base
+            },
+        ))),
+    );
+    assert!(!state.diarization_models_installed);
+    assert!(!state.tape_diarization_enabled);
+    assert!(
+        state
+            .diarization_error
+            .as_deref()
+            .is_some_and(|err| err.contains(".onnx")),
+        "expected .onnx validation error, got {:?}",
+        state.diarization_error
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::StoreSaveTapeDiarizationEnabled { enabled: false }
+    )));
+
+    // Draft path apply persists and re-resolves without per-keystroke I/O.
+    let base = state.managed_ai.config.clone();
+    update(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+            ManagedAiConfigData {
+                custom_diarization_seg_model: None,
+                custom_diarization_emb_model: Some(emb.to_string_lossy().into_owned()),
+                ..base
+            },
+        ))),
+    );
+    let draft = seg.to_string_lossy().into_owned();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCustomPathDraftEdited {
+            field: AiCustomPathField::CustomDiarizationSegModel,
+            value: draft.clone(),
+        }),
+    );
+    assert!(fx.is_empty());
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCustomPathDraftsApplied),
+    );
+    assert_eq!(
+        state
+            .managed_ai
+            .config
+            .custom_diarization_seg_model
+            .as_deref(),
+        Some(draft.as_str())
+    );
+    assert!(state.diarization_models_installed);
+    assert_eq!(state.diarization_error, None);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::StoreSaveManagedAiConfig { .. })
+    )));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })
+    )));
+
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn speaker_model_picker_filter_accepts_onnx_paths() {
+    let mut state = boot();
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::BrowseCustomModelFileRequested(
+            AiCustomPathField::CustomDiarizationEmbModel,
+        )),
+    );
+    assert_eq!(
+        state.managed_ai.browsing_custom_path,
+        Some(AiCustomPathField::CustomDiarizationEmbModel)
+    );
+    assert!(fx.contains(&AppEffect::Ai(AiEffect::PickCustomModelFile {
+        field: AiCustomPathField::CustomDiarizationEmbModel,
+    })));
 }

@@ -168,6 +168,40 @@ fn dividers_use_the_two_divider_tokens_only() {
 }
 
 #[test]
+fn edge_fade_style_is_token_derived_and_shadowless() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let theme = theme_for(mode);
+        for fade_on_left in [true, false] {
+            let style = edge_fade_style(mode, fade_on_left)(&theme);
+            assert_eq!(style.shadow, no_shadow());
+            assert_eq!(style.border.width, 0.0);
+            let Some(Background::Gradient(iced::gradient::Gradient::Linear(linear))) =
+                style.background
+            else {
+                panic!("edge fade must be a transparent-to-background gradient mask");
+            };
+            assert!((linear.angle.0 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+            assert!(linear.stops.iter().filter(|stop| stop.is_some()).count() == 2);
+            let ink = hex(tokens_for(mode).background);
+            let first = linear.stops[0]
+                .map(|stop| stop.color)
+                .unwrap_or(Color::TRANSPARENT);
+            let last = linear.stops[1]
+                .map(|stop| stop.color)
+                .unwrap_or(Color::TRANSPARENT);
+            if fade_on_left {
+                assert_eq!(first, ink);
+                assert_eq!(last.a, 0.0);
+            } else {
+                assert_eq!(first.a, 0.0);
+                assert_eq!(last, ink);
+            }
+        }
+    }
+    assert_eq!(EDGE_FADE_WIDTH, 24.0);
+}
+
+#[test]
 fn no_style_ever_carries_a_shadow() {
     let light = theme_for(ThemeMode::Light);
     assert_eq!(surface_panel(ThemeMode::Light)(&light).shadow, no_shadow());

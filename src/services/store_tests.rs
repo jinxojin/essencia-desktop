@@ -699,6 +699,9 @@ async fn managed_ai_preferences_round_trip_with_safe_defaults() {
     assert_eq!(fresh.ai_custom_llm_model, None);
     assert_eq!(fresh.ai_custom_mmproj_model, None);
     assert_eq!(fresh.ai_custom_whisper_model, None);
+    assert_eq!(fresh.ai_custom_diarization_mode, "built_in");
+    assert_eq!(fresh.ai_custom_diarization_seg_model, None);
+    assert_eq!(fresh.ai_custom_diarization_emb_model, None);
 
     let cfg = ManagedAiConfig {
         mode: AiRuntimeMode::External,
@@ -711,6 +714,9 @@ async fn managed_ai_preferences_round_trip_with_safe_defaults() {
         custom_llm_model: Some("/home/user/models/custom.gguf".to_owned()),
         custom_mmproj_model: None,
         custom_whisper_model: Some("/home/user/models/stt.bin".to_owned()),
+        custom_diarization_mode: crate::services::DiarizationModelMode::Custom,
+        custom_diarization_seg_model: Some("/models/seg.onnx".to_owned()),
+        custom_diarization_emb_model: Some("/models/emb.onnx".to_owned()),
     };
     store.save_managed_ai_config(&cfg).await.unwrap();
     let saved = store.load_preferences().await.unwrap();
@@ -729,6 +735,15 @@ async fn managed_ai_preferences_round_trip_with_safe_defaults() {
     assert_eq!(
         saved.ai_custom_whisper_model.as_deref(),
         Some("/home/user/models/stt.bin")
+    );
+    assert_eq!(saved.ai_custom_diarization_mode, "custom");
+    assert_eq!(
+        saved.ai_custom_diarization_seg_model.as_deref(),
+        Some("/models/seg.onnx")
+    );
+    assert_eq!(
+        saved.ai_custom_diarization_emb_model.as_deref(),
+        Some("/models/emb.onnx")
     );
     store.close().await;
 
@@ -843,6 +858,7 @@ async fn load_preferences_reads_single_settings_snapshot() {
         custom_llm_model: Some("/models/llm.gguf".to_owned()),
         custom_mmproj_model: Some("/models/mmproj.gguf".to_owned()),
         custom_whisper_model: Some("/models/stt.bin".to_owned()),
+        ..ManagedAiConfig::default()
     };
     store.save_managed_ai_config(&managed).await.unwrap();
 
@@ -898,6 +914,7 @@ async fn multi_key_preference_save_rolls_back_atomically() {
         custom_llm_model: Some("/tmp/llm.gguf".to_owned()),
         custom_mmproj_model: Some("/tmp/mmproj.gguf".to_owned()),
         custom_whisper_model: Some("/tmp/stt.bin".to_owned()),
+        ..ManagedAiConfig::default()
     };
     store.save_managed_ai_config(&baseline).await.unwrap();
     let before = store.load_preferences().await.unwrap();

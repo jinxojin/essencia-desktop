@@ -91,6 +91,7 @@ fn managed_snapshot_fixture() -> crate::app::ManagedAiSnapshot {
         ],
         custom_ready: false,
         diarization_models_installed: false,
+        diarization_builtin_installed: false,
     }
 }
 
@@ -448,6 +449,121 @@ fn reasoning_is_read_only_for_lite_and_editable_for_every_other_pack() {
         );
         let _ = settings(&state);
     }
+}
+
+#[test]
+fn speaker_custom_slot_status_is_honest_about_files_and_builtin_fallback() {
+    let dir = std::env::temp_dir().join(format!(
+        "essencia-speaker-slot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let onnx = dir.join("seg.onnx");
+    std::fs::write(&onnx, vec![0u8; 2_000_000]).expect("write onnx fixture");
+    let not_onnx = dir.join("seg.bin");
+    std::fs::write(&not_onnx, b"bin").expect("write wrong extension fixture");
+
+    assert_eq!(speaker_custom_slot_status(None, false), "Required");
+    assert_eq!(speaker_custom_slot_status(None, true), "Uses built-in");
+    assert_eq!(
+        speaker_custom_slot_status(Some("  "), true),
+        "Uses built-in"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(Some(&onnx.to_string_lossy()), false),
+        "seg.onnx · 2 MB"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(Some(&not_onnx.to_string_lossy()), false),
+        "seg.bin · not an .onnx file"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(Some(&dir.join("gone.onnx").to_string_lossy()), true),
+        "gone.onnx · missing"
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn settings_speaker_models_renders_custom_download_and_external_states() {
+    let dir = std::env::temp_dir().join(format!(
+        "essencia-speaker-ui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let seg = dir.join("seg.onnx");
+    let emb = dir.join("emb.onnx");
+    std::fs::write(&seg, b"onnx-seg").expect("write seg");
+    std::fs::write(&emb, b"onnx-emb").expect("write emb");
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let mut state = boot_with_theme(mode);
+        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+            snapshot: managed_snapshot_fixture(),
+        });
+        let _ = settings(&state);
+
+        // Built-in installed + speaker picker expanded + delete confirmation.
+        state.diarization_models_installed = true;
+        state.diarization_download_active = Some(("Speaker models".to_owned(), 0.42));
+        update(
+            &mut state,
+            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
+                LocalAiSection::SpeakerPicker,
+            )),
+        );
+        let _ = settings(&state);
+        state.diarization_download_active = None;
+        state.confirming_delete_diarization_models = true;
+        let _ = settings(&state);
+        state.confirming_delete_diarization_models = false;
+
+        // Custom mode with both custom paths + errors.
+        let base = state.managed_ai.config.clone();
+        update(
+            &mut state,
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                ManagedAiConfigData {
+                    custom_diarization_mode: DiarizationModelMode::Custom,
+                    custom_diarization_seg_model: Some(seg.to_string_lossy().into_owned()),
+                    custom_diarization_emb_model: Some(emb.to_string_lossy().into_owned()),
+                    ..base
+                },
+            ))),
+        );
+        let _ = settings(&state);
+        state.diarization_error = Some("Speaker embedding model must be .onnx".to_owned());
+        let _ = settings(&state);
+        state.diarization_error = None;
+
+        // External engine mode still shows the standalone Models speaker card.
+        let base = state.managed_ai.config.clone();
+        update(
+            &mut state,
+            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                ManagedAiConfigData {
+                    mode: AiRuntimeMode::External,
+                    ..base
+                },
+            ))),
+        );
+        let _ = settings(&state);
+        update(
+            &mut state,
+            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+        );
+        let _ = settings(&state);
+    }
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
 #[test]

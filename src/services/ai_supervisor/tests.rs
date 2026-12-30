@@ -1100,3 +1100,69 @@ async fn idle_watcher_holds_lock_across_expiry_decision_and_child_extraction() {
     assert!(st.llm_config.is_none());
     assert!(st.whisper_config.is_none());
 }
+
+#[test]
+fn resolve_diarization_paths_prefers_custom_and_falls_back_per_slot() {
+    let dir = unique_temp_dir("diarization-resolve");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("create models dir");
+    let (builtin_seg, builtin_emb) = diarization_model_paths(&models_dir);
+
+    let built_in_cfg = ManagedAiConfig::default();
+    assert_eq!(
+        resolve_diarization_model_paths(&built_in_cfg, &models_dir),
+        Ok(None),
+        "BuiltIn without downloaded models resolves to None"
+    );
+    std::fs::write(&builtin_seg, b"seg").expect("write builtin seg");
+    assert_eq!(
+        resolve_diarization_model_paths(&built_in_cfg, &models_dir),
+        Ok(None),
+        "BuiltIn requires the full pair"
+    );
+    std::fs::write(&builtin_emb, b"emb").expect("write builtin emb");
+    assert_eq!(
+        resolve_diarization_model_paths(&built_in_cfg, &models_dir),
+        Ok(Some((builtin_seg.clone(), builtin_emb.clone())))
+    );
+
+    let custom_seg = dir.join("my-seg.onnx");
+    let custom_emb = dir.join("my-emb.onnx");
+    std::fs::write(&custom_seg, b"custom-seg").expect("write custom seg");
+    std::fs::write(&custom_emb, b"custom-emb").expect("write custom emb");
+    let mut custom_cfg = ManagedAiConfig {
+        custom_diarization_mode: DiarizationModelMode::Custom,
+        custom_diarization_seg_model: Some(custom_seg.display().to_string()),
+        custom_diarization_emb_model: None,
+        ..ManagedAiConfig::default()
+    };
+    // Custom seg + built-in emb fallback.
+    assert_eq!(
+        resolve_diarization_model_paths(&custom_cfg, &models_dir),
+        Ok(Some((custom_seg.clone(), builtin_emb.clone())))
+    );
+    custom_cfg.custom_diarization_emb_model = Some(custom_emb.display().to_string());
+    assert_eq!(
+        resolve_diarization_model_paths(&custom_cfg, &models_dir),
+        Ok(Some((custom_seg.clone(), custom_emb.clone())))
+    );
+    // Configured wrong extension is an honest error, never a silent fallback.
+    let bad = dir.join("bad.bin");
+    std::fs::write(&bad, b"bad").expect("write bad");
+    let bad_cfg = ManagedAiConfig {
+        custom_diarization_seg_model: Some(bad.display().to_string()),
+        ..custom_cfg.clone()
+    };
+    let err = resolve_diarization_model_paths(&bad_cfg, &models_dir)
+        .expect_err("non-onnx custom configuration must fail");
+    assert!(err.contains(".onnx"), "{err}");
+    // Missing custom path is an error too.
+    let missing_cfg = ManagedAiConfig {
+        custom_diarization_emb_model: Some(dir.join("gone.onnx").display().to_string()),
+        ..custom_cfg
+    };
+    let err = resolve_diarization_model_paths(&missing_cfg, &models_dir)
+        .expect_err("missing custom model must fail");
+    assert!(err.contains("not found on disk"), "{err}");
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}

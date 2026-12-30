@@ -1662,7 +1662,7 @@ async fn tape_lecture_routing_uses_lecture_prompts_and_key_concepts_heading() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -1740,7 +1740,7 @@ async fn reprocess_reuses_a_stored_transcript_without_touching_whisper() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -1774,7 +1774,7 @@ async fn reprocess_reuses_a_stored_transcript_without_touching_whisper() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -1823,7 +1823,7 @@ async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -1886,7 +1886,7 @@ async fn tape_markers_inject_per_chunk_and_never_duplicate_into_reduce_or_summar
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -1964,7 +1964,7 @@ async fn tape_fallback_title_uses_first_sentence_not_a_bare_marker() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -2027,7 +2027,7 @@ async fn tape_reduce_parse_failure_retries_once_with_a_formatting_nudge() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -2124,7 +2124,7 @@ async fn tape_reduce_http_failure_never_retries() {
             progress: None,
             tape_kind_override: None,
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;
@@ -2173,7 +2173,7 @@ async fn tape_kind_override_skips_classifier_and_routes_directly() {
             progress: None,
             tape_kind_override: Some(TapeKind::Interview),
             tape_diarization_enabled: false,
-            diarization_models_dir: None,
+            diarization_model_paths: None,
             speaker_profiles: Vec::new(),
         })
         .await;

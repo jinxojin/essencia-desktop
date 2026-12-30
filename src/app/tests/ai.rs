@@ -1160,6 +1160,7 @@ fn managed_start_stop_and_delete_emit_ai_effects() {
                 presets: Vec::new(),
                 custom_ready: false,
                 diarization_models_installed: false,
+                diarization_builtin_installed: false,
             }),
         ))),
     );
