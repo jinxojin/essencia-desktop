@@ -504,7 +504,7 @@ fn speaker_custom_slot_status_is_honest_about_files_and_builtin_fallback() {
 
 #[test]
 fn manage_files_builtin_row_and_slot_copy_name_the_concrete_models() {
-    let source = include_str!("local_ai.rs");
+    let source = include_str!("local_models.rs");
     let card = &source[source
         .find("fn manage_files_card")
         .expect("manage_files_card present")
@@ -637,7 +637,7 @@ fn settings_speaker_models_renders_custom_download_and_external_states() {
 
 #[test]
 fn speaker_models_picker_never_deletes() {
-    let source = include_str!("local_ai.rs");
+    let source = include_str!("local_models.rs");
     // The picker sits directly above `manage_files_card`; slice its body so
     // the structural assertions stay scoped to the picker.
     let picker = &source[source
@@ -685,7 +685,7 @@ fn manage_files_totals_and_external_group() {
 
     // Manage model files renders in Built-in mode (Diagnostics & storage,
     // Bottom corners) and External mode (own `Model files` group, Both).
-    let source = include_str!("local_ai.rs");
+    let source = include_str!("local_models.rs");
     let section = &source[source
         .find("fn local_ai_section")
         .expect("local_ai_section present")

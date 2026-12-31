@@ -320,7 +320,7 @@ shared `speaker_profile_inline_row` inline controls (global
 
 ## Speaker models (Settings → Local AI, Pass 1.7)
 
-`local_ai::speaker_models_card` is an expandable row in the `Models` group
+`local_models::speaker_models_card` is an expandable row in the `Models` group
 (third after Text/Vision and Speech in Built-in mode; standalone `Models`
 group in External mode). Built-in option downloads the pinned Pyannote 3.0
 segmentation + WeSpeaker ResNet34-LM embedding ONNX pair with progress and
@@ -362,8 +362,9 @@ honest EmptyState, never fabricated pixels. Footer: caption small
 
 ## TapeRecorderOverlay (Tape Mode)
 
-`views::meeting_recorder::meeting_overlay` (the file keeps its Phase 1
-`Meeting*` name; user-facing copy reads **Tape**) floats above the modal
+`views::tape_recorder::meeting_overlay` (the `meeting_overlay` entry point
+and the `Meeting*` symbols keep their Phase 1 names until the v0.8.1
+identity cleanup; user-facing copy reads **Tape**) floats above the modal
 layer while `AppState::meeting.open` (`stack![modal_layer, meeting_overlay]`);
 the scrim never closes on backdrop click — an active take ends only via
 Save, the confirmed Discard, or the guarded `Esc`/× paths (app layer: past
@@ -476,7 +477,7 @@ width inside surface panels), so no single-row multi-column cramping:
   stay neutral icon buttons — never red.
 - The top action bar leads with the Local AI job button: **Stop**
   (Secondary, `Close` icon) while the capture is queued/processing,
-  **Process** (Secondary, `Brain` icon) otherwise, then Edit · Copy ·
+  **Process** (Secondary, `Engine` icon) otherwise, then Edit · Copy ·
   Share · Trash. Stop resets `ai_status` to idle immediately (persisted
   with a fresh HLC + sealed sync event), cooperatively cancels the worker,
   and the guarded AI commit discards late output for cancelled/trashed

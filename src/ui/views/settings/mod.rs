@@ -9,7 +9,7 @@
 mod about;
 mod appearance;
 mod hotkeys;
-mod local_ai;
+mod local_models;
 mod peer_sync;
 mod storage;
 mod tape;
@@ -88,7 +88,7 @@ fn busy_line<'a>(mode: ThemeMode, label: &'static str) -> Element<'a, AppMessage
 fn tab_icon(tab: SettingsTab) -> UiIcon {
     match tab {
         SettingsTab::Appearance => UiIcon::Appearance,
-        SettingsTab::LocalAi => UiIcon::Brain,
+        SettingsTab::LocalAi => UiIcon::Engine,
         SettingsTab::Hotkeys => UiIcon::Capture,
         SettingsTab::Tape => UiIcon::Microphone,
         SettingsTab::Storage => UiIcon::Floppy,
@@ -208,7 +208,7 @@ pub fn settings_with_motion_and_mascot<'a>(
 
     let active_content: Element<'a, AppMessage> = match active_tab {
         SettingsTab::Appearance => appearance::appearance_section(state, motion).into(),
-        SettingsTab::LocalAi => local_ai::local_ai_section(state),
+        SettingsTab::LocalAi => local_models::local_ai_section(state),
         SettingsTab::Hotkeys => hotkeys::hotkeys_section(state, mode),
         SettingsTab::Tape => tape::tape_section(state),
         SettingsTab::Storage => storage::local_storage_section(state),

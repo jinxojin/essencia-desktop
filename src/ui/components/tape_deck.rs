@@ -25,7 +25,7 @@ use iced::widget::svg::Handle as SvgHandle;
 use iced::widget::{Column, Row, Space, Stack, container, svg, text};
 use iced::{Alignment, Color, Element, Length};
 
-use crate::app::meeting::ease_out_cubic;
+use crate::app::tape::ease_out_cubic;
 use crate::app::{IconPack, ThemeMode};
 use crate::ui::components::controls::{ButtonVariant, svg_icon_button};
 use crate::ui::icons::UiIcon;

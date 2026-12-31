@@ -6,8 +6,8 @@ mod ai;
 mod backup;
 mod captures;
 mod hotkeys;
-mod meeting;
 mod peer_sync;
+mod tape;
 
 const MAX_NAV_HISTORY: usize = 64;
 
@@ -173,8 +173,8 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
     let mut effects = Vec::new();
     match message {
         AppMessage::Capture(message) => {
-            if meeting::is_meeting_message(&message) {
-                return meeting::update(state, message);
+            if tape::is_meeting_message(&message) {
+                return tape::update(state, message);
             }
             return captures::update(state, message);
         }
@@ -859,7 +859,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                     return effects;
                 }
                 if state.meeting.recording_active() {
-                    if state.meeting.elapsed_ms > meeting::MEETING_ESC_DISCARD_THRESHOLD_MS {
+                    if state.meeting.elapsed_ms > tape::MEETING_ESC_DISCARD_THRESHOLD_MS {
                         debug!("meeting close ignored: active recording protected");
                         return effects;
                     }

@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai;
 pub mod ai_catalog;
-pub mod ai_meeting;
 pub mod ai_supervisor;
+pub mod ai_tape;
 pub mod backup;
 pub mod blobs;
 pub mod core;
@@ -65,12 +65,12 @@ pub use ai_catalog::{
     GGUF_HEADER_WINDOW_BYTES, GgufKind, GgufProbe, classify_gguf_header, is_gguf_header,
     probe_gguf_header, probe_gguf_path,
 };
-pub use ai_meeting::TapeKind;
 pub use ai_supervisor::{
     AiRuntimeMode, AiSupervisor, EngineRunState, ManagedAiConfig, ManagedAiSnapshot,
     PresetStatusSummary, llama_server_args, port_from_base_url, resolve_diarization_model_paths,
     resolve_ngl, whisper_server_args,
 };
+pub use ai_tape::TapeKind;
 pub use backup::{
     BackupExportOptions, BackupExportSummary, BackupImportSummary, MEDIA_DIR,
     export_workspace_backup_with_media, import_backup_merge,

@@ -1804,5 +1804,5 @@ pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessag
 }
 
 #[cfg(test)]
-#[path = "local_ai_tests.rs"]
+#[path = "local_models_tests.rs"]
 mod tests;

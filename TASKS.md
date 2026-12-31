@@ -433,3 +433,22 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   (`docs/COMPONENTS.md`, `docs/PRODUCT.md`, `README.md`);
   `docs/assets/screen-inspector.png` shows an image capture whose layout
   is unchanged, so no retake needed.
+
+## v0.8.1 — Deferred symbol identity cleanup (files renamed 2026-12-31)
+
+The Safe File & Asset Identity Rename handout renamed files/modules and icons
+with zero behavioral change: `brain` → `engine` (icon SVGs + `UiIcon::Engine`),
+`services::ai_meeting` → `ai_tape`, `app::meeting` / `app::handlers::meeting` /
+`app::tests::meeting` → `tape`, `views::meeting_recorder` → `tape_recorder`,
+`settings::local_ai` → `local_models` (tests follow as `local_models_tests`).
+Symbol-level identity cleanup is deferred to v0.8.1 and intentionally NOT
+renamed here: `MEETING_TAG`, `MEETING_SINGLE_PASS_CHARS`,
+`MEETING_ESC_DISCARD_THRESHOLD_MS`, `MEETING_MARKER_PULSE_MS`,
+`is_meeting_message`, `assemble_meeting_summary`, `MeetingState`,
+`MeetingPhase`, `TapeKind::Meeting`, `EntityKind::SpaceEvent`,
+`SettingsTab::LocalAi`, `LocalAiSection`, `local_ai_section()`, the
+`AppState.meeting` / `meeting_recorder` fields, `MeetingRecorderHandle`, the
+`meeting_ami_*` bench fixtures, the `local_ai_stamp` /
+`unreachable_local_ai_*` / `smoke_local_ai_*` test names, and the stale
+`crate::services::ai_meeting` doc reference in the pinned
+`src/integrations/ai/llm.rs` (zero-diff file).

@@ -5,9 +5,9 @@ use chrono::{Duration, NaiveDateTime};
 
 mod ai;
 mod captures;
-mod meeting;
 mod peer_sync;
 mod settings;
+mod tape;
 
 #[test]
 fn boots_with_light_theme_and_honest_status() {

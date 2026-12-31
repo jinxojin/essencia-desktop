@@ -45,7 +45,7 @@ MOBILE_NAMES = (
     "appearance",
     "arrow_back",
     "arrow_forward",
-    "brain",
+    "engine",
     "calendar",
     "capture",
     "check",
@@ -198,7 +198,7 @@ GRIDS: dict[str, list[str]] = {
         "..#..####..",
         "...#####...",
     ],
-    "brain": [
+    "engine": [
         "..#..#..#..",
         ".#########.",
         "##.......##",

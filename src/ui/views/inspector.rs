@@ -1319,7 +1319,7 @@ pub fn inspector_with_motion<'a>(
         if processing {
             UiIcon::Close
         } else {
-            UiIcon::Brain
+            UiIcon::Engine
         },
         if processing { "Stop" } else { "Process" },
         ButtonVariant::Secondary,

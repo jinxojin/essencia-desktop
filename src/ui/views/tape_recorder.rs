@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use iced::widget::{Column, Container, Row, Space, container, text};
 use iced::{Alignment, Element, Length};
 
-use crate::app::meeting::{body_marker_stamps, format_marker_stamp};
+use crate::app::tape::{body_marker_stamps, format_marker_stamp};
 use crate::app::{AppMessage, AppState, CaptureMessage, IconPack, MeetingPhase, ThemeMode};
 use crate::ui::components::controls::{
     ButtonVariant, action_button_fill, compact_action_button, label_for_input, svg_icon_button,

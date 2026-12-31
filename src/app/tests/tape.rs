@@ -5,7 +5,7 @@
 //! compatibility.
 
 use super::*;
-use crate::services::ai_meeting::TAPE_TAG;
+use crate::services::ai_tape::TAPE_TAG;
 
 /// A session with a live recording `elapsed_ms` deep.
 fn recording_state(elapsed_ms: u64) -> AppState {
@@ -490,7 +490,7 @@ fn marker_seek_opens_at_position_or_seeks_the_loaded_player() {
 
 #[test]
 fn velocity_ramps_mirror_the_mobile_lock() {
-    use crate::app::meeting::{TAPE_COAST_STOP_MS, TAPE_SPIN_UP_MS, tape_velocity_at};
+    use crate::app::tape::{TAPE_COAST_STOP_MS, TAPE_SPIN_UP_MS, tape_velocity_at};
     // Spin-up 0→1 over 180ms, coast 1→0 over 250ms (ease-out cubic).
     assert_eq!(tape_velocity_at(0.0, TAPE_SPIN_UP_MS, 0.0, 1.0), 0.0);
     assert_eq!(
@@ -519,7 +519,7 @@ fn velocity_ramps_mirror_the_mobile_lock() {
 
 #[test]
 fn reel_physics_spin_up_is_26_rpm_with_asymmetric_takeup() {
-    use crate::app::meeting::{
+    use crate::app::tape::{
         TAPE_SUPPLY_DEG_PER_SEC, TAPE_TAKEUP_DEG_PER_SEC, TAPE_TAKEUP_MULTIPLIER,
     };
     // 26 RPM supply (156°/s ÷ 6 = RPM), 1.12x take-up (174.72°/s).

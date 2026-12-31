@@ -47,7 +47,7 @@ use essencia_core::diarization::{
     cosine_similarity, format_attributed_transcript, match_clusters_to_profiles,
 };
 
-/// Key-section headings [`essencia::services::ai_meeting::assemble_meeting_summary`]
+/// Key-section headings [`essencia::services::ai_tape::assemble_meeting_summary`]
 /// emits per tape kind — a summary missing all of them never reached the
 /// section assembly stage.
 const KEY_SECTION_HEADINGS: [&str; 4] = [

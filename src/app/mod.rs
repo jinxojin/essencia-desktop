@@ -12,10 +12,10 @@ pub mod for_you;
 pub mod handlers;
 pub mod ipc_runtime;
 pub mod lan_listener;
-pub mod meeting;
 pub mod queries;
 pub mod reminders;
 pub mod store_runtime;
+pub mod tape;
 
 pub use ipc_runtime::{
     IpcServer, TriggerCommand, default_ipc_socket_path, send_trigger, trigger_to_app_message,
@@ -73,7 +73,7 @@ pub use reminders::{
 };
 pub use store_runtime::StoreRuntime;
 
-pub use meeting::{MeetingPhase, MeetingState};
+pub use tape::{MeetingPhase, MeetingState};
 // Managed-AI vocabulary re-exported for Layer 2: the Settings Hardware &
 // Model Manager (Milestone C3) dispatches preset/download messages whose
 // payloads are these service enums, without importing `crate::services`.
@@ -2815,7 +2815,7 @@ fn cancel_inline_edit(state: &mut AppState) {
 
 /// The label of the first `[MM:SS]` / `[H:MM:SS]` marker line whose stamp
 /// parses to `marker_ms` (trimmed; empty for bare stamps), or `""` when no
-/// line matches. Same stamp grammar as [`crate::app::meeting::
+/// line matches. Same stamp grammar as [`crate::app::tape::
 /// body_marker_stamps`] — used to seed the inline marker-label editor.
 fn marker_label_at(body: &str, marker_ms: u64) -> String {
     for line in body.lines() {

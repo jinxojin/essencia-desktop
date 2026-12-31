@@ -8,7 +8,7 @@ use chrono::{NaiveDateTime, Timelike};
 use essencia_core::derive;
 
 use super::{AppState, Capture, CaptureKind, Collection, SpaceEvent, SpaceTask, TaskStatus};
-use crate::services::ai_meeting::is_tape_tag;
+use crate::services::ai_tape::is_tape_tag;
 use crate::services::{now_local, parse_local_iso};
 
 /// Number of tasks that are upcoming or overdue.

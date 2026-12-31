@@ -18,7 +18,7 @@ pub use crate::integrations::ai::ask::complete_tape_ask;
 pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{AiError, ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
-use crate::services::ai_meeting::{
+use crate::services::ai_tape::{
     DEFAULT_CTX_SIZE, MEETING_SINGLE_PASS_CHARS, MeetingMapNotes, TAPE_TAG, TapeKind,
     assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
     dedupe_highlights, first_transcript_sentence, format_chunk_with_markers, format_timestamp_ms,

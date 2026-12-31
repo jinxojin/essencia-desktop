@@ -7,10 +7,10 @@ pub mod for_you;
 pub mod inspector;
 pub mod library;
 pub mod media;
-pub mod meeting_recorder;
 pub mod modals;
 pub mod settings;
 pub mod sidebar;
+pub mod tape_recorder;
 pub mod trash;
 
 use crate::app::ThemeMode;
@@ -349,7 +349,7 @@ pub fn root_main_window_with_mascot<'a>(
     // the modal layer while open. Its scrim never closes on backdrop
     // click — only Save, Discard, or the guarded Esc path ends a take.
     let top: Element<'_, AppMessage> = if state.meeting.open {
-        stack![modal_layer, meeting_recorder::meeting_overlay(state)].into()
+        stack![modal_layer, tape_recorder::meeting_overlay(state)].into()
     } else {
         modal_layer
     };

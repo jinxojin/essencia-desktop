@@ -733,7 +733,7 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             let is_meeting = capture
                 .tags
                 .iter()
-                .any(|tag| crate::services::ai_meeting::is_tape_tag(tag));
+                .any(|tag| crate::services::ai_tape::is_tape_tag(tag));
             let title = capture.title.trim().to_owned();
             let body = capture.body.trim().to_owned();
             let text = if is_meeting {

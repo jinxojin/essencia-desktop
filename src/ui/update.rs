@@ -411,8 +411,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                     };
                 shell.app.meeting.elapsed_ms = elapsed_ms;
                 if shell.app.meeting.marker_pulse_started.is_some_and(|start| {
-                    start.elapsed().as_millis()
-                        >= crate::app::meeting::MEETING_MARKER_PULSE_MS as u128
+                    start.elapsed().as_millis() >= crate::app::tape::MEETING_MARKER_PULSE_MS as u128
                 }) {
                     shell.app.meeting.marker_pulse_started = None;
                 }

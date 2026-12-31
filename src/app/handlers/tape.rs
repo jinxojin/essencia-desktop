@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use super::super::*;
-use crate::services::ai_meeting::{TAPE_TAG, is_body_marker_line};
+use crate::services::ai_tape::{TAPE_TAG, is_body_marker_line};
 
 /// A take longer than this is never silently dropped: the guarded close (×)
 /// arms the two-step discard confirm instead, and Esc is ignored outright
@@ -43,7 +43,7 @@ fn drop_meeting_marker(state: &mut AppState) {
     if !state.meeting.recording_active() {
         return;
     }
-    if !meeting::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms) {
+    if !tape::insert_body_marker(&mut state.meeting.body, state.meeting.elapsed_ms) {
         return;
     }
     // The deck's marker glow envelope flashes on every marker that lands

@@ -34,7 +34,7 @@ pub enum UiIcon {
     Appearance,
     ArrowBack,
     ArrowForward,
-    Brain,
+    Engine,
     Calendar,
     Capture,
     Check,
@@ -93,7 +93,7 @@ fn classic_icon_bytes(icon: UiIcon, selected: bool) -> &'static [u8] {
         (UiIcon::ArrowForward, _) => {
             include_bytes!("../../assets/icons/classic/arrow_forward.svg")
         }
-        (UiIcon::Brain, _) => include_bytes!("../../assets/icons/classic/brain.svg"),
+        (UiIcon::Engine, _) => include_bytes!("../../assets/icons/classic/engine.svg"),
         (UiIcon::Calendar, _) => include_bytes!("../../assets/icons/classic/calendar.svg"),
         (UiIcon::Capture, _) => include_bytes!("../../assets/icons/classic/capture.svg"),
         (UiIcon::Check, _) => include_bytes!("../../assets/icons/classic/check.svg"),
@@ -145,7 +145,7 @@ fn dot_icon_bytes(icon: UiIcon, selected: bool) -> &'static [u8] {
         (UiIcon::Appearance, _) => include_bytes!("../../assets/icons/dot/appearance.svg"),
         (UiIcon::ArrowBack, _) => include_bytes!("../../assets/icons/dot/arrow_back.svg"),
         (UiIcon::ArrowForward, _) => include_bytes!("../../assets/icons/dot/arrow_forward.svg"),
-        (UiIcon::Brain, _) => include_bytes!("../../assets/icons/dot/brain.svg"),
+        (UiIcon::Engine, _) => include_bytes!("../../assets/icons/dot/engine.svg"),
         (UiIcon::Calendar, _) => include_bytes!("../../assets/icons/dot/calendar.svg"),
         (UiIcon::Capture, _) => include_bytes!("../../assets/icons/dot/capture.svg"),
         (UiIcon::Check, _) => include_bytes!("../../assets/icons/dot/check.svg"),
@@ -304,7 +304,7 @@ mod tests {
         UiIcon::Appearance,
         UiIcon::ArrowBack,
         UiIcon::ArrowForward,
-        UiIcon::Brain,
+        UiIcon::Engine,
         UiIcon::Calendar,
         UiIcon::Capture,
         UiIcon::Check,

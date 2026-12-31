@@ -115,10 +115,9 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                 && (capture
                     .tags
                     .iter()
-                    .any(|tag| crate::services::ai_meeting::is_tape_tag(tag))
+                    .any(|tag| crate::services::ai_tape::is_tape_tag(tag))
                     || capture.transcript.as_deref().is_some_and(|text| {
-                        text.chars().count()
-                            > crate::services::ai_meeting::MEETING_SINGLE_PASS_CHARS
+                        text.chars().count() > crate::services::ai_tape::MEETING_SINGLE_PASS_CHARS
                     }));
             // One guarded transaction commits the enriched capture AND its
             // tasks together; a deleted/trashed row rejects the whole write.

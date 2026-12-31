@@ -1458,7 +1458,7 @@ fn reprocessing_a_tape_capture_forces_map_reduce_and_reuses_the_transcript() {
     // stored transcript rides the effect so Whisper never re-runs.
     let mut state = boot();
     let mut tape = capture("cap-tape", "Tape title");
-    tape.tags = vec![crate::services::ai_meeting::TAPE_TAG.to_owned()];
+    tape.tags = vec![crate::services::ai_tape::TAPE_TAG.to_owned()];
     tape.body = "[00:12] kickoff\n[01:05] wrap-up".to_owned();
     tape.transcript = Some("[00:12] kickoff transcript".to_owned());
     state.captures.push(tape);
