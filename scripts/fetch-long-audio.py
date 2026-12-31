@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Long-audio Tape bench fixture fetcher (stdlib-only Python 3 + ffmpeg CLI).
 
-Downloads the four long-audio bench categories into 16 kHz mono 16-bit PCM
-WAV files plus a ``manifest.json`` the bench binary consumes. Every download
-streams to a ``.part`` file with HTTP Range resume and 3 attempts per URL,
-then falls through the category's fallback URLs before giving up.
+Downloads the long-audio bench categories into 16 kHz mono 16-bit PCM WAV
+files plus a ``manifest.json`` the bench binary consumes. The four default
+categories always ship; ``meeting_ami_es2004c`` is an opt-in category fetched
+only when named explicitly via ``--categories`` (it backs the saved-speaker
+resurfacing bench as the ES2004c probe recording). Every download streams to
+a ``.part`` file with HTTP Range resume and 3 attempts per URL, then falls
+through the category's fallback URLs before giving up.
 
 The URLs below are best-known public mirrors for each source; re-check them
 before a live bench run (the fetcher fails honestly and lists every URL it
@@ -15,6 +18,7 @@ Usage:
     python3 scripts/fetch-long-audio.py --self-test
     python3 scripts/fetch-long-audio.py --dry-run
     python3 scripts/fetch-long-audio.py --categories meeting_ami_es2004a
+    python3 scripts/fetch-long-audio.py --categories meeting_ami_es2004c
 """
 
 from __future__ import annotations
@@ -59,6 +63,9 @@ class Category:
     source_name: str
     license: str
     urls: tuple[str, ...]  # primary first, then fallbacks
+    # Opt-in categories stay out of the default fetch set (no --categories);
+    # they are fetched only when named explicitly.
+    opt_in: bool = False
 
 
 CATEGORIES: dict[str, Category] = {
@@ -111,6 +118,23 @@ CATEGORIES: dict[str, Category] = {
                 "https://archive.org/download/threehundredaesopsfables_2611_librivox/threehundredaesopsfables_000_aesop_128kb.mp3",
                 "https://archive.org/download/threehundredaesopsfables_2611_librivox/threehundredaesopsfables_001_aesop_128kb.mp3",
             ),
+        ),
+        # Opt-in: the ES2004c probe recording for the saved-speaker resurfacing
+        # bench (enroll from ES2004b audio, probe this distinct same-team meeting).
+        # Fallback is ES2004d (another distinct session of the same 4 speakers),
+        # never ES2004b, so the positive probe cannot degenerate into enroll audio.
+        Category(
+            id="meeting_ami_es2004c",
+            expected_kind="meeting",
+            expected_speakers_min=2,
+            expected_speakers_max=6,
+            source_name="AMI Meeting Corpus ES2004c (4-speaker headset mixdown, ~39 min; ES2004d fallback)",
+            license="CC BY 4.0",
+            urls=(
+                "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004c/audio/ES2004c.Mix-Headset.wav",
+                "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004d/audio/ES2004d.Mix-Headset.wav",
+            ),
+            opt_in=True,
         ),
     )
 }
@@ -364,7 +388,9 @@ def write_manifest(manifest_path: Path, entries: dict[str, dict]) -> None:
 
 def resolve_categories(names: list[str] | None) -> list[Category]:
     if not names:
-        return list(CATEGORIES.values())
+        # Default fetch set: the four default categories only; opt-in fixtures
+        # (meeting_ami_es2004c) are fetched only when named explicitly.
+        return [category for category in CATEGORIES.values() if not category.opt_in]
     selected: list[Category] = []
     for name in names:
         category = CATEGORIES.get(name)
@@ -438,8 +464,11 @@ def self_test() -> int:
             failures.append(message)
 
     # 1. Category table.
-    expected_ids = {"meeting_ami_es2004a", "lecture_mit_ocw", "interview_coraal", "general_librivox"}
+    default_ids = {"meeting_ami_es2004a", "lecture_mit_ocw", "interview_coraal", "general_librivox"}
+    expected_ids = default_ids | {"meeting_ami_es2004c"}
     check(set(CATEGORIES) == expected_ids, f"category ids changed: {sorted(CATEGORIES)}")
+    default_fetched = {cid for cid, category in CATEGORIES.items() if not category.opt_in}
+    check(default_fetched == default_ids, f"default fetch set changed: {sorted(default_fetched)}")
     for category in CATEGORIES.values():
         check(len(category.urls) >= 2, f"{category.id}: needs primary + fallback URLs")
         for url in category.urls:
@@ -451,6 +480,31 @@ def self_test() -> int:
             f"{category.id}: bad speaker range",
         )
         check(bool(category.source_name) and bool(category.license), f"{category.id}: missing source/license")
+    # Opt-in resurfacing probe contract (ES2004c headset mixdown, 2-6 speakers).
+    es2004c = CATEGORIES.get("meeting_ami_es2004c")
+    if es2004c is not None:
+        check(es2004c.opt_in, "meeting_ami_es2004c must stay opt-in (default set unchanged)")
+        check(es2004c.expected_kind == "meeting", "meeting_ami_es2004c: expected_kind must be meeting")
+        check(
+            (es2004c.expected_speakers_min, es2004c.expected_speakers_max) == (2, 6),
+            "meeting_ami_es2004c: speaker range must be 2-6",
+        )
+        check(
+            es2004c.urls[0].endswith("/ES2004c/audio/ES2004c.Mix-Headset.wav"),
+            f"meeting_ami_es2004c: primary URL must be ES2004c.Mix-Headset.wav (got {es2004c.urls[0]})",
+        )
+    # resolve_categories behaviour: default fetch excludes opt-ins; explicit
+    # --categories names still resolve opt-in fixtures.
+    try:
+        default_resolution = [category.id for category in resolve_categories(None)]
+        check(
+            set(default_resolution) == default_ids,
+            f"default --categories resolution changed: {default_resolution}",
+        )
+        explicit = [category.id for category in resolve_categories(["meeting_ami_es2004c"])]
+        check(explicit == ["meeting_ami_es2004c"], "explicit opt-in category must resolve")
+    except FetchError as err:
+        failures.append(f"resolve_categories failed: {err}")
 
     # 2. WAV header + duration checker on synthetic files.
     with tempfile.TemporaryDirectory(prefix="long-audio-selftest-") as tmp:
@@ -513,7 +567,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1200,
         help="clip each fixture to N seconds (0 = full unclipped recording; default: %(default)s)",
     )
-    parser.add_argument("--categories", nargs="+", help="category ids to fetch (default: all four)")
+    parser.add_argument(
+        "--categories",
+        nargs="+",
+        help="category ids to fetch (default: the four default categories; meeting_ami_es2004c is opt-in)",
+    )
     parser.add_argument("--force", action="store_true", help="re-download even when the target WAV exists")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without touching the network")
     parser.add_argument("--self-test", action="store_true", help="run the offline self-test and exit")

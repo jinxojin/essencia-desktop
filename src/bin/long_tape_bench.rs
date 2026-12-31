@@ -10,8 +10,17 @@
 //! failure marks that fixture `pass: false` with an honest error and the
 //! suite continues. Structured JSON metrics land under `--out`, together
 //! with `transcripts/<id>.txt` and `summaries/<id>.md`.
+//!
+//! `--resurfacing` switches the binary into the saved-speaker resurfacing
+//! bench: diarize an enrollment WAV into saved speaker profiles, probe
+//! positive WAVs for resurfacing (`matched_speech_share >= 0.75`) and
+//! negative control WAVs for false matches (`false_match_count == 0`), all
+//! with the production [`diarize_wav_with_options`] +
+//! [`match_clusters_to_profiles`] pair and zero Whisper/LLM work. Results
+//! land under `<out>/resurfacing/` as `resurfacing_results.json` +
+//! `resurfacing_report.md`; exit 0 on PASS, 1 on FAIL, 2 on setup failure.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
@@ -23,7 +32,7 @@ use essencia::integrations::ai::AiConfig;
 use essencia::integrations::ai::catalog::{diarization_model_paths, discover_binaries};
 use essencia::integrations::ai::diarization::{
     DIARIZATION_CLUSTER_THRESHOLD, DIARIZATION_MIN_DURATION_ON, DIARIZATION_SAMPLE_RATE,
-    decode_wav_16k_mono, diarize_wav_with_options,
+    DiarizationOutput, decode_wav_16k_mono, diarize_wav_with_options,
 };
 use essencia::integrations::ai::whisper::{check_whisper_health, transcribe_wav_chunked_timed};
 use essencia::platform::{default_bin_dir, default_models_dir};
@@ -33,8 +42,9 @@ use essencia::services::ai::{
 use essencia::services::ai_supervisor::whisper_server_args;
 use essencia::services::datetime::now_local;
 use essencia_core::diarization::{
-    DEFAULT_VOICE_MATCH_THRESHOLD, EMBEDDING_DIM, UNASSIGNED_CLUSTER_ID,
-    align_transcript_with_turns, format_attributed_transcript, match_clusters_to_profiles,
+    ClusterEmbedding, DEFAULT_VOICE_MATCH_THRESHOLD, EMBEDDING_DIM, MIN_PROFILE_SPEECH_MS,
+    MatchedSpeaker, SpeakerProfileRef, UNASSIGNED_CLUSTER_ID, align_transcript_with_turns,
+    cosine_similarity, format_attributed_transcript, match_clusters_to_profiles,
 };
 
 /// Key-section headings [`essencia::services::ai_meeting::assemble_meeting_summary`]
@@ -70,8 +80,24 @@ Options:
   --min-duration-on <f>    minimum turn duration in seconds (default: DIARIZATION_MIN_DURATION_ON)
   -h, --help               print this help
 
+Saved-speaker resurfacing bench (--resurfacing; no Whisper, no LLM):
+  --resurfacing            run the resurfacing bench instead of the Tape suite
+  --enroll-wav <path>      enrollment WAV; its diarization clusters become the
+                           saved speaker profiles (required, exactly once)
+  --positive-wav <path>    probe WAV expected to contain the enrolled speakers;
+                           repeatable (at least one required)
+  --negative-wav <path>    control WAV expected NOT to contain the enrolled
+                           speakers; repeatable (at least one required)
+  --voice-match-threshold <f>
+                           profile-match cosine similarity threshold
+                           (default: DEFAULT_VOICE_MATCH_THRESHOLD)
+  Writes <out>/resurfacing/resurfacing_results.json + resurfacing_report.md.
+  Verdict PASS iff every negative control false-matched 0 profiles AND every
+  positive probe matched >= 0.75 of its speech to enrolled profiles.
+
 Exit codes: 0 all fixtures passed, 1 at least one fixture failed,
-2 setup/CLI failure (suite did not run).";
+2 setup/CLI failure (suite did not run).
+Resurfacing mode: 0 PASS verdict, 1 FAIL verdict, 2 setup/CLI failure.";
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -92,6 +118,13 @@ struct Args {
     threads: i32,
     cluster_threshold: f32,
     min_duration_on: f32,
+    // Saved-speaker resurfacing bench (--resurfacing).
+    resurfacing: bool,
+    enroll_wav: Option<PathBuf>,
+    positive_wavs: Vec<PathBuf>,
+    negative_wavs: Vec<PathBuf>,
+    voice_match_threshold: f32,
+    voice_match_threshold_given: bool,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -110,6 +143,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         threads: 4,
         cluster_threshold: DIARIZATION_CLUSTER_THRESHOLD,
         min_duration_on: DIARIZATION_MIN_DURATION_ON,
+        resurfacing: false,
+        enroll_wav: None,
+        positive_wavs: Vec::new(),
+        negative_wavs: Vec::new(),
+        voice_match_threshold: DEFAULT_VOICE_MATCH_THRESHOLD,
+        voice_match_threshold_given: false,
     };
     let mut index = 0_usize;
     while index < argv.len() {
@@ -157,6 +196,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .parse::<f32>()
                     .map_err(|err| format!("--min-duration-on needs a float: {err}"))?;
             }
+            "--resurfacing" => args.resurfacing = true,
+            "--enroll-wav" => {
+                let path = PathBuf::from(value(flag)?);
+                if args.enroll_wav.is_some() {
+                    return Err(format!("--enroll-wav may only be given once\n\n{USAGE}"));
+                }
+                args.enroll_wav = Some(path);
+            }
+            "--positive-wav" => args.positive_wavs.push(PathBuf::from(value(flag)?)),
+            "--negative-wav" => args.negative_wavs.push(PathBuf::from(value(flag)?)),
+            "--voice-match-threshold" => {
+                args.voice_match_threshold = value(flag)?
+                    .parse::<f32>()
+                    .map_err(|err| format!("--voice-match-threshold needs a float: {err}"))?;
+                args.voice_match_threshold_given = true;
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -177,6 +232,51 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         return Err(format!(
             "--min-duration-on must be finite and >= 0 (got {})",
             args.min_duration_on
+        ));
+    }
+    // Resurfacing flags only exist for --resurfacing; inside the mode the
+    // enroll/probe/control set must be complete.
+    if !args.resurfacing {
+        let stray: Vec<&str> = [
+            args.enroll_wav.is_some().then_some("--enroll-wav"),
+            (!args.positive_wavs.is_empty()).then_some("--positive-wav"),
+            (!args.negative_wavs.is_empty()).then_some("--negative-wav"),
+            args.voice_match_threshold_given
+                .then_some("--voice-match-threshold"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !stray.is_empty() {
+            return Err(format!(
+                "{} cannot be used without --resurfacing\n\n{USAGE}",
+                stray.join(", ")
+            ));
+        }
+    } else {
+        if args.enroll_wav.is_none() {
+            return Err(format!(
+                "--resurfacing requires --enroll-wav <path>\n\n{USAGE}"
+            ));
+        }
+        if args.positive_wavs.is_empty() {
+            return Err(format!(
+                "--resurfacing requires at least one --positive-wav <path>\n\n{USAGE}"
+            ));
+        }
+        if args.negative_wavs.is_empty() {
+            return Err(format!(
+                "--resurfacing requires at least one --negative-wav <path>\n\n{USAGE}"
+            ));
+        }
+    }
+    if !args.voice_match_threshold.is_finite()
+        || args.voice_match_threshold <= 0.0
+        || args.voice_match_threshold > 1.0
+    {
+        return Err(format!(
+            "--voice-match-threshold must be finite and in (0, 1] (got {})",
+            args.voice_match_threshold
         ));
     }
     Ok(args)
@@ -611,6 +711,638 @@ struct LlmMetrics {
     task_count: usize,
     tasks: Vec<TaskMetric>,
     highlight_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Saved-speaker resurfacing bench (--resurfacing)
+// ---------------------------------------------------------------------------
+
+/// Positive probes must attribute at least this share of their diarized
+/// cluster speech to enrolled speaker profiles for the verdict to PASS.
+const MIN_POSITIVE_MATCHED_SPEECH_SHARE: f64 = 0.75;
+
+/// Diarization-only engine plan: `--resurfacing` never discovers or spawns a
+/// Whisper model/runtime — the bench is pure diarization + profile matching.
+#[derive(Clone)]
+struct DiarizationEnginePlan {
+    diar_seg: PathBuf,
+    diar_emb: PathBuf,
+}
+
+/// One diarization cluster row in the resurfacing report.
+#[derive(Debug, Serialize)]
+struct ResurfacingClusterRow {
+    cluster_id: u32,
+    speech_ms: u64,
+    /// Share of this pass's total cluster speech (0.0 when there is none).
+    speech_share: f64,
+    /// Best cosine similarity to any enrolled profile (diagnostic for
+    /// near-misses below the voice-match threshold; None with no profiles).
+    best_similarity: Option<f32>,
+    matched_profile_id: Option<String>,
+    matched_label: Option<String>,
+    matched_similarity: Option<f32>,
+}
+
+/// One enrolled speaker profile derived from the enrollment WAV.
+#[derive(Debug, Serialize)]
+struct EnrolledProfileRow {
+    profile_id: String,
+    display_name: String,
+    source_cluster_id: u32,
+    speech_ms: u64,
+}
+
+/// Enrollment pass: diarize the enrollment WAV and derive the saved profiles.
+#[derive(Debug, Serialize)]
+struct EnrollPassResult {
+    wav_path: String,
+    wall_s: f64,
+    turn_count: usize,
+    cluster_count: usize,
+    /// Clusters below MIN_PROFILE_SPEECH_MS — never enrolled, never matched.
+    short_cluster_count: usize,
+    profiles: Vec<EnrolledProfileRow>,
+    clusters: Vec<ResurfacingClusterRow>,
+}
+
+/// One positive-probe or negative-control diarization pass.
+#[derive(Debug, Serialize)]
+struct ProbePassResult {
+    wav_path: String,
+    wall_s: f64,
+    turn_count: usize,
+    cluster_count: usize,
+    matched_cluster_count: usize,
+    /// Clusters matched to an enrolled profile. On negative controls every
+    /// match is a false match (the verdict requires 0); on positive probes
+    /// the matches are the expected true matches, so this stays 0 there.
+    false_match_count: usize,
+    /// Share of total cluster speech attributed to matched clusters.
+    matched_speech_share: f64,
+    error: Option<String>,
+    clusters: Vec<ResurfacingClusterRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResurfacingVerdict {
+    pass: bool,
+    /// Sum of false matches across all negative controls.
+    false_match_count_total: usize,
+    min_positive_matched_speech_share: f64,
+    min_required_matched_speech_share: f64,
+    positive_probe_count: usize,
+    negative_control_count: usize,
+    reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResurfacingEngineInfo {
+    diarization_seg: String,
+    diarization_emb: String,
+    cluster_threshold: f32,
+    min_duration_on: f32,
+    threads: i32,
+}
+
+#[derive(Serialize)]
+struct ResurfacingReport {
+    schema_version: u32,
+    generated_at: String,
+    host: HostInfo,
+    diarization: ResurfacingEngineInfo,
+    voice_match_threshold: f32,
+    enroll: EnrollPassResult,
+    positive_probes: Vec<ProbePassResult>,
+    negative_controls: Vec<ProbePassResult>,
+    verdict: ResurfacingVerdict,
+}
+
+/// Cluster-level metrics for one resurfacing pass (probe or enrollment).
+struct ProbeMetrics {
+    matched_cluster_count: usize,
+    matched_speech_share: f64,
+    rows: Vec<ResurfacingClusterRow>,
+}
+
+/// Enrollment derivation: clusters with at least [`MIN_PROFILE_SPEECH_MS`] of
+/// speech become saved speaker profiles. Mirrors the production matching
+/// invariant (short clusters are never enrolled and never matched) so the
+/// bench exercises the exact profile shape `match_clusters_to_profiles`
+/// consumes. `is_self` stays false — the bench has no "self" voice concept.
+fn build_speaker_profiles(clusters: &[ClusterEmbedding]) -> Vec<SpeakerProfileRef> {
+    clusters
+        .iter()
+        .filter(|cluster| cluster.speech_ms >= MIN_PROFILE_SPEECH_MS)
+        .enumerate()
+        .map(|(index, cluster)| SpeakerProfileRef {
+            id: format!("enroll-cluster-{}", cluster.cluster_id),
+            display_name: format!("Enrolled {}", index + 1),
+            is_self: false,
+            embedding: cluster.embedding.clone(),
+            sample_count: 1,
+        })
+        .collect()
+}
+
+/// Report rows for the enrollment pass — same filter + enumeration order as
+/// [`build_speaker_profiles`], so row `i` always describes profile `i`.
+fn enrolled_profile_rows(clusters: &[ClusterEmbedding]) -> Vec<EnrolledProfileRow> {
+    clusters
+        .iter()
+        .filter(|cluster| cluster.speech_ms >= MIN_PROFILE_SPEECH_MS)
+        .enumerate()
+        .map(|(index, cluster)| EnrolledProfileRow {
+            profile_id: format!("enroll-cluster-{}", cluster.cluster_id),
+            display_name: format!("Enrolled {}", index + 1),
+            source_cluster_id: cluster.cluster_id,
+            speech_ms: cluster.speech_ms,
+        })
+        .collect()
+}
+
+/// Computes per-cluster rows + matched-speech metrics for one pass.
+/// `matches` comes from [`match_clusters_to_profiles`]; `profiles` only feed
+/// the best-similarity diagnostic (cosine against every enrolled profile).
+fn compute_probe_metrics(
+    clusters: &[ClusterEmbedding],
+    profiles: &[SpeakerProfileRef],
+    matches: &HashMap<u32, MatchedSpeaker>,
+) -> ProbeMetrics {
+    let total_speech_ms: u64 = clusters.iter().map(|cluster| cluster.speech_ms).sum();
+    let matched_clusters: Vec<&ClusterEmbedding> = clusters
+        .iter()
+        .filter(|cluster| matches.contains_key(&cluster.cluster_id))
+        .collect();
+    let matched_speech_ms: u64 = matched_clusters
+        .iter()
+        .map(|cluster| cluster.speech_ms)
+        .sum();
+    let rows = clusters
+        .iter()
+        .map(|cluster| {
+            let best_similarity = profiles
+                .iter()
+                .map(|profile| cosine_similarity(&cluster.embedding, &profile.embedding))
+                .reduce(f32::max);
+            let matched = matches.get(&cluster.cluster_id);
+            ResurfacingClusterRow {
+                cluster_id: cluster.cluster_id,
+                speech_ms: cluster.speech_ms,
+                speech_share: ratio(cluster.speech_ms as f64, total_speech_ms as f64),
+                best_similarity,
+                matched_profile_id: matched.and_then(|match_| match_.profile_id.clone()),
+                matched_label: matched.map(|match_| match_.label.clone()),
+                matched_similarity: matched.and_then(|match_| match_.similarity),
+            }
+        })
+        .collect();
+    ProbeMetrics {
+        matched_cluster_count: matched_clusters.len(),
+        matched_speech_share: ratio(matched_speech_ms as f64, total_speech_ms as f64),
+        rows,
+    }
+}
+
+/// Verdict logic: PASS iff every negative control false-matched 0 enrolled
+/// profiles AND every positive probe attributed at least `min_required_share`
+/// of its diarized cluster speech to enrolled profiles. Unverifiable passes
+/// (diarization errors) fail the verdict — the bench never claims a PASS it
+/// could not measure.
+fn resurfacing_verdict(
+    positives: &[ProbePassResult],
+    negatives: &[ProbePassResult],
+    min_required_share: f64,
+) -> ResurfacingVerdict {
+    let mut reasons = Vec::new();
+    let mut pass = true;
+    let mut min_positive_share = f64::MAX;
+    for probe in positives {
+        match &probe.error {
+            Some(error) => {
+                pass = false;
+                reasons.push(format!(
+                    "positive probe {} could not be verified: {error}",
+                    probe.wav_path
+                ));
+            }
+            None => {
+                min_positive_share = min_positive_share.min(probe.matched_speech_share);
+                if probe.matched_speech_share < min_required_share {
+                    pass = false;
+                    reasons.push(format!(
+                        "positive probe {} matched {:.3} of speech, below the {:.2} threshold",
+                        probe.wav_path, probe.matched_speech_share, min_required_share
+                    ));
+                }
+            }
+        }
+    }
+    let false_match_count_total: usize = negatives
+        .iter()
+        .map(|negative| negative.false_match_count)
+        .sum();
+    for negative in negatives {
+        match &negative.error {
+            Some(error) => {
+                pass = false;
+                reasons.push(format!(
+                    "negative control {} could not be verified: {error}",
+                    negative.wav_path
+                ));
+            }
+            None if negative.false_match_count > 0 => {
+                pass = false;
+                reasons.push(format!(
+                    "negative control {} false-matched {} enrolled profile cluster(s)",
+                    negative.wav_path, negative.false_match_count
+                ));
+            }
+            None => {}
+        }
+    }
+    if pass {
+        reasons.push(format!(
+            "all {} negative control(s) false-matched 0 enrolled profiles",
+            negatives.len()
+        ));
+        reasons.push(format!(
+            "every positive probe matched at least {:.3} of speech (threshold {:.2})",
+            min_positive_share, min_required_share
+        ));
+    }
+    let min_positive_matched_speech_share = if min_positive_share == f64::MAX {
+        // No verifiable positive probe: report the honest 0.0 floor.
+        0.0
+    } else {
+        min_positive_share
+    };
+    ResurfacingVerdict {
+        pass,
+        false_match_count_total,
+        min_positive_matched_speech_share,
+        min_required_matched_speech_share: min_required_share,
+        positive_probe_count: positives.len(),
+        negative_control_count: negatives.len(),
+        reasons,
+    }
+}
+
+/// Markdown report: verdict + reasons, enrolled profiles table, positive
+/// probe table, negative control table, and per-pass cluster detail tables.
+fn render_resurfacing_markdown(report: &ResurfacingReport) -> String {
+    let mut body = String::new();
+    body.push_str("# Saved-Speaker Resurfacing Bench\n\n");
+    body.push_str(&format!(
+        "- Generated: {}\n- Voice-match threshold: {:.3}\n- Diarization: cluster_threshold={:.3}, min_duration_on={:.3}, threads={}\n- Segmentation model: `{}`\n- Embedding model: `{}`\n",
+        report.generated_at,
+        report.voice_match_threshold,
+        report.diarization.cluster_threshold,
+        report.diarization.min_duration_on,
+        report.diarization.threads,
+        report.diarization.diarization_seg,
+        report.diarization.diarization_emb,
+    ));
+    body.push_str(&format!(
+        "\n## Verdict: {}\n\n",
+        if report.verdict.pass { "PASS" } else { "FAIL" }
+    ));
+    for reason in &report.verdict.reasons {
+        body.push_str(&format!("- {reason}\n"));
+    }
+
+    body.push_str(&format!(
+        "\n## Enrolled profiles ({} from {})\n\n",
+        report.enroll.profiles.len(),
+        report.enroll.wav_path
+    ));
+    body.push_str("| Profile ID | Display name | Source cluster | Speech (ms) |\n");
+    body.push_str("| --- | --- | --- | --- |\n");
+    if report.enroll.profiles.is_empty() {
+        body.push_str("| _none_ | — | — | — |\n");
+    }
+    for profile in &report.enroll.profiles {
+        body.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            profile.profile_id, profile.display_name, profile.source_cluster_id, profile.speech_ms
+        ));
+    }
+    let enrolled_ids: BTreeSet<u32> = report
+        .enroll
+        .profiles
+        .iter()
+        .map(|profile| profile.source_cluster_id)
+        .collect();
+    let skipped: Vec<String> = report
+        .enroll
+        .clusters
+        .iter()
+        .filter(|row| !enrolled_ids.contains(&row.cluster_id))
+        .map(|row| row.cluster_id.to_string())
+        .collect();
+    if !skipped.is_empty() {
+        body.push_str(&format!(
+            "\nClusters below {MIN_PROFILE_SPEECH_MS} ms (never enrolled, never matched): {}\n",
+            skipped.join(", ")
+        ));
+    }
+
+    body.push_str("\n## Positive probes\n\n");
+    body.push_str("| WAV | Clusters | Matched | Matched speech share | Status |\n");
+    body.push_str("| --- | --- | --- | --- | --- |\n");
+    for probe in &report.positive_probes {
+        let status = if probe.error.is_some() {
+            "error".to_owned()
+        } else if probe.matched_speech_share < report.verdict.min_required_matched_speech_share {
+            format!(
+                "below {:.2} share",
+                report.verdict.min_required_matched_speech_share
+            )
+        } else {
+            "ok".to_owned()
+        };
+        body.push_str(&format!(
+            "| {} | {} | {} | {:.3} | {} |\n",
+            probe.wav_path,
+            probe.cluster_count,
+            probe.matched_cluster_count,
+            probe.matched_speech_share,
+            status
+        ));
+    }
+    for probe in &report.positive_probes {
+        body.push_str(&render_resurfacing_cluster_detail("Positive probe", probe));
+    }
+
+    body.push_str("\n## Negative controls\n\n");
+    body.push_str("| WAV | Clusters | False matches | Status |\n");
+    body.push_str("| --- | --- | --- | --- |\n");
+    for negative in &report.negative_controls {
+        let status = if negative.error.is_some() {
+            "error".to_owned()
+        } else if negative.false_match_count > 0 {
+            format!("{} false match(es)", negative.false_match_count)
+        } else {
+            "ok".to_owned()
+        };
+        body.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            negative.wav_path, negative.cluster_count, negative.false_match_count, status
+        ));
+    }
+    for negative in &report.negative_controls {
+        body.push_str(&render_resurfacing_cluster_detail(
+            "Negative control",
+            negative,
+        ));
+    }
+    body
+}
+
+fn render_resurfacing_cluster_detail(label: &str, probe: &ProbePassResult) -> String {
+    let mut body = format!("\n### {label} detail — {}\n\n", probe.wav_path);
+    if let Some(error) = &probe.error {
+        body.push_str(&format!("_pass failed: {error}_\n"));
+        return body;
+    }
+    if probe.clusters.is_empty() {
+        body.push_str("_no speaker clusters_\n");
+        return body;
+    }
+    body.push_str("| Cluster | Speech (ms) | Share | Best similarity | Matched profile | Matched similarity |\n");
+    body.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for row in &probe.clusters {
+        let best = row
+            .best_similarity
+            .map(|value| format!("{value:.3}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let matched_profile = row.matched_label.as_deref().unwrap_or("—");
+        let matched_similarity = row
+            .matched_similarity
+            .map(|value| format!("{value:.3}"))
+            .unwrap_or_else(|| "—".to_owned());
+        body.push_str(&format!(
+            "| {} | {} | {:.3} | {} | {} | {} |\n",
+            row.cluster_id,
+            row.speech_ms,
+            row.speech_share,
+            best,
+            matched_profile,
+            matched_similarity
+        ));
+    }
+    body
+}
+
+/// Resolve the diarization ONNX models only — no Whisper discovery in
+/// resurfacing mode (the same actionable errors as [`resolve_engines`]).
+fn resolve_diarization_engines(args: &Args) -> Result<DiarizationEnginePlan, String> {
+    let models_dir = default_models_dir();
+    let (default_seg, default_emb) = diarization_model_paths(&models_dir);
+    let diar_seg = args.diarization_seg.clone().unwrap_or(default_seg);
+    let diar_emb = args.diarization_emb.clone().unwrap_or(default_emb);
+    for (label, path) in [
+        ("speaker segmentation model", &diar_seg),
+        ("speaker embedding model", &diar_emb),
+    ] {
+        if !path.is_file() {
+            return Err(format!(
+                "{label} not found at {} — download the speaker diarization models (Settings > Local AI) or pass --diarization-seg / --diarization-emb",
+                path.display()
+            ));
+        }
+    }
+    Ok(DiarizationEnginePlan { diar_seg, diar_emb })
+}
+
+/// One blocking diarization run on the blocking pool; returns the wall time
+/// alongside the result so errored passes still report honest timing.
+async fn diarize_pass(
+    engines: &DiarizationEnginePlan,
+    threads: i32,
+    cluster_threshold: f32,
+    min_duration_on: f32,
+    wav: &Path,
+) -> (f64, Result<DiarizationOutput, String>) {
+    let (seg_path, emb_path) = (engines.diar_seg.clone(), engines.diar_emb.clone());
+    let wav = wav.to_path_buf();
+    let started = Instant::now();
+    let outcome = tokio::task::spawn_blocking(move || {
+        diarize_wav_with_options(
+            &seg_path,
+            &emb_path,
+            &wav,
+            threads,
+            cluster_threshold,
+            min_duration_on,
+        )
+    })
+    .await;
+    let wall_s = started.elapsed().as_secs_f64();
+    let result = match outcome {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(format!("diarization failed: {err}")),
+        Err(err) => Err(format!("diarization task failed: {err}")),
+    };
+    (wall_s, result)
+}
+
+/// One positive-probe / negative-control pass: diarize, match the clusters
+/// against the enrolled profiles with the production greedy matcher, and
+/// record per-cluster metrics. A diarization failure degrades this pass to
+/// an honest error (verdict FAIL) instead of aborting the bench.
+async fn resurfacing_probe_pass(
+    engines: &DiarizationEnginePlan,
+    args: &Args,
+    wav: &Path,
+    profiles: &[SpeakerProfileRef],
+    is_negative: bool,
+) -> ProbePassResult {
+    let wav_path = wav.display().to_string();
+    let (wall_s, output) = diarize_pass(
+        engines,
+        args.threads,
+        args.cluster_threshold,
+        args.min_duration_on,
+        wav,
+    )
+    .await;
+    let output = match output {
+        Ok(output) => output,
+        Err(err) => {
+            return ProbePassResult {
+                wav_path,
+                wall_s,
+                turn_count: 0,
+                cluster_count: 0,
+                matched_cluster_count: 0,
+                false_match_count: 0,
+                matched_speech_share: 0.0,
+                error: Some(err),
+                clusters: Vec::new(),
+            };
+        }
+    };
+    let matches =
+        match_clusters_to_profiles(&output.clusters, profiles, args.voice_match_threshold);
+    let metrics = compute_probe_metrics(&output.clusters, profiles, &matches);
+    let matched_cluster_count = metrics.matched_cluster_count;
+    ProbePassResult {
+        wav_path,
+        wall_s,
+        turn_count: output.turns.len(),
+        cluster_count: output.clusters.len(),
+        matched_cluster_count,
+        // On negative controls every match is a false match; on positive
+        // probes the matches are the expected true matches (field stays 0).
+        false_match_count: if is_negative {
+            matched_cluster_count
+        } else {
+            0
+        },
+        matched_speech_share: metrics.matched_speech_share,
+        error: None,
+        clusters: metrics.rows,
+    }
+}
+
+/// Enrollment -> positive probes -> negative controls, then the verdict.
+/// Setup failures (missing WAVs, unusable enrollment) return `Err` (exit 2);
+/// per-pass failures live inside the report as honest errors (exit 1).
+async fn run_resurfacing(args: &Args) -> Result<ResurfacingReport, String> {
+    let engines = resolve_diarization_engines(args)?;
+    let enroll_wav = args
+        .enroll_wav
+        .as_ref()
+        .ok_or_else(|| "--resurfacing requires --enroll-wav <path>".to_owned())?;
+    // Setup: every WAV must exist before any engine work starts.
+    let all_wavs = std::iter::once(enroll_wav.as_path())
+        .chain(args.positive_wavs.iter().map(PathBuf::as_path))
+        .chain(args.negative_wavs.iter().map(PathBuf::as_path));
+    for wav in all_wavs {
+        if !wav.is_file() {
+            return Err(format!("wav not found: {}", wav.display()));
+        }
+    }
+
+    println!("=== resurfacing: enroll {} ===", enroll_wav.display());
+    let (wall_s, output) = diarize_pass(
+        &engines,
+        args.threads,
+        args.cluster_threshold,
+        args.min_duration_on,
+        enroll_wav,
+    )
+    .await;
+    let output = output.map_err(|err| format!("enrollment pass failed: {err}"))?;
+    if output.turns.is_empty() {
+        return Err(format!(
+            "enrollment pass produced 0 speaker turns — {}",
+            enroll_wav.display()
+        ));
+    }
+    let profiles = build_speaker_profiles(&output.clusters);
+    if profiles.is_empty() {
+        return Err(format!(
+            "enrollment pass produced no enrollable profiles — no cluster in {} reached {} ms of speech",
+            enroll_wav.display(),
+            MIN_PROFILE_SPEECH_MS
+        ));
+    }
+    let enroll_metrics = compute_probe_metrics(&output.clusters, &profiles, &HashMap::new());
+    let enroll = EnrollPassResult {
+        wav_path: enroll_wav.display().to_string(),
+        wall_s,
+        turn_count: output.turns.len(),
+        cluster_count: output.clusters.len(),
+        short_cluster_count: output.clusters.len().saturating_sub(profiles.len()),
+        profiles: enrolled_profile_rows(&output.clusters),
+        clusters: enroll_metrics.rows,
+    };
+    println!(
+        "enrolled {} profile(s) from {} cluster(s) in {:.1}s",
+        profiles.len(),
+        output.clusters.len(),
+        wall_s
+    );
+
+    let mut positive_probes = Vec::new();
+    for wav in &args.positive_wavs {
+        println!("=== resurfacing: positive probe {} ===", wav.display());
+        positive_probes.push(resurfacing_probe_pass(&engines, args, wav, &profiles, false).await);
+    }
+    let mut negative_controls = Vec::new();
+    for wav in &args.negative_wavs {
+        println!("=== resurfacing: negative control {} ===", wav.display());
+        negative_controls.push(resurfacing_probe_pass(&engines, args, wav, &profiles, true).await);
+    }
+
+    let verdict = resurfacing_verdict(
+        &positive_probes,
+        &negative_controls,
+        MIN_POSITIVE_MATCHED_SPEECH_SHARE,
+    );
+    Ok(ResurfacingReport {
+        schema_version: 1,
+        generated_at: now_local().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        host: HostInfo {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            threads: args.threads,
+        },
+        diarization: ResurfacingEngineInfo {
+            diarization_seg: engines.diar_seg.display().to_string(),
+            diarization_emb: engines.diar_emb.display().to_string(),
+            cluster_threshold: args.cluster_threshold,
+            min_duration_on: args.min_duration_on,
+            threads: args.threads,
+        },
+        voice_match_threshold: args.voice_match_threshold,
+        enroll,
+        positive_probes,
+        negative_controls,
+        verdict,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,8 +1936,19 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let exit_code = if args.resurfacing {
+        run_resurfacing_bench(&args).await
+    } else {
+        run_long_tape_bench(args).await
+    };
+    std::process::exit(exit_code);
+}
+
+/// Long-audio Tape bench entry: runs the suite and writes
+/// `long_tape_results.json`; returns the process exit code.
+async fn run_long_tape_bench(args: Args) -> i32 {
     let out_dir = args.out.clone();
-    let exit_code = match run(args).await {
+    match run(args).await {
         Ok(report) => {
             if let Err(err) = std::fs::create_dir_all(&out_dir) {
                 eprintln!(
@@ -1245,8 +1988,57 @@ async fn main() {
             eprintln!("long_tape_bench: {message}");
             2
         }
+    }
+}
+
+/// Saved-speaker resurfacing bench entry: runs the enroll -> positive probe
+/// -> negative control passes and writes `resurfacing_results.json` +
+/// `resurfacing_report.md` under `<out>/resurfacing/`; exit 0 on PASS, 1 on
+/// FAIL, 2 on setup/serialization failure (bench did not run).
+async fn run_resurfacing_bench(args: &Args) -> i32 {
+    let out_dir = args.out.join("resurfacing");
+    let report = match run_resurfacing(args).await {
+        Ok(report) => report,
+        Err(message) => {
+            eprintln!("long_tape_bench: {message}");
+            return 2;
+        }
     };
-    std::process::exit(exit_code);
+    if let Err(err) = std::fs::create_dir_all(&out_dir) {
+        eprintln!(
+            "long_tape_bench: cannot create {}: {err}",
+            out_dir.display()
+        );
+        return 2;
+    }
+    let json_path = out_dir.join("resurfacing_results.json");
+    let json = match serde_json::to_string_pretty(&report) {
+        Ok(json) => json,
+        Err(err) => {
+            eprintln!("long_tape_bench: cannot serialize the resurfacing report: {err}");
+            return 2;
+        }
+    };
+    if let Err(err) = std::fs::write(&json_path, format!("{json}\n")) {
+        eprintln!(
+            "long_tape_bench: cannot write {}: {err}",
+            json_path.display()
+        );
+        return 2;
+    }
+    let md_path = out_dir.join("resurfacing_report.md");
+    let markdown = render_resurfacing_markdown(&report);
+    if let Err(err) = std::fs::write(&md_path, &markdown) {
+        eprintln!("long_tape_bench: cannot write {}: {err}", md_path.display());
+        return 2;
+    }
+    println!("wrote {} and {}", json_path.display(), md_path.display());
+    println!(
+        "resurfacing verdict: {} — {}",
+        if report.verdict.pass { "PASS" } else { "FAIL" },
+        report.verdict.reasons.join("; ")
+    );
+    i32::from(!report.verdict.pass)
 }
 
 #[cfg(test)]
@@ -1339,5 +2131,412 @@ mod tests {
         assert!(markdown.contains("meeting (expected meeting)"));
         assert!(markdown.contains("Map chunks: 3"));
         assert!(markdown.contains("Bench summary body."));
+    }
+
+    // -- Saved-speaker resurfacing bench ------------------------------------
+
+    fn resurfacing_argv(flags: &[&str]) -> Vec<String> {
+        flags.iter().map(|flag| (*flag).to_owned()).collect()
+    }
+
+    fn bench_cluster(cluster_id: u32, speech_ms: u64, embedding: Vec<f32>) -> ClusterEmbedding {
+        ClusterEmbedding {
+            cluster_id,
+            embedding,
+            speech_ms,
+        }
+    }
+
+    /// One-hot 256-dim unit vector (cosine 1.0 with itself, 0.0 with other
+    /// one-hot vectors).
+    fn unit_embedding(seed: usize) -> Vec<f32> {
+        let mut embedding = vec![0.0_f32; EMBEDDING_DIM];
+        embedding[seed % EMBEDDING_DIM] = 1.0;
+        embedding
+    }
+
+    /// 0.9 * e_0 + 0.42 * e_1 — cosine ≈ 0.906 with e_0, above the default
+    /// 0.55 threshold but second to an identical e_0 vector in greedy 1-to-1
+    /// matching.
+    fn mixed_embedding() -> Vec<f32> {
+        let mut embedding = vec![0.0_f32; EMBEDDING_DIM];
+        embedding[0] = 0.9;
+        embedding[1] = 0.42;
+        embedding
+    }
+
+    fn probe_result(
+        wav: &str,
+        matched_speech_share: f64,
+        false_match_count: usize,
+        error: Option<&str>,
+    ) -> ProbePassResult {
+        ProbePassResult {
+            wav_path: wav.to_owned(),
+            wall_s: 1.0,
+            turn_count: 10,
+            cluster_count: 2,
+            matched_cluster_count: false_match_count,
+            false_match_count,
+            matched_speech_share,
+            error: error.map(str::to_owned),
+            clusters: Vec::new(),
+        }
+    }
+
+    fn resurfacing_report_fixture(
+        positives: Vec<ProbePassResult>,
+        negatives: Vec<ProbePassResult>,
+    ) -> ResurfacingReport {
+        let verdict =
+            resurfacing_verdict(&positives, &negatives, MIN_POSITIVE_MATCHED_SPEECH_SHARE);
+        ResurfacingReport {
+            schema_version: 1,
+            generated_at: "2026-12-31T00:00:00".to_owned(),
+            host: HostInfo {
+                os: "linux",
+                arch: "x86_64",
+                threads: 4,
+            },
+            diarization: ResurfacingEngineInfo {
+                diarization_seg: "/models/seg.onnx".to_owned(),
+                diarization_emb: "/models/emb.onnx".to_owned(),
+                cluster_threshold: 0.9,
+                min_duration_on: 0.5,
+                threads: 4,
+            },
+            voice_match_threshold: DEFAULT_VOICE_MATCH_THRESHOLD,
+            enroll: EnrollPassResult {
+                wav_path: "enroll.wav".to_owned(),
+                wall_s: 2.0,
+                turn_count: 100,
+                cluster_count: 2,
+                short_cluster_count: 1,
+                profiles: vec![EnrolledProfileRow {
+                    profile_id: "enroll-cluster-0".to_owned(),
+                    display_name: "Enrolled 1".to_owned(),
+                    source_cluster_id: 0,
+                    speech_ms: 30_000,
+                }],
+                clusters: vec![
+                    ResurfacingClusterRow {
+                        cluster_id: 0,
+                        speech_ms: 30_000,
+                        speech_share: 0.968,
+                        best_similarity: None,
+                        matched_profile_id: None,
+                        matched_label: None,
+                        matched_similarity: None,
+                    },
+                    ResurfacingClusterRow {
+                        cluster_id: 1,
+                        speech_ms: 1_000,
+                        speech_share: 0.032,
+                        best_similarity: None,
+                        matched_profile_id: None,
+                        matched_label: None,
+                        matched_similarity: None,
+                    },
+                ],
+            },
+            positive_probes: positives,
+            negative_controls: negatives,
+            verdict,
+        }
+    }
+
+    #[test]
+    fn resurfacing_parse_args_accepts_the_full_flag_set() {
+        let argv = resurfacing_argv(&[
+            "--resurfacing",
+            "--enroll-wav",
+            "enroll.wav",
+            "--positive-wav",
+            "probe-1.wav",
+            "--positive-wav",
+            "probe-2.wav",
+            "--negative-wav",
+            "control-1.wav",
+            "--voice-match-threshold",
+            "0.7",
+        ]);
+        let args = parse_args(&argv).unwrap();
+        assert!(args.resurfacing);
+        assert_eq!(args.enroll_wav, Some(PathBuf::from("enroll.wav")));
+        assert_eq!(
+            args.positive_wavs,
+            vec![PathBuf::from("probe-1.wav"), PathBuf::from("probe-2.wav")]
+        );
+        assert_eq!(args.negative_wavs, vec![PathBuf::from("control-1.wav")]);
+        assert!((args.voice_match_threshold - 0.7).abs() < f32::EPSILON);
+        assert!(args.voice_match_threshold_given);
+    }
+
+    #[test]
+    fn resurfacing_parse_args_defaults_voice_match_threshold() {
+        let argv = resurfacing_argv(&[
+            "--resurfacing",
+            "--enroll-wav",
+            "e.wav",
+            "--positive-wav",
+            "p.wav",
+            "--negative-wav",
+            "n.wav",
+        ]);
+        let args = parse_args(&argv).unwrap();
+        assert_eq!(args.voice_match_threshold, DEFAULT_VOICE_MATCH_THRESHOLD);
+        assert!(!args.voice_match_threshold_given);
+    }
+
+    #[test]
+    fn resurfacing_parse_args_rejects_incomplete_and_stray_flags() {
+        // --resurfacing without the enrollment WAV.
+        assert!(parse_args(&resurfacing_argv(&["--resurfacing"])).is_err());
+        // Missing positive probes / negative controls.
+        assert!(
+            parse_args(&resurfacing_argv(&[
+                "--resurfacing",
+                "--enroll-wav",
+                "e.wav"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&resurfacing_argv(&[
+                "--resurfacing",
+                "--enroll-wav",
+                "e.wav",
+                "--positive-wav",
+                "p.wav"
+            ]))
+            .is_err()
+        );
+        // Resurfacing wav flags without --resurfacing.
+        assert!(parse_args(&resurfacing_argv(&["--enroll-wav", "e.wav"])).is_err());
+        assert!(parse_args(&resurfacing_argv(&["--positive-wav", "p.wav"])).is_err());
+        assert!(parse_args(&resurfacing_argv(&["--negative-wav", "n.wav"])).is_err());
+        assert!(parse_args(&resurfacing_argv(&["--voice-match-threshold", "0.6"])).is_err());
+        // Repeated --enroll-wav.
+        assert!(
+            parse_args(&resurfacing_argv(&[
+                "--resurfacing",
+                "--enroll-wav",
+                "a.wav",
+                "--enroll-wav",
+                "b.wav",
+                "--positive-wav",
+                "p.wav",
+                "--negative-wav",
+                "n.wav"
+            ]))
+            .is_err()
+        );
+        // Out-of-range / non-finite thresholds.
+        for threshold in ["0", "-0.5", "1.5", "nan", "inf"] {
+            assert!(
+                parse_args(&resurfacing_argv(&[
+                    "--resurfacing",
+                    "--enroll-wav",
+                    "e.wav",
+                    "--positive-wav",
+                    "p.wav",
+                    "--negative-wav",
+                    "n.wav",
+                    "--voice-match-threshold",
+                    threshold
+                ]))
+                .is_err(),
+                "--voice-match-threshold {threshold} must be rejected"
+            );
+        }
+        // The boundary value 1.0 stays valid.
+        let ok = parse_args(&resurfacing_argv(&[
+            "--resurfacing",
+            "--enroll-wav",
+            "e.wav",
+            "--positive-wav",
+            "p.wav",
+            "--negative-wav",
+            "n.wav",
+            "--voice-match-threshold",
+            "1",
+        ]))
+        .unwrap();
+        assert!((ok.voice_match_threshold - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn build_speaker_profiles_skips_clusters_below_min_speech() {
+        let clusters = vec![
+            bench_cluster(0, MIN_PROFILE_SPEECH_MS, unit_embedding(0)),
+            bench_cluster(1, MIN_PROFILE_SPEECH_MS - 1, unit_embedding(1)),
+            bench_cluster(2, 60_000, unit_embedding(2)),
+        ];
+        let profiles = build_speaker_profiles(&clusters);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].id, "enroll-cluster-0");
+        assert_eq!(profiles[0].display_name, "Enrolled 1");
+        assert_eq!(profiles[1].id, "enroll-cluster-2");
+        assert_eq!(profiles[1].display_name, "Enrolled 2");
+        assert!(!profiles[0].is_self);
+        assert_eq!(profiles[0].sample_count, 1);
+        assert_eq!(profiles[0].embedding, unit_embedding(0));
+        // Report rows stay consistent with the profiles (same filter + order).
+        let rows = enrolled_profile_rows(&clusters);
+        assert_eq!(rows.len(), profiles.len());
+        for (row, profile) in rows.iter().zip(&profiles) {
+            assert_eq!(row.profile_id, profile.id);
+            assert_eq!(row.display_name, profile.display_name);
+        }
+        assert_eq!(rows[0].source_cluster_id, 0);
+        assert_eq!(rows[1].source_cluster_id, 2);
+        assert_eq!(rows[1].speech_ms, 60_000);
+    }
+
+    #[test]
+    fn compute_probe_metrics_reports_share_rows_and_best_similarity() {
+        let profiles = vec![SpeakerProfileRef {
+            id: "p0".to_owned(),
+            display_name: "Enrolled 1".to_owned(),
+            is_self: false,
+            embedding: unit_embedding(0),
+            sample_count: 1,
+        }];
+        let clusters = vec![
+            bench_cluster(0, 3_000, unit_embedding(0)), // identical to the profile
+            bench_cluster(1, 1_000, unit_embedding(1)), // orthogonal
+            bench_cluster(2, 1_000, mixed_embedding()), // cos ≈ 0.906, loses 1-to-1
+        ];
+        // Hand-built matches: only cluster 0 won the single profile.
+        let mut matches = HashMap::new();
+        matches.insert(
+            0,
+            MatchedSpeaker {
+                profile_id: Some("p0".to_owned()),
+                label: "Enrolled 1".to_owned(),
+                similarity: Some(1.0),
+            },
+        );
+        let metrics = compute_probe_metrics(&clusters, &profiles, &matches);
+        assert_eq!(metrics.matched_cluster_count, 1);
+        assert!((metrics.matched_speech_share - 0.6).abs() < 1e-9);
+        assert_eq!(metrics.rows.len(), 3);
+        assert_eq!(metrics.rows[0].matched_label.as_deref(), Some("Enrolled 1"));
+        assert_eq!(metrics.rows[0].matched_profile_id.as_deref(), Some("p0"));
+        assert_eq!(metrics.rows[0].best_similarity, Some(1.0));
+        assert!((metrics.rows[0].speech_share - 0.6).abs() < 1e-9);
+        assert_eq!(metrics.rows[1].matched_profile_id, None);
+        // Cluster 2 never matched but its best similarity is still reported.
+        assert_eq!(metrics.rows[2].matched_profile_id, None);
+        assert!(
+            metrics.rows[2]
+                .best_similarity
+                .is_some_and(|value| value > 0.9)
+        );
+
+        // The production greedy matcher feeds these metrics directly: the
+        // 0.906-similarity cluster loses the single profile to the identical one.
+        let real_matches =
+            match_clusters_to_profiles(&clusters, &profiles, DEFAULT_VOICE_MATCH_THRESHOLD);
+        assert_eq!(real_matches.len(), 1);
+        assert!(real_matches.contains_key(&0));
+
+        // No clusters: zero speech, zero share, no rows.
+        let empty = compute_probe_metrics(&[], &profiles, &HashMap::new());
+        assert_eq!(empty.matched_cluster_count, 0);
+        assert_eq!(empty.matched_speech_share, 0.0);
+        assert!(empty.rows.is_empty());
+    }
+
+    #[test]
+    fn resurfacing_verdict_passes_only_on_clean_negatives_and_strong_positives() {
+        let good_positives = vec![probe_result("pos.wav", 0.8, 2, None)];
+        let good_negatives = vec![probe_result("neg.wav", 0.0, 0, None)];
+
+        // PASS: zero false matches + share at/above the threshold.
+        let verdict = resurfacing_verdict(
+            &good_positives,
+            &good_negatives,
+            MIN_POSITIVE_MATCHED_SPEECH_SHARE,
+        );
+        assert!(verdict.pass);
+        assert_eq!(verdict.false_match_count_total, 0);
+        assert!((verdict.min_positive_matched_speech_share - 0.8).abs() < 1e-9);
+        assert!(!verdict.reasons.is_empty());
+
+        // FAIL: a negative control false-matched an enrolled profile.
+        let negatives = vec![probe_result("neg.wav", 0.0, 1, None)];
+        let verdict = resurfacing_verdict(
+            &good_positives,
+            &negatives,
+            MIN_POSITIVE_MATCHED_SPEECH_SHARE,
+        );
+        assert!(!verdict.pass);
+        assert_eq!(verdict.false_match_count_total, 1);
+        assert!(
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("false-matched"))
+        );
+
+        // FAIL: the positive probe matched too little speech.
+        let positives = vec![probe_result("pos.wav", 0.6, 1, None)];
+        let verdict = resurfacing_verdict(
+            &positives,
+            &good_negatives,
+            MIN_POSITIVE_MATCHED_SPEECH_SHARE,
+        );
+        assert!(!verdict.pass);
+        assert!(
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("below"))
+        );
+
+        // FAIL: an unverifiable pass (diarization error) fails the verdict.
+        let positives = vec![probe_result("pos.wav", 0.0, 0, Some("diarization failed"))];
+        let verdict = resurfacing_verdict(
+            &positives,
+            &good_negatives,
+            MIN_POSITIVE_MATCHED_SPEECH_SHARE,
+        );
+        assert!(!verdict.pass);
+        assert!(
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("could not be verified"))
+        );
+        assert!((verdict.min_positive_matched_speech_share - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn render_resurfacing_markdown_covers_all_tables_and_the_verdict() {
+        let positives = vec![probe_result("pos.wav", 0.8, 1, None)];
+        let negatives = vec![probe_result("neg.wav", 0.0, 0, None)];
+        let markdown =
+            render_resurfacing_markdown(&resurfacing_report_fixture(positives, negatives));
+        assert!(markdown.contains("## Verdict: PASS"));
+        assert!(markdown.contains("## Enrolled profiles"));
+        assert!(markdown.contains("enroll-cluster-0"));
+        assert!(markdown.contains("Enrolled 1"));
+        assert!(markdown.contains("## Positive probes"));
+        assert!(markdown.contains("pos.wav"));
+        assert!(markdown.contains("## Negative controls"));
+        assert!(markdown.contains("neg.wav"));
+        // The short enroll cluster renders as never-enrolled, never-matched.
+        assert!(markdown.contains("never enrolled, never matched): 1"));
+
+        // A failing verdict renders FAIL honestly, with the violation visible.
+        let bad_negatives = vec![probe_result("neg.wav", 0.0, 1, None)];
+        let markdown = render_resurfacing_markdown(&resurfacing_report_fixture(
+            vec![probe_result("pos.wav", 0.8, 1, None)],
+            bad_negatives,
+        ));
+        assert!(markdown.contains("## Verdict: FAIL"));
+        assert!(markdown.contains("false-matched"));
+        assert!(markdown.contains("1 false match(es)"));
     }
 }
