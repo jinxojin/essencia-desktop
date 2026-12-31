@@ -57,9 +57,9 @@ pub use crate::integrations::peer_transport::{PeerTransportError, SessionStats};
 pub use ai::{
     AI_STATUS_COMPLETED, AI_STATUS_FALLBACK, AiConfig, AiHealthStatus, CapturePipeline,
     CapturePipelineInput, CapturePipelineOutput, CaptureProcessor, ExtractedTaskSpec,
-    LocalAiProcessor, check_ai_health, complete_tape_ask, discard_unneeded_image,
-    extract_cluster_voiceprint, extract_voiceprint, fallback_process, tasks_from_candidates,
-    wav_duration_secs,
+    LocalAiProcessor, TapeBenchExtraction, check_ai_health, complete_tape_ask,
+    discard_unneeded_image, extract_cluster_voiceprint, extract_voiceprint, fallback_process,
+    run_meeting_map_reduce_bench, tasks_from_candidates, wav_duration_secs,
 };
 pub use ai_catalog::{
     GGUF_HEADER_WINDOW_BYTES, GgufKind, GgufProbe, classify_gguf_header, is_gguf_header,

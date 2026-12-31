@@ -1394,29 +1394,63 @@ fn report_progress(input: &CapturePipelineInput, stage: &'static str, completed:
     }
 }
 
-/// Meeting/Tape Mode Map-Reduce (mobile ADR-0111 Phase 1, Tape Mode slice
-/// 1): classify the transcript, chunk it, condense each chunk with the Map
-/// stage (user markers injected as a "Marked moments:" header), merge the
-/// notes, and finish with one Reduce call. Returns `None` when the run was
-/// cancelled or Reduce produced nothing usable, so the caller falls back
-/// honestly instead of dropping the transcript. Map replies that fail to
-/// parse degrade to a raw chunk excerpt individually; Reduce earns exactly
-/// one retry.
-async fn run_meeting_map_reduce(
+/// Structured metrics for the headless long-audio Tape bench
+/// (`src/bin/long_tape_bench.rs`): the classify + Map-Reduce run outcome of
+/// the production pipeline, so the bench can score every stage without
+/// re-implementing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeBenchExtraction {
+    /// Kind the classifier judged (or the Settings override), `None` when
+    /// the run stopped before the classify stage.
+    pub got_kind: Option<TapeKind>,
+    /// Transcript chunks the Map stage condensed (0 before chunking).
+    pub map_chunk_count: usize,
+    /// `true` when the Reduce JSON parsed — first attempt or the single
+    /// formatting retry (Map parse failures degrade per chunk instead).
+    pub parse_ok: bool,
+    /// Honest failure reason when `output` is `None` (cancelled, empty
+    /// chunks, or a failed Reduce).
+    pub error: Option<String>,
+    /// Fully processed output when the run completed.
+    pub output: Option<CapturePipelineOutput>,
+}
+
+/// Meeting/Tape Mode Map-Reduce, measured (mobile ADR-0111 Phase 1, Tape
+/// Mode slice 1): classify the transcript, chunk it, condense each chunk
+/// with the Map stage (user markers injected as a "Marked moments:"
+/// header), merge the notes, and finish with one Reduce call. `output`
+/// stays `None` when the run was cancelled or Reduce produced nothing
+/// usable, so the caller falls back honestly instead of dropping the
+/// transcript; `error` records why. Map replies that fail to parse degrade
+/// to a raw chunk excerpt individually; Reduce earns exactly one retry.
+async fn run_meeting_map_reduce_measured(
     input: &CapturePipelineInput,
     config: &AiConfig,
     transcript: Option<String>,
     now: NaiveDateTime,
-) -> Option<CapturePipelineOutput> {
-    let transcript = transcript?;
+) -> TapeBenchExtraction {
+    let mut measured = TapeBenchExtraction {
+        got_kind: None,
+        map_chunk_count: 0,
+        parse_ok: false,
+        error: None,
+        output: None,
+    };
+    let Some(transcript) = transcript else {
+        measured.error = Some("no transcript supplied".to_owned());
+        return measured;
+    };
     if cancelled(input) {
-        return None;
+        measured.error = Some("run cancelled before classify".to_owned());
+        return measured;
     }
     let budget = map_chunk_char_budget(DEFAULT_CTX_SIZE);
     let chunks = split_transcript_chunks(&transcript, budget);
     if chunks.is_empty() {
-        return None;
+        measured.error = Some("transcript produced no chunks".to_owned());
+        return measured;
     }
+    measured.map_chunk_count = chunks.len();
 
     // Classify before Map unless Settings > Tape pins a fixed tape type
     // (ADR-0011). Marker-agnostic input; fail-open to General on any error.
@@ -1428,6 +1462,7 @@ async fn run_meeting_map_reduce(
         report_progress(input, "classify", 1, 1);
         classified
     };
+    measured.got_kind = Some(kind);
 
     // Marker emphasis: the user's `[MM:SS]` body markers are injected
     // per chunk as a "Marked moments:" header — never into the Reduce
@@ -1450,7 +1485,8 @@ async fn run_meeting_map_reduce(
     if chunks.len() > 1 {
         for (index, chunk) in chunks.iter().enumerate() {
             if cancelled(input) {
-                return None;
+                measured.error = Some("run cancelled during Map".to_owned());
+                return measured;
             }
             report_progress(
                 input,
@@ -1485,7 +1521,8 @@ async fn run_meeting_map_reduce(
 
     // Reduce: merge the notes (or the single chunk itself) into one record.
     if cancelled(input) {
-        return None;
+        measured.error = Some("run cancelled before Reduce".to_owned());
+        return measured;
     }
     report_progress(input, "reduce", 0, 1);
     let merged = merge_map_notes(&notes);
@@ -1517,16 +1554,18 @@ async fn run_meeting_map_reduce(
             // availability failures (HTTP 5xx, unreachable) never retry.
             if !matches!(first_err, AiError::Parse(_)) {
                 tracing::warn!(%first_err, "ai: meeting reduce failed — not retried");
-                return None;
+                measured.error = Some(format!("meeting reduce failed: {first_err}"));
+                return measured;
             }
             if cancelled(input) {
-                return None;
+                measured.error = Some("run cancelled before the Reduce retry".to_owned());
+                return measured;
             }
             tracing::warn!(%first_err, "ai: meeting reduce parse failed — retrying once");
             let nudged = format!(
                 "{user_text}\n\nReturn ONLY a single valid JSON object matching the required keys."
             );
-            llm::complete_structured_json(
+            match llm::complete_structured_json(
                 config,
                 &llm::tape_reduce_prompt(kind),
                 &llm::meeting_reduce_response_format(),
@@ -1536,9 +1575,17 @@ async fn run_meeting_map_reduce(
             )
             .await
             .and_then(parse_reduce_notes)
-            .ok()?
+            {
+                Ok(reduced) => reduced,
+                Err(retry_err) => {
+                    measured.error =
+                        Some(format!("meeting reduce parse failed twice: {retry_err}"));
+                    return measured;
+                }
+            }
         }
     };
+    measured.parse_ok = true;
     report_progress(input, "reduce", 1, 1);
 
     let title = if reduce.title.trim().is_empty() {
@@ -1572,7 +1619,7 @@ async fn run_meeting_map_reduce(
         &sanitize_tape_tasks(&reduce.tasks, &transcript, &marker_ms),
         now,
     );
-    Some(CapturePipelineOutput {
+    measured.output = Some(CapturePipelineOutput {
         capture_id: input.capture_id.clone(),
         title,
         summary,
@@ -1585,7 +1632,36 @@ async fn run_meeting_map_reduce(
         tags: tape_tags(&reduce.tags),
         extracted_tasks,
         tape_segments: Vec::new(),
-    })
+    });
+    measured
+}
+
+/// Meeting/Tape Mode Map-Reduce entry point for production callers: the
+/// measured run's `output` — `None` when the run was cancelled or Reduce
+/// produced nothing usable, so the caller falls back honestly instead of
+/// dropping the transcript.
+async fn run_meeting_map_reduce(
+    input: &CapturePipelineInput,
+    config: &AiConfig,
+    transcript: Option<String>,
+    now: NaiveDateTime,
+) -> Option<CapturePipelineOutput> {
+    run_meeting_map_reduce_measured(input, config, transcript, now)
+        .await
+        .output
+}
+
+/// Tape bench hook (`src/bin/long_tape_bench.rs`): runs the exact production
+/// classify + Map-Reduce + guards flow — identical prompts and LLM calls,
+/// zero prompt changes — and additionally reports structured metrics for the
+/// bench scoreboard.
+pub async fn run_meeting_map_reduce_bench(
+    input: &CapturePipelineInput,
+    config: &AiConfig,
+    transcript: Option<String>,
+    now: NaiveDateTime,
+) -> TapeBenchExtraction {
+    run_meeting_map_reduce_measured(input, config, transcript, now).await
 }
 
 /// Tape Mode classifier (slice 1): one cheap call over the marker-agnostic

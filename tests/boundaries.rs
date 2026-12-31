@@ -586,7 +586,10 @@ fn list_rs_files(rel_dir: &str) -> Vec<String> {
 /// ADR-0008 layer gate: the shared `essencia-core` crate is reachable only
 /// from the services (L5) and integrations (L4) layers — plus, since the
 /// Phase A3 amendment (ADR-0008 §Amendment), the single pure-derivation
-/// entry point `essencia_core::derive` from the app (L1) layer. `ui`,
+/// entry point `essencia_core::derive` from the app (L1) layer — plus the
+/// standalone `src/bin/long_tape_bench.rs` dev-tool binary, which lives
+/// outside the 5-layer stack, reuses the same pure diarization domain
+/// functions as L4/L5, and is never imported by the lib or the UI. `ui`,
 /// `database`, `platform`, and the crate roots must never import it.
 #[test]
 fn essencia_core_is_reachable_only_from_services_integrations_and_app_derive() {
@@ -603,7 +606,11 @@ fn essencia_core_is_reachable_only_from_services_integrations_and_app_derive() {
             continue;
         }
         let source = strip_comment_lines(&read_source(&rel));
-        if rel.starts_with("src/app/") {
+        if rel == "src/bin/long_tape_bench.rs" {
+            // Narrow bench exception (see the test doc comment above): the
+            // headless long-audio bench binary consumes the pure
+            // `essencia_core::diarization` attribution helpers directly.
+        } else if rel.starts_with("src/app/") {
             // Narrow Phase A3 exception: app may reach ONLY the pure
             // derivation module, in the spelled-out `essencia_core::derive`
             // form. Any other core module leaks domain/sync types into L1.
