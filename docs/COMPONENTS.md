@@ -331,7 +331,8 @@ behind an inline confirmation banner.
 Custom ONNX option exposes `Segmentation model (.onnx)` and `Embedding
 model (.onnx) · 256-dim float32 ONNX (WeSpeaker / ERes2Net)` path fields
 with native Browse (`CustomPathFilter::OnnxModel`), honest slot status
-(`name · size`, `missing`, `not an .onnx file`, `Uses built-in`, `Required`),
+(`name · size`, `missing`, `not an .onnx file`, `Built-in (Pyannote 3.0)` /
+`Built-in (WeSpeaker)`, `Not set — install built-in or choose .onnx`),
 and `Apply custom paths`. Mode and paths persist in SQLite
 (`ai_custom_diarization_mode`, `ai_custom_diarization_seg_model`,
 `ai_custom_diarization_emb_model`); `resolve_diarization_model_paths`
@@ -340,7 +341,9 @@ and `integrations/ai/diarization.rs` validates `EMBEDDING_DIM = 256`
 (`Custom speaker embedding model must output 256-dim vectors (got N).`).
 `Manage model files` (Built-in mode: last row of `Diagnostics & storage`;
 External mode: its own `Model files` group) lists the built-in speaker pack
-and configured custom speaker files with Remove; its total-size label adds
+as a `Pyannote 3.0 + WeSpeaker` row (`SPEAKER · <size> · ONNX ·
+MIT / Apache-2.0`, delete banner `Delete Pyannote 3.0 + WeSpeaker?`) and
+configured custom speaker files with Remove; its total-size label adds
 the speaker pack bytes on top of installed presets when the built-in pack is
 installed.
 

@@ -1286,8 +1286,13 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
 
 /// Status line for one custom speaker ONNX slot (Pass 1.7): shows the
 /// configured file name and size, an honest missing/wrong-extension verdict,
-/// the built-in fallback when blank, or `Required` when neither exists.
-fn speaker_custom_slot_status(path: Option<&str>, builtin_installed: bool) -> String {
+/// `Built-in (<slot_default>)` when blank and the built-in pack resolves, or
+/// `Not set — install built-in or choose .onnx` when neither exists.
+fn speaker_custom_slot_status(
+    path: Option<&str>,
+    builtin_installed: bool,
+    slot_default: &str,
+) -> String {
     match path.map(str::trim).filter(|value| !value.is_empty()) {
         Some(raw) => {
             let path = Path::new(raw);
@@ -1307,8 +1312,8 @@ fn speaker_custom_slot_status(path: Option<&str>, builtin_installed: bool) -> St
                 format!("{name} · {}", format_bytes(bytes))
             }
         }
-        None if builtin_installed => "Uses built-in".to_owned(),
-        None => "Required".to_owned(),
+        None if builtin_installed => format!("Built-in ({slot_default})"),
+        None => "Not set — install built-in or choose .onnx".to_owned(),
     }
 }
 
@@ -1455,6 +1460,7 @@ fn speaker_models_card<'a>(
                 speaker_custom_slot_status(
                     managed.custom_diarization_seg_model.as_deref(),
                     builtin_installed,
+                    "Pyannote 3.0",
                 ),
                 mode,
             ),
@@ -1469,6 +1475,7 @@ fn speaker_models_card<'a>(
                 speaker_custom_slot_status(
                     managed.custom_diarization_emb_model.as_deref(),
                     builtin_installed,
+                    "WeSpeaker",
                 ),
                 mode,
             ),
@@ -1631,10 +1638,10 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
         };
         let row = adw::action_row(
             mode,
-            "Speaker models",
+            "Pyannote 3.0 + WeSpeaker",
             Some(
                 format!(
-                    "Pyannote 3.0 + WeSpeaker · {} · MIT / Apache-2.0",
+                    "SPEAKER · {} · ONNX · MIT / Apache-2.0",
                     format_bytes(DIARIZATION_TOTAL_BYTES)
                 )
                 .into(),
@@ -1648,7 +1655,7 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
                     row,
                     container(confirmation_banner(
                         mode,
-                        "Delete speaker models?",
+                        "Delete Pyannote 3.0 + WeSpeaker?",
                         "Removes the downloaded built-in speaker models (~32 MB). Identify speakers turns off until you download or import them again.",
                         "Delete",
                         AppMessage::ConfirmDeleteDiarizationModels,
@@ -1671,16 +1678,18 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
         }
     }
     let managed = &state.managed_ai.config;
-    for (meta_prefix, path, clear_seg) in [
+    for (meta_prefix, path, clear_seg, slot_default) in [
         (
             "SPEAKER SEG · ONNX",
             managed.custom_diarization_seg_model.as_deref(),
             true,
+            "Pyannote 3.0",
         ),
         (
             "SPEAKER EMB · ONNX",
             managed.custom_diarization_emb_model.as_deref(),
             false,
+            "WeSpeaker",
         ),
     ] {
         let Some(raw) = path.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -1691,7 +1700,7 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
             .and_then(|name| name.to_str())
             .unwrap_or(raw)
             .to_owned();
-        let status = speaker_custom_slot_status(Some(raw), false);
+        let status = speaker_custom_slot_status(Some(raw), false, slot_default);
         let detail = status
             .strip_prefix(&format!("{name} · "))
             .unwrap_or(&status)

@@ -467,25 +467,79 @@ fn speaker_custom_slot_status_is_honest_about_files_and_builtin_fallback() {
     let not_onnx = dir.join("seg.bin");
     std::fs::write(&not_onnx, b"bin").expect("write wrong extension fixture");
 
-    assert_eq!(speaker_custom_slot_status(None, false), "Required");
-    assert_eq!(speaker_custom_slot_status(None, true), "Uses built-in");
     assert_eq!(
-        speaker_custom_slot_status(Some("  "), true),
-        "Uses built-in"
+        speaker_custom_slot_status(None, false, "Pyannote 3.0"),
+        "Not set — install built-in or choose .onnx"
     );
     assert_eq!(
-        speaker_custom_slot_status(Some(&onnx.to_string_lossy()), false),
+        speaker_custom_slot_status(None, true, "Pyannote 3.0"),
+        "Built-in (Pyannote 3.0)"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(None, true, "WeSpeaker"),
+        "Built-in (WeSpeaker)"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(Some("  "), true, "WeSpeaker"),
+        "Built-in (WeSpeaker)"
+    );
+    assert_eq!(
+        speaker_custom_slot_status(Some(&onnx.to_string_lossy()), false, "Pyannote 3.0"),
         "seg.onnx · 2 MB"
     );
     assert_eq!(
-        speaker_custom_slot_status(Some(&not_onnx.to_string_lossy()), false),
+        speaker_custom_slot_status(Some(&not_onnx.to_string_lossy()), false, "Pyannote 3.0"),
         "seg.bin · not an .onnx file"
     );
     assert_eq!(
-        speaker_custom_slot_status(Some(&dir.join("gone.onnx").to_string_lossy()), true),
+        speaker_custom_slot_status(
+            Some(&dir.join("gone.onnx").to_string_lossy()),
+            true,
+            "WeSpeaker"
+        ),
         "gone.onnx · missing"
     );
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn manage_files_builtin_row_and_slot_copy_name_the_concrete_models() {
+    let source = include_str!("local_ai.rs");
+    let card = &source[source
+        .find("fn manage_files_card")
+        .expect("manage_files_card present")
+        ..source
+            .find("fn local_ai_section")
+            .expect("local_ai_section follows manage_files_card")];
+    // The built-in speaker row is named after the concrete models, with the
+    // SPEAKER · <size> · ONNX · license subtitle and matching delete banner.
+    assert!(card.contains("\"Pyannote 3.0 + WeSpeaker\""));
+    assert!(card.contains("SPEAKER · {} · ONNX · MIT / Apache-2.0"));
+    assert!(card.contains("Delete Pyannote 3.0 + WeSpeaker?"));
+    assert!(!card.contains("Delete speaker models?"));
+    // Slot status copy names the built-in default per slot; the old generic
+    // 'Uses built-in' / 'Required' strings are gone.
+    let status = &source[source
+        .find("fn speaker_custom_slot_status")
+        .expect("speaker_custom_slot_status present")
+        ..source
+            .find("fn speaker_models_card")
+            .expect("speaker_models_card follows the slot status")];
+    assert!(status.contains("Built-in ({slot_default})"));
+    assert!(status.contains("Not set — install built-in or choose .onnx"));
+    assert!(!status.contains("Uses built-in"));
+    assert!(!status.contains("\"Required\""));
+    // Both picker slots pass their concrete default name.
+    let picker = &source[source
+        .find("fn speaker_models_card")
+        .expect("speaker_models_card present")
+        ..source
+            .find("fn manage_files_card")
+            .expect("manage_files_card follows the picker")];
+    assert!(picker.contains("\"Pyannote 3.0\""));
+    assert!(picker.contains("\"WeSpeaker\""));
+    assert!(card.contains("\"SPEAKER SEG · ONNX\","));
+    assert!(card.contains("\"SPEAKER EMB · ONNX\","));
 }
 
 #[test]
