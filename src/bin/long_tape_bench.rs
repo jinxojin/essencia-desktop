@@ -362,8 +362,11 @@ fn spawn_whisper_server(bin: &Path, model: &Path) -> Result<(WhisperServerGuard,
         .map_err(|err| format!("cannot read the ephemeral port: {err}"))?
         .port();
     drop(listener);
+    let mut server_args = whisper_server_args(model, port, false);
+    server_args.push("--inference-path".to_owned());
+    server_args.push("/v1/audio/transcriptions".to_owned());
     let child = std::process::Command::new(bin)
-        .args(whisper_server_args(model, port, false))
+        .args(server_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -411,7 +414,7 @@ async fn wait_whisper_ready(v1_base: &str, timeout: Duration) -> Result<bool, St
         }
         let (root_ok, root_detail) = check_whisper_health(&root_config).await;
         if root_ok {
-            return Ok(false);
+            return Ok(true);
         }
         last_detail = format!("{openai_detail}; {root_detail}");
         tokio::time::sleep(Duration::from_millis(500)).await;

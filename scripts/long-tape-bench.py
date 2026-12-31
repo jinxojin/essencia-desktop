@@ -313,20 +313,45 @@ def build_binary_command(
     return command
 
 
+DEFAULT_EXPECTED_KINDS = ("meeting", "lecture", "interview", "general")
+
+
 def fixtures_needing_fetch(manifest: dict | None, only: list[str] | None) -> list[str]:
-    """Fixture ids whose WAV is missing (all requested ids when no manifest)."""
+    """Fixture ids/kinds whose WAV is missing (all requested when no manifest)."""
     if manifest is None:
         return list(only) if only else ["*"]
-    requested = [
-        fixture
-        for fixture in manifest.get("fixtures") or []
-        if isinstance(fixture, dict) and (not only or fixture.get("id") in only)
-    ]
-    return [
+    fixtures = [f for f in (manifest.get("fixtures") or []) if isinstance(f, dict)]
+    if only:
+        missing: list[str] = []
+        for token in only:
+            matches = [
+                f
+                for f in fixtures
+                if f.get("id") == token or f.get("expected_kind") == token
+            ]
+            if not matches:
+                missing.append(token)
+            else:
+                for fixture in matches:
+                    if not Path(str(fixture.get("wav_path", ""))).is_file():
+                        missing.append(str(fixture.get("id", token)))
+        return missing
+
+    missing = [
         str(fixture.get("id", "?"))
-        for fixture in requested
+        for fixture in fixtures
         if not Path(str(fixture.get("wav_path", ""))).is_file()
     ]
+    present_kinds = {
+        str(fixture.get("expected_kind"))
+        for fixture in fixtures
+        if fixture.get("expected_kind")
+    }
+    if present_kinds:
+        for kind in DEFAULT_EXPECTED_KINDS:
+            if kind not in present_kinds:
+                missing.append(kind)
+    return missing
 
 
 def load_manifest_fixtures(manifest_path: Path) -> dict | None:

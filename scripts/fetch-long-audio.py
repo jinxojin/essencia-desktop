@@ -69,11 +69,11 @@ CATEGORIES: dict[str, Category] = {
             expected_kind="meeting",
             expected_speakers_min=2,
             expected_speakers_max=6,
-            source_name="AMI Meeting Corpus ES2004a (single-channel headset mixdown)",
+            source_name="AMI Meeting Corpus ES2004b/c (4-speaker headset mixdown, ~39 min)",
             license="CC BY 4.0",
             urls=(
-                "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004a/audio/ES2004a.Mix-Headset.wav",
-                "https://huggingface.co/datasets/FluidInference/ami-corpus-mirror/resolve/main/ES2004a/audio/ES2004a.Mix-Headset.wav",
+                "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004b/audio/ES2004b.Mix-Headset.wav",
+                "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004c/audio/ES2004c.Mix-Headset.wav",
             ),
         ),
         Category(
@@ -81,11 +81,11 @@ CATEGORIES: dict[str, Category] = {
             expected_kind="lecture",
             expected_speakers_min=1,
             expected_speakers_max=2,
-            source_name="MIT OpenCourseWare lecture recording",
+            source_name="MIT OpenCourseWare 6.006 Introduction to Algorithms Lecture 1",
             license="CC BY-NC-SA 4.0",
             urls=(
-                "https://ocw.mit.edu/courses/18-06sc-linear-algebra-fall-2011/resources/lecture-1.mp3",
                 "https://archive.org/download/MIT6.006F11/MIT6_006F11_lec01_300k.mp4",
+                "https://archive.org/download/MIT6.006F11/MIT6_006F11_lec02_300k.mp4",
             ),
         ),
         Category(
@@ -93,11 +93,11 @@ CATEGORIES: dict[str, Category] = {
             expected_kind="interview",
             expected_speakers_min=2,
             expected_speakers_max=3,
-            source_name="CORAAL (Corpus of Regional African American Language, University of Oregon)",
-            license="CC BY-NC-SA 4.0",
+            source_name="Oakland Neighborhood History Project: Donald Mockel Interview (archive.org)",
+            license="CC BY-NC-SA 4.0 / Public Oral History Archive",
             urls=(
-                "https://lingtools.uoregon.edu/coraal/dca/2021.07/DCA_se1_ag1_f_01_1.wav",
-                "https://lingtools.uoregon.edu/coraal/atl/2020.05/ATL_se0_ag1_f_01_1.wav",
+                "https://archive.org/download/copl_000091/copl_000091_a_access.mp3",
+                "https://archive.org/download/csmha_000282/csmha_000282_t01_access.mp3",
             ),
         ),
         Category(
@@ -105,13 +105,11 @@ CATEGORIES: dict[str, Category] = {
             expected_kind="general",
             expected_speakers_min=1,
             expected_speakers_max=1,
-            source_name="LibriVox public-domain audiobook chapter",
+            source_name="LibriVox public-domain audiobook (Three Hundred Aesop's Fables, English)",
             license="Public Domain",
             urls=(
-                # LibriVox ships per-book ZIP archives through archive.org; the
-                # fetcher extracts the first audio member when the download is a ZIP.
-                "https://archive.org/download/thewaroftheworlds_130320_64kb/thewaroftheworlds_130320_64kb.zip",
-                "https://librivox.org/the-war-of-the-worlds-by-h-g-wells/downloads/the-war-of-the-worlds-by-h-g-wells_librivox_64kb_mp3.zip",
+                "https://archive.org/download/threehundredaesopsfables_2611_librivox/threehundredaesopsfables_000_aesop_128kb.mp3",
+                "https://archive.org/download/threehundredaesopsfables_2611_librivox/threehundredaesopsfables_001_aesop_128kb.mp3",
             ),
         ),
     )
