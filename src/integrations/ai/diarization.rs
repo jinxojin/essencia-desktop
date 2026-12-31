@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use essencia_core::diarization::{
-    ClusterEmbedding, EMBEDDING_DIM, MIN_PROFILE_SPEECH_MS, SpeakerTurn, l2_normalize,
-    merge_embedding_running_avg,
+    ClusterEmbedding, EMBEDDING_DIM, MIN_PROFILE_SPEECH_MS, SpeakerTurn,
+    consolidate_micro_clusters, l2_normalize, merge_embedding_running_avg,
 };
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
@@ -25,9 +25,9 @@ use super::AiError;
 /// Canonical sample rate expected by pyannote 3.0 and WeSpeaker ResNet34-LM.
 pub const DIARIZATION_SAMPLE_RATE: u32 = 16_000;
 /// Fast-clustering cosine distance threshold (shared with Android wrapper).
-pub const DIARIZATION_CLUSTER_THRESHOLD: f32 = 0.50;
+pub const DIARIZATION_CLUSTER_THRESHOLD: f32 = 0.90;
 /// Minimum speech turn duration kept by segmentation (seconds).
-pub const DIARIZATION_MIN_DURATION_ON: f32 = 0.3;
+pub const DIARIZATION_MIN_DURATION_ON: f32 = 0.5;
 /// Minimum silence gap splitting turns (seconds).
 pub const DIARIZATION_MIN_DURATION_OFF: f32 = 0.5;
 /// Maximum audio sampled per speaker cluster centroid (20 s @ 16 kHz).
@@ -283,6 +283,26 @@ pub fn diarize_wav(
     wav_path: &Path,
     num_threads: i32,
 ) -> Result<DiarizationOutput, AiError> {
+    diarize_wav_with_options(
+        seg_model,
+        emb_model,
+        wav_path,
+        num_threads,
+        DIARIZATION_CLUSTER_THRESHOLD,
+        DIARIZATION_MIN_DURATION_ON,
+    )
+}
+
+/// Runs offline speaker diarization with explicit clustering threshold and
+/// minimum turn duration overrides (used by the long-audio bench sweeper).
+pub fn diarize_wav_with_options(
+    seg_model: &Path,
+    emb_model: &Path,
+    wav_path: &Path,
+    num_threads: i32,
+    cluster_threshold: f32,
+    min_duration_on: f32,
+) -> Result<DiarizationOutput, AiError> {
     if !seg_model.is_file() {
         return Err(AiError::Unavailable(
             "diarization segmentation model not installed".to_owned(),
@@ -323,10 +343,10 @@ pub fn diarize_wav(
             },
             clustering: FastClusteringConfig {
                 num_clusters: -1,
-                threshold: DIARIZATION_CLUSTER_THRESHOLD,
+                threshold: cluster_threshold,
                 compute_confidence: false,
             },
-            min_duration_on: DIARIZATION_MIN_DURATION_ON,
+            min_duration_on,
             min_duration_off: DIARIZATION_MIN_DURATION_OFF,
         };
         let diarizer = OfflineSpeakerDiarization::create(&config).ok_or_else(|| {
@@ -421,9 +441,13 @@ pub fn diarize_wav(
         tracing::warn!("diarization: embedding extractor unavailable — keeping anonymous turns");
     }
 
+    let (turns, clusters) = consolidate_micro_clusters(&turns, &clusters);
+
     tracing::info!(
         turns = turns.len(),
         clusters = clusters.len(),
+        cluster_threshold,
+        min_duration_on,
         "diarization: completed"
     );
     Ok(DiarizationOutput { turns, clusters })

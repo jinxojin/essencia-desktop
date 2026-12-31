@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use essencia::integrations::ai::AiConfig;
 use essencia::integrations::ai::catalog::{diarization_model_paths, discover_binaries};
 use essencia::integrations::ai::diarization::{
-    DIARIZATION_SAMPLE_RATE, decode_wav_16k_mono, diarize_wav,
+    DIARIZATION_CLUSTER_THRESHOLD, DIARIZATION_MIN_DURATION_ON, DIARIZATION_SAMPLE_RATE,
+    decode_wav_16k_mono, diarize_wav_with_options,
 };
 use essencia::integrations::ai::whisper::{check_whisper_health, transcribe_wav_chunked_timed};
 use essencia::platform::{default_bin_dir, default_models_dir};
@@ -56,13 +57,17 @@ Options:
                            (default: bench_fixtures/long_audio/manifest.json)
   --out <dir>              results directory (default: bench_out)
   --whisper-model <path>   whisper ggml .bin (default: auto-discover under the models dir)
+  --whisper-cache <dir>    directory to cache/reuse timed Whisper JSON transcripts per fixture
   --diarization-seg <path> speaker segmentation ONNX (default: auto-discover)
   --diarization-emb <path> speaker embedding ONNX (default: auto-discover)
   --llm-base-url <url>     OpenAI-compatible LLM base URL (default: http://127.0.0.1:18080/v1)
   --llm-model <name>       LLM model name (default: qwen3.5-2b)
   --only <id,id,...>       run only these fixture ids (default: all)
   --skip-llm               skip Stage 4 (Tape extraction)
+  --whisper-gpu            run whisper-server with Vulkan GPU offload (default: CPU)
   --threads <n>            diarization threads (default: 4)
+  --cluster-threshold <f>  clustering cosine distance threshold (default: DIARIZATION_CLUSTER_THRESHOLD)
+  --min-duration-on <f>    minimum turn duration in seconds (default: DIARIZATION_MIN_DURATION_ON)
   -h, --help               print this help
 
 Exit codes: 0 all fixtures passed, 1 at least one fixture failed,
@@ -76,13 +81,17 @@ struct Args {
     manifest: PathBuf,
     out: PathBuf,
     whisper_model: Option<PathBuf>,
+    whisper_cache: Option<PathBuf>,
     diarization_seg: Option<PathBuf>,
     diarization_emb: Option<PathBuf>,
     llm_base_url: String,
     llm_model: String,
     only: Vec<String>,
     skip_llm: bool,
+    whisper_gpu: bool,
     threads: i32,
+    cluster_threshold: f32,
+    min_duration_on: f32,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -90,13 +99,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         manifest: PathBuf::from("bench_fixtures/long_audio/manifest.json"),
         out: PathBuf::from("bench_out"),
         whisper_model: None,
+        whisper_cache: None,
         diarization_seg: None,
         diarization_emb: None,
         llm_base_url: "http://127.0.0.1:18080/v1".to_owned(),
         llm_model: "qwen3.5-2b".to_owned(),
         only: Vec::new(),
         skip_llm: false,
+        whisper_gpu: false,
         threads: 4,
+        cluster_threshold: DIARIZATION_CLUSTER_THRESHOLD,
+        min_duration_on: DIARIZATION_MIN_DURATION_ON,
     };
     let mut index = 0_usize;
     while index < argv.len() {
@@ -114,6 +127,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--manifest" => args.manifest = PathBuf::from(value(flag)?),
             "--out" => args.out = PathBuf::from(value(flag)?),
             "--whisper-model" => args.whisper_model = Some(PathBuf::from(value(flag)?)),
+            "--whisper-cache" => args.whisper_cache = Some(PathBuf::from(value(flag)?)),
             "--diarization-seg" => args.diarization_seg = Some(PathBuf::from(value(flag)?)),
             "--diarization-emb" => args.diarization_emb = Some(PathBuf::from(value(flag)?)),
             "--llm-base-url" => args.llm_base_url = value(flag)?,
@@ -127,10 +141,21 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .collect();
             }
             "--skip-llm" => args.skip_llm = true,
+            "--whisper-gpu" => args.whisper_gpu = true,
             "--threads" => {
                 args.threads = value(flag)?
                     .parse::<i32>()
                     .map_err(|err| format!("--threads needs a positive integer: {err}"))?;
+            }
+            "--cluster-threshold" => {
+                args.cluster_threshold = value(flag)?
+                    .parse::<f32>()
+                    .map_err(|err| format!("--cluster-threshold needs a float: {err}"))?;
+            }
+            "--min-duration-on" => {
+                args.min_duration_on = value(flag)?
+                    .parse::<f32>()
+                    .map_err(|err| format!("--min-duration-on needs a float: {err}"))?;
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -141,6 +166,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.threads < 1 {
         return Err(format!("--threads must be >= 1 (got {})", args.threads));
+    }
+    if !args.cluster_threshold.is_finite() || args.cluster_threshold <= 0.0 {
+        return Err(format!(
+            "--cluster-threshold must be finite and > 0 (got {})",
+            args.cluster_threshold
+        ));
+    }
+    if !args.min_duration_on.is_finite() || args.min_duration_on < 0.0 {
+        return Err(format!(
+            "--min-duration-on must be finite and >= 0 (got {})",
+            args.min_duration_on
+        ));
     }
     Ok(args)
 }
@@ -343,6 +380,28 @@ fn resolve_engines(args: &Args) -> Result<EnginePlan, String> {
 /// the bench run.
 struct WhisperServerGuard {
     child: Option<std::process::Child>,
+    log_path: Option<PathBuf>,
+}
+
+impl WhisperServerGuard {
+    fn exited_with_log(&mut self) -> Option<String> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = self
+                    .log_path
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|text| {
+                        let lines: Vec<&str> = text.lines().rev().take(15).collect();
+                        lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+                    })
+                    .unwrap_or_default();
+                Some(format!("whisper-server exited early ({status})\n{tail}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Drop for WhisperServerGuard {
@@ -354,7 +413,12 @@ impl Drop for WhisperServerGuard {
     }
 }
 
-fn spawn_whisper_server(bin: &Path, model: &Path) -> Result<(WhisperServerGuard, String), String> {
+fn spawn_whisper_server(
+    bin: &Path,
+    model: &Path,
+    whisper_gpu: bool,
+    out_dir: &Path,
+) -> Result<(WhisperServerGuard, String), String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|err| format!("cannot pick an ephemeral port: {err}"))?;
     let port = listener
@@ -362,18 +426,26 @@ fn spawn_whisper_server(bin: &Path, model: &Path) -> Result<(WhisperServerGuard,
         .map_err(|err| format!("cannot read the ephemeral port: {err}"))?
         .port();
     drop(listener);
-    let mut server_args = whisper_server_args(model, port, false);
+    let _ = std::fs::create_dir_all(out_dir);
+    let log_path = out_dir.join("whisper_server.log");
+    let stderr_stdio = std::fs::File::create(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut server_args = whisper_server_args(model, port, whisper_gpu);
     server_args.push("--inference-path".to_owned());
     server_args.push("/v1/audio/transcriptions".to_owned());
     let child = std::process::Command::new(bin)
         .args(server_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio)
         .spawn()
         .map_err(|err| format!("failed to spawn {}: {err}", bin.display()))?;
     Ok((
-        WhisperServerGuard { child: Some(child) },
+        WhisperServerGuard {
+            child: Some(child),
+            log_path: Some(log_path),
+        },
         format!("http://127.0.0.1:{port}/v1"),
     ))
 }
@@ -396,7 +468,11 @@ fn select_cli_fallback(config: &mut AiConfig, backend: &mut String, cli: &Path, 
     println!("whisper backend: whisper-cli ({reason})");
 }
 
-async fn wait_whisper_ready(v1_base: &str, timeout: Duration) -> Result<bool, String> {
+async fn wait_whisper_ready(
+    guard: &mut WhisperServerGuard,
+    v1_base: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
     let v1_config = AiConfig {
         whisper_base_url: v1_base.to_owned(),
         ..AiConfig::default()
@@ -408,6 +484,9 @@ async fn wait_whisper_ready(v1_base: &str, timeout: Duration) -> Result<bool, St
     let deadline = Instant::now() + timeout;
     let mut last_detail = String::from("never polled");
     while Instant::now() < deadline {
+        if let Some(err) = guard.exited_with_log() {
+            return Err(err);
+        }
         let (openai_ok, openai_detail) = check_whisper_health(&v1_config).await;
         if openai_ok {
             return Ok(true);
@@ -450,8 +529,11 @@ struct HostInfo {
 struct EngineInfo {
     whisper_model: String,
     whisper_backend: String,
+    whisper_gpu: bool,
     diarization_seg: String,
     diarization_emb: String,
+    cluster_threshold: f32,
+    min_duration_on: f32,
     llm_base_url: String,
     llm_model: String,
     skip_llm: bool,
@@ -630,14 +712,30 @@ fn render_summary_markdown(
     body
 }
 
+#[derive(Clone)]
+struct FixtureOptions {
+    threads: i32,
+    cluster_threshold: f32,
+    min_duration_on: f32,
+    whisper_cache: Option<PathBuf>,
+    skip_llm: bool,
+    out_dir: PathBuf,
+}
+
 async fn run_fixture(
     fixture: ManifestFixture,
     engines: EnginePlan,
     config: AiConfig,
-    threads: i32,
-    skip_llm: bool,
-    out_dir: PathBuf,
+    opts: FixtureOptions,
 ) -> FixtureResult {
+    let FixtureOptions {
+        threads,
+        cluster_threshold,
+        min_duration_on,
+        whisper_cache,
+        skip_llm,
+        out_dir,
+    } = opts;
     let mut result = FixtureResult {
         id: fixture.id.clone(),
         wav_path: fixture.wav_path.clone(),
@@ -681,19 +779,57 @@ async fn run_fixture(
     });
     drop(samples);
 
-    // Stage 2 — chunked timed Whisper transcription.
+    // Stage 2 — chunked timed Whisper transcription (or cached JSON reuse).
+    let cache_path = whisper_cache
+        .as_ref()
+        .map(|dir| dir.join(format!("{}.json", fixture.id)));
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
-    let timed = match transcribe_wav_chunked_timed(&config, &wav, None, &cancel, None).await {
-        Ok(segments) if !segments.is_empty() => segments,
-        Ok(_) => {
-            result.error = Some("stage 2 (whisper) produced no transcript segments".to_owned());
-            return result;
+    let timed: Vec<essencia_core::diarization::TimedTranscriptSegment> = if let Some(path) =
+        cache_path.as_ref().filter(|p| p.is_file())
+    {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                result.error = Some(format!(
+                    "stage 2 (whisper cache read) failed for {}: {err}",
+                    path.display()
+                ));
+                return result;
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(segments) => segments,
+            Err(err) => {
+                result.error = Some(format!(
+                    "stage 2 (whisper cache parse) failed for {}: {err}",
+                    path.display()
+                ));
+                return result;
+            }
         }
-        Err(err) => {
-            result.error = Some(format!("stage 2 (whisper) failed: {err}"));
-            return result;
+    } else {
+        let segments = match transcribe_wav_chunked_timed(&config, &wav, None, &cancel, None).await
+        {
+            Ok(segments) if !segments.is_empty() => segments,
+            Ok(_) => {
+                result.error = Some("stage 2 (whisper) produced no transcript segments".to_owned());
+                return result;
+            }
+            Err(err) => {
+                result.error = Some(format!("stage 2 (whisper) failed: {err}"));
+                return result;
+            }
+        };
+        if let Some(path) = cache_path.as_ref() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string(&segments) {
+                let _ = std::fs::write(path, json);
+            }
         }
+        segments
     };
     let whisper_wall_s = started.elapsed().as_secs_f64();
     result.whisper = Some(WhisperMetrics {
@@ -720,7 +856,14 @@ async fn run_fixture(
     let diar_wav = wav.clone();
     let started = Instant::now();
     let diarized = match tokio::task::spawn_blocking(move || {
-        diarize_wav(&seg_path, &emb_path, &diar_wav, threads)
+        diarize_wav_with_options(
+            &seg_path,
+            &emb_path,
+            &diar_wav,
+            threads,
+            cluster_threshold,
+            min_duration_on,
+        )
     })
     .await
     {
@@ -764,9 +907,12 @@ async fn run_fixture(
     let mut speaker_talk_time_s: BTreeMap<String, f64> = BTreeMap::new();
     for segment in &attributed {
         let seconds = segment.end_ms.saturating_sub(segment.start_ms) as f64 / 1000.0;
-        *speaker_talk_time_s
-            .entry(segment.speaker_label.clone())
-            .or_default() += seconds;
+        let label = if segment.cluster_id == UNASSIGNED_CLUSTER_ID {
+            "Unassigned".to_owned()
+        } else {
+            segment.speaker_label.clone()
+        };
+        *speaker_talk_time_s.entry(label).or_default() += seconds;
     }
     let embedding_dim_ok = !diarized.clusters.is_empty()
         && diarized.clusters.iter().all(|cluster| {
@@ -918,18 +1064,25 @@ async fn run(args: Args) -> Result<BenchReport, String> {
         enable_thinking: false,
     };
 
-    // Whisper engine: prefer a Drop-guarded `whisper-server` on an ephemeral
-    // port when it speaks the OpenAI multipart API the production client
-    // uses. Legacy-only server builds (root `/health` but no `/v1` routes)
-    // and a missing server both fall back to the whisper-cli subprocess —
-    // the production `whisper_cli_path` fallback.
+    let all_cached = args.whisper_cache.as_ref().is_some_and(|dir| {
+        !selected.is_empty()
+            && selected
+                .iter()
+                .all(|f| dir.join(format!("{}.json", f.id)).is_file())
+    });
+
+    // Whisper engine: skip spawning when every selected fixture is cached.
+    // Otherwise prefer a Drop-guarded `whisper-server` on an ephemeral port.
     let mut whisper_backend = "cli".to_owned();
-    let _server_guard: Option<WhisperServerGuard> = if let Some(server) =
-        engines.whisper_server.as_ref()
-    {
-        let (guard, base_url) = spawn_whisper_server(server, &engines.whisper_model)?;
+    let _server_guard: Option<WhisperServerGuard> = if all_cached {
+        whisper_backend = "cache".to_owned();
+        println!("whisper backend: cache (all selected fixtures cached)");
+        None
+    } else if let Some(server) = engines.whisper_server.as_ref() {
+        let (mut guard, base_url) =
+            spawn_whisper_server(server, &engines.whisper_model, args.whisper_gpu, &args.out)?;
         println!("whisper-server spawned on {base_url} — waiting for health");
-        match wait_whisper_ready(&base_url, Duration::from_secs(180)).await {
+        match wait_whisper_ready(&mut guard, &base_url, Duration::from_secs(180)).await {
                 Ok(true) => {
                     config.whisper_base_url = base_url;
                     whisper_backend = "server".to_owned();
@@ -988,9 +1141,14 @@ async fn run(args: Args) -> Result<BenchReport, String> {
             fixture,
             engines.clone(),
             config.clone(),
-            args.threads,
-            args.skip_llm,
-            args.out.clone(),
+            FixtureOptions {
+                threads: args.threads,
+                cluster_threshold: args.cluster_threshold,
+                min_duration_on: args.min_duration_on,
+                whisper_cache: args.whisper_cache.clone(),
+                skip_llm: args.skip_llm,
+                out_dir: args.out.clone(),
+            },
         ));
         let result = match handle.await {
             Ok(result) => result,
@@ -1022,8 +1180,11 @@ async fn run(args: Args) -> Result<BenchReport, String> {
         engines: EngineInfo {
             whisper_model: engines.whisper_model.display().to_string(),
             whisper_backend,
+            whisper_gpu: args.whisper_gpu,
             diarization_seg: engines.diar_seg.display().to_string(),
             diarization_emb: engines.diar_emb.display().to_string(),
+            cluster_threshold: args.cluster_threshold,
+            min_duration_on: args.min_duration_on,
             llm_base_url: args.llm_base_url.clone(),
             llm_model: args.llm_model.clone(),
             skip_llm: args.skip_llm,
