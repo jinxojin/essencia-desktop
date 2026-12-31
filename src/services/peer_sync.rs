@@ -51,6 +51,10 @@ use crate::services::core::domain::{
     SyncStamp, Task,
 };
 use crate::services::core::hlc::Hlc;
+/// 24h remote HLC drift bound (mobile `engine.rs` parity), re-exported
+/// through Layer 5 so app/ui can name the same constant without touching
+/// `essencia_core` (ADR-0008 layer gate).
+pub use crate::services::core::hlc::MAX_REMOTE_HLC_DRIFT_MS;
 use crate::services::core::ids::{DeviceId, EntityId};
 use crate::services::core::pairing::PairingPayload;
 use crate::services::core::sync::{EntityKind, Op, SyncEvent, should_apply};
@@ -331,6 +335,31 @@ enum ApplyStep {
 /// Transport-facing peer sync engine over a shared [`SpaceStore`].
 pub struct PeerSyncService {
     store: std::sync::Arc<SpaceStore>,
+}
+
+/// This device's wall clock in Unix milliseconds. Saturating: a duration
+/// beyond `u64::MAX` clamps to `u64::MAX`, and a clock before the epoch
+/// reads `0` (never wraps).
+fn current_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 24h drift bound (mobile `engine.rs` parity): a header stamp (user or AI
+/// group) more than [`MAX_REMOTE_HLC_DRIFT_MS`] ahead of this device's wall
+/// clock is rejected before any DB read/write, payload open, or
+/// `observe_sync_clock` — a skewed peer can never poison the local sync
+/// clock or the sealed log. Exactly at the bound is accepted; the
+/// saturating addition keeps the limit from wrapping backwards for a
+/// receiver clock near `u64::MAX`.
+fn validate_remote_hlc_at(event: &SyncEvent, now_ms: u64) -> Result<(), String> {
+    let limit = now_ms.saturating_add(MAX_REMOTE_HLC_DRIFT_MS);
+    if event.hlc.wall_ms > limit || event.ai_hlc.is_some_and(|h| h.wall_ms > limit) {
+        return Err("hlc too far in future".to_owned());
+    }
+    Ok(())
 }
 
 impl PeerSyncService {
@@ -857,6 +886,10 @@ impl PeerSyncService {
     }
 
     async fn apply_one(&self, event: &SyncEvent) -> Result<ApplyStep, String> {
+        // 24h drift bound first (mobile engine parity): a far-future header
+        // stamp is rejected before any DB read/write, payload open, or
+        // `observe_sync_clock`.
+        validate_remote_hlc_at(event, current_wall_ms())?;
         let identity = self.store.sync_identity();
         let vault = identity.vault();
         let incoming_user = SyncStamp {
@@ -1024,21 +1057,52 @@ impl PeerSyncService {
                 ApplyStep::Stale
             })
         } else {
+            // Pre-tx validation (mobile engine parity): decode and verify the
+            // sealed payload — including the header/payload id match — BEFORE
+            // opening a transaction or consulting `user_wins`, so a malformed
+            // or stale event is rejected without writing a stamp or a log row.
+            enum NonCapturePayload {
+                Task(Task),
+                SpaceEvent(SpaceEvent),
+                Collection(Collection),
+            }
+            let payload = match event.entity_kind {
+                EntityKind::Task => NonCapturePayload::Task(
+                    event
+                        .open(vault)
+                        .map_err(|err| format!("task payload invalid: {err}"))?,
+                ),
+                EntityKind::SpaceEvent => NonCapturePayload::SpaceEvent(
+                    event
+                        .open(vault)
+                        .map_err(|err| format!("space-event payload invalid: {err}"))?,
+                ),
+                EntityKind::Collection => NonCapturePayload::Collection(
+                    event
+                        .open(vault)
+                        .map_err(|err| format!("collection payload invalid: {err}"))?,
+                ),
+                EntityKind::Capture | EntityKind::SyncPrefs => {
+                    unreachable!("handled above")
+                }
+            };
+            let (kind_label, payload_id) = match &payload {
+                NonCapturePayload::Task(task) => ("task", &task.id),
+                NonCapturePayload::SpaceEvent(space_event) => ("space-event", &space_event.id),
+                NonCapturePayload::Collection(collection) => ("collection", &collection.id),
+            };
+            if payload_id.as_str() != event.entity_id {
+                return Err(format!(
+                    "{kind_label} payload id '{}' does not match event entity '{}'",
+                    payload_id.as_str(),
+                    event.entity_id
+                ));
+            }
             let user_wins = should_apply(local_stamp(local.as_ref()).as_ref(), &incoming_user);
             let mut tx = db.pool().begin().await.map_err(|err| err.to_string())?;
             if user_wins {
-                match event.entity_kind {
-                    EntityKind::Task => {
-                        let payload: Task = event
-                            .open(vault)
-                            .map_err(|err| format!("task payload invalid: {err}"))?;
-                        if payload.id.as_str() != event.entity_id {
-                            return Err(format!(
-                                "task payload id '{}' does not match event entity '{}'",
-                                payload.id.as_str(),
-                                event.entity_id
-                            ));
-                        }
+                match payload {
+                    NonCapturePayload::Task(payload) => {
                         let hlc_enc = event.hlc.encode();
                         let spec = PeerTaskRow {
                             task_id: &event.entity_id,
@@ -1055,17 +1119,7 @@ impl PeerSyncService {
                             .await
                             .map_err(|err| err.to_string())?;
                     }
-                    EntityKind::SpaceEvent => {
-                        let payload: SpaceEvent = event
-                            .open(vault)
-                            .map_err(|err| format!("space-event payload invalid: {err}"))?;
-                        if payload.id.as_str() != event.entity_id {
-                            return Err(format!(
-                                "space-event payload id '{}' does not match event entity '{}'",
-                                payload.id.as_str(),
-                                event.entity_id
-                            ));
-                        }
+                    NonCapturePayload::SpaceEvent(payload) => {
                         let hlc_enc = event.hlc.encode();
                         let spec = PeerEventRow {
                             event_id: &event.entity_id,
@@ -1080,17 +1134,7 @@ impl PeerSyncService {
                             .await
                             .map_err(|err| err.to_string())?;
                     }
-                    EntityKind::Collection => {
-                        let payload: Collection = event
-                            .open(vault)
-                            .map_err(|err| format!("collection payload invalid: {err}"))?;
-                        if payload.id.as_str() != event.entity_id {
-                            return Err(format!(
-                                "collection payload id '{}' does not match event entity '{}'",
-                                payload.id.as_str(),
-                                event.entity_id
-                            ));
-                        }
+                    NonCapturePayload::Collection(payload) => {
                         let hlc_enc = event.hlc.encode();
                         let spec = PeerCollectionRow {
                             collection_id: &event.entity_id,
@@ -1104,9 +1148,6 @@ impl PeerSyncService {
                         db.upsert_peer_collection_tx(&mut tx, LOCAL_SOURCE_ID, &spec)
                             .await
                             .map_err(|err| err.to_string())?;
-                    }
-                    EntityKind::Capture | EntityKind::SyncPrefs => {
-                        unreachable!("handled above")
                     }
                 }
             }

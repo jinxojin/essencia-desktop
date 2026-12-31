@@ -300,11 +300,29 @@ fn unique_slug(used: &mut HashMap<String, u32>, base: String) -> String {
 /// capture under `captures/`. `exports_root` is a parameter so callers (and
 /// tests) decide where backups land; the app shell passes
 /// [`crate::platform::default_exports_dir`].
+///
+/// `backup.json` is written LAST and atomically (temp + fsync + rename via
+/// [`super::blobs::write_file_atomic_async`]), so a crash mid-export can
+/// never leave a truncated manifest behind.
 pub async fn export_workspace_backup(
     store: &SpaceStore,
     exports_root: &Path,
     now: NaiveDateTime,
 ) -> Result<ExportSummary, String> {
+    let (summary, backup_json) = export_markdown_tree(store, exports_root, now).await?;
+    write_backup_json_atomic(&summary.folder, &backup_json).await?;
+    Ok(summary)
+}
+
+/// The Markdown tree half of the export: folder + `captures/` + `TASKS.md` +
+/// `COLLECTIONS.md` + one Markdown file per capture, and the rendered
+/// `backup.json` text — WITHOUT writing `backup.json` itself, so callers
+/// (the media sidecar export) can order the manifest last.
+pub(crate) async fn export_markdown_tree(
+    store: &SpaceStore,
+    exports_root: &Path,
+    now: NaiveDateTime,
+) -> Result<(ExportSummary, String), String> {
     let folder = exports_root.join(format!(
         "{BACKUP_FOLDER_PREFIX}{}",
         now.format(BACKUP_STAMP_FORMAT)
@@ -313,6 +331,7 @@ pub async fn export_workspace_backup(
         .load_workspace()
         .await
         .map_err(|err| format!("load workspace failed: {err}"))?;
+    let backup_json = render_json_backup(&data)?;
     fs::create_dir_all(&folder)
         .await
         .map_err(|err| format!("create export folder failed: {err}"))?;
@@ -321,12 +340,6 @@ pub async fn export_workspace_backup(
         .await
         .map_err(|err| format!("create captures folder failed: {err}"))?;
 
-    fs::write(
-        folder.join(BACKUP_JSON_FILENAME),
-        render_json_backup(&data)?,
-    )
-    .await
-    .map_err(|err| format!("write backup.json failed: {err}"))?;
     fs::write(
         folder.join(TASKS_FILENAME),
         render_tasks_markdown(&data.tasks),
@@ -359,13 +372,27 @@ pub async fn export_workspace_backup(
         capture_count += 1;
     }
 
-    Ok(ExportSummary {
-        folder,
-        captures: capture_count,
-        tasks: data.tasks.len(),
-        collections: data.collections.len(),
-        events: data.events.len(),
-    })
+    Ok((
+        ExportSummary {
+            folder,
+            captures: capture_count,
+            tasks: data.tasks.len(),
+            collections: data.collections.len(),
+            events: data.events.len(),
+        },
+        backup_json,
+    ))
+}
+
+/// Write `backup.json` into `folder` atomically (unique temp sibling +
+/// fsync + rename): the manifest always lands whole or not at all.
+pub(crate) async fn write_backup_json_atomic(folder: &Path, json: &str) -> Result<(), String> {
+    super::blobs::write_file_atomic_async(
+        folder.join(BACKUP_JSON_FILENAME),
+        json.as_bytes().to_vec(),
+    )
+    .await
+    .map_err(|err| format!("write backup.json failed: {err}"))
 }
 
 #[cfg(test)]

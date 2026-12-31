@@ -135,7 +135,12 @@ impl BlobStore {
         std::fs::create_dir_all(&self.root)?;
         let tmp = self.temp_path(&hash);
         let write_result = (|| -> io::Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
+            // `create_new`: a colliding temp name is an error, never a
+            // silent truncate of another writer's in-flight bytes.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()
         })();
@@ -201,6 +206,52 @@ impl BlobStore {
         self.root
             .join(format!(".{hash}.tmp-{}-{nanos}-{n}", std::process::id()))
     }
+}
+
+/// Atomic sibling write shared by the backup export paths: bytes land in a
+/// unique `.{file_name}.tmp-{pid}-{nanos}-{counter}` sibling of `dest`
+/// (`create_new` + `write_all` + `sync_all` + `rename`), so readers never
+/// observe a partial file and any failure removes the temp sibling.
+pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file_name = dest.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
+    })?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp-{}-{nanos}-{n}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Async wrapper around [`write_file_atomic`]: the blocking write + fsync
+/// runs off the executor thread (`spawn_blocking`), for callers on async
+/// runtimes (backup export).
+pub(crate) async fn write_file_atomic_async(dest: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || write_file_atomic(&dest, &bytes))
+        .await
+        .map_err(io::Error::other)?
 }
 
 #[cfg(test)]

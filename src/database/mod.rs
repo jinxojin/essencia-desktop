@@ -183,19 +183,36 @@ fn embedded_migrations() -> &'static sqlx::migrate::Migrator {
 
 /// Any error surfaced by the persistence layer.
 #[derive(Debug)]
-pub struct DbError(sqlx::Error);
+pub enum DbError {
+    /// An SQLx error (connection, query, or migration failure).
+    Sqlx(sqlx::Error),
+    /// The on-disk schema is newer than this build's embedded migrations:
+    /// opening it would run unknown SQL against tables this build does not
+    /// know, so the downgrade is refused instead (mobile `0001..0010`
+    /// parity — never silently migrate backwards).
+    UnsupportedSchemaVersion {
+        /// Schema version found on disk: the higher of `PRAGMA user_version`
+        /// (rusqlite-ledger convention) and the `_sqlx_migrations` ledger.
+        found: i64,
+        /// Highest schema version this build embeds.
+        supported: i64,
+    },
+}
 
 impl DbError {
-    /// The underlying SQLx error.
-    pub fn inner(&self) -> &sqlx::Error {
-        &self.0
+    /// The underlying SQLx error, when this is one.
+    pub fn inner(&self) -> Option<&sqlx::Error> {
+        match self {
+            Self::Sqlx(err) => Some(err),
+            Self::UnsupportedSchemaVersion { .. } => None,
+        }
     }
 
     /// `true` when the error is a SQLite UNIQUE/constraint violation (e.g. a
     /// duplicate `(source_id, remote_id)` pair).
     pub fn is_constraint_violation(&self) -> bool {
-        match &self.0 {
-            sqlx::Error::Database(db) => {
+        match self {
+            Self::Sqlx(sqlx::Error::Database(db)) => {
                 db.kind() == sqlx::error::ErrorKind::UniqueViolation
                     || db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some()
             }
@@ -206,32 +223,82 @@ impl DbError {
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "database error: {}", self.0)
+        match self {
+            Self::Sqlx(err) => write!(f, "database error: {}", err),
+            Self::UnsupportedSchemaVersion { found, supported } => write!(
+                f,
+                "unsupported database schema version {found} (this build supports up to {supported})"
+            ),
+        }
     }
 }
 
 impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        match self {
+            Self::Sqlx(err) => Some(err),
+            Self::UnsupportedSchemaVersion { .. } => None,
+        }
     }
 }
 
 impl From<sqlx::Error> for DbError {
     fn from(err: sqlx::Error) -> Self {
-        Self(err)
+        Self::Sqlx(err)
     }
 }
 
 impl From<sqlx::migrate::MigrateError> for DbError {
     fn from(err: sqlx::migrate::MigrateError) -> Self {
-        Self(sqlx::Error::Migrate(Box::new(err)))
+        Self::Sqlx(sqlx::Error::Migrate(Box::new(err)))
     }
 }
 
 impl From<std::io::Error> for DbError {
     fn from(err: std::io::Error) -> Self {
-        Self(sqlx::Error::Io(err))
+        Self::Sqlx(sqlx::Error::Io(err))
     }
+}
+
+/// The highest schema version this build embeds — derived from the embedded
+/// migrator, never hardcoded, so a future migration bump moves the guard
+/// with it.
+pub fn supported_schema_version() -> i64 {
+    embedded_migrations()
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Refuse to open a database whose schema is NEWER than this build supports.
+/// Checks `PRAGMA user_version` (rusqlite-ledger convention, used by the
+/// mobile store) and the sqlx `_sqlx_migrations` ledger, taking the higher
+/// of the two, BEFORE any migration runs. On refusal the pool is closed so
+/// no connection outlives the error and the file is left byte-identical.
+async fn check_schema_version(pool: &SqlitePool) -> Result<(), DbError> {
+    let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?;
+    let has_ledger: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let ledger_version: i64 = if has_ledger == 1 {
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations")
+            .fetch_one(pool)
+            .await?
+    } else {
+        0
+    };
+    let found = user_version.max(ledger_version);
+    let supported = supported_schema_version();
+    if found > supported {
+        pool.close().await;
+        return Err(DbError::UnsupportedSchemaVersion { found, supported });
+    }
+    Ok(())
 }
 
 /// A SQLite connection pool with embedded migrations already applied.
@@ -244,7 +311,8 @@ pub struct Database {
 impl Database {
     /// Open (creating if missing) a database file, creating parent
     /// directories, configuring WAL + `foreign_keys = ON` + 5s busy timeout +
-    /// `synchronous = NORMAL`, and running the embedded migrations.
+    /// `synchronous = NORMAL`, refusing a schema newer than this build
+    /// ([`check_schema_version`]), and running the embedded migrations.
     pub async fn connect_file(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -260,6 +328,9 @@ impl Database {
             .max_connections(4)
             .connect_with(options)
             .await?;
+        // Downgrade guard: a schema newer than this build is refused before
+        // any migration runs (file left byte-identical).
+        check_schema_version(&pool).await?;
         embedded_migrations().run(&pool).await?;
         Ok(Self {
             pool,
@@ -279,6 +350,9 @@ impl Database {
             .max_connections(1)
             .connect_with(options)
             .await?;
+        // Downgrade guard (same contract as `connect_file`; a fresh
+        // in-memory database always reads version 0 and passes).
+        check_schema_version(&pool).await?;
         embedded_migrations().run(&pool).await?;
         Ok(Self { pool, path: None })
     }
@@ -691,5 +765,189 @@ mod migration_tests {
         assert_eq!(triggers, vec!["captures_fts_after_delete".to_owned()]);
         assert!(has_table(&pool, "capture_embeddings").await);
         pool.close().await;
+    }
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .subsec_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("essencia-db-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("essencia.db")
+    }
+
+    /// The connection contract (WAL journal, `foreign_keys = ON`, 5s busy
+    /// timeout) must hold on every pooled connection, across open/close/
+    /// reopen cycles — not just the first one.
+    #[tokio::test]
+    async fn on_disk_connection_configures_wal_foreign_keys_and_busy_timeout() {
+        let path = temp_db_path("pragmas");
+        for _ in 0..2 {
+            let db = Database::connect_file(&path).await.unwrap();
+            let pool = db.pool();
+            let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(journal.to_lowercase(), "wal", "WAL journal mode");
+            let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(foreign_keys, 1, "foreign keys enforced");
+            let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(busy_timeout, 5000, "5s busy timeout");
+            db.close().await;
+        }
+        let _ = std::fs::remove_dir_all(path.parent().expect("db parent"));
+    }
+
+    /// A file stamped with a newer `PRAGMA user_version` (rusqlite-ledger
+    /// convention) is refused before any migration runs: no tables created,
+    /// the version never silently rewritten.
+    #[tokio::test]
+    async fn connect_file_refuses_a_newer_pragma_schema_version() {
+        let path = temp_db_path("user-version-99");
+        {
+            let options = SqliteConnectOptions::from_str(path.to_str().unwrap())
+                .unwrap()
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA user_version = 99")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let err = Database::connect_file(&path)
+            .await
+            .expect_err("a newer schema must be refused");
+        assert!(
+            matches!(
+                err,
+                DbError::UnsupportedSchemaVersion {
+                    found: 99,
+                    supported: 10
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        // The refusal leaves the file untouched: no captures table, and the
+        // version is not rewritten.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str(path.to_str().unwrap())
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let has_captures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'captures'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_captures, 0, "no table may be created on refusal");
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(user_version, 99, "user_version untouched");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(path.parent().expect("db parent"));
+    }
+
+    /// A pre-seeded `_sqlx_migrations` ledger at version 99 is refused the
+    /// same way, and the ledger itself is never altered by the refusal.
+    #[tokio::test]
+    async fn connect_file_refuses_a_newer_sqlx_migration_ledger() {
+        let path = temp_db_path("ledger-99");
+        {
+            let options = SqliteConnectOptions::from_str(path.to_str().unwrap())
+                .unwrap()
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE _sqlx_migrations (version INTEGER NOT NULL PRIMARY KEY)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO _sqlx_migrations (version) VALUES (99)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let err = Database::connect_file(&path)
+            .await
+            .expect_err("a newer ledger must be refused");
+        assert!(
+            matches!(
+                err,
+                DbError::UnsupportedSchemaVersion {
+                    found: 99,
+                    supported: 10
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str(path.to_str().unwrap())
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(versions, vec![99], "ledger untouched by the refusal");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(path.parent().expect("db parent"));
+    }
+
+    /// Every embedded migration must run inside a transaction (no
+    /// `no_tx` flag, no `-- no-transaction` marker, no `VACUUM` — VACUUM
+    /// cannot run inside one) and the guard's supported version tracks the
+    /// embedded ledger exactly.
+    #[test]
+    fn every_embedded_migration_is_transactional_and_vacuum_free() {
+        for migration in embedded_migrations().iter() {
+            assert!(
+                !migration.no_tx,
+                "migration {} must run inside a transaction",
+                migration.version
+            );
+            let sql = migration.sql.as_str();
+            assert!(
+                !sql.contains("-- no-transaction"),
+                "migration {} carries a no-transaction marker",
+                migration.version
+            );
+            assert!(
+                !sql.to_ascii_uppercase().contains("VACUUM"),
+                "migration {} must not VACUUM (cannot run inside a transaction)",
+                migration.version
+            );
+        }
+        assert_eq!(supported_schema_version(), 10);
     }
 }

@@ -512,3 +512,160 @@ async fn import_merge_rejects_unknown_backup_json() {
     assert!(err.contains("invalid backup"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The import manifest read is bounded: a `backup.json` above the cap is
+/// refused before parsing (here: a 64-byte cap against a real snapshot).
+#[tokio::test]
+async fn import_backup_merge_rejects_oversized_backup_json() {
+    let root = temp_root("oversized-json");
+    let (json, _image_hash, _audio_hash, _ids) = mobile_backup_json(false);
+    let folder = root.join("big-backup");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("backup.json"), &json).expect("write backup.json");
+
+    let dest = isolated_store(&root.join("blobs-dst")).await;
+    let err = import_backup_merge_with_limits(&dest, &folder, 64, MAX_BACKUP_MEDIA_BYTES)
+        .await
+        .expect_err("oversized backup.json must be rejected");
+    assert_eq!(
+        err,
+        "invalid backup: backup.json exceeds 64 MiB limit".to_owned()
+    );
+    // The refusal wrote nothing: no records, no sync events.
+    assert_eq!(dest.database().count_sync_events().await.expect("count"), 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A sidecar above the per-media cap is skipped cleanly — even when its
+/// bytes are a valid content address — and never enters the blob store.
+#[tokio::test]
+async fn import_backup_merge_skips_oversized_media_sidecar() {
+    let root = temp_root("oversized-media");
+    let (json, image_hash, _audio_hash, _ids) = mobile_backup_json(false);
+    let folder = root.join("backup");
+    std::fs::create_dir_all(folder.join(MEDIA_DIR)).expect("media dir");
+    std::fs::write(folder.join("backup.json"), &json).expect("write backup.json");
+    // Valid content for `image_hash`, but longer than the 8-byte cap.
+    std::fs::write(folder.join(MEDIA_DIR).join(&image_hash), b"mobile-image")
+        .expect("write oversized sidecar");
+
+    let dest = isolated_store(&root.join("blobs-dst")).await;
+    let summary = import_backup_merge_with_limits(&dest, &folder, MAX_BACKUP_JSON_BYTES, 8)
+        .await
+        .expect("import with tiny media cap");
+    assert_eq!(summary.media_referenced, 2);
+    assert_eq!(summary.media_imported, 0);
+    assert_eq!(summary.media_skipped, 2, "oversized + missing both skipped");
+    assert!(
+        !dest.blob_store().exists(&image_hash),
+        "oversized blob never entered the store"
+    );
+    // Records still merge; only the oversized media is refused.
+    assert_eq!(summary.captures, 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A corrupt PRE-EXISTING blob at a referenced content address is replaced
+/// atomically by the valid sidecar copy during import-merge — no temp-file
+/// litter, and the repaired blob verifies against its hash.
+#[tokio::test]
+async fn import_backup_merge_replaces_corrupt_existing_blob_atomically() {
+    let root = temp_root("corrupt-replace");
+    let (json, image_hash, _audio_hash, _ids) = mobile_backup_json(false);
+    let folder = root.join("backup");
+    std::fs::create_dir_all(folder.join(MEDIA_DIR)).expect("media dir");
+    std::fs::write(folder.join("backup.json"), &json).expect("write backup.json");
+    let image_bytes = b"mobile-image";
+    std::fs::write(folder.join(MEDIA_DIR).join(&image_hash), image_bytes)
+        .expect("write valid sidecar");
+
+    let dest = isolated_store(&root.join("blobs-dst")).await;
+    // Pre-corrupt the destination at the same content address: the file
+    // exists but no longer hashes to its name.
+    let blob_root = dest.blob_store().root().to_path_buf();
+    std::fs::create_dir_all(&blob_root).expect("blob root");
+    std::fs::write(
+        dest.blob_store().get_path(&image_hash).expect("path"),
+        b"tampered",
+    )
+    .expect("corrupt existing blob");
+
+    let summary = import_backup_merge(&dest, &folder).await.expect("import");
+    assert_eq!(
+        summary.media_imported, 1,
+        "the valid sidecar repaired the blob"
+    );
+    assert_eq!(
+        dest.blob_store()
+            .verify_and_read(&image_hash)
+            .expect("repaired blob"),
+        image_bytes
+    );
+    // Atomic replacement leaves zero temp litter in the blob root.
+    let litter: Vec<String> = std::fs::read_dir(&blob_root)
+        .expect("read blob root")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(litter.is_empty(), "temp litter left behind: {litter:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Recursive file-name listing (for the temp-litter audit below).
+fn list_names_recursive(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            names.push(entry.file_name().to_string_lossy().into_owned());
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    names
+}
+
+/// The media export writes every file atomically (backup.json last):
+/// the finished backup root and `media/` carry zero `.tmp` siblings.
+#[tokio::test]
+async fn export_with_media_leaves_no_temp_files() {
+    let root = temp_root("export-no-tmp");
+    let (store, _cap, _col, _task, _event, image_hash, audio_hash) =
+        seeded_source(&root.join("blobs")).await;
+
+    let summary = export_workspace_backup_with_media(&store, &root.join("exports"), now(), true)
+        .await
+        .expect("export with media");
+    assert_eq!(summary.media_exported, 2);
+    assert!(summary.export.folder.join("backup.json").exists());
+
+    let litter: Vec<String> = list_names_recursive(&summary.export.folder)
+        .into_iter()
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(litter.is_empty(), "temp litter left behind: {litter:?}");
+    assert_eq!(
+        std::fs::read(summary.export.folder.join(MEDIA_DIR).join(&image_hash)).expect("image"),
+        b"image-bytes"
+    );
+    assert_eq!(
+        std::fs::read(summary.export.folder.join(MEDIA_DIR).join(&audio_hash)).expect("audio"),
+        b"audio-bytes"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

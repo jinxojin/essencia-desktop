@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::integrations::peer_sync::MemorySyncSecretStore;
-use crate::services::core::domain::{CaptureKind, TaskStatus};
+use crate::services::core::domain::{CaptureKind, CollectionKind, TaskStatus};
 use crate::services::store::StoreOpenMode;
 use crate::services::{CaptureRecord, DEFAULT_AI_STATUS};
 use crate::test_support::unique_temp_dir;
@@ -1973,5 +1973,222 @@ async fn peer_batch_apply_indexes_synced_transcript_and_tags_for_fts() {
     assert!(
         ids.iter().any(|id| id == capture_id.as_str()),
         "the synced transcript is searchable on B immediately"
+    );
+}
+
+fn sample_task(id: &EntityId) -> Task {
+    Task {
+        id: id.clone(),
+        source_id: LOCAL_SOURCE_ID.to_owned(),
+        title: "Buy milk".to_owned(),
+        due_at: None,
+        due_label: "tomorrow".to_owned(),
+        status: TaskStatus::Upcoming,
+        capture_id: None,
+        stamp: SyncStamp::legacy(),
+    }
+}
+
+fn sample_space_event(id: &EntityId) -> SpaceEvent {
+    SpaceEvent {
+        id: id.clone(),
+        source_id: LOCAL_SOURCE_ID.to_owned(),
+        title: "Standup".to_owned(),
+        time_label: "09:00".to_owned(),
+        location: "Room A".to_owned(),
+        stamp: SyncStamp::legacy(),
+    }
+}
+
+fn sample_collection(id: &EntityId) -> Collection {
+    Collection {
+        id: id.clone(),
+        source_id: LOCAL_SOURCE_ID.to_owned(),
+        name: "Work trips".to_owned(),
+        kind: CollectionKind::Manual,
+        rule: None,
+        stamp: SyncStamp::legacy(),
+    }
+}
+
+/// Non-capture events are rejected BEFORE any transaction, stamp, or log
+/// write when the sealed payload is malformed: a foreign vault (payload
+/// fails to open) or a header/payload id mismatch. The rejected event id
+/// never lands in `sync_events`, `META_LAST_HLC` never advances, and a
+/// later genuine event with the same event id still applies cleanly.
+#[tokio::test]
+async fn stale_non_capture_events_are_rejected_before_tx_and_log() {
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let other_vault = crate::services::core::crypto::VaultKey::generate();
+    let (_a, b) = pair_of(&vault).await;
+
+    for kind in ["task", "space-event", "collection"] {
+        let seal = |id: &EntityId| match kind {
+            "task" => SyncEvent::task_upsert(&vault, &sample_task(id)).unwrap(),
+            "space-event" => {
+                SyncEvent::space_event_upsert(&vault, &sample_space_event(id)).unwrap()
+            }
+            _ => SyncEvent::collection_upsert(&vault, &sample_collection(id)).unwrap(),
+        };
+        // Two independent genuine events so the two malformed variants below
+        // never share an event id with an already-logged row.
+        let genuine_wrong_vault = seal(&EntityId::new());
+        let genuine_id_mismatch = seal(&EntityId::new());
+        let wrong_vault_event_id = genuine_wrong_vault.event_id.as_str().to_owned();
+        let id_mismatch_event_id = genuine_id_mismatch.event_id.as_str().to_owned();
+
+        // Malformed variant 1: same event id, payload sealed under a foreign
+        // vault (opens as garbage -> rejected).
+        let wrong_vault = genuine_wrong_vault.reseal(&vault, &other_vault).unwrap();
+        // Malformed variant 2: same event id + vault, but the header entity
+        // id points elsewhere (payload/header mismatch -> rejected).
+        let mut id_mismatch = genuine_id_mismatch.clone();
+        id_mismatch.entity_id = EntityId::new().as_str().to_owned();
+
+        for (malformed, genuine, malformed_event_id) in [
+            (wrong_vault, &genuine_wrong_vault, wrong_vault_event_id),
+            (id_mismatch, &genuine_id_mismatch, id_mismatch_event_id),
+        ] {
+            let meta_before = b
+                .store
+                .database()
+                .get_vault_meta(META_LAST_HLC)
+                .await
+                .unwrap();
+            let outcome = b
+                .service
+                .apply_peer_batch(std::slice::from_ref(&malformed))
+                .await
+                .unwrap();
+            assert_eq!(outcome.rejected, 1, "{kind}: malformed event rejected");
+            assert_eq!(outcome.applied, 0, "{kind}: nothing applied");
+            assert_eq!(outcome.stale, 0, "{kind}: never counted as stale");
+            assert_eq!(outcome.failures[0].event_id, malformed_event_id);
+            let logged = b
+                .store
+                .database()
+                .list_all_sync_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .any(|row| row.event_id == malformed_event_id);
+            assert!(
+                !logged,
+                "{kind}: rejected event id must not enter sync_events"
+            );
+            assert_eq!(
+                b.store
+                    .database()
+                    .get_vault_meta(META_LAST_HLC)
+                    .await
+                    .unwrap(),
+                meta_before,
+                "{kind}: rejected event must not advance META_LAST_HLC"
+            );
+            // The genuine event with the same id still applies cleanly.
+            let outcome = b
+                .service
+                .apply_peer_batch(std::slice::from_ref(genuine))
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome.applied, 1,
+                "{kind}: genuine event with the same id applies cleanly"
+            );
+        }
+    }
+}
+
+/// A header stamp (user or AI group) more than 24h ahead of this device's
+/// wall clock is rejected with "hlc too far in future" before any DB
+/// read/write, payload open, or clock observation — the log and
+/// `META_LAST_HLC` stay untouched, and a genuine event still applies.
+#[tokio::test]
+async fn far_future_hlc_is_rejected_before_any_write() {
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let (_a, b) = pair_of(&vault).await;
+    let now = current_wall_ms();
+    let capture_id = EntityId::new();
+    let event =
+        SyncEvent::capture_upsert(&vault, &sample_capture(&capture_id, "Title", "body")).unwrap();
+
+    for wall in [now + 48 * 60 * 60 * 1000, u64::MAX] {
+        let mut skewed = event.clone();
+        skewed.hlc = Hlc::new(wall, 0);
+        skewed.ai_hlc = Some(Hlc::new(wall, 0));
+        let meta_before = b
+            .store
+            .database()
+            .get_vault_meta(META_LAST_HLC)
+            .await
+            .unwrap();
+        let events_before = b.store.database().count_sync_events().await.unwrap();
+        let outcome = b
+            .service
+            .apply_peer_batch(std::slice::from_ref(&skewed))
+            .await
+            .unwrap();
+        assert_eq!(outcome.rejected, 1, "far-future HLC (wall {wall}) rejected");
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(outcome.stale, 0);
+        assert_eq!(outcome.failures[0].reason, "hlc too far in future");
+        assert_eq!(outcome.failures[0].event_id, skewed.event_id.as_str());
+        assert_eq!(
+            b.store.database().count_sync_events().await.unwrap(),
+            events_before,
+            "sync_events untouched by the rejection"
+        );
+        assert_eq!(
+            b.store
+                .database()
+                .get_vault_meta(META_LAST_HLC)
+                .await
+                .unwrap(),
+            meta_before,
+            "META_LAST_HLC untouched by the rejection"
+        );
+    }
+
+    // The rejection poisons nothing: the genuine event still applies.
+    let outcome = b
+        .service
+        .apply_peer_batch(std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    assert_eq!(outcome.applied, 1);
+}
+
+/// [`validate_remote_hlc_at`] boundary: exactly `now +
+/// MAX_REMOTE_HLC_DRIFT_MS` is accepted (both stamp groups); one
+/// millisecond past is rejected. A receiver clock near `u64::MAX` keeps
+/// the saturating limit from wrapping backwards.
+#[test]
+fn validate_remote_hlc_boundary_accepts_the_bound_and_rejects_one_past() {
+    let vault = crate::services::core::crypto::VaultKey::generate();
+    let event = SyncEvent::task_upsert(&vault, &sample_task(&EntityId::new())).unwrap();
+    let now = current_wall_ms();
+
+    let mut at_bound = event.clone();
+    at_bound.hlc = Hlc::new(now + MAX_REMOTE_HLC_DRIFT_MS, 0);
+    assert!(validate_remote_hlc_at(&at_bound, now).is_ok());
+    at_bound.ai_hlc = Some(Hlc::new(now + MAX_REMOTE_HLC_DRIFT_MS, 0));
+    assert!(validate_remote_hlc_at(&at_bound, now).is_ok());
+
+    let mut over = at_bound.clone();
+    over.hlc = Hlc::new(now + MAX_REMOTE_HLC_DRIFT_MS + 1, 0);
+    assert_eq!(
+        validate_remote_hlc_at(&over, now),
+        Err("hlc too far in future".to_owned())
+    );
+    let mut over_ai = at_bound.clone();
+    over_ai.ai_hlc = Some(Hlc::new(now + MAX_REMOTE_HLC_DRIFT_MS + 1, 0));
+    assert_eq!(
+        validate_remote_hlc_at(&over_ai, now),
+        Err("hlc too far in future".to_owned())
+    );
+
+    assert!(
+        validate_remote_hlc_at(&event, u64::MAX).is_ok(),
+        "saturating limit never wraps the bound backwards"
     );
 }

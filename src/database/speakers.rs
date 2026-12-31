@@ -37,7 +37,7 @@ pub struct DbTapeSegment {
 }
 
 fn protocol_err(msg: &str) -> DbError {
-    DbError(sqlx::Error::Protocol(msg.to_owned()))
+    DbError::Sqlx(sqlx::Error::Protocol(msg.to_owned()))
 }
 
 impl Database {

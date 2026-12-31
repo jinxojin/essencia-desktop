@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use super::blobs::is_blob_hash;
 use super::core::backup::BackupSnapshot as MobileBackupSnapshot;
@@ -40,6 +41,14 @@ use super::{
 
 /// Sidecar subdirectory of a backup folder holding `media/<hash>` blobs.
 pub const MEDIA_DIR: &str = "media";
+
+/// Hard cap on the `backup.json` manifest read during import-merge (64 MiB):
+/// a hostile or corrupted folder can never drive an unbounded allocation.
+pub const MAX_BACKUP_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Per-blob cap on `media/<hash>` sidecar reads during import-merge
+/// (256 MiB); oversized files are skipped cleanly, never stored.
+pub const MAX_BACKUP_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Whether an export also copies the `media/<hash>` sidecar (ADR-0096).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,46 +85,54 @@ pub struct BackupExportSummary {
 /// copying; missing or tampered blobs are skipped and counted, never
 /// copied. The text tree itself always matches
 /// [`super::export::export_workspace_backup`].
+///
+/// Write order is crash-safe: Markdown tree first, then the `media/`
+/// sidecar (atomic writes), then `backup.json` LAST — a folder that
+/// appears in the exports root always carries its manifest.
 pub async fn export_workspace_backup_with_media(
     store: &SpaceStore,
     exports_root: &Path,
     now: NaiveDateTime,
     include_media: bool,
 ) -> Result<BackupExportSummary, String> {
-    let export = super::export::export_workspace_backup(store, exports_root, now).await?;
+    // 1. Markdown tree (folder + captures/ + TASKS.md + COLLECTIONS.md),
+    //    with the rendered `backup.json` held back for the final step.
+    let (export, backup_json) =
+        super::export::export_markdown_tree(store, exports_root, now).await?;
+    // 2. Referenced media hashes.
     let hashes = store
         .referenced_media_hashes()
         .await
         .map_err(|err| format!("collect referenced media failed: {err}"))?;
     let referenced = hashes.len();
-    if !include_media {
-        return Ok(BackupExportSummary {
-            export,
-            media_referenced: referenced,
-            media_exported: 0,
-            media_skipped: referenced,
-        });
-    }
+    // 3. Verified sidecar copies (atomic), when media is included.
     let mut exported = 0usize;
     let mut skipped = 0usize;
-    if !hashes.is_empty() {
-        let media_dir = export.folder.join(MEDIA_DIR);
-        fs::create_dir_all(&media_dir)
-            .await
-            .map_err(|err| format!("create media folder failed: {err}"))?;
-        for hash in &hashes {
-            match store.blob_store().verify_and_read(hash) {
-                Ok(bytes) => {
-                    let path = media_dir.join(hash);
-                    match fs::write(&path, &bytes).await {
-                        Ok(()) => exported += 1,
-                        Err(_) => skipped += 1,
+    if include_media {
+        if !hashes.is_empty() {
+            let media_dir = export.folder.join(MEDIA_DIR);
+            fs::create_dir_all(&media_dir)
+                .await
+                .map_err(|err| format!("create media folder failed: {err}"))?;
+            for hash in &hashes {
+                match store.blob_store().verify_and_read(hash) {
+                    Ok(bytes) => {
+                        match super::blobs::write_file_atomic_async(media_dir.join(hash), bytes)
+                            .await
+                        {
+                            Ok(()) => exported += 1,
+                            Err(_) => skipped += 1,
+                        }
                     }
+                    Err(_) => skipped += 1,
                 }
-                Err(_) => skipped += 1,
             }
         }
+    } else {
+        skipped = referenced;
     }
+    // 4. The manifest lands last, atomically.
+    super::export::write_backup_json_atomic(&export.folder, &backup_json).await?;
     Ok(BackupExportSummary {
         export,
         media_referenced: referenced,
@@ -450,13 +467,46 @@ fn resolve_import_source(source: &Path) -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
+/// Why a bounded backup read failed.
+#[derive(Debug)]
+enum BoundedReadError {
+    /// The file is larger than the configured cap.
+    TooLarge,
+    /// Underlying filesystem failure.
+    Io(std::io::Error),
+}
+
+/// Read `path` whole under a hard byte cap: a metadata pre-check plus a
+/// `take(max_bytes + 1)` stream guard, so a lying or racing length can
+/// never drive an unbounded allocation.
+async fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let meta = fs::metadata(path).await.map_err(BoundedReadError::Io)?;
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let file = fs::File::open(path).await.map_err(BoundedReadError::Io)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
 /// Ingest verified sidecar blobs for every referenced hash. Already
 /// present-and-verified blobs and corrupt/missing files are skipped
-/// (counted, never stored).
+/// (counted, never stored). Reads are capped at `max_media_bytes`; an
+/// oversized sidecar is skipped cleanly. A corrupt PRE-EXISTING blob at
+/// the content address is replaced atomically by the verified sidecar
+/// copy (`BlobStore::put_bytes` temp + rename).
 async fn ingest_media(
     store: &SpaceStore,
     media_dir: &Path,
     hashes: &[String],
+    max_media_bytes: u64,
     summary: &mut BackupImportSummary,
 ) {
     let blobs = store.blob_store();
@@ -470,10 +520,11 @@ async fn ingest_media(
             continue;
         }
         let candidate = media_dir.join(hash);
-        let ingested = match fs::read(&candidate).await {
+        let ingested = match read_file_bounded(&candidate, max_media_bytes).await {
             Ok(bytes) if super::core::crypto::content_hash(&bytes) == *hash => {
                 blobs.put_bytes(&bytes).is_ok_and(|stored| stored == *hash)
             }
+            // Corrupt bytes, oversized file, or missing sidecar: skip.
             _ => false,
         };
         if ingested {
@@ -488,14 +539,37 @@ async fn ingest_media(
 /// merge by id through the store's save paths (dual-writing sealed
 /// `sync_events` for UUID rows), existing workspace data is never
 /// wiped, and identical re-imports apply nothing. Media sidecar
-/// blobs are BLAKE3-verified before ingest.
+/// blobs are BLAKE3-verified before ingest. Reads are capped at
+/// [`MAX_BACKUP_JSON_BYTES`] / [`MAX_BACKUP_MEDIA_BYTES`].
 pub async fn import_backup_merge(
     store: &SpaceStore,
     source: &Path,
 ) -> Result<BackupImportSummary, String> {
-    let (json_path, media_dir) = resolve_import_source(source)?;
-    let json = fs::read_to_string(&json_path)
+    import_backup_merge_with_limits(store, source, MAX_BACKUP_JSON_BYTES, MAX_BACKUP_MEDIA_BYTES)
         .await
+}
+
+/// Import-merge with explicit byte caps — the production entry point uses
+/// [`MAX_BACKUP_JSON_BYTES`] / [`MAX_BACKUP_MEDIA_BYTES`]; the caps are
+/// parameters so tests can exercise the bounded-read paths at tiny sizes.
+pub(crate) async fn import_backup_merge_with_limits(
+    store: &SpaceStore,
+    source: &Path,
+    max_json_bytes: u64,
+    max_media_bytes: u64,
+) -> Result<BackupImportSummary, String> {
+    let (json_path, media_dir) = resolve_import_source(source)?;
+    let json_bytes = read_file_bounded(&json_path, max_json_bytes)
+        .await
+        .map_err(|err| match err {
+            BoundedReadError::TooLarge => {
+                "invalid backup: backup.json exceeds 64 MiB limit".to_owned()
+            }
+            BoundedReadError::Io(err) => {
+                format!("read {} failed: {err}", json_path.display())
+            }
+        })?;
+    let json = String::from_utf8(json_bytes)
         .map_err(|err| format!("read {} failed: {err}", json_path.display()))?;
     let payload = parse_backup_json(&json)?;
     let mut summary = BackupImportSummary {
@@ -503,7 +577,14 @@ pub async fn import_backup_merge(
         ..BackupImportSummary::default()
     };
 
-    ingest_media(store, &media_dir, &payload.media_hashes, &mut summary).await;
+    ingest_media(
+        store,
+        &media_dir,
+        &payload.media_hashes,
+        max_media_bytes,
+        &mut summary,
+    )
+    .await;
 
     let load = || store.load_workspace();
     let err = |context: &str| {
