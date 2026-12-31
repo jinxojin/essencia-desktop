@@ -453,7 +453,10 @@ width inside surface panels), so no single-row multi-column cramping:
   ("Ask anything about this recording. Answers stay completely offline.")
   while no history exists yet, a single-row horizontal scrollable citation
   rail (`ScrollDirection::Horizontal`, `auto_play: false` seeks, seekable
-  only when the memo audio is playable, muted text otherwise), an honest
+  only when the memo audio is playable, muted text otherwise) wrapped in
+  sidebar-surface-matched edge fades (`horizontal_edge_faded_sidebar_rail`
+  driven by `SetTapeAskCitationScrollEdges` viewport edges, reset on
+  submit/clear/finish), an honest
   error line, and the question input bar pinned below a divider — no
   "Open in Ask Vault" on Desktop. The tab resets to Overview whenever the
   selected capture changes.

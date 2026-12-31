@@ -6,10 +6,10 @@ A free, open-source native desktop client (Rust + Iced 0.14) for managing a
 local-first **Essential Space** workspace: quick captures (notes, voice
 memos, screenshots, web links), AI-extracted tasks, manual and
 rule-based smart collections, tags, instant search, and a
-1-click Markdown + JSON backup — all without an account, cloud, or network.
-Device-to-device **Peer Sync** with the Essencia Mobile app is strictly
-opt-in and stays on your own LAN unless you explicitly enable the encrypted
-relay for VPN/5G.
+1-click Markdown + JSON backup — without an account, Essencia cloud, or
+telemetry. It is offline by default; device-to-device **Peer Sync** and
+**External AI mode** are explicit opt-ins (Peer Sync stays on your own LAN
+unless you explicitly enable the encrypted relay for VPN/5G).
 
 Its visual language uses minimal monochrome surfaces, a single restrained
 red signal color (overdue tasks, destructive actions, errors), calm
@@ -29,11 +29,12 @@ public, documented specifications actually state.
 
 1. **Do less, do it well** — the shell stays quiet; features earn their
    screen space.
-2. **Local-first, no cloud** — all captures, tasks, collections, events,
+2. **Local-first by default** — all captures, tasks, collections, events,
    and tags persist locally in SQLite with FTS5 full-text search
    (`--db <path>` and `--memory` supported), and secrets for optional
-   integrations live exclusively in the OS keyring. There is no cloud
-   sync and no remote workspace source; nothing leaves this machine.
+   integrations live exclusively in the OS keyring. There is no Essencia
+   cloud sync and no telemetry; data leaves this machine only if you opt
+   into Peer Sync or point External AI mode at a remote endpoint.
 3. **Local AI that just works** — the app probes the machine and manages
    inference end-to-end (see below); captures fall back instantly to the
    deterministic `chrono` task parser when AI is off or unavailable.
@@ -49,7 +50,7 @@ public, documented specifications actually state.
 
 ## Managed Local AI (Milestone C)
 
-`Settings → Local AI` is zero-friction:
+`Settings → Local Models` is zero-friction:
 
 - **Hardware probe:** total/available RAM plus *live free VRAM*
   (`nvidia-smi` / AMD sysfs) drive a recommendation (preset + GPU offload
@@ -236,7 +237,7 @@ byte-compatible.
   search index atomically. `Settings > Tape > Your voice` enrolls the user
   from recent voice notes (medoid consensus, honest enrolled/skipped counts)
   or a 10-second sample (≥6 s, deleted after extraction). Speaker model
-  management lives in `Settings > Local AI`: the built-in Pyannote 3.0 +
+  management lives in `Settings > Local Models`: the built-in Pyannote 3.0 +
   WeSpeaker ONNX pair downloads in `Models > Speaker models` (pickers never
   delete; `Manage model files` removes it), and Custom ONNX swaps either
   segmentation or embedding `.onnx` with per-slot built-in fallback
@@ -246,7 +247,7 @@ byte-compatible.
   (`Esc` dismisses); instant local search across captures and tasks.
 - **Settings** — mobile-style drill-down tabs: **Appearance** (Light/Dark/
   Extra Dark, motion, clipboard auto-detect, opt-in task due reminders),
-  **Local AI** (hardware readout,
+  **Local Models** (hardware readout,
   presets, Download, compute target, custom GGUF kind badges, speaker models
   Built-in/Custom ONNX), **Hotkeys**
   (in-app keys + trigger CLI + copyable Niri bind), **Tape** (Identify

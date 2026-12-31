@@ -29,7 +29,9 @@ use crate::ui::components::controls::{
     svg_icon_button,
 };
 use crate::ui::components::feedback::ai_processing_badge;
-use crate::ui::components::surfaces::{adw_media_frame, divider_subtle};
+use crate::ui::components::surfaces::{
+    adw_media_frame, divider_subtle, filter_rail_scroll_edges, horizontal_edge_faded_sidebar_rail,
+};
 use crate::ui::icons::UiIcon;
 use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
@@ -235,6 +237,25 @@ fn capture_audio_playable<'a>(state: &AppState, capture: &'a Capture) -> Option<
 /// switcher), so captures with neither never render a double divider.
 fn inspector_has_pinned_band(playable_audio: bool, ask_available: bool) -> bool {
     playable_audio || ask_available
+}
+
+/// Pure honest-audio caption for the Overview body: `None` while the pinned
+/// player holds playable audio (the player already carries the local-copy
+/// truth — a second "{duration} voice memo · saved locally" cue would be
+/// redundant); otherwise the duration cue with an unavailable suffix, or a
+/// bare missing-file line when no duration is stored.
+fn audio_status_caption(
+    playable: bool,
+    audio_duration: Option<&str>,
+    has_audio_path: bool,
+) -> Option<String> {
+    if playable {
+        return None;
+    }
+    if let Some(duration) = audio_duration {
+        return Some(format!("{duration} voice memo · audio unavailable"));
+    }
+    has_audio_path.then(|| "Audio file unavailable".to_owned())
 }
 
 /// Parse a `[MM:SS]` / `[H:MM:SS]` marker line into `(stamp, remainder,
@@ -994,16 +1015,36 @@ fn tape_ask_tab<'a>(
                         }
                     })
                     .collect();
-                latest = latest.push(
-                    scrollable(
-                        Row::with_children(chips)
-                            .spacing(spacing::XS)
-                            .align_y(Alignment::Center),
-                    )
-                    .direction(ScrollDirection::Horizontal(styles::thin_scrollbar()))
-                    .style(styles::scrollable_style(mode))
-                    .width(Length::Fill),
-                );
+                // Citation rail: horizontal scroll with the sidebar-surface
+                // edge fades (the inspector pane's own background, not the
+                // page token) so clipped chips melt into the panel. The
+                // viewport edges live in `tape_ask` and reset on
+                // submit/clear/finish.
+                let citations_rail = scrollable(
+                    Row::with_children(chips)
+                        .spacing(spacing::XS)
+                        .align_y(Alignment::Center),
+                )
+                .direction(ScrollDirection::Horizontal(styles::thin_scrollbar()))
+                .style(styles::scrollable_style(mode))
+                .width(Length::Fill)
+                .on_scroll(|viewport| {
+                    let bounds = viewport.bounds();
+                    let content = viewport.content_bounds();
+                    let relative = viewport.relative_offset();
+                    let (can_scroll_left, can_scroll_right) =
+                        filter_rail_scroll_edges(bounds.width, content.width, relative.x);
+                    AppMessage::Capture(CaptureMessage::SetTapeAskCitationScrollEdges {
+                        can_scroll_left,
+                        can_scroll_right,
+                    })
+                });
+                latest = latest.push(horizontal_edge_faded_sidebar_rail(
+                    mode,
+                    citations_rail,
+                    state.tape_ask.citation_can_scroll_left,
+                    state.tape_ask.citation_can_scroll_right,
+                ));
             }
             // Quiet Copy beneath the citation strip (or beneath the
             // standalone answer when no citations attach); never shown
@@ -1579,28 +1620,17 @@ pub fn inspector_with_motion<'a>(
                 ));
             }
         }
-        if let Some(duration) = &capture.audio_duration {
-            let cue = if playable_audio.is_some() {
-                format!("{duration} voice memo · saved locally")
-            } else {
-                format!("{duration} voice memo · audio unavailable")
-            };
+        // One honest audio caption (pure gate above): dropped entirely while
+        // the pinned player holds playable audio; otherwise the duration cue
+        // with an unavailable suffix, or the bare missing-file line when no
+        // duration is stored.
+        if let Some(cue) = audio_status_caption(
+            playable_audio.is_some(),
+            capture.audio_duration.as_deref(),
+            capture.audio_path.is_some(),
+        ) {
             original_body = original_body.push(
                 text(cue)
-                    .font(MONO_FONT)
-                    .size(typography::CAPTION)
-                    .color(parse_hex(tokens.text_muted))
-                    .width(Length::Fill),
-            );
-        }
-        // No duration cue to carry the honesty line: a stored audio path
-        // whose file is gone (and not loaded) gets a quiet caption.
-        if capture.audio_duration.is_none()
-            && capture.audio_path.is_some()
-            && playable_audio.is_none()
-        {
-            original_body = original_body.push(
-                text("Audio file unavailable")
                     .font(MONO_FONT)
                     .size(typography::CAPTION)
                     .color(parse_hex(tokens.text_muted))

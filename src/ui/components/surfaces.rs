@@ -61,10 +61,49 @@ pub fn horizontal_edge_faded_rail<'a, Message: 'a>(
 }
 
 fn edge_fade_layer<'a, Message: 'a>(mode: ThemeMode, left: bool) -> Element<'a, Message> {
+    edge_fade_strip(styles::edge_fade_style(mode, left), left)
+}
+
+/// Sidebar-surface variant of [`horizontal_edge_faded_rail`] for rails that
+/// sit on the Detail Inspector's split pane: the fade strips paint
+/// `sidebar_surface` (via `styles::sidebar_edge_fade_style`) instead of
+/// `tokens.background`, so the mask melts into the pane it covers instead
+/// of reading as a hard wall. Same overflow rule and zero-overlay contract.
+pub fn horizontal_edge_faded_sidebar_rail<'a, Message: 'a>(
+    mode: ThemeMode,
+    rail: impl Into<Element<'a, Message>>,
+    fade_left: bool,
+    fade_right: bool,
+) -> Element<'a, Message> {
+    let rail = rail.into();
+    match (fade_left, fade_right) {
+        (false, false) => rail,
+        (true, false) => stack![rail, edge_fade_sidebar_layer(mode, true)].into(),
+        (false, true) => stack![rail, edge_fade_sidebar_layer(mode, false)].into(),
+        (true, true) => stack![
+            rail,
+            edge_fade_sidebar_layer(mode, true),
+            edge_fade_sidebar_layer(mode, false)
+        ]
+        .into(),
+    }
+}
+
+fn edge_fade_sidebar_layer<'a, Message: 'a>(mode: ThemeMode, left: bool) -> Element<'a, Message> {
+    edge_fade_strip(styles::sidebar_edge_fade_style(mode, left), left)
+}
+
+/// Shared strip builder for both edge-fade families: a 24px container
+/// filled with the given gradient style, pinned to the left or right edge
+/// of a fill-width row.
+fn edge_fade_strip<'a, Message: 'a>(
+    style: impl Fn(&Theme) -> iced::widget::container::Style + Copy + 'static,
+    left: bool,
+) -> Element<'a, Message> {
     let strip = container(Space::new())
         .width(Length::Fixed(styles::EDGE_FADE_WIDTH))
         .height(Length::Fill)
-        .style(styles::edge_fade_style(mode, left));
+        .style(style);
     container(strip)
         .width(Length::Fill)
         .height(Length::Fill)

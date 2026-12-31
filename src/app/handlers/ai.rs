@@ -379,6 +379,11 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     }
                     state.tape_ask.answer = Some(reply);
                     state.tape_ask.cited_timestamps_ms = cited;
+                    // Fresh citations attach to a fresh rail: the scroll
+                    // edges start un-faded until the viewport reports
+                    // otherwise.
+                    state.tape_ask.citation_can_scroll_left = false;
+                    state.tape_ask.citation_can_scroll_right = false;
                     state.tape_ask.error = None;
                 }
                 Err(err) => {

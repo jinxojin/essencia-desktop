@@ -318,6 +318,13 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
         CaptureMessage::TapeAskDraftChanged(draft) => {
             state.tape_ask.draft = draft;
         }
+        CaptureMessage::SetTapeAskCitationScrollEdges {
+            can_scroll_left,
+            can_scroll_right,
+        } => {
+            state.tape_ask.citation_can_scroll_left = can_scroll_left;
+            state.tape_ask.citation_can_scroll_right = can_scroll_right;
+        }
         CaptureMessage::SubmitTapeAsk => {
             let Some(capture_id) = state.selected_capture.clone() else {
                 return effects;
@@ -336,6 +343,10 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             state.tape_ask.draft.clear();
             state.tape_ask.answer = None;
             state.tape_ask.cited_timestamps_ms.clear();
+            // The citation rail is rebuilt empty: a stale scroll-edge fade
+            // would hide chips that are fully visible on the new rail.
+            state.tape_ask.citation_can_scroll_left = false;
+            state.tape_ask.citation_can_scroll_right = false;
             state.tape_ask.error = None;
             effects.push(AppEffect::Ai(AiEffect::AiAskTape {
                 capture_id,

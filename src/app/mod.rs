@@ -246,6 +246,15 @@ pub enum CaptureMessage {
     CancelTapeAsk,
     /// Clear the ephemeral "Ask this tape" session (and cancel if busy).
     ClearTapeAsk,
+    /// Live horizontal-scroll viewport edges for the inspector's tape-ask
+    /// citation rail. Presentation-only: drives the sidebar-surface edge
+    /// fades; reset on submit, clear, and finish.
+    SetTapeAskCitationScrollEdges {
+        /// Track can scroll toward the left edge.
+        can_scroll_left: bool,
+        /// Track can scroll toward the right edge.
+        can_scroll_right: bool,
+    },
     /// Toggle a task between completed and open (ignored when unknown).
     ToggleTaskComplete(String),
     /// Create a new manual collection with the given name.
@@ -2174,6 +2183,13 @@ pub struct TapeAskState {
     pub answer: Option<String>,
     /// Unique cited timestamps parsed from `answer`, in first-appearance order.
     pub cited_timestamps_ms: Vec<u64>,
+    /// Citation rail viewport edges (mobile Pass 1.7 parity): drives the
+    /// sidebar-surface edge fades on the inspector's citation strip. Reset
+    /// on submit, clear, and finish — a stale fade over a short rail would
+    /// hide chips that are fully visible.
+    pub citation_can_scroll_left: bool,
+    /// `true` when the citation rail can scroll toward the right edge.
+    pub citation_can_scroll_right: bool,
     /// Honest failure message when the request fails.
     pub error: Option<String>,
 }

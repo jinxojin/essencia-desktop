@@ -91,16 +91,14 @@ pub(crate) fn no_shadow() -> Shadow {
 /// the mobile `horizontalScrollEdgeFade` visual language.
 pub const EDGE_FADE_WIDTH: f32 = 24.0;
 
-/// Theme-aware edge fade for horizontally scrollable filter rails. The 24px
-/// strip paints `tokens.background` from opaque on the outer edge (left when
-/// `fade_on_left`, right otherwise) to fully transparent inward, hiding the
-/// clipped pill edge without a hard wall. Zero shadows; token-derived only.
-pub fn edge_fade_style(
-    mode: ThemeMode,
+/// Shared edge-fade gradient mask: opaque `ink` on the outer edge (left
+/// when `fade_on_left`, right otherwise) fading to fully transparent
+/// inward. The one sanctioned gradient in the design system (Pass 1.7
+/// scroll-overflow mask); zero shadows, caller-supplied ink.
+fn edge_fade_gradient_style(
+    ink: Color,
     fade_on_left: bool,
 ) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
-    let tokens = tokens_for(mode);
-    let ink = parse_hex(tokens.background);
     let clear = with_alpha(ink, 0.0);
     let (start, end) = if fade_on_left {
         (ink, clear)
@@ -117,6 +115,29 @@ pub fn edge_fade_style(
         shadow: no_shadow(),
         snap: false,
     }
+}
+
+/// Theme-aware edge fade for horizontally scrollable filter rails. The 24px
+/// strip paints `tokens.background` from opaque on the outer edge (left when
+/// `fade_on_left`, right otherwise) to fully transparent inward, hiding the
+/// clipped pill edge without a hard wall. Zero shadows; token-derived only.
+pub fn edge_fade_style(
+    mode: ThemeMode,
+    fade_on_left: bool,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    edge_fade_gradient_style(parse_hex(tokens_for(mode).background), fade_on_left)
+}
+
+/// Sidebar-surface edge fade for rails sitting on the Detail Inspector's
+/// split pane: the strip must paint [`super::sidebar_surface`] (the pane's
+/// own background), not `tokens.background`, or the fade reads as a hard
+/// wall against the panel it covers. Same geometry and zero-shadow contract
+/// as [`edge_fade_style`].
+pub fn sidebar_edge_fade_style(
+    mode: ThemeMode,
+    fade_on_left: bool,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    edge_fade_gradient_style(super::sidebar_surface(mode), fade_on_left)
 }
 
 /// Scales a color's alpha channel by `factor` (hover `0.8`, disabled `0.5`).

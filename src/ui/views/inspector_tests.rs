@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{ThemeMode, boot_with_theme, update};
+use crate::app::{AiMessage, ThemeMode, boot_with_theme, update};
 
 fn with_selection(mode: ThemeMode, capture_id: &str) -> AppState {
     let mut state = boot_with_theme(mode);
@@ -1115,4 +1115,125 @@ fn resolve_marker_seek_ms_snaps_bare_tap_and_keeps_labeled() {
         10_000
     );
     assert_eq!(app::resolve_marker_seek_ms(15_000, true, &segments), 15_000);
+}
+
+/// The citation rail wraps in the sidebar-surface edge fades: multiple
+/// citations must construct in all three themes for every
+/// `(fade_left, fade_right)` state, in both the seekable (playable) and
+/// muted (non-playable) chip forms.
+#[test]
+fn tape_ask_citation_rail_fades_match_the_sidebar_surface_in_every_state() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        for (fade_left, fade_right) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+            if let Some(capture) = state
+                .captures
+                .iter_mut()
+                .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+            {
+                capture.tags = vec!["tape".to_owned()];
+                capture.transcript = Some("typed tape transcript".to_owned());
+                capture.audio_path = Some("/tmp/opencode/missing-fade-memo.wav".to_owned());
+            }
+            state.tape_ask.answer = Some("It rides the 00:12 take.".to_owned());
+            state.tape_ask.cited_timestamps_ms = vec![5_000, 12_000];
+            state.tape_ask.citation_can_scroll_left = fade_left;
+            state.tape_ask.citation_can_scroll_right = fade_right;
+            let capture = app::selected_capture(&state)
+                .cloned()
+                .expect("tape selected");
+            let _muted: Element<'_, AppMessage> =
+                tape_ask_tab(mode, IconPack::Classic, &state, &capture, false);
+            let _seek: Element<'_, AppMessage> =
+                tape_ask_tab(mode, IconPack::Classic, &state, &capture, true);
+        }
+    }
+}
+
+/// `SetTapeAskCitationScrollEdges` lands on `state.tape_ask`, and the
+/// flags reset on submit, on a matching finished reply, and on clear —
+/// a stale fade over a rebuilt rail would hide fully visible chips.
+#[test]
+fn tape_ask_citation_scroll_edges_update_and_reset_on_submit_clear_finish() {
+    let capture_id = "0192f1a2-3b4c-4d5e-8f90-1234567890ab".to_owned();
+    let mut state = with_selection(ThemeMode::Dark, &capture_id);
+    // Viewport edges land on state.tape_ask.
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SetTapeAskCitationScrollEdges {
+            can_scroll_left: true,
+            can_scroll_right: false,
+        }),
+    );
+    assert!(state.tape_ask.citation_can_scroll_left);
+    assert!(!state.tape_ask.citation_can_scroll_right);
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SetTapeAskCitationScrollEdges {
+            can_scroll_left: false,
+            can_scroll_right: true,
+        }),
+    );
+    assert!(!state.tape_ask.citation_can_scroll_left);
+    assert!(state.tape_ask.citation_can_scroll_right);
+
+    // Submit resets both flags alongside the parsed citations.
+    state.tape_ask.citation_can_scroll_left = true;
+    state.tape_ask.citation_can_scroll_right = true;
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::TapeAskDraftChanged(
+            "What did we decide?".to_owned(),
+        )),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::SubmitTapeAsk),
+    );
+    assert!(state.tape_ask.busy);
+    assert!(!state.tape_ask.citation_can_scroll_left);
+    assert!(!state.tape_ask.citation_can_scroll_right);
+
+    // A matching finished reply resets again.
+    let seq = state.tape_ask.seq;
+    update(
+        &mut state,
+        AppMessage::Ai(AiMessage::TapeAskFinished {
+            capture_id: capture_id.clone(),
+            seq,
+            result: Ok("It rides the 00:12 take.".to_owned()),
+        }),
+    );
+    assert!(!state.tape_ask.busy);
+    assert!(!state.tape_ask.citation_can_scroll_left);
+    assert!(!state.tape_ask.citation_can_scroll_right);
+
+    // Clear resets the whole session (both flags default to false).
+    state.tape_ask.citation_can_scroll_left = true;
+    state.tape_ask.citation_can_scroll_right = true;
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ClearTapeAsk),
+    );
+    assert!(!state.tape_ask.citation_can_scroll_left);
+    assert!(!state.tape_ask.citation_can_scroll_right);
+}
+
+/// The honest audio caption gate: playable audio carries NO redundant cue
+/// (the pinned player already says it), unavailable audio keeps the
+/// duration cue or the bare missing-file line.
+#[test]
+fn audio_status_caption_drops_the_redundant_cue_when_playable() {
+    assert_eq!(audio_status_caption(true, Some("0:12"), true), None);
+    assert_eq!(audio_status_caption(true, None, false), None);
+    assert_eq!(
+        audio_status_caption(false, Some("0:12"), true),
+        Some("0:12 voice memo · audio unavailable".to_owned())
+    );
+    assert_eq!(
+        audio_status_caption(false, None, true),
+        Some("Audio file unavailable".to_owned())
+    );
+    assert_eq!(audio_status_caption(false, None, false), None);
 }

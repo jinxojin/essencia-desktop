@@ -10,7 +10,7 @@
 
 <p>Local-first Rust + Iced workspace with Essential Key quick capture, a managed local AI runtime, and opt-in encrypted peer sync.</p>
 
-<p>No account. No cloud. No telemetry. Free and open source under GPL-3.0.</p>
+<p>No account. No Essencia cloud. No telemetry — offline by default, with opt-in Peer Sync and External AI. Free and open source under GPL-3.0.</p>
 
 <p>
   <a href="https://github.com/jinxojin/essencia-desktop/releases"><img alt="Linux Packaged" src="https://img.shields.io/badge/Linux-Packaged-111111?style=flat-square&labelColor=262626"></a>
@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/5aa2899c-41d5-477a-9758-1a23a5e366b6
 
 ## Screenshots
 
-Three core screens. Every capture stays on your machine.
+Three core screens. Your captures stay on your machine by default — no account, no Essencia cloud, no telemetry; Peer Sync and External AI mode are explicit opt-ins.
 
 | For You | Library | Detail Inspector |
 | :---: | :---: | :---: |
@@ -69,7 +69,7 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin
 | Feature | What it does |
 | --- | --- |
 | **Quick Capture** | Screen grabs, voice memos, typed notes, and saved links via `Ctrl+N` (tap) / hold, with clipboard detection and a floating clipboard quick-capture card. |
-| **Tape Mode** | Streaming recorder overlay ("Tape") with the EssenciaTapeDeck telemetry card — pack-aware 48px twin reels spinning asymmetrically (26 RPM / 1.12x take-up with 180ms spin-up / 250ms coast-to-stop inertia), centered `[Play/Pause]` + `MM:SS` transport, 12-square RMS meter, and an Essential Yellow cue bridge + reel glow envelope flashing on every marker drop (in-memory SVG, no canvas dep) — a single-line status header, an always-visible MARKERS card (wrapping `[+]` + read-only `[MM:SS]` pills), `M`/`Ctrl+M` markers, and a two-step Discard confirm for long takes that the guarded × close also arms; saved tapes are `tape`-tagged (legacy `meeting` read-compatible) and run chunked Whisper + a marker-agnostic kind classifier through Map-Reduce notes on one `key_points` schema; an honest fallback keeps transcript and markers and toasts once. Inspector shows seek-only marker pills with inline label relabeling (raw lines stripped from the plain body), an Overview | Ask tab for the grounded tape Q&A, and transcript stamp seek buttons; diarized tapes add a wrapped Speakers chip strip with tape-local rename, save-voice, and merge-with-another-speaker actions, and `Settings > Tape > Your voice` enrolls your voiceprint from recent voice notes or a 10-second sample; speaker models download or swap custom ONNX slots in `Settings > Local AI > Models > Speaker models`. |
+| **Tape Mode** | Streaming recorder overlay ("Tape") with the EssenciaTapeDeck telemetry card — pack-aware 48px twin reels spinning asymmetrically (26 RPM / 1.12x take-up with 180ms spin-up / 250ms coast-to-stop inertia), centered `[Play/Pause]` + `MM:SS` transport, 12-square RMS meter, and an Essential Yellow cue bridge + reel glow envelope flashing on every marker drop (in-memory SVG, no canvas dep) — a single-line status header, an always-visible MARKERS card (wrapping `[+]` + read-only `[MM:SS]` pills), `M`/`Ctrl+M` markers, and a two-step Discard confirm for long takes that the guarded × close also arms; saved tapes are `tape`-tagged (legacy `meeting` read-compatible) and run chunked Whisper + a marker-agnostic kind classifier through Map-Reduce notes on one `key_points` schema; an honest fallback keeps transcript and markers and toasts once. Inspector shows seek-only marker pills with inline label relabeling (raw lines stripped from the plain body), an Overview | Ask tab for the grounded tape Q&A, and transcript stamp seek buttons; diarized tapes add a wrapped Speakers chip strip with tape-local rename, save-voice, and merge-with-another-speaker actions, and `Settings > Tape > Your voice` enrolls your voiceprint from recent voice notes or a 10-second sample; speaker models download or swap custom ONNX slots in `Settings > Local Models > Models > Speaker models`. |
 | **Essential Key** | A compositor hotkey sends triggers to the single-instance app over single-instance IPC (Unix socket on Linux/macOS, named pipe on Windows): capture, voice, search, focus. |
 | **On-device AI** | Extracts titles, summaries, tags, and dated tasks completely offline with managed `llama.cpp` + `whisper.cpp` engines and a deterministic fallback parser. |
 | **Search & Collections** | FTS5 BM25 full-text search across captures and tasks, tags, smart collections, and auto-related captures. |
@@ -80,14 +80,14 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/jinxojin
 
 ## Managed Local AI
 
-`Settings → Local AI` probes RAM and live free VRAM, recommends a preset, and installs everything with one **Download** click:
+`Settings → Local Models` probes RAM and live free VRAM, recommends a preset, and installs everything with one **Download** click:
 
 - **Lite** — Qwen 3.5 0.8B **Q6_K** + vision + Whisper base (~904 MB; shared with mobile).
 - **Standard** — Qwen 3.5 2B **Q4_K_M** + vision + Whisper small.
 - **Quality** — Qwen 3.5 4B **Q4_K_M** + vision + Whisper large-v3-turbo (~4.25 GB, 8 GB+ VRAM).
 - **Custom** — bring your own `.gguf` files or URLs, with a header probe and optional external engines.
 
-Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface as copyable stderr banners. Downloads are verified against pinned SHA-256 digests.
+Engines run locally on `127.0.0.1`, auto-unload after idle, and failures surface as copyable stderr banners. Downloads are verified against pinned SHA-256 digests. Switching the Engine to **External** is an explicit opt-in that sends processed captures (screenshots included when vision is enabled, plus Tape Ask questions and transcript context) to your configured endpoint under its own policy — a plain-HTTP endpoint on a LAN/Tailscale host has no transport encryption.
 
 ---
 

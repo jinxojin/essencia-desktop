@@ -201,6 +201,44 @@ fn edge_fade_style_is_token_derived_and_shadowless() {
     assert_eq!(EDGE_FADE_WIDTH, 24.0);
 }
 
+/// The inspector citation rail fades must paint the pane's own
+/// `sidebar_surface` (not `tokens.background`) in every theme and both
+/// fade directions, with the same zero-shadow contract.
+#[test]
+fn sidebar_edge_fade_style_matches_sidebar_surface_and_is_shadowless() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let theme = theme_for(mode);
+        let surface = sidebar_surface(mode);
+        for fade_on_left in [true, false] {
+            let style = sidebar_edge_fade_style(mode, fade_on_left)(&theme);
+            assert_eq!(style.shadow, no_shadow());
+            assert_eq!(style.border.width, 0.0);
+            let Some(Background::Gradient(iced::gradient::Gradient::Linear(linear))) =
+                style.background
+            else {
+                panic!("sidebar edge fade must be a transparent-to-surface gradient mask");
+            };
+            assert!((linear.angle.0 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+            let first = linear.stops[0]
+                .map(|stop| stop.color)
+                .unwrap_or(Color::TRANSPARENT);
+            let last = linear.stops[1]
+                .map(|stop| stop.color)
+                .unwrap_or(Color::TRANSPARENT);
+            if fade_on_left {
+                assert_eq!(
+                    first, surface,
+                    "{mode:?}: outer edge paints sidebar_surface"
+                );
+                assert_eq!(last.a, 0.0);
+            } else {
+                assert_eq!(first.a, 0.0);
+                assert_eq!(last, surface, "{mode:?}: outer edge paints sidebar_surface");
+            }
+        }
+    }
+}
+
 #[test]
 fn no_style_ever_carries_a_shadow() {
     let light = theme_for(ThemeMode::Light);
