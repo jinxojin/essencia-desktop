@@ -236,10 +236,11 @@ byte-compatible.
   search index atomically. `Settings > Tape > Your voice` enrolls the user
   from recent voice notes (medoid consensus, honest enrolled/skipped counts)
   or a 10-second sample (≥6 s, deleted after extraction). Speaker model
-  management lives in `Settings > Local AI > Models > Speaker models`: the
-  built-in Pyannote 3.0 + WeSpeaker ONNX pair downloads there, and Custom
-  ONNX swaps either segmentation or embedding `.onnx` with per-slot built-in
-  fallback (256-dim embedding validation).
+  management lives in `Settings > Local AI`: the built-in Pyannote 3.0 +
+  WeSpeaker ONNX pair downloads in `Models > Speaker models` (pickers never
+  delete; `Manage model files` removes it), and Custom ONNX swaps either
+  segmentation or embedding `.onnx` with per-slot built-in fallback
+  (256-dim embedding validation).
 - **Search** — dead-middle Spotlight overlay with an auto-focused input,
   launched from the sidebar icon, `Ctrl/Cmd+K`, or `--trigger search`
   (`Esc` dismisses); instant local search across captures and tasks.

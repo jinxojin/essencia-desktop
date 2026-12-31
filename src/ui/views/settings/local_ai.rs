@@ -3,7 +3,8 @@
 //! 2. Speech recognition (Built-in only; expandable Whisper status & custom .bin)
 //! 3. Engine (Built-in vs External pills; External endpoint controls inline)
 //! 4. Engine check & diagnostics (Built-in only; actions + collapsible Details)
-//! 5. Manage model files (Built-in only; collapsible header + confirm delete)
+//! 5. Manage model files (Built-in: last row of Diagnostics & storage;
+//!    External: own `Model files` group; collapsible header + confirm delete)
 
 use crate::app::{
     AiConfigData, AiCustomPathField, AiMessage, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
@@ -211,6 +212,20 @@ fn format_bytes(bytes: u64) -> String {
 /// Total installed model bytes across the probed curated presets.
 fn total_installed_bytes(presets: &[PresetStatusSummary]) -> u64 {
     presets.iter().map(|entry| entry.installed_size_bytes).sum()
+}
+
+/// Total bytes counted by `Manage model files`: installed preset bytes plus
+/// the built-in speaker pack whenever it resolves (the pack is listed as a
+/// row there, so the honest total must include it).
+fn total_managed_file_bytes(
+    presets: &[PresetStatusSummary],
+    builtin_speaker_installed: bool,
+) -> u64 {
+    let mut total = total_installed_bytes(presets);
+    if builtin_speaker_installed {
+        total += DIARIZATION_TOTAL_BYTES;
+    }
+    total
 }
 
 /// One compact mono caption readout line.
@@ -726,16 +741,11 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     };
 
     let speech_download_shown = !is_custom && !whisper_bin_found && snapshot.is_some();
-    let speech_expander_corners = if is_custom {
-        adw::RowCorners::None
-    } else {
-        adw::RowCorners::Bottom
-    };
-    let custom_whisper_corners = if !is_custom && !speech_download_shown {
-        adw::RowCorners::Bottom
-    } else {
-        adw::RowCorners::None
-    };
+    // The Speaker models card sits directly below in the same boxed list, so
+    // this card keeps flat inner corners (concentric list: only the list's
+    // first/last row carries radii).
+    let speech_expander_corners = adw::RowCorners::None;
+    let custom_whisper_corners = adw::RowCorners::None;
 
     let mut nested: Vec<Element<'a, AppMessage>> = vec![
         picker_option_row(
@@ -1304,8 +1314,9 @@ fn speaker_custom_slot_status(path: Option<&str>, builtin_installed: bool) -> St
 
 /// Row 3 inside `Models` (visible in Built-in and External modes): unified
 /// `adw::expander_row` for speaker diarization models. Built-in downloads
-/// the pinned Pyannote 3.0 + WeSpeaker pair; Custom swaps either `.onnx` slot
-/// with per-slot built-in fallback (Pass 1.7).
+/// the pinned Pyannote 3.0 + WeSpeaker pair and reports Ready / Not installed
+/// on its detail line — pickers never delete; Custom swaps either `.onnx`
+/// slot with per-slot built-in fallback (Pass 1.7).
 fn speaker_models_card<'a>(
     state: &'a AppState,
     corners: adw::RowCorners,
@@ -1354,15 +1365,25 @@ fn speaker_models_card<'a>(
 
     let mut builtin_next = managed.clone();
     builtin_next.custom_diarization_mode = DiarizationModelMode::BuiltIn;
+    // Pickers never delete: the Built-in detail line reports honest install
+    // state; Delete lives in `Manage model files` only.
+    let builtin_detail = if builtin_installed {
+        format!(
+            "Pyannote 3.0 + WeSpeaker · {} · Ready",
+            format_bytes(DIARIZATION_TOTAL_BYTES)
+        )
+    } else {
+        format!(
+            "Pyannote 3.0 + WeSpeaker · {} · Not installed",
+            format_bytes(DIARIZATION_TOTAL_BYTES)
+        )
+    };
     nested.push(picker_option_row(
         mode,
         pack,
         "Built-in",
         None,
-        format!(
-            "Pyannote 3.0 + WeSpeaker · {}",
-            format_bytes(DIARIZATION_TOTAL_BYTES)
-        ),
+        builtin_detail,
         active_mode == DiarizationModelMode::BuiltIn,
         adw::RowCorners::None,
         AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(builtin_next))),
@@ -1392,41 +1413,9 @@ fn speaker_models_card<'a>(
             .width(Length::Fill)
             .into(),
         );
-    } else if builtin_installed {
-        if state.confirming_delete_diarization_models {
-            nested.push(
-                container(confirmation_banner(
-                    mode,
-                    "Delete speaker models?",
-                    "Removes the downloaded built-in speaker models (~32 MB). Identify speakers turns off until you download or import them again.",
-                    "Delete",
-                    AppMessage::ConfirmDeleteDiarizationModels,
-                    AppMessage::CancelDeleteDiarizationModels,
-                ))
-                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-                .width(Length::Fill)
-                .into(),
-            );
-        } else {
-            nested.push(
-                container(
-                    column![
-                        mono_line("Installed".to_owned(), mode),
-                        action_button(
-                            mode,
-                            ButtonVariant::Ghost,
-                            "Delete",
-                            Some(AppMessage::RequestDeleteDiarizationModels),
-                        ),
-                    ]
-                    .spacing(spacing::SM),
-                )
-                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-                .width(Length::Fill)
-                .into(),
-            );
-        }
-    } else {
+    } else if !builtin_installed {
+        // Pickers never delete: only the Download action stays here while the
+        // built-in pack is absent; Delete lives in `Manage model files`.
         nested.push(
             container(action_button(
                 mode,
@@ -1543,8 +1532,11 @@ fn speaker_models_card<'a>(
         .into()
 }
 
-/// Expander row 2 inside `Diagnostics & storage` (Built-in mode only).
-fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+/// Collapsible model-file inventory: the only place built-in speaker models
+/// are deleted. Built-in mode anchors it last inside `Diagnostics & storage`
+/// (`RowCorners::Bottom`); External mode renders it alone in a `Model files`
+/// group (`RowCorners::Both`).
+fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Element<'a, AppMessage> {
     let mode = state.theme;
     let pack = state.icon_pack;
     let expanded = state.managed_ai.manage_files_expanded;
@@ -1555,9 +1547,18 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         .map(|status| &status.snapshot);
     let llama_bin_found = snapshot.is_some_and(|status| status.llama_bin_found);
     let whisper_bin_found = snapshot.is_some_and(|status| status.whisper_bin_found);
+    let builtin_speaker_installed =
+        snapshot.is_some_and(|status| status.diarization_builtin_installed);
 
+    // Honest total: installed preset bytes plus the built-in speaker pack
+    // whenever it resolves (mirrors the rows listed below).
     let total_size_label = snapshot
-        .map(|s| format_bytes(total_installed_bytes(&s.presets)))
+        .map(|s| {
+            format_bytes(total_managed_file_bytes(
+                &s.presets,
+                builtin_speaker_installed,
+            ))
+        })
         .unwrap_or_else(|| "—".to_owned());
 
     let mut nested: Vec<Element<'a, AppMessage>> = Vec::new();
@@ -1613,8 +1614,6 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         }
     }
 
-    let builtin_speaker_installed =
-        snapshot.is_some_and(|status| status.diarization_builtin_installed);
     if builtin_speaker_installed {
         let confirming_delete = state.confirming_delete_diarization_models;
         let action = if confirming_delete {
@@ -1730,7 +1729,7 @@ fn manage_files_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         None,
         Some(total_size_label.into()),
         expanded,
-        adw::RowCorners::Bottom,
+        corners,
         AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
         nested,
     )
@@ -1748,7 +1747,16 @@ pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessag
             None,
             vec![speaker_models_card(state, adw::RowCorners::Both)],
         );
-        return column![engine_hardware_card(state), models_group]
+        // External mode still manages local speaker files (built-in pack +
+        // custom `.onnx` slots), so the inventory gets its own group.
+        let files_group = adw::preferences_group(
+            mode,
+            "Model files",
+            None,
+            None,
+            vec![manage_files_card(state, adw::RowCorners::Both)],
+        );
+        return column![engine_hardware_card(state), models_group, files_group]
             .spacing(spacing::LG)
             .width(Length::Fill)
             .into();
@@ -1775,7 +1783,10 @@ pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessag
         "Diagnostics & storage",
         None,
         Some(run_check.into()),
-        vec![diagnostics_card(state), manage_files_card(state)],
+        vec![
+            diagnostics_card(state),
+            manage_files_card(state, adw::RowCorners::Bottom),
+        ],
     );
     column![engine_hardware_card(state), models_group, diagnostics_group]
         .spacing(spacing::LG)

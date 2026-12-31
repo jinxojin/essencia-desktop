@@ -562,8 +562,94 @@ fn settings_speaker_models_renders_custom_download_and_external_states() {
             AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
         );
         let _ = settings(&state);
+
+        // Built-in speaker pack installed: the External `Model files` group
+        // grows the Speaker models row, its confirmation banner, and the
+        // honest total (preset bytes + speaker pack bytes).
+        if let Some(status) = state.managed_ai.managed_ai_status.as_mut() {
+            status.snapshot.diarization_builtin_installed = true;
+            status.snapshot.diarization_models_installed = true;
+        }
+        let _ = settings(&state);
+        update(&mut state, AppMessage::RequestDeleteDiarizationModels);
+        assert!(state.confirming_delete_diarization_models);
+        let _ = settings(&state);
+        update(&mut state, AppMessage::CancelDeleteDiarizationModels);
+        assert!(!state.confirming_delete_diarization_models);
+        let _ = settings(&state);
     }
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn speaker_models_picker_never_deletes() {
+    let source = include_str!("local_ai.rs");
+    // The picker sits directly above `manage_files_card`; slice its body so
+    // the structural assertions stay scoped to the picker.
+    let picker = &source[source
+        .find("fn speaker_models_card")
+        .expect("speaker_models_card present")
+        ..source
+            .find("fn manage_files_card")
+            .expect("manage_files_card follows the picker")];
+    // Pickers never delete: no Delete action, no confirmation banner, and no
+    // reference to the delete-confirm state inside the picker.
+    assert!(!picker.contains("\"Delete\""));
+    assert!(!picker.contains("confirming_delete_diarization_models"));
+    assert!(!picker.contains("RequestDeleteDiarizationModels"));
+    // Delete lives in Manage model files only (exactly one site each).
+    assert_eq!(source.matches("RequestDeleteDiarizationModels").count(), 1);
+    assert_eq!(source.matches("ConfirmDeleteDiarizationModels").count(), 1);
+    assert_eq!(source.matches("CancelDeleteDiarizationModels").count(), 1);
+    // The Built-in detail line reports honest install state.
+    assert!(picker.contains("· Ready"));
+    assert!(picker.contains("· Not installed"));
+    // Active download progress + Download button stay while absent and idle.
+    assert!(picker.contains("download_progress_bar"));
+    assert!(picker.contains("DownloadDiarizationModelsRequested"));
+}
+
+#[test]
+fn manage_files_totals_and_external_group() {
+    // Honest total: installed preset bytes plus the speaker pack whenever the
+    // built-in pack resolves.
+    let fixture = managed_snapshot_fixture();
+    let preset_bytes: u64 = fixture
+        .presets
+        .iter()
+        .map(|entry| entry.installed_size_bytes)
+        .sum();
+    assert_eq!(total_installed_bytes(&fixture.presets), preset_bytes);
+    assert_eq!(
+        total_managed_file_bytes(&fixture.presets, false),
+        preset_bytes
+    );
+    assert_eq!(
+        total_managed_file_bytes(&fixture.presets, true),
+        preset_bytes + DIARIZATION_TOTAL_BYTES
+    );
+
+    // Manage model files renders in Built-in mode (Diagnostics & storage,
+    // Bottom corners) and External mode (own `Model files` group, Both).
+    let source = include_str!("local_ai.rs");
+    let section = &source[source
+        .find("fn local_ai_section")
+        .expect("local_ai_section present")
+        ..source.rfind("#[cfg(test)]").expect("test module anchor")];
+    assert!(section.contains("\"Model files\""));
+    assert!(section.contains("manage_files_card(state, adw::RowCorners::Both)"));
+    assert!(section.contains("manage_files_card(state, adw::RowCorners::Bottom)"));
+
+    // The speech card keeps flat inner corners: the speaker models card sits
+    // directly below it in the same boxed list.
+    let speech = &source[source
+        .find("fn speech_recognition_card")
+        .expect("speech_recognition_card present")
+        ..source
+            .find("fn engine_hardware_card")
+            .expect("engine_hardware_card follows the speech card")];
+    assert!(speech.contains("speech_expander_corners = adw::RowCorners::None"));
+    assert!(speech.contains("custom_whisper_corners = adw::RowCorners::None"));
 }
 
 #[test]

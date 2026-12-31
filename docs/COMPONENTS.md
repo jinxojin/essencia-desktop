@@ -302,14 +302,21 @@ refreshes. `Settings > Tape` gains a `Your voice` group above `Saved voices`:
 voice notes, honest enrolled/skipped status line) and `Capture 10 seconds`
 (inline recorder panel sharing the quick-capture RMS meter, ≥6 s honest
 length check, single-use WAV deleted after extraction). Pass 1.7
-(2026-12-30) cleaned `Settings > Tape`: speaker-model download/delete lives
-in `Settings > Local AI > Models > Speaker models`; Tape keeps `Identify
+(2026-12-30) cleaned `Settings > Tape`: speaker-model download lives in
+`Settings > Local AI > Models > Speaker models`; Tape keeps `Identify
 speakers` with a compact `Speaker models required` + `Local Models` jump
-when nothing resolves, `Default tape type` pills directly in the group,
+when nothing resolves, `Default tape type` pills directly in the group, and
 stacked full-width `Your voice` actions (`Enroll from voice notes` /
-`Record 10s voice sample`; re-enroll / `Record 10s sample again`; no-model
-`Install speaker models in Local Models.` + `Local Models`), and `Saved
-voices` empty copy `No saved voices yet.`.
+`Record 10s voice sample`; re-enroll / `Record 10s sample again`). Pass 2
+(2026-12-31) de-duplicated the page: the single `Local Models` jump stays in
+`Speaker separation` and `Your voice` keeps quiet secondary copy
+(`Requires speaker models.` / `Install speaker models to re-enroll.`);
+`Saved voices` lists non-self profiles only (empty copy `No saved voices
+yet.`, or `No other saved voices yet.` when just the self profile exists —
+no redundant "You" chip); the `Your voice` self profile gains Rename +
+Forget parity headed by `{display name} · {sample count}`, driven by the
+shared `speaker_profile_inline_row` inline controls (global
+`renaming_speaker_id` / `confirming_delete_speaker_id`).
 
 ## Speaker models (Settings → Local AI, Pass 1.7)
 
@@ -317,8 +324,10 @@ voices` empty copy `No saved voices yet.`.
 (third after Text/Vision and Speech in Built-in mode; standalone `Models`
 group in External mode). Built-in option downloads the pinned Pyannote 3.0
 segmentation + WeSpeaker ResNet34-LM embedding ONNX pair with progress and
-Ghost Cancel; installed shows Delete with an inline confirmation banner
-(`RequestDeleteDiarizationModels` / `ConfirmDeleteDiarizationModels`).
+Ghost Cancel; pickers never delete — the Built-in detail line reports
+`Ready` / `Not installed`, and Delete lives in `Manage model files`
+(`RequestDeleteDiarizationModels` / `ConfirmDeleteDiarizationModels`)
+behind an inline confirmation banner.
 Custom ONNX option exposes `Segmentation model (.onnx)` and `Embedding
 model (.onnx) · 256-dim float32 ONNX (WeSpeaker / ERes2Net)` path fields
 with native Browse (`CustomPathFilter::OnnxModel`), honest slot status
@@ -329,8 +338,11 @@ and `Apply custom paths`. Mode and paths persist in SQLite
 enforces `.onnx`/non-empty files and falls back per slot to built-in files,
 and `integrations/ai/diarization.rs` validates `EMBEDDING_DIM = 256`
 (`Custom speaker embedding model must output 256-dim vectors (got N).`).
-`Manage model files` lists the built-in speaker pack and configured custom
-speaker files with Remove.
+`Manage model files` (Built-in mode: last row of `Diagnostics & storage`;
+External mode: its own `Model files` group) lists the built-in speaker pack
+and configured custom speaker files with Remove; its total-size label adds
+the speaker pack bytes on top of installed presets when the built-in pack is
+installed.
 
 ## ImageLightboxModal
 
