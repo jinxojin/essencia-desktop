@@ -248,6 +248,18 @@ pub fn masonry_columns<T: Clone>(items: &[T], height_of: impl Fn(&T) -> f32) -> 
     (left, right)
 }
 
+/// Return the next Library kind filter: tapping the active pill clears it.
+fn next_library_kind_filter(
+    current: Option<CaptureKind>,
+    tapped: CaptureKind,
+) -> Option<CaptureKind> {
+    if current == Some(tapped) {
+        None
+    } else {
+        Some(tapped)
+    }
+}
+
 /// The Library workspace body (mirroring mobile `LibraryScreen.kt`): pinned
 /// header + superscript-count kind-filter pills over a scrollable 2-column
 /// staggered masonry of enriched capture cards.
@@ -275,40 +287,37 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
             )
         };
     let pills = Row::with_children(
-        std::iter::once(filter_btn(
-            "All",
-            state.captures.len(),
-            state.library_filter.is_none() && !state.library_tape_filter,
-            None,
-        ))
-        .chain(counts.iter().map(|(kind, count)| {
-            filter_btn(
-                kind_title(*kind),
-                *count,
-                state.library_filter == Some(*kind),
-                Some(*kind),
-            )
-        }))
-        // Tape filter (Tape Mode slice 4, mobile LibraryScreen parity):
-        // narrows the grid to the invariant tape tag — canonical `tape` or
-        // the legacy `meeting` read-compat spelling — matched by the
-        // app-layer `is_tape_tag` projection; the superscript count rides
-        // every tagged capture.
-        .chain(std::iter::once(clickable_pill_with_count(
-            mode,
-            "Tape",
-            app::tape_capture_count(state),
-            state.library_tape_filter,
-            AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
-        )))
-        // Record tape entry (ADR-0111 parity): opens the recorder overlay.
-        .chain(std::iter::once(clickable_chip(
-            mode,
-            "Record tape",
-            false,
-            AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
-        )))
-        .collect::<Vec<Element<AppMessage>>>(),
+        counts
+            .iter()
+            .map(|(kind, count)| {
+                let selected = state.library_filter == Some(*kind);
+                filter_btn(
+                    kind_title(*kind),
+                    *count,
+                    selected,
+                    next_library_kind_filter(state.library_filter, *kind),
+                )
+            })
+            // Tape filter (Tape Mode slice 4, mobile LibraryScreen parity):
+            // narrows the grid to the invariant tape tag — canonical `tape` or
+            // the legacy `meeting` read-compat spelling — matched by the
+            // app-layer `is_tape_tag` projection; the superscript count rides
+            // every tagged capture.
+            .chain(std::iter::once(clickable_pill_with_count(
+                mode,
+                "Tape",
+                app::tape_capture_count(state),
+                state.library_tape_filter,
+                AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
+            )))
+            // Record tape entry (ADR-0111 parity): opens the recorder overlay.
+            .chain(std::iter::once(clickable_chip(
+                mode,
+                "Record tape",
+                false,
+                AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
+            )))
+            .collect::<Vec<Element<AppMessage>>>(),
     )
     .align_y(Alignment::Center)
     .spacing(spacing::SM);
@@ -584,6 +593,35 @@ mod tests {
             state.captures.push(voice);
             let _lib = library_with_mascot(&state, 1);
         }
+    }
+
+    #[test]
+    fn kind_filter_pill_toggles_off_when_reselected() {
+        assert_eq!(
+            next_library_kind_filter(None, CaptureKind::Note),
+            Some(CaptureKind::Note)
+        );
+        assert_eq!(
+            next_library_kind_filter(Some(CaptureKind::Note), CaptureKind::Note),
+            None
+        );
+        assert_eq!(
+            next_library_kind_filter(Some(CaptureKind::Note), CaptureKind::Voice),
+            Some(CaptureKind::Voice)
+        );
+        let mut state = boot_state(ThemeMode::Dark);
+        let first = next_library_kind_filter(state.library_filter, CaptureKind::Voice);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectLibraryFilter(first)),
+        );
+        assert_eq!(state.library_filter, Some(CaptureKind::Voice));
+        let second = next_library_kind_filter(state.library_filter, CaptureKind::Voice);
+        update(
+            &mut state,
+            AppMessage::Capture(CaptureMessage::SelectLibraryFilter(second)),
+        );
+        assert_eq!(state.library_filter, None);
     }
 
     #[test]
