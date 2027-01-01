@@ -4,6 +4,8 @@ All notable changes to Essencia Desktop are documented in this file.
 
 ## [Unreleased]
 
+## [v0.2.0] — 2027-01-01
+
 ### Features
 
 - **Tape Mode (Slices 2 & 4, mobile ADR-0111 §9 parity):** canonical
@@ -32,10 +34,32 @@ All notable changes to Essencia Desktop are documented in this file.
   streaming assistant answers with a `Thinking…` pulse, and an edge-faded
   horizontal citation rail whose chips seek the memo audio back to the
   cited moment; no separate Ask Vault surface on Desktop.
+- **Vault-key export, restore, and rotation (ADR-0110, mobile parity):**
+  Settings → Sync exports this device's vault key as a passphrase-sealed
+  `.essencia-key` file (ESSAKEY1: Argon2id KDF + XChaCha20-Poly1305),
+  restores it into a fresh or existing vault with Merge/Erase handling,
+  and rotates it to re-seal the vault and unpair old devices cleanly;
+  recovery passphrases are zeroized after use (`acd529f`, `0ff17f8`).
+- **Stop active AI jobs:** the inspector gains a **Stop** action that
+  cancels in-flight transcription and extraction through cooperative
+  cancellation flags checked at every stage boundary, with sync guards so
+  a stopped job never commits late output (`75c14c2`).
+- **Optional Bearer API key for external endpoints:** external
+  OpenAI-compatible endpoint settings accept an optional key and send it
+  as a Bearer token; on-device AI stays the private default (`84fa83a`).
+- **Cross-OS local engine installers:** the pinned llama.cpp and
+  whisper.cpp engine installers now cover Windows, macOS, and Linux with
+  platform-compat tests, plus a cancel-token guard and refreshed notices
+  (`0708c06`).
+- **Deeper local search (mobile migration `0009` parity):** `captures_fts`
+  now spans the full capture surface — title, summary, body, transcript,
+  image caption, aggregated tags, and links — with diacritic folding and
+  a transactional rebuild that keeps the row in sync with tag/link
+  rewrites; zero synced-entity or wire-format changes (`a8e829e`).
 - **Settings & Library polish:** Local Models five-card hierarchy with
   honest preset statuses and a single `Local Models` jump from the Tape
   page; Library `Tape` filter pill with toggle-off selection and the
-  pre-v0.8.0 11×11 brain/sync icon set.
+  11×11 engine/sync icon set.
 
 ### Fixes
 
@@ -51,6 +75,20 @@ All notable changes to Essencia Desktop are documented in this file.
   deletes the draft and surfaces `AudioError::NoSamples` instead of
   queueing a silent WAV into Whisper, and failed starts remove the
   44-byte draft header so no orphaned files remain.
+- **Silent & bracket-only Tape honesty (mobile parity):** the Whisper
+  speech-energy guard now scans 500 ms sub-windows sized from the
+  container's sample rate, so a brief quiet remark inside a 60 s chunk is
+  no longer diluted below threshold by the surrounding silence; a fully
+  silent long recording normalizes to no transcript instead of storing an
+  empty string; a bracket-only transcript (`[BLANK_AUDIO]`,
+  `[music playing]`, timestamped variants) short-circuits before
+  Map-Reduce into the deterministic tape fallback — zero LLM calls,
+  markers kept in the body, no fabricated meeting summary — while real
+  speech after a marker still runs the full pipeline; and the Tape
+  fallback toast now reports what actually happened ("No speech detected
+  in this recording.", or "No speech detected or transcription
+  unavailable — kept audio and markers.") instead of claiming a kept
+  transcript that does not exist.
 
 ### Security
 
@@ -68,8 +106,7 @@ All notable changes to Essencia Desktop are documented in this file.
 
 - **Tape Mode docs sync:** `TASKS.md`, `docs/COMPONENTS.md`,
   `docs/PRODUCT.md`, and `README.md` updated to the Tape Mode user-facing
-  copy and pipeline; mobile `DESIGN_SYNC.md` mirror follow-up recorded in
-  `TASKS.md`.
+  copy and pipeline.
 
 ## [v0.1.1] — 2026-12-27
 

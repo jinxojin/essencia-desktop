@@ -207,19 +207,25 @@ byte-compatible.
   through chunked Whisper transcription, a marker-agnostic `TapeKind`
   classifier (meeting / lecture / interview / general, fail-open to
   general) that picks one of four Map-Reduce prompt variants on one
-  `key_points` schema, and an honest fallback that never drops the
-  transcript or markers (the inspector badge shows live `AI <stage> n/m`
-  progress). A take older than 5 s is never silently discarded: `Esc`
-  ignores the close and the guarded × close arms the same two-step inline
-  confirm (Cancel / Confirm discard) — only Save or the confirmed Discard
-  ends it, and a failed Save surfaces an error toast with the reason.
-  The honest fallback never drops the transcript or markers and titles
+  `key_points` schema, and an honest fallback that keeps a real
+  transcript and the markers (the inspector badge shows live
+  `AI <stage> n/m` progress). A take older than 5 s is never silently
+  discarded: `Esc` ignores the close and the guarded × close arms the
+  same two-step inline confirm (Cancel / Confirm discard) — only Save or
+  the confirmed Discard ends it, and a failed Save surfaces an error toast
+  with the reason.
+  The honest fallback keeps a real transcript and the markers and titles
   the tape from the first transcript sentence (a leading `[MM:SS]` window
   stamp is dropped first), then the first free-text
   body line, then `"Tape"` — never a bare `[MM:SS]` stamp. A calm toast
-  ("Local Tape processing fell back — kept transcript and markers.")
-  reports the fallback; a completed pass stays quiet. In the inspector, the take's markers ride above the plain body
-  as seek-only `[MM:SS]` pills (tapping never auto-plays; both bare and
+  reports the fallback and matches the state: a kept transcript is
+  claimed only when one exists ("Local Tape processing fell back — kept
+  transcript and markers."), the no-speech label says "No speech
+  detected in this recording.", and any other transcript-less fallback
+  says "No speech detected or transcription unavailable — kept audio and
+  markers."; a completed pass stays quiet. In the inspector, the take's
+  markers ride above the plain body as seek-only `[MM:SS]` pills
+  (tapping never auto-plays; both bare and
   labeled markers arm an inline relabel editor — labeled markers via the
   tappable label, bare stamps via a muted edit affordance — and saving an
   empty draft clears the label back to a bare stamp; raw marker lines

@@ -136,10 +136,21 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             }));
             debug!(capture_id = %processed.capture_id, "AI capture processed");
             if tape_fallback {
-                show_error_toast(
-                    state,
-                    "Local Tape processing fell back — kept transcript and markers.".to_owned(),
-                );
+                // Honest notice per state (mobile parity): only claim a kept
+                // transcript when one exists — a silent tape must never say
+                // "kept transcript and markers".
+                let kept_transcript = capture
+                    .transcript
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty());
+                let notice = if kept_transcript {
+                    "Local Tape processing fell back — kept transcript and markers."
+                } else if capture.title == crate::services::ai::VOICE_NO_SPEECH_LABEL {
+                    "No speech detected in this recording."
+                } else {
+                    "No speech detected or transcription unavailable — kept audio and markers."
+                };
+                show_error_toast(state, notice.to_owned());
             }
         }
         AiMessage::AiConfigChanged(config) => {

@@ -1162,9 +1162,15 @@ impl CaptureProcessor for LocalAiProcessor {
                                 )
                                 .await
                                 .ok()
+                                .map(|text| text.trim().to_owned())
+                                .filter(|text| !text.is_empty())
                             }
                         }
                     } else {
+                        // Blank normalization (mobile parity): a fully
+                        // silent chunked run decodes to Ok(""), which must
+                        // become None so the no-speech fallback labels the
+                        // capture instead of storing an empty transcript.
                         whisper::transcribe_wav_chunked(
                             &self.config,
                             Path::new(path),
@@ -1174,6 +1180,8 @@ impl CaptureProcessor for LocalAiProcessor {
                         )
                         .await
                         .ok()
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty())
                     }
                 }
                 None => None,
@@ -1192,6 +1200,19 @@ impl CaptureProcessor for LocalAiProcessor {
         if meeting {
             if cancelled(&input) {
                 return meeting_fallback(&input, transcript, tape_segments, now);
+            }
+            // Tape-path bracket-only no-speech gate (mobile parity): a
+            // whisper "[BLANK_AUDIO]" / "[music playing]" marker carries no
+            // spoken words, and map-reduce would narrate a fabricated
+            // meeting summary from it. Return the deterministic fallback
+            // with zero LLM calls; the raw marker never reaches the title or
+            // the stored transcript, and the user's body markers stay
+            // untouched. Real speech after a marker still runs map-reduce.
+            if transcript
+                .as_deref()
+                .is_some_and(is_bracket_only_non_speech)
+            {
+                return meeting_fallback(&input, None, Vec::new(), now);
             }
             if let Some(mut out) =
                 run_meeting_map_reduce(&input, &self.config, transcript.clone(), now).await

@@ -3,6 +3,7 @@
 
 use super::*;
 use chrono::{NaiveDate, NaiveTime};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 fn fixed_now() -> NaiveDateTime {
@@ -649,6 +650,169 @@ async fn bracket_only_text_short_circuits_before_llm_call() {
     assert!(output.extracted_tasks.is_empty());
     assert_eq!(output.image_asset, None);
     assert!(!output.ai_discarded_image);
+}
+
+/// Shared tape-gate fixture: a mock LLM endpoint that counts every request,
+/// so the "zero LLM calls" pins are exact instead of inferred from an
+/// unreachable URL. The `{}` reply fails classify/reduce parsing (both fail
+/// open), which is enough to prove a request was made — or that none was.
+fn counting_mock_endpoint(calls: Arc<AtomicUsize>) -> String {
+    spawn_mock_endpoint(Arc::new(move |_request: String| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        chat_body("{}")
+    }))
+}
+
+#[tokio::test]
+async fn bracket_only_tape_falls_back_with_zero_llm_calls() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let processor = LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: counting_mock_endpoint(Arc::clone(&calls)),
+            ..AiConfig::default()
+        },
+    };
+    let input = CapturePipelineInput {
+        capture_id: "cap-blank-tape".to_owned(),
+        text: String::new(),
+        audio_path: Some("/nonexistent/silent-tape.wav".to_owned()),
+        is_meeting: true,
+        // Whisper never runs: the stored transcript is reused verbatim.
+        existing_transcript: Some("[BLANK_AUDIO]".to_owned()),
+        ..CapturePipelineInput::default()
+    };
+    let output = processor.process(input).await;
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+    assert_eq!(
+        output.transcript, None,
+        "the bracket marker never becomes a transcript"
+    );
+    assert_eq!(output.tags, vec![TAPE_TAG.to_owned()]);
+    assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the bracket-only gate fires before any LLM call"
+    );
+}
+
+#[tokio::test]
+async fn timestamped_bracket_only_tape_keeps_body_markers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let processor = LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: counting_mock_endpoint(Arc::clone(&calls)),
+            ..AiConfig::default()
+        },
+    };
+    let input = CapturePipelineInput {
+        capture_id: "cap-marker-tape".to_owned(),
+        text: "[00:14]\n[00:39]".to_owned(),
+        is_meeting: true,
+        existing_transcript: Some("[00:00] [music playing]".to_owned()),
+        ..CapturePipelineInput::default()
+    };
+    let output = processor.process(input).await;
+    assert_eq!(
+        output.body, "[00:14]\n[00:39]",
+        "the user's markers stay verbatim"
+    );
+    assert_eq!(
+        output.title, "Tape",
+        "a marker-only body still titles from the fallback"
+    );
+    assert_eq!(output.transcript, None);
+    assert_eq!(output.tags, vec![TAPE_TAG.to_owned()]);
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn spoken_words_after_a_marker_still_run_map_reduce() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let processor = LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: counting_mock_endpoint(Arc::clone(&calls)),
+            ..AiConfig::default()
+        },
+    };
+    let input = CapturePipelineInput {
+        capture_id: "cap-spoken-tape".to_owned(),
+        text: String::new(),
+        is_meeting: true,
+        existing_transcript: Some("[Music] actual spoken meeting words".to_owned()),
+        ..CapturePipelineInput::default()
+    };
+    let output = processor.process(input).await;
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "a real transcript must still reach the map-reduce pipeline (classify alone is one call)"
+    );
+    // The gate must not misfire: the spoken words stay the transcript.
+    assert_eq!(
+        output.transcript.as_deref(),
+        Some("[Music] actual spoken meeting words")
+    );
+}
+
+/// 46 s of digital silence at 16 kHz (16-bit mono PCM) — past
+/// CHUNKED_THRESHOLD_MS so the chunked path runs; every 500 ms sub-window
+/// is silent, so whisper is never called and the joined transcript is
+/// Ok("") — which the pipeline must normalize to None.
+fn silent_wav_16bit(total_samples: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&((36 + total_samples * 2) as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&16000u32.to_le_bytes()); // sample rate
+    bytes.extend_from_slice(&32000u32.to_le_bytes()); // byte rate
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(total_samples as u32 * 2).to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0u8, total_samples * 2));
+    bytes
+}
+
+#[tokio::test]
+async fn silent_long_tape_stores_no_transcript_and_labels_no_speech() {
+    let wav_path =
+        std::env::temp_dir().join(format!("essencia-silent-tape-{}.wav", std::process::id()));
+    tokio::fs::write(&wav_path, silent_wav_16bit(46 * 16_000))
+        .await
+        .expect("silent wav fixture");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let processor = LocalAiProcessor {
+        config: AiConfig {
+            llm_base_url: counting_mock_endpoint(Arc::clone(&calls)),
+            ..AiConfig::default()
+        },
+    };
+    let input = CapturePipelineInput {
+        capture_id: "cap-silent-tape".to_owned(),
+        text: String::new(),
+        audio_path: Some(wav_path.to_str().expect("utf-8 path").to_owned()),
+        is_meeting: true,
+        ..CapturePipelineInput::default()
+    };
+    let output = processor.process(input).await;
+    assert_eq!(
+        output.transcript, None,
+        "an empty chunked transcript must not store Some(\"\")"
+    );
+    assert_eq!(output.title, VOICE_NO_SPEECH_LABEL);
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+    assert_eq!(output.tags, vec![TAPE_TAG.to_owned()]);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a silent tape with no transcript never reaches the LLM"
+    );
+    let _ = tokio::fs::remove_file(&wav_path).await;
 }
 
 #[test]

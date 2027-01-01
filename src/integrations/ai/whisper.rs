@@ -162,34 +162,54 @@ fn parse_transcript_body(body: &str) -> Result<String, AiError> {
 /// cannot be proven silent, and dropping the seed on a parser edge case
 /// would silently degrade multimodal captures.
 fn effective_initial_prompt<'a>(initial_prompt: Option<&'a str>, bytes: &[u8]) -> Option<&'a str> {
-    initial_prompt.filter(|_| match wav_pcm_samples(bytes) {
-        Some(samples) => audio_has_speech_energy(&samples),
+    initial_prompt.filter(|_| match wav_pcm_samples_with_rate(bytes) {
+        Some((samples, sample_rate)) => audio_has_speech_energy_for_rate(&samples, sample_rate),
         None => true,
     })
 }
 
-/// `true` when the normalized samples carry at least
-/// [`SPEECH_RMS_THRESHOLD`] RMS energy; empty audio never counts.
-pub fn audio_has_speech_energy(samples: &[f32]) -> bool {
-    if samples.is_empty() {
-        return false;
-    }
+/// `true` when one slice carries at least [`SPEECH_RMS_THRESHOLD`] RMS
+/// energy; empty audio never counts.
+fn slice_has_speech_energy(samples: &[f32]) -> bool {
     let sum_sq: f64 = samples.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
     let rms = (sum_sq / samples.len() as f64).sqrt();
     rms >= f64::from(SPEECH_RMS_THRESHOLD)
 }
 
-/// Decode the samples of a standard WAV container into normalized f32
-/// (`-1.0..=1.0`). Supports PCM integer (format 1: 8/16/24/32-bit) and
-/// IEEE float (format 3: 32/64-bit), including `WAVE_FORMAT_EXTENSIBLE`
-/// wrappers (the real codec hides in the subformat GUID). `None` when the
-/// container, `fmt `/`data` chunks, or codec cannot be inspected as PCM.
-fn wav_pcm_samples(bytes: &[u8]) -> Option<Vec<f32>> {
-    wav_pcm_samples_with_rate(bytes).map(|(samples, _rate)| samples)
+/// Rate-aware speech-energy scan: checks per 500 ms sub-window
+/// (`sample_rate / 2`) and accepts when ANY window qualifies, so a brief
+/// quiet remark inside a long chunk is not diluted below threshold by the
+/// surrounding silence (mobile parity: the `essencia-inference` wav
+/// sub-window gate). Desktop preserves native container rates (48 kHz,
+/// 16 kHz, …), so the sub-window scales with the rate instead of a fixed
+/// 16 kHz constant.
+pub fn audio_has_speech_energy_for_rate(samples: &[f32], sample_rate: u32) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    let subwindow = usize::try_from(u64::from(sample_rate.max(1)) / 2)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    if samples.len() <= subwindow {
+        return slice_has_speech_energy(samples);
+    }
+    samples.chunks(subwindow).any(slice_has_speech_energy)
 }
 
-/// Like [`wav_pcm_samples`], but also reports the container sample rate —
-/// the chunked Meeting Mode path needs it to slice absolute time windows.
+/// [`audio_has_speech_energy_for_rate`] at the 16 kHz whisper default —
+/// external callers keep the same signature.
+pub fn audio_has_speech_energy(samples: &[f32]) -> bool {
+    audio_has_speech_energy_for_rate(samples, 16_000)
+}
+
+/// Decode the samples of a standard WAV container into normalized f32
+/// (`-1.0..=1.0`) and report the container sample rate — the chunked
+/// Meeting Mode path needs the rate to slice absolute time windows and to
+/// size the 500 ms speech-energy sub-windows. Supports PCM integer
+/// (format 1: 8/16/24/32-bit) and IEEE float (format 3: 32/64-bit),
+/// including `WAVE_FORMAT_EXTENSIBLE` wrappers (the real codec hides in
+/// the subformat GUID). `None` when the container, `fmt `/`data` chunks,
+/// or codec cannot be inspected as PCM.
 fn wav_pcm_samples_with_rate(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -595,7 +615,7 @@ pub async fn transcribe_wav_chunked(
         let end_sample = (start_sample + window_samples).min(samples.len());
         let start_ms = start_sample as u64 * 1_000 / rate;
         let window = &samples[start_sample..end_sample];
-        if !audio_has_speech_energy(window) {
+        if !audio_has_speech_energy_for_rate(window, sample_rate) {
             prev_skipped = true;
         } else {
             let hint = if previous_tail.is_empty() {
@@ -912,7 +932,7 @@ pub async fn transcribe_wav_chunked_timed(
         let start_ms = start_sample as u64 * 1_000 / rate;
         let window_duration_ms = (end_sample - start_sample) as u64 * 1_000 / rate;
         let window = &samples[start_sample..end_sample];
-        if !audio_has_speech_energy(window) {
+        if !audio_has_speech_energy_for_rate(window, sample_rate) {
             prev_skipped = true;
         } else {
             let hint = if previous_tail.is_empty() {
@@ -1145,6 +1165,66 @@ mod tests {
         assert!(audio_has_speech_energy(&[0.25, -0.25, 0.25, -0.25]));
     }
 
+    /// Sub-window gate (mobile parity): a 2 s quiet remark (0.015 sine) at
+    /// the end of a 60 s window must survive the rate-sized 500 ms scan —
+    /// the whole-window RMS (≈1.9e-3) sits below [`SPEECH_RMS_THRESHOLD`],
+    /// so the old whole-chunk average diluted it into silence — while 60 s
+    /// of steady low room noise (±3e-4) stays rejected (no sub-window ever
+    /// clears the threshold).
+    #[test]
+    fn speech_energy_subwindows_rescue_brief_quiet_remark() {
+        // 60 s at 16 kHz: 58 s of silence, then 2 s of quiet speech.
+        let total = 60 * 16_000usize;
+        let speech_start = 58 * 16_000usize;
+        let mut window: Vec<f32> = vec![0.0; total];
+        for (i, sample) in window[speech_start..].iter_mut().enumerate() {
+            *sample = ((i as f32) * 0.05).sin() * 0.015;
+        }
+        assert!(
+            audio_has_speech_energy_for_rate(&window, 16_000),
+            "a quiet remark inside a long quiet chunk must pass"
+        );
+        // Sanity: the same signal over the whole window (old behaviour)
+        // really is below the RMS threshold — the sub-window scan is what
+        // rescues it.
+        let sum_sq: f64 = window.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let whole_rms = (sum_sq / window.len() as f64).sqrt();
+        assert!(whole_rms < f64::from(SPEECH_RMS_THRESHOLD));
+
+        let room_noise: Vec<f32> = (0..total)
+            .map(|i| (((i % 11) as f32) - 5.0) * 6e-5)
+            .collect();
+        assert!(
+            !audio_has_speech_energy_for_rate(&room_noise, 16_000),
+            "steady low room noise must stay rejected"
+        );
+    }
+
+    /// Sub-window sizing scales with `sample_rate`: the same 12,000-sample
+    /// clip (11,000 silent samples + 1,000 quiet-speech samples over 50
+    /// whole periods, so the burst RMS is exact) passes at 16 kHz — the
+    /// speech-filled 4,000-sample tail sub-window clears the threshold —
+    /// but fails at 48 kHz, where one 24,000-sample sub-window dilutes the
+    /// same remark below threshold. Proof the window follows the container
+    /// rate instead of a fixed 16 kHz constant.
+    #[test]
+    fn speech_energy_subwindow_scales_with_sample_rate() {
+        let speech_len = 1_000usize;
+        let mut samples: Vec<f32> = vec![0.0; 12_000];
+        let phase_step = std::f32::consts::TAU * 50.0 / speech_len as f32;
+        for (i, sample) in samples[12_000 - speech_len..].iter_mut().enumerate() {
+            *sample = ((i as f32) * phase_step).sin() * 0.015;
+        }
+        assert!(
+            audio_has_speech_energy_for_rate(&samples, 16_000),
+            "16 kHz: the 8,000-sample sub-windows keep the tail burst above threshold"
+        );
+        assert!(
+            !audio_has_speech_energy_for_rate(&samples, 48_000),
+            "48 kHz: the 24,000-sample sub-window dilutes the same burst below threshold"
+        );
+    }
+
     fn wav_16bit_pcm(samples: &[i16]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
@@ -1169,19 +1249,19 @@ mod tests {
     #[test]
     fn wav_decoder_reads_pcm_and_rejects_non_pcm_containers() {
         let loud = wav_16bit_pcm(&[8192, -8192, 8192]);
-        let samples = wav_pcm_samples(&loud).expect("16-bit PCM decodes");
+        let (samples, _rate) = wav_pcm_samples_with_rate(&loud).expect("16-bit PCM decodes");
         assert_eq!(samples.len(), 3);
         assert!((samples[0] - 0.25).abs() < 1e-6);
         assert!(audio_has_speech_energy(&samples));
-        assert!(wav_pcm_samples(b"not a wav at all").is_none());
+        assert!(wav_pcm_samples_with_rate(b"not a wav at all").is_none());
         assert!(
-            wav_pcm_samples(&[0u8; 12]).is_none(),
+            wav_pcm_samples_with_rate(&[0u8; 12]).is_none(),
             "RIFF shell without chunks"
         );
 
         let mut adpcm = wav_16bit_pcm(&[0, 0]);
         adpcm[20] = 0x02; // format code 2 = ADPCM, not PCM
-        assert!(wav_pcm_samples(&adpcm).is_none());
+        assert!(wav_pcm_samples_with_rate(&adpcm).is_none());
     }
 
     #[test]

@@ -712,6 +712,99 @@ fn tape_fallback_raises_a_calm_toast_and_completed_stays_quiet() {
 }
 
 #[test]
+fn silent_tape_fallback_toasts_the_honest_no_speech_notice() {
+    // A tape fallback with no transcript must never claim "kept transcript
+    // and markers" (mobile parity): the no-speech label pins the recording
+    // notice, and any other transcript-less fallback pins the
+    // audio-and-markers notice.
+    // 1. No transcript + the no-speech label → the recording notice.
+    let mut state = boot();
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "silent tape".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let capture_id = state.captures.last().unwrap().id.clone();
+    state.captures.last_mut().unwrap().tags = vec!["tape".to_owned()];
+    let processed = AiProcessedCapture {
+        capture_id,
+        title: crate::services::ai::VOICE_NO_SPEECH_LABEL.to_owned(),
+        summary: crate::services::ai::VOICE_NO_SPEECH_LABEL.to_owned(),
+        body: String::new(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+    let toast = state
+        .toast
+        .as_ref()
+        .expect("the silent-tape no-speech toast pins");
+    assert_eq!(toast.text, "No speech detected in this recording.");
+
+    // 2. No transcript and no no-speech label (e.g. whisper unavailable,
+    //    markers-only tape) → the audio-and-markers notice.
+    let mut other_state = boot();
+    update(
+        &mut other_state,
+        AppMessage::Capture(CaptureMessage::ToggleQuickCapture),
+    );
+    update(
+        &mut other_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureTextChanged(
+            "marker tape".to_owned(),
+        )),
+    );
+    update_with_effects(
+        &mut other_state,
+        AppMessage::Capture(CaptureMessage::QuickCaptureSubmit),
+    );
+    let other_id = other_state.captures.last().unwrap().id.clone();
+    other_state.captures.last_mut().unwrap().tags = vec!["tape".to_owned()];
+    let other_processed = AiProcessedCapture {
+        capture_id: other_id,
+        title: "Tape".to_owned(),
+        summary: "Tape".to_owned(),
+        body: "[00:14]\n[00:39]".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    update_with_effects(
+        &mut other_state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(other_processed))),
+    );
+    let other_toast = other_state
+        .toast
+        .as_ref()
+        .expect("the transcript-less tape fallback toast pins");
+    assert_eq!(
+        other_toast.text,
+        "No speech detected or transcription unavailable — kept audio and markers."
+    );
+}
+
+#[test]
 fn ai_config_change_persists_through_store_effect() {
     let mut state = boot();
     let config = AiConfigData {
