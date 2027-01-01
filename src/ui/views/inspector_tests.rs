@@ -764,13 +764,15 @@ fn capture_audio_playable_gates_missing_loaded_and_real_files() {
 
 #[test]
 fn inspector_has_pinned_band_gates_trailing_divider() {
-    // No playable audio and no Ask tab -> no pinned band, no trailing
-    // divider (no double divider under the action bar).
-    assert!(!inspector_has_pinned_band(false, false));
-    // Either band alone carries the trailing divider.
-    assert!(inspector_has_pinned_band(true, false));
-    assert!(inspector_has_pinned_band(false, true));
-    assert!(inspector_has_pinned_band(true, true));
+    // No playable audio, no Ask tab, no processing -> no pinned band, no
+    // trailing divider (no double divider under the action bar).
+    assert!(!inspector_has_pinned_band(false, false, false));
+    // Any band alone carries the trailing divider (2027-01-01: the
+    // processing telemetry strip counts as a band).
+    assert!(inspector_has_pinned_band(true, false, false));
+    assert!(inspector_has_pinned_band(false, true, false));
+    assert!(inspector_has_pinned_band(false, false, true));
+    assert!(inspector_has_pinned_band(true, true, true));
 }
 
 #[test]

@@ -2399,7 +2399,8 @@ pub struct AppState {
     /// Tape Mode overlay session (mobile ADR-0111 parity).
     pub meeting: MeetingState,
     /// Live Local AI stage progress `(stage, completed, total)` mirrored
-    /// from [`AiRuntime`] per frame while a job runs (inspector badge).
+    /// from [`AiRuntime`] per frame while a job runs (inspector
+    /// telemetry strip).
     pub live_ai_progress: Option<(String, u64, u64)>,
     /// Trash captures (`deleted_at` set), newest trashed first — never part
     /// of [`AppState::captures`] (Slice 2).

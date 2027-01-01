@@ -208,8 +208,8 @@ byte-compatible.
   classifier (meeting / lecture / interview / general, fail-open to
   general) that picks one of four Map-Reduce prompt variants on one
   `key_points` schema, and an honest fallback that keeps a real
-  transcript and the markers (the inspector badge shows live
-  `AI <stage> n/m` progress). A take older than 5 s is never silently
+  transcript and the markers (the inspector telemetry strip shows live
+  stage progress). A take older than 5 s is never silently
   discarded: `Esc` ignores the close and the guarded × close arms the
   same two-step inline confirm (Cancel / Confirm discard) — only Save or
   the confirmed Discard ends it, and a failed Save surfaces an error toast

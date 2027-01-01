@@ -475,13 +475,28 @@ width inside surface panels), so no single-row multi-column cramping:
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
   stay neutral icon buttons — never red.
-- The top action bar leads with the Local AI job button: **Stop**
-  (Secondary, `Close` icon) while the capture is queued/processing,
-  **Process** (Secondary, `Engine` icon) otherwise, then Edit · Copy ·
-  Share · Trash. Stop resets `ai_status` to idle immediately (persisted
-  with a fresh HLC + sealed sync event), cooperatively cancels the worker,
-  and the guarded AI commit discards late output for cancelled/trashed
-  captures.
+- The top action bar leads with the Local AI **Process** button
+  (Secondary, `Engine` icon) at rest, then Edit · Copy · Share · Trash.
+  While the capture processes, the job button omits itself: the pinned
+  telemetry strip below the action bar is the one Stop affordance
+  (2027-01-01 mobile parity).
+- **Processing telemetry strip** (`processing_telemetry_card`,
+  `components/feedback.rs`; mobile `EssenciaProcessingCard`): a flat
+  `surface` card with a 1px `essential_yellow` @ 0.25 hairline at
+  `radius::MEDIUM`, pinned between the action bar and the body while a
+  capture processes. Top row: stage verb (`UI_FONT_SEMIBOLD`, SMALL) +
+  optional tabular `MONO_FONT` counter (`3 / 12`, CAPTION) + a compact
+  monochrome **Stop** (Secondary — never a second Execute yellow);
+  below, a 2px honest hairline — Essential Yellow at the real fraction,
+  or a calm centered 28% segment while the fraction is unknown. Stage
+  copy and counter come from `inspector_processing_display`, the shared
+  stage table with mobile: determinate only when `total > 1`; single-
+  step stages (`diarize`/`classify`/`reduce`) and not-yet-polled jobs
+  stay indeterminate. Stop resets `ai_status` to idle immediately
+  (persisted with a fresh HLC + sealed sync event), cooperatively
+  cancels the worker, and the guarded AI commit discards late output
+  for cancelled/trashed captures. The former all-caps `AI <stage> n/m`
+  header badge is retired.
 
 ## SettingsFormPanel (Settings -> Local AI)
 Surface panel wrapping the Managed/External mode chips, hardware & engine

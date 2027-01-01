@@ -56,7 +56,8 @@ pub struct AiRuntime {
     jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// Live stage-progress registry for in-flight jobs, keyed by capture id:
     /// `(stage, completed, total)` written by the pipeline's progress hook
-    /// and polled by the inspector badge; entries die with the job token.
+    /// and polled by the inspector telemetry strip; entries die with the
+    /// job token.
     progress: Arc<Mutex<LiveAiProgressMap>>,
     /// Cancellation slot for the active inline "Ask this tape" request.
     tape_ask_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -117,8 +118,8 @@ impl AiRuntime {
     }
 
     /// Synchronous live Local AI stage progress `(stage, completed, total)`
-    /// of any in-flight job for the inspector badge; `None` while no job is
-    /// reporting.
+    /// of any in-flight job for the inspector telemetry strip; `None`
+    /// while no job is reporting.
     pub fn live_ai_progress(&self) -> Option<(String, u64, u64)> {
         let guard = self.progress.try_lock().ok()?;
         guard.values().next().cloned()
@@ -568,8 +569,8 @@ impl AiRuntime {
                     .insert(capture_id.clone(), Arc::clone(&cancel));
                 // Live stage progress: the pipeline reports `(stage, done,
                 // total)` per transcription window and Map/Reduce step, and
-                // the inspector badge polls it per frame. The entry dies with
-                // the job token below.
+                // the inspector telemetry strip polls it per frame. The
+                // entry dies with the job token below.
                 let progress_sink = Arc::clone(&self.progress);
                 let progress_id = capture_id.clone();
                 let progress: Arc<dyn Fn(&'static str, u64, u64) + Send + Sync> =

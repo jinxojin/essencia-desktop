@@ -424,8 +424,9 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 motion::tick_meeting_reels(&mut shell.app, now);
             }
             // Mirror the in-flight Local AI stage progress into the state
-            // so the inspector badge animates (a miss keeps the last known
-            // tick; the entry is dropped by the runtime when the job ends).
+            // so the inspector telemetry strip stays live (a miss keeps
+            // the last known tick; the entry is dropped by the runtime
+            // when the job ends).
             if let Some(progress) = shell.ai_runtime.live_ai_progress() {
                 shell.app.live_ai_progress = Some(progress);
             }

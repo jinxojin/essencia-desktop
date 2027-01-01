@@ -100,6 +100,46 @@ pub fn download_progress_fill_style(
     move |_| flat_container(Some(fill), Some(fill), fill, 0.0, radius::PILL)
 }
 
+/// Inspector processing telemetry strip card (mobile parity:
+/// `EssenciaProcessingCard`, 2027-01-01): a flat `surface` card with a
+/// 1px `essential_yellow`-tinted hairline at the `medium` surface
+/// radius. The card only exists while processing, so the tint is
+/// constant; zero shadow, no gradient.
+pub fn processing_telemetry_card_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    let border = with_alpha(parse_hex(tokens.essential_yellow), 0.25);
+    move |_| {
+        flat_container(
+            Some(parse_hex(tokens.text_primary)),
+            Some(parse_hex(tokens.surface)),
+            border,
+            1.0,
+            radius::MEDIUM,
+        )
+    }
+}
+
+/// The 2px telemetry hairline track (mobile parity: the 2dp
+/// `EssenciaProgressBar` track): `surface_raised` fill, borderless,
+/// radius `PILL`, zero shadow. The Essential Yellow fill portion reuses
+/// [`download_progress_fill_style`] on a `FillPortion` width.
+pub fn processing_telemetry_track_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    let tokens = tokens_for(mode);
+    move |_| {
+        flat_container(
+            None,
+            Some(parse_hex(tokens.surface_raised)),
+            parse_hex(tokens.divider_subtle),
+            0.0,
+            radius::PILL,
+        )
+    }
+}
+
 /// Inline voice memo scrub bar (Detail Inspector): the passed rail rides in
 /// `essential_yellow` over a `surface_raised` track with a `divider_subtle`
 /// hairline, and the circular handle matches the download-fill language —

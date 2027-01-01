@@ -28,7 +28,7 @@ use crate::ui::components::controls::{
     checkbox_glyph_animated_pack, clickable_chip, icon_label_button, labeled_input, svg_icon,
     svg_icon_button,
 };
-use crate::ui::components::feedback::ai_processing_badge;
+use crate::ui::components::feedback::{inspector_processing_display, processing_telemetry_card};
 use crate::ui::components::surfaces::{
     adw_media_frame, divider_subtle, filter_rail_scroll_edges, horizontal_edge_faded_sidebar_rail,
 };
@@ -233,10 +233,11 @@ fn capture_audio_playable<'a>(state: &AppState, capture: &'a Capture) -> Option<
 }
 
 /// Pure band gate: a pinned band rides below the action bar only when at
-/// least one band exists (playable memo audio and/or the Overview | Ask
-/// switcher), so captures with neither never render a double divider.
-fn inspector_has_pinned_band(playable_audio: bool, ask_available: bool) -> bool {
-    playable_audio || ask_available
+/// least one band exists (playable memo audio, the Overview | Ask
+/// switcher, or the processing telemetry strip), so captures with none
+/// never render a double divider.
+fn inspector_has_pinned_band(playable_audio: bool, ask_available: bool, processing: bool) -> bool {
+    playable_audio || ask_available || processing
 }
 
 /// Pure honest-audio caption for the Overview body: `None` while the pinned
@@ -1269,22 +1270,11 @@ pub fn inspector_with_motion<'a>(
     let editing = state.inline_edit.editing_capture_id.as_deref() == Some(capture.id.as_str());
     let title_text = display_capture_title(&capture.title);
 
-    // Pinned `52px` header bar matching the shell header grammar.
-    let mut trailing_items: Vec<Element<'a, AppMessage>> = Vec::new();
-    if capture.ai_status == AI_PROCESSING_STATUS {
-        // Live stage-progress badge (ADR-0111 parity): the runtime's
-        // `(stage, completed, total)` tick reads as `AI MAP 2/5`; a
-        // not-yet-polled job keeps the honest generic label.
-        let label = match state.live_ai_progress.as_ref() {
-            Some((stage, _, _)) if stage == "diarize" => "SEPARATING SPEAKERS".to_owned(),
-            Some((stage, completed, total)) if *total > 0 => {
-                format!("AI {} {}/{}", stage.to_uppercase(), completed, total)
-            }
-            _ => "AI PROCESSING".to_owned(),
-        };
-        trailing_items.push(ai_processing_badge(mode, label));
-    }
-    trailing_items.push(button_with_tooltip(
+    // Pinned `52px` header bar matching the shell header grammar. The
+    // processing telemetry strip lives in the pinned band below the
+    // action bar (2027-01-01 mobile parity) — the 340px header stays
+    // clean.
+    let trailing_items: Vec<Element<'a, AppMessage>> = vec![button_with_tooltip(
         mode,
         svg_icon_button(
             mode,
@@ -1296,7 +1286,7 @@ pub fn inspector_with_motion<'a>(
             Some(AppMessage::Capture(CaptureMessage::DeselectCapture)),
         ),
         "Close",
-    ));
+    )];
     let header = adw::pane_header_bar(
         mode,
         title_text.clone(),
@@ -1309,92 +1299,97 @@ pub fn inspector_with_motion<'a>(
         ),
     );
 
-    // Top action bar: the Local AI job button (Stop while processing,
-    // Process otherwise) followed by uniform 32x32 Edit · Copy · Share ·
-    // Trash (hidden mid-edit).
+    // Top action bar: the Local AI Process button at rest followed by
+    // uniform 32x32 Edit · Copy · Share · Trash (hidden mid-edit). One
+    // Stop affordance (2027-01-01 telemetry strip parity): while the
+    // capture processes, the pinned-band telemetry card carries Stop
+    // and the job button omits itself; `inspector_ai_action` stays the
+    // pure gate (unit-tested).
     let processing = capture.ai_status == AI_PROCESSING_STATUS;
-    let ai_job_button = icon_label_button(
+    // Element type stays inferred (`Element<'static, AppMessage>`, the
+    // grammar `owned_row` requires) — no explicit `'a` annotation.
+    let mut action_children = Vec::new();
+    if !processing {
+        action_children.push(
+            icon_label_button(
+                mode,
+                pack,
+                UiIcon::Engine,
+                "Process",
+                ButtonVariant::Secondary,
+                Some(inspector_ai_action(capture)),
+            )
+            .into(),
+        );
+    }
+    action_children.push(button_with_tooltip(
         mode,
-        pack,
-        if processing {
-            UiIcon::Close
-        } else {
-            UiIcon::Engine
-        },
-        if processing { "Stop" } else { "Process" },
-        ButtonVariant::Secondary,
-        Some(inspector_ai_action(capture)),
-    );
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::Edit,
+            false,
+            16.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
+                capture.id.clone(),
+            ))),
+        ),
+        "Edit capture",
+    ));
+    action_children.push(button_with_tooltip(
+        mode,
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::Copy,
+            false,
+            16.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
+                capture_id: capture.id.clone(),
+                format: ShareFormat::Plaintext,
+            })),
+        ),
+        "Copy",
+    ));
+    action_children.push(button_with_tooltip(
+        mode,
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::ShareUpload,
+            false,
+            16.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
+                capture_id: capture.id.clone(),
+                format: ShareFormat::Markdown,
+            })),
+        ),
+        "Share as Markdown",
+    ));
+    action_children.push(Space::new().width(Length::Fill).into());
+    action_children.push(button_with_tooltip(
+        mode,
+        svg_icon_button(
+            mode,
+            pack,
+            UiIcon::Delete,
+            false,
+            16.0,
+            ButtonVariant::Ghost,
+            Some(AppMessage::Capture(CaptureMessage::TrashCapture(
+                capture.id.clone(),
+            ))),
+        ),
+        "Move to Trash",
+    ));
     let action_bar = container(
-        owned_row(vec![
-            ai_job_button.into(),
-            button_with_tooltip(
-                mode,
-                svg_icon_button(
-                    mode,
-                    pack,
-                    UiIcon::Edit,
-                    false,
-                    16.0,
-                    ButtonVariant::Ghost,
-                    Some(AppMessage::Capture(CaptureMessage::StartEditCapture(
-                        capture.id.clone(),
-                    ))),
-                ),
-                "Edit capture",
-            ),
-            button_with_tooltip(
-                mode,
-                svg_icon_button(
-                    mode,
-                    pack,
-                    UiIcon::Copy,
-                    false,
-                    16.0,
-                    ButtonVariant::Ghost,
-                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                        capture_id: capture.id.clone(),
-                        format: ShareFormat::Plaintext,
-                    })),
-                ),
-                "Copy",
-            ),
-            button_with_tooltip(
-                mode,
-                svg_icon_button(
-                    mode,
-                    pack,
-                    UiIcon::ShareUpload,
-                    false,
-                    16.0,
-                    ButtonVariant::Ghost,
-                    Some(AppMessage::Capture(CaptureMessage::CopyCaptureAs {
-                        capture_id: capture.id.clone(),
-                        format: ShareFormat::Markdown,
-                    })),
-                ),
-                "Share as Markdown",
-            ),
-            Space::new().width(Length::Fill).into(),
-            button_with_tooltip(
-                mode,
-                svg_icon_button(
-                    mode,
-                    pack,
-                    UiIcon::Delete,
-                    false,
-                    16.0,
-                    ButtonVariant::Ghost,
-                    Some(AppMessage::Capture(CaptureMessage::TrashCapture(
-                        capture.id.clone(),
-                    ))),
-                ),
-                "Move to Trash",
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(spacing::XS)
-        .width(Length::Fill),
+        owned_row(action_children)
+            .align_y(Alignment::Center)
+            .spacing(spacing::XS)
+            .width(Length::Fill),
     )
     .padding([spacing::XS, spacing::MD])
     .width(Length::Fill);
@@ -2013,6 +2008,24 @@ pub fn inspector_with_motion<'a>(
     let mut shell = column![header].spacing(0.0);
     if !editing {
         shell = shell.push(action_bar).push(divider_subtle(mode));
+        if processing {
+            // Telemetry strip card (2027-01-01 mobile parity): the one
+            // honest processing surface — stage label, counter, hairline,
+            // and the single Stop affordance. The runtime tick is global
+            // (`live_ai_progress`); a not-yet-polled job reads the honest
+            // generic "Processing" label.
+            shell = shell.push(
+                container(processing_telemetry_card(
+                    mode,
+                    &inspector_processing_display(state.live_ai_progress.as_ref()),
+                    Some(AppMessage::Capture(CaptureMessage::StopAiProcessing(
+                        capture.id.clone(),
+                    ))),
+                ))
+                .padding([spacing::SM, spacing::MD])
+                .width(Length::Fill),
+            );
+        }
         let pinned_audio = playable_audio;
         if let Some(path) = pinned_audio {
             shell = shell.push(
@@ -2053,7 +2066,7 @@ pub fn inspector_with_motion<'a>(
                 .width(Length::Fill),
             );
         }
-        if inspector_has_pinned_band(pinned_audio.is_some(), ask_available) {
+        if inspector_has_pinned_band(pinned_audio.is_some(), ask_available, processing) {
             shell = shell.push(divider_subtle(mode));
         }
     }

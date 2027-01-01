@@ -932,7 +932,8 @@ pub struct CapturePipelineInput {
     /// Whisper again — the audio file never changes between runs.
     pub existing_transcript: Option<String>,
     /// Live stage-progress observer (`"transcribe"`/`"map"`/`"reduce"`,
-    /// completed, total) — the runtime mirrors it into the inspector badge.
+    /// completed, total) — the runtime mirrors it into the inspector
+    /// telemetry strip.
     pub progress: Option<AiProgressObserver>,
     /// Optional `Default tape type` override from `Settings > Tape`
     /// (Desktop ADR-0011). When `Some(kind)`, skips `TAPE_CLASSIFY_PROMPT`
@@ -948,7 +949,7 @@ pub struct CapturePipelineInput {
 }
 
 /// Live pipeline progress callback: `(stage, completed, total)` ticks the
-/// runtime mirrors into the inspector badge per poll.
+/// runtime mirrors into the inspector telemetry strip per poll.
 pub type AiProgressObserver = Arc<dyn Fn(&'static str, u64, u64) + Send + Sync>;
 
 /// A task extracted by the pipeline, with structured due resolution

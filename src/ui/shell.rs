@@ -512,7 +512,7 @@ pub fn should_request_frames(shell: &ShellState) -> bool {
 
 /// True exactly while a reduced-motion shell still needs a slow live poll:
 /// an active Meeting recording (meter/clock) or an in-flight Local AI job
-/// (inspector badge). The shell subscribes a single 200 ms timer instead of
+/// (inspector telemetry strip). The shell subscribes a single 200 ms timer instead of
 /// the frame stream, so reduced motion keeps its snap-instant rendering
 /// while live telemetry stays honest (ADR-0111 parity).
 pub fn should_poll_live_timer(shell: &ShellState) -> bool {

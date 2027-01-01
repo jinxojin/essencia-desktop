@@ -7,15 +7,18 @@
 
 use crate::app::{IconPack, ThemeMode, ToastTone};
 use crate::ui::icons::{PicaPose, UiIcon, mascot_bytes};
-use crate::ui::theme::fonts::{UI_FONT, UI_FONT_SEMIBOLD};
+use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::styles::{
-    ADW_TOGGLE_RADIUS, adw_confirmation_banner_style, ai_badge_style, ai_dot_style, ghost_button,
-    mascot_container_style, no_shadow, on_error_ghost_button, segment_cell_style,
-    toast_container_style,
+    ADW_TOGGLE_RADIUS, adw_confirmation_banner_style, ai_badge_style, ai_dot_style,
+    download_progress_fill_style, ghost_button, mascot_container_style, no_shadow,
+    on_error_ghost_button, processing_telemetry_card_style, processing_telemetry_track_style,
+    segment_cell_style, toast_container_style,
 };
 use crate::ui::theme::{parse_hex, spacing, tokens_for, typography};
 
-use iced::widget::{Space, button, column, container, row, svg, svg::Handle as SvgHandle, text};
+use iced::widget::{
+    Row, Space, button, column, container, row, svg, svg::Handle as SvgHandle, text,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Pixels, Theme};
 
 use super::controls::{
@@ -600,10 +603,189 @@ pub fn ai_processing_badge<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Pure display contract for the inspector processing telemetry strip
+/// (mobile parity: `inspectorProcessingDisplay`, 2027-01-01): the same
+/// stage table on both shells. Determinate progress renders ONLY when
+/// the real fraction is known (`total > 1`); single-step stages
+/// (`diarize`, `classify`, `reduce`) and not-yet-polled runs hide the
+/// counter — never a fabricated "1 / 1" or a lone trailing ellipsis.
+/// Pure — unit-tested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectorProcessingDisplay {
+    pub label: String,
+    pub counter: Option<String>,
+    pub progress: Option<f32>,
+}
+
+/// First-character uppercase, matching mobile
+/// `replaceFirstChar { it.uppercase() }` for unknown stages.
+fn capitalize_first(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Map a live `(stage, completed, total)` runtime tick through the
+/// shared stage table. `None` (not yet polled) renders the honest
+/// generic "Processing" label with an indeterminate hairline.
+pub fn inspector_processing_display(
+    live: Option<&crate::app::ai_runtime::LiveAiProgress>,
+) -> InspectorProcessingDisplay {
+    let Some((stage, completed, total)) = live else {
+        return InspectorProcessingDisplay {
+            label: "Processing".to_owned(),
+            counter: None,
+            progress: None,
+        };
+    };
+    let label: String = match stage.as_str() {
+        "transcribe" => "Transcribing".to_owned(),
+        "diarize" => "Identifying speakers".to_owned(),
+        "classify" => "Classifying".to_owned(),
+        "map" => "Summarizing".to_owned(),
+        "reduce" => "Finalizing summary".to_owned(),
+        other => capitalize_first(other),
+    };
+    // Single-step stages (diarize, classify, reduce) never carry a
+    // counter; every other stage shows the real fraction only when the
+    // total is known (total > 1) — never a fabricated "1 / 1".
+    let single_step = matches!(stage.as_str(), "diarize" | "classify" | "reduce");
+    if !single_step && *total > 1 {
+        let completed = (*completed).min(*total);
+        InspectorProcessingDisplay {
+            label,
+            counter: Some(format!("{completed} / {total}")),
+            progress: Some((completed as f32) / (*total as f32)),
+        }
+    } else {
+        InspectorProcessingDisplay {
+            label,
+            counter: None,
+            progress: None,
+        }
+    }
+}
+
+/// The 2px honest hairline under the telemetry strip: Essential Yellow
+/// at the real fraction, or a calm centered 28% segment when the
+/// fraction is unknown. Deterministic — no animation, snapshot-safe.
+/// `FillPortion` parts mirror the Settings download-bar grammar and skip
+/// zero portions (empty track at 0.0, full fill at 1.0), so no
+/// zero-portion layout can occur.
+fn processing_hairline<Message: Clone + 'static>(
+    mode: ThemeMode,
+    progress: Option<f32>,
+) -> Element<'static, Message> {
+    const TELEMETRY_BAR_HEIGHT: f32 = 2.0;
+    const TELEMETRY_BAR_PORTIONS: u16 = 100;
+    const TELEMETRY_SEGMENT_PORTIONS: u16 = 28;
+
+    let bar: Row<Message> = match progress {
+        Some(fraction) => {
+            let filled = ((fraction.clamp(0.0, 1.0) * TELEMETRY_BAR_PORTIONS as f32).round()
+                as u16)
+                .min(TELEMETRY_BAR_PORTIONS);
+            let remaining = TELEMETRY_BAR_PORTIONS - filled;
+            let mut children: Vec<Element<'static, Message>> = Vec::new();
+            if filled > 0 {
+                children.push(
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::FillPortion(filled))
+                        .height(Length::Fixed(TELEMETRY_BAR_HEIGHT))
+                        .style(download_progress_fill_style(mode))
+                        .into(),
+                );
+            }
+            if remaining > 0 {
+                children.push(
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::FillPortion(remaining))
+                        .height(Length::Fixed(TELEMETRY_BAR_HEIGHT))
+                        .style(processing_telemetry_track_style(mode))
+                        .into(),
+                );
+            }
+            Row::with_children(children)
+        }
+        None => {
+            // Calm centered 28% segment: 36 / 28 / 36 portions.
+            let side = (TELEMETRY_BAR_PORTIONS - TELEMETRY_SEGMENT_PORTIONS) / 2;
+            Row::with_children(vec![
+                container(Space::new())
+                    .width(Length::FillPortion(side))
+                    .into(),
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .width(Length::FillPortion(TELEMETRY_SEGMENT_PORTIONS))
+                    .height(Length::Fixed(TELEMETRY_BAR_HEIGHT))
+                    .style(download_progress_fill_style(mode))
+                    .into(),
+                container(Space::new())
+                    .width(Length::FillPortion(side))
+                    .into(),
+            ])
+        }
+    };
+    container(bar)
+        .width(Length::Fill)
+        .height(Length::Fixed(TELEMETRY_BAR_HEIGHT))
+        .into()
+}
+
+/// Inspector processing telemetry strip (mobile parity:
+/// `EssenciaProcessingCard`, 2027-01-01): stage label + optional
+/// tabular counter on top, a compact monochrome Stop, and the honest
+/// 2px hairline below. Essential Yellow carries progress (the fill /
+/// the centered segment); the Stop control stays calm monochrome —
+/// never a second Execute. Deterministic: no animation, snapshot-safe.
+/// Owns its strings so callers may build it from a per-frame display
+/// temporary.
+pub fn processing_telemetry_card<Message: Clone + 'static>(
+    mode: ThemeMode,
+    display: &InspectorProcessingDisplay,
+    on_stop: Option<Message>,
+) -> Element<'static, Message> {
+    let tokens = tokens_for(mode);
+    let mut top = row![
+        text(display.label.clone())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::SMALL)
+            .color(parse_hex(tokens.text_primary))
+            .align_y(Alignment::Center),
+    ];
+    if let Some(counter) = display.counter.as_deref() {
+        top = top.push(
+            text(counter.to_owned())
+                .font(MONO_FONT)
+                .size(typography::CAPTION)
+                .color(parse_hex(tokens.text_secondary))
+                .align_y(Alignment::Center),
+        );
+    }
+    let top = top
+        .push(Space::new().width(Length::Fill))
+        .push(action_button(
+            mode,
+            ButtonVariant::Secondary,
+            "Stop",
+            on_stop,
+        ))
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center);
+    container(
+        column![top, processing_hairline::<Message>(mode, display.progress)].spacing(spacing::SMD),
+    )
+    .width(Length::Fill)
+    .padding([spacing::SM, spacing::MD])
+    .style(processing_telemetry_card_style(mode))
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::AppMessage;
+    use crate::app::{AppMessage, CaptureMessage};
     use crate::ui::theme::{radius, theme_for};
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark];
@@ -640,6 +822,96 @@ mod tests {
             );
             assert_eq!(dot_style.shadow, no_shadow());
             assert_eq!(AI_DOT_SIZE, 6.0);
+        }
+    }
+
+    /// Shared stage contract (mobile parity: `inspectorProcessingDisplay`,
+    /// 2027-01-01): identical labels on both shells; the counter +
+    /// fraction render only for multi-step stages with a known total.
+    #[test]
+    fn inspector_processing_display_covers_every_stage() {
+        use crate::app::ai_runtime::LiveAiProgress;
+        // Not-yet-polled: honest generic label, indeterminate.
+        assert_eq!(
+            inspector_processing_display(None),
+            InspectorProcessingDisplay {
+                label: "Processing".to_owned(),
+                counter: None,
+                progress: None,
+            }
+        );
+        // Multi-step stages with a known total carry counter + fraction.
+        let live: LiveAiProgress = ("transcribe".to_owned(), 3, 12);
+        let display = inspector_processing_display(Some(&live));
+        assert_eq!(display.label, "Transcribing");
+        assert_eq!(display.counter.as_deref(), Some("3 / 12"));
+        assert_eq!(display.progress, Some(0.25));
+        let live: LiveAiProgress = ("map".to_owned(), 2, 4);
+        let display = inspector_processing_display(Some(&live));
+        assert_eq!(display.label, "Summarizing");
+        assert_eq!(display.counter.as_deref(), Some("2 / 4"));
+        assert_eq!(display.progress, Some(0.5));
+        // Single-step stages never carry a counter, even with a total.
+        for (stage, label) in [
+            ("diarize", "Identifying speakers"),
+            ("classify", "Classifying"),
+            ("reduce", "Finalizing summary"),
+        ] {
+            let live: LiveAiProgress = (stage.to_owned(), 2, 4);
+            assert_eq!(
+                inspector_processing_display(Some(&live)),
+                InspectorProcessingDisplay {
+                    label: label.to_owned(),
+                    counter: None,
+                    progress: None,
+                },
+                "single-step stage {stage}"
+            );
+        }
+        // total == 1 suppression for multi-step stages: no "1 / 1".
+        let live: LiveAiProgress = ("transcribe".to_owned(), 1, 1);
+        assert_eq!(
+            inspector_processing_display(Some(&live)),
+            InspectorProcessingDisplay {
+                label: "Transcribing".to_owned(),
+                counter: None,
+                progress: None,
+            }
+        );
+        // Unknown stage: capitalized as-is; counter only when total > 1.
+        let live: LiveAiProgress = ("embed".to_owned(), 3, 9);
+        let display = inspector_processing_display(Some(&live));
+        assert_eq!(display.label, "Embed");
+        assert_eq!(display.counter.as_deref(), Some("3 / 9"));
+        assert_eq!(display.progress, Some(3.0 / 9.0));
+        // Out-of-bounds completed clamps into the fraction.
+        let live: LiveAiProgress = ("transcribe".to_owned(), 15, 12);
+        assert_eq!(
+            inspector_processing_display(Some(&live)).progress,
+            Some(1.0)
+        );
+    }
+
+    /// The telemetry strip constructs cleanly across all three themes
+    /// for determinate (0.0 / 0.25 / 1.0) and indeterminate states —
+    /// zero-portion FillPortion layout never panics.
+    #[test]
+    fn processing_telemetry_card_constructs_in_all_modes_and_states() {
+        for mode in MODES {
+            for progress in [Some(0.0), Some(0.25), Some(1.0), None] {
+                let display = InspectorProcessingDisplay {
+                    label: "Transcribing".to_owned(),
+                    counter: Some("3 / 12".to_owned()),
+                    progress,
+                };
+                let _card: Element<'static, AppMessage> = processing_telemetry_card(
+                    mode,
+                    &display,
+                    Some(AppMessage::Capture(CaptureMessage::StopAiProcessing(
+                        "cap-1".to_owned(),
+                    ))),
+                );
+            }
         }
     }
 
