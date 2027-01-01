@@ -26,6 +26,10 @@ pub enum AudioError {
     NoInputDevice,
     /// cpal could not build the input stream (or the format is unsupported).
     StreamBuild(String),
+    /// The input stream played but the device delivered no samples at all
+    /// before the stop (dead stream or a mic that never fired a callback):
+    /// an empty draft is never kept or queued for transcription.
+    NoSamples,
     /// Recording cancelled before a destination was supplied (dropped).
     Cancelled,
     /// The recorder worker thread panicked.
@@ -39,6 +43,7 @@ impl Clone for AudioError {
         match self {
             Self::NoInputDevice => Self::NoInputDevice,
             Self::StreamBuild(message) => Self::StreamBuild(message.clone()),
+            Self::NoSamples => Self::NoSamples,
             Self::Cancelled => Self::Cancelled,
             Self::WorkerPanic => Self::WorkerPanic,
             // `std::io::Error` is not `Clone`; the startup handshake only
@@ -54,6 +59,9 @@ impl fmt::Display for AudioError {
         match self {
             AudioError::NoInputDevice => write!(f, "no default audio input device"),
             AudioError::StreamBuild(message) => write!(f, "audio stream build failed: {message}"),
+            AudioError::NoSamples => {
+                write!(f, "the input device delivered no audio samples")
+            }
             AudioError::Cancelled => write!(f, "recording cancelled before stop"),
             AudioError::WorkerPanic => write!(f, "audio recorder worker panicked"),
             AudioError::Io(err) => write!(f, "audio file write failed: {err}"),
@@ -136,10 +144,46 @@ impl AudioRecorder {
     }
 }
 
-/// Input-device preference order: the host default first, then devices whose
-/// name mentions PipeWire or Pulse, then everything else — deduped by name.
-/// Shared by both recording workers so PipeWire/ALSA hosts without a usable
-/// "default" still record instead of failing with `NoInputDevice`.
+/// Synthetic ALSA plugin capture device names that are never real
+/// microphones: they resample (`lavrate`, `samplerate`, `speexrate`),
+/// upmix/downmix (`upmix`, `vdownmix`, `surround*`), bridge to a dead
+/// subsystem (`oss`, `jack`), or emit silence (`null`, `dmix`, `dsnoop`).
+/// A recording through one of them is garbage or mute, so they are tried
+/// last — but still tried, in case nothing else works.
+const SYNTHETIC_INPUT_DEVICE_PLUGINS: [&str; 9] = [
+    "null",
+    "lavrate",
+    "speexrate",
+    "samplerate",
+    "upmix",
+    "vdownmix",
+    "oss",
+    "dmix",
+    "dsnoop",
+];
+
+/// Priority bucket for an input device name (lower = tried first):
+/// 1 = PipeWire/PulseAudio server device, 2 = real hardware capture,
+/// 3 = synthetic ALSA plugin. ALSA device names carry the plugin token
+/// before the first `:` (e.g. `surround40` in `surround40:CARD=X,DEV=0`);
+/// a bare name is its own plugin token.
+fn input_device_priority(name: &str) -> u8 {
+    let lower = name.to_lowercase();
+    if lower.contains("pipewire") || lower.contains("pulse") {
+        return 1;
+    }
+    let plugin = lower.split(':').next().unwrap_or("");
+    if SYNTHETIC_INPUT_DEVICE_PLUGINS.contains(&plugin) || plugin.starts_with("surround") {
+        return 3;
+    }
+    2
+}
+
+/// Input-device preference order: the host default first, then PipeWire/
+/// Pulse devices, then real hardware capture devices, then synthetic ALSA
+/// plugins last — deduped by name and stable within each bucket. Shared by
+/// both recording workers so PipeWire/ALSA hosts without a usable "default"
+/// still record instead of failing with `NoInputDevice`.
 fn input_device_preferences() -> Vec<cpal::Device> {
     let host = cpal::default_host();
     let mut devices: Vec<cpal::Device> = Vec::new();
@@ -152,8 +196,11 @@ fn input_device_preferences() -> Vec<cpal::Device> {
     }
     match host.input_devices() {
         Ok(all) => {
-            let mut preferred = Vec::new();
-            let mut remaining = Vec::new();
+            // Stable-sort by priority bucket: a dead or silent plugin device
+            // (`null`, `lavrate`, `upmix`, `surround*`, `dmix`, ...) never
+            // beats the real server/mic path, whatever order ALSA happens to
+            // enumerate it in.
+            let mut ranked: Vec<(u8, cpal::Device)> = Vec::new();
             for device in all {
                 let name = device.name().unwrap_or_default().to_lowercase();
                 if !name.is_empty() && seen_names.contains(&name) {
@@ -162,14 +209,10 @@ fn input_device_preferences() -> Vec<cpal::Device> {
                 if !name.is_empty() {
                     seen_names.push(name.clone());
                 }
-                if name.contains("pipewire") || name.contains("pulse") {
-                    preferred.push(device);
-                } else {
-                    remaining.push(device);
-                }
+                ranked.push((input_device_priority(&name), device));
             }
-            devices.extend(preferred);
-            devices.extend(remaining);
+            ranked.sort_by_key(|(priority, _)| *priority);
+            devices.extend(ranked.into_iter().map(|(_, device)| device));
         }
         Err(err) => {
             tracing::warn!(%err, "input device enumeration failed; default device only");
@@ -178,14 +221,17 @@ fn input_device_preferences() -> Vec<cpal::Device> {
     devices
 }
 
-/// Pick the best supported input config from a device's range list: F32 →
-/// I16 → I32 first, mono/stereo only, and within a format the sample rate
-/// closest to 48 kHz or 16 kHz (clamped into the range). Pure over the
-/// iterator — no device I/O beyond the caller's enumeration.
-fn pick_supported_input_config(
+/// Rank one device's supported input config ranges into a deterministic
+/// candidate order: F32 → I16 → I32 first, any channel count >= 1
+/// ([`downmix_to_mono`] averages an arbitrary-width frame, so 4-channel USB
+/// interfaces are valid candidates instead of being rejected), and within a
+/// format the sample rate closest to 48 kHz or 16 kHz (clamped into the
+/// range). Ranges with `max < min` or zero channels are skipped. Pure over
+/// the iterator — no device I/O beyond the caller's enumeration.
+fn rank_supported_input_configs(
     ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
-) -> Option<cpal::SupportedStreamConfig> {
-    let mut best: Option<(u8, i64, cpal::SupportedStreamConfig)> = None;
+) -> Vec<cpal::SupportedStreamConfig> {
+    let mut ranked: Vec<(u8, i64, cpal::SupportedStreamConfig)> = Vec::new();
     for range in ranges {
         let rank = match range.sample_format() {
             cpal::SampleFormat::F32 => 0u8,
@@ -194,7 +240,7 @@ fn pick_supported_input_config(
             _ => continue,
         };
         let channels = range.channels();
-        if channels != 1 && channels != 2 {
+        if channels < 1 {
             continue;
         }
         let min = range.min_sample_rate().0;
@@ -211,75 +257,131 @@ fn pick_supported_input_config(
         } else {
             (rate_16, dist_16)
         };
-        let candidate = (
+        ranked.push((
             rank,
             distance,
             range.with_sample_rate(cpal::SampleRate(rate)),
-        );
-        let better = best.as_ref().is_none_or(|(best_rank, best_distance, _)| {
-            (candidate.0, candidate.1) < (*best_rank, *best_distance)
-        });
-        if better {
-            best = Some(candidate);
-        }
+        ));
     }
-    best.map(|(_, _, config)| config)
+    // Deterministic total order: format rank, then rate distance; the stable
+    // sort keeps the enumeration order for equal keys.
+    ranked.sort_by_key(|entry| (entry.0, entry.1));
+    ranked.into_iter().map(|(_, _, config)| config).collect()
 }
 
-/// Choose a working input device + stream config for capture: host default
-/// first, then PipeWire/Pulse devices, then everything else deduped by name.
-/// Each device tries `default_input_config()`; on failure its supported
-/// configs go through [`pick_supported_input_config`]. The real cpal error
-/// rides along in `AudioError::StreamBuild` so the startup toast shows what
-/// actually failed; the chosen device/config is logged at info.
-fn select_input_device_and_config()
--> Result<(cpal::Device, cpal::SupportedStreamConfig), AudioError> {
+/// Upper bound on the candidate configs tried per device before the fallback
+/// moves to the next device. A device that rejects its 8 best configs
+/// (across formats, rates, and channel counts) is busy or broken for
+/// capture — ALSA plugin devices on PipeWire hosts routinely advertise a
+/// 1..32-channel range per format, and every rejected candidate costs a
+/// full `snd_pcm_open` + `hw_params` round trip — so trying more of them
+/// only delays the fallback to the next device.
+const MAX_CANDIDATES_PER_DEVICE: usize = 8;
+
+/// Ordered candidate configs for one device: `default_input_config()` first
+/// (when it succeeds), then every ranked supported range, deduped by
+/// (format, rate, channels) so the fallback never retries the same config,
+/// and capped at [`MAX_CANDIDATES_PER_DEVICE`] so a broken device fails
+/// fast instead of burning the startup handshake on its whole config space.
+/// A config that merely *looks* supported is not enough — cpal's ALSA
+/// backend can advertise a config that `snd_pcm_hw_params` then rejects
+/// (typical on PipeWire hosts), so [`open_input_stream_with_fallback`]
+/// verifies every candidate through build + play.
+fn input_config_candidates(device: &cpal::Device) -> Vec<cpal::SupportedStreamConfig> {
+    let mut candidates: Vec<cpal::SupportedStreamConfig> = Vec::new();
+    let name = device.name().unwrap_or_else(|_| "unknown".to_owned());
+    match device.default_input_config() {
+        Ok(config) => candidates.push(config),
+        Err(err) => {
+            tracing::debug!(
+                device = %name,
+                %err,
+                "default input config failed; probing supported configs"
+            );
+        }
+    }
+    match device.supported_input_configs() {
+        Ok(ranges) => {
+            for config in rank_supported_input_configs(ranges) {
+                let duplicate = candidates.iter().any(|existing| {
+                    existing.sample_format() == config.sample_format()
+                        && existing.channels() == config.channels()
+                        && existing.sample_rate() == config.sample_rate()
+                });
+                if !duplicate {
+                    candidates.push(config);
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                device = %name,
+                %err,
+                "supported input configs enumeration failed"
+            );
+        }
+    }
+    candidates.truncate(MAX_CANDIDATES_PER_DEVICE);
+    candidates
+}
+
+/// Try every (device, config) candidate in preference order — building
+/// **and playing** the stream for each — and return the first one actually
+/// playing, together with its config.
+///
+/// cpal's `default_input_config()` can advertise a config the backend then
+/// rejects at stream build or play time (on PipeWire hosts the ALSA
+/// `default`/`pipewire`/`pulse` plugin devices routinely build a config
+/// that `snd_pcm_hw_params` refuses with ENOENT/EIO, and a raw hardware node
+/// may be busy), so selection must verify the stream actually plays instead
+/// of trusting the first `Ok` config. Every losing candidate logs a `warn`
+/// with the exact (device, format, rate, channels, err) and the loop
+/// continues; only when every candidate fails does the call return the last
+/// real error (`NoInputDevice` when the host exposes no input device at
+/// all).
+fn open_input_stream_with_fallback(
+    build: impl Fn(&cpal::Device, &cpal::SupportedStreamConfig) -> Result<cpal::Stream, AudioError>,
+) -> Result<(cpal::Stream, cpal::SupportedStreamConfig), AudioError> {
     let mut last_error: Option<AudioError> = None;
+    let mut tried = 0usize;
     for device in input_device_preferences() {
         let name = device.name().unwrap_or_else(|_| "unknown".to_owned());
-        match device.default_input_config() {
-            Ok(config) => {
-                tracing::info!(
-                    device = %name,
-                    channels = config.channels(),
-                    rate = config.sample_rate().0,
-                    format = ?config.sample_format(),
-                    "input device selected"
-                );
-                return Ok((device, config));
-            }
-            Err(err) => {
-                tracing::warn!(
-                    device = %name,
-                    %err,
-                    "default input config failed; probing supported configs"
-                );
-                match device.supported_input_configs() {
-                    Ok(ranges) => {
-                        if let Some(config) = pick_supported_input_config(ranges) {
-                            tracing::info!(
-                                device = %name,
-                                channels = config.channels(),
-                                rate = config.sample_rate().0,
-                                format = ?config.sample_format(),
-                                "input device selected via supported configs"
-                            );
-                            return Ok((device, config));
-                        }
-                    }
-                    Err(configs_err) => {
-                        tracing::warn!(
-                            device = %name,
-                            %configs_err,
-                            "supported input configs enumeration failed"
-                        );
-                    }
+        for config in input_config_candidates(&device) {
+            tried += 1;
+            let attempt = build(&device, &config).and_then(|stream| {
+                // cpal builds input streams paused on some backends —
+                // `play()` is what actually starts capture there.
+                stream
+                    .play()
+                    .map_err(|err| AudioError::StreamBuild(err.to_string()))?;
+                Ok(stream)
+            });
+            match attempt {
+                Ok(stream) => {
+                    tracing::info!(
+                        device = %name,
+                        channels = config.channels(),
+                        rate = config.sample_rate().0,
+                        format = ?config.sample_format(),
+                        "input device selected"
+                    );
+                    return Ok((stream, config));
                 }
-                last_error = Some(AudioError::StreamBuild(format!("{name}: {err}")));
+                Err(err) => {
+                    tracing::warn!(
+                        device = %name,
+                        format = ?config.sample_format(),
+                        rate = config.sample_rate().0,
+                        channels = config.channels(),
+                        %err,
+                        "input stream candidate failed; trying the next one"
+                    );
+                    last_error = Some(err);
+                }
             }
         }
     }
-    tracing::warn!("no usable input device config");
+    tracing::warn!(tried, "no usable input device config");
     Err(last_error.unwrap_or(AudioError::NoInputDevice))
 }
 
@@ -325,118 +427,115 @@ fn run_recording(
     // silence forever. A dropped sender (worker panic before the send) reads
     // as `WorkerPanic`; `Ok` lands once the stream is actually playing.
     let started = (|| -> Result<(cpal::Stream, u32), AudioError> {
-        let (device, config) = select_input_device_and_config()?;
-        let channels = config.channels() as usize;
-        let source_rate = config.sample_rate().0;
-        let stream_config = config.config();
-        let err_fn = |_err: cpal::StreamError| {};
+        let (stream, config) = open_input_stream_with_fallback(|device, config| {
+            let channels = config.channels() as usize;
+            let stream_config = config.config();
+            let err_fn = |_err: cpal::StreamError| {};
 
-        let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
-            let stream = match sample_format {
-                cpal::SampleFormat::F32 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_f32,
+            let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
+                let stream = match sample_format {
+                    cpal::SampleFormat::F32 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_f32,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::F64 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_f64,
+                    cpal::SampleFormat::F64 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_f64,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::I16 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_i16,
+                    cpal::SampleFormat::I16 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_i16,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::I32 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_i32,
+                    cpal::SampleFormat::I32 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_i32,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::U16 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_u16,
+                    cpal::SampleFormat::U16 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_u16,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::U32 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_u32,
+                    cpal::SampleFormat::U32 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_u32,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::I8 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_i8,
+                    cpal::SampleFormat::I8 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_i8,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                cpal::SampleFormat::U8 => device.build_input_stream(
-                    &stream_config,
-                    input_callback(
-                        Arc::clone(&buffer),
-                        Arc::clone(&rms),
-                        channels,
-                        normalize_u8,
+                    cpal::SampleFormat::U8 => device.build_input_stream(
+                        &stream_config,
+                        input_callback(
+                            Arc::clone(&buffer),
+                            Arc::clone(&rms),
+                            channels,
+                            normalize_u8,
+                        ),
+                        err_fn,
+                        None,
                     ),
-                    err_fn,
-                    None,
-                ),
-                other => {
-                    return Err(AudioError::StreamBuild(format!(
-                        "unsupported input sample format {other:?}"
-                    )));
-                }
+                    other => {
+                        return Err(AudioError::StreamBuild(format!(
+                            "unsupported input sample format {other:?}"
+                        )));
+                    }
+                };
+                stream.map_err(|err| AudioError::StreamBuild(err.to_string()))
             };
-            stream.map_err(|err| AudioError::StreamBuild(err.to_string()))
-        };
 
-        let stream = build(config.sample_format())?;
-        // cpal builds input streams paused — `play()` is what actually starts
-        // capture (a stream that is never played records silence forever).
-        stream
-            .play()
-            .map_err(|err| AudioError::StreamBuild(err.to_string()))?;
-        Ok((stream, source_rate))
+            build(config.sample_format())
+        })?;
+        // The winning candidate's sample rate drives the one-shot resample
+        // performed when the recording stops.
+        Ok((stream, config.sample_rate().0))
     })();
     let (stream, source_rate) = match started {
         Ok(value) => {
@@ -467,6 +566,12 @@ fn run_recording(
         .iter()
         .map(|&sample| clamp_to_i16(sample))
         .collect();
+    if pcm.is_empty() {
+        // The stream played but the device delivered no samples at all —
+        // surface an honest error instead of writing a broken 44-byte WAV
+        // that would only fail later in transcription.
+        return Err(AudioError::NoSamples);
+    }
     write_wav(&dest, &pcm)?;
     Ok(RecordedAudio {
         path: dest,
@@ -873,11 +978,61 @@ struct StreamSink {
     resampler: StreamingResampler,
 }
 
-/// Worker thread body: build the input stream, play it (cpal builds paused),
-/// report the startup result through the bounded handshake, capture until the
-/// stop flag fires, flush the final header, then keep or delete the draft per
-/// the command. Paused samples are read and discarded (the pause edge flushes
-/// the header once); the elapsed clock counts written samples only.
+/// Create the streaming WAV draft at `dest` (parent directory included) and
+/// open the input stream through the device/config fallback. The draft's
+/// resampler is re-anchored to each candidate's rate before its stream is
+/// built — only the winning candidate ever delivers a callback (losing
+/// candidates fail build or play first), so re-anchoring between candidates
+/// is sample-safe. On **any** startup failure the draft is removed, so a
+/// failed start never leaves an orphaned 44-byte placeholder WAV on disk.
+fn start_streaming_capture(
+    dest: &Path,
+    build: impl Fn(
+        &cpal::Device,
+        &cpal::SupportedStreamConfig,
+        &Arc<Mutex<StreamSink>>,
+    ) -> Result<cpal::Stream, AudioError>,
+) -> Result<(cpal::Stream, Arc<Mutex<StreamSink>>), AudioError> {
+    // Ensure the draft directory exists even when the caller only built the
+    // path (the media runtime pre-creates the media dir; this keeps the
+    // worker safe standalone). A bare file name has an empty parent — skip
+    // the (failing) `create_dir_all("")` in that case.
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let wav = StreamingWavFile::create(dest)?;
+    let sink: Arc<Mutex<StreamSink>> = Arc::new(Mutex::new(StreamSink {
+        wav,
+        // Placeholder rate: the fallback loop below re-anchors the resampler
+        // to the winning candidate's rate before the stream is built.
+        resampler: StreamingResampler::new(TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE),
+    }));
+    match open_input_stream_with_fallback(|device, config| {
+        {
+            let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.resampler = StreamingResampler::new(config.sample_rate().0, TARGET_SAMPLE_RATE);
+        }
+        build(device, config, &sink)
+    }) {
+        Ok((stream, _config)) => Ok((stream, sink)),
+        Err(err) => {
+            // A failed start never leaks the 44-byte placeholder draft.
+            let _ = std::fs::remove_file(dest);
+            Err(err)
+        }
+    }
+}
+
+/// Worker thread body: create the draft + open the input stream through the
+/// device/config fallback (build + play verified per candidate; a failed
+/// start deletes the draft), report the startup result through the bounded
+/// handshake, capture until the stop flag fires, flush the final header, then
+/// keep or delete the draft per the command. Paused samples are read and
+/// discarded (the pause edge flushes the header once); the elapsed clock
+/// counts written samples only.
 fn run_streaming_recording(
     dest: PathBuf,
     command_rx: Receiver<RecorderCommand>,
@@ -887,15 +1042,12 @@ fn run_streaming_recording(
     samples_written: Arc<AtomicU64>,
     startup_tx: SyncSender<Result<(), AudioError>>,
 ) -> Result<RecordedAudio, AudioError> {
-    // Startup handshake: every pre-play failure — device, config, WAV draft,
-    // stream build, play — sends the real error over the bounded channel
-    // before returning, so `start` surfaces it instead of dropping the sender
-    // (which reads as `WorkerPanic`). The device probe runs exactly once,
-    // here: `start` no longer pre-checks it.
-    let startup = (|| -> Result<(cpal::Stream, Arc<Mutex<StreamSink>>), AudioError> {
-        let (device, config) = select_input_device_and_config()?;
+    // Startup handshake: every pre-play failure — draft directory, WAV
+    // draft, device probe, stream build, play — sends the real error over
+    // the bounded channel before returning, so `start` surfaces it instead
+    // of dropping the sender (which reads as `WorkerPanic`).
+    let startup = start_streaming_capture(&dest, |device, config, sink| {
         let channels = config.channels() as usize;
-        let source_rate = config.sample_rate().0;
         let stream_config = config.config();
         // A fatal stream error (device gone) ends the take honestly: log the
         // real cpal error and flip `stopped` so the worker drops the stream,
@@ -907,18 +1059,13 @@ fn run_streaming_recording(
                 stopped.store(true, Ordering::Relaxed);
             }
         };
-        let wav = StreamingWavFile::create(&dest)?;
-        let sink: Arc<Mutex<StreamSink>> = Arc::new(Mutex::new(StreamSink {
-            wav,
-            resampler: StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE),
-        }));
 
         let build = |sample_format: cpal::SampleFormat| -> Result<cpal::Stream, AudioError> {
             let stream = match sample_format {
                 cpal::SampleFormat::F32 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -932,7 +1079,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::F64 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -946,7 +1093,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::I16 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -960,7 +1107,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::I32 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -974,7 +1121,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::U16 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -988,7 +1135,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::U32 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -1002,7 +1149,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::I8 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -1016,7 +1163,7 @@ fn run_streaming_recording(
                 cpal::SampleFormat::U8 => device.build_input_stream(
                     &stream_config,
                     streaming_input_callback(
-                        Arc::clone(&sink),
+                        Arc::clone(sink),
                         Arc::clone(&paused),
                         Arc::clone(&stopped),
                         Arc::clone(&rms),
@@ -1036,14 +1183,8 @@ fn run_streaming_recording(
             stream.map_err(|err| AudioError::StreamBuild(err.to_string()))
         };
 
-        let stream = build(config.sample_format())?;
-        // cpal builds input streams paused — `play()` is what actually
-        // starts capture.
-        stream
-            .play()
-            .map_err(|err| AudioError::StreamBuild(err.to_string()))?;
-        Ok((stream, sink))
-    })();
+        build(config.sample_format())
+    });
     let (stream, sink) = match startup {
         Ok(started) => started,
         Err(err) => {
@@ -1067,6 +1208,14 @@ fn run_streaming_recording(
         return Err(AudioError::Cancelled);
     }
     let written = samples_written.load(Ordering::Relaxed);
+    if written == 0 {
+        // The stream played but the device delivered zero samples (it died
+        // immediately, or the mic never fired a callback): surface an honest
+        // error and remove the draft instead of queueing a broken empty WAV
+        // into Whisper.
+        let _ = std::fs::remove_file(&dest);
+        return Err(AudioError::NoSamples);
+    }
     Ok(RecordedAudio {
         path: dest,
         duration_ms: (written * 1_000) / u64::from(TARGET_SAMPLE_RATE),
@@ -1634,10 +1783,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioPlaybackTelemetry, AudioPlayerHandle, AudioRecorder, StreamingAudioRecorder,
-        StreamingResampler, StreamingWavFile, TARGET_SAMPLE_RATE, WAV_HEADER_BYTES, advance_cursor,
-        cursor_frame_for_ms, downmix_to_mono, duration_ms, fraction_for_frame, frame_for_fraction,
-        frame_rms, parse_wav_pcm16, read_wav_pcm16, resample_linear, write_wav,
+        AudioError, AudioPlaybackTelemetry, AudioPlayerHandle, AudioRecorder,
+        StreamingAudioRecorder, StreamingResampler, StreamingWavFile, TARGET_SAMPLE_RATE,
+        WAV_HEADER_BYTES, advance_cursor, cursor_frame_for_ms, downmix_to_mono, duration_ms,
+        fraction_for_frame, frame_for_fraction, frame_rms, input_device_priority, parse_wav_pcm16,
+        rank_supported_input_configs, read_wav_pcm16, resample_linear, start_streaming_capture,
+        write_wav,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -1995,5 +2146,160 @@ mod tests {
         assert_eq!(cursor_frame_for_ms(600_000, 16_000, 1_000), 1_000);
         assert_eq!(cursor_frame_for_ms(5_000, 0, 1_000), 0);
         assert_eq!(cursor_frame_for_ms(u64::MAX, 48_000, 100), 100);
+    }
+
+    fn candidate_range(
+        channels: u16,
+        min_rate: u32,
+        max_rate: u32,
+        format: cpal::SampleFormat,
+    ) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(
+            channels,
+            cpal::SampleRate(min_rate),
+            cpal::SampleRate(max_rate),
+            cpal::SupportedBufferSize::Unknown,
+            format,
+        )
+    }
+
+    #[test]
+    fn config_ranking_accepts_multichannel_and_orders_formats_then_rates() {
+        // A 4-channel interface range is a valid candidate: `downmix_to_mono`
+        // averages an arbitrary-width frame, so it must not be rejected.
+        let ranked = rank_supported_input_configs(
+            [candidate_range(4, 44_100, 48_000, cpal::SampleFormat::F32)].into_iter(),
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].channels(), 4);
+        assert_eq!(ranked[0].sample_rate(), cpal::SampleRate(48_000));
+
+        // Format rank dominates the order: F32 → I16 → I32, whatever the rate.
+        let ranked = rank_supported_input_configs(
+            [
+                candidate_range(2, 44_100, 48_000, cpal::SampleFormat::I32),
+                candidate_range(2, 44_100, 48_000, cpal::SampleFormat::I16),
+                candidate_range(2, 44_100, 48_000, cpal::SampleFormat::F32),
+            ]
+            .into_iter(),
+        );
+        let formats: Vec<_> = ranked.iter().map(|config| config.sample_format()).collect();
+        assert_eq!(
+            formats,
+            vec![
+                cpal::SampleFormat::F32,
+                cpal::SampleFormat::I16,
+                cpal::SampleFormat::I32
+            ]
+        );
+
+        // Within a format, the rate closest to 48 kHz outranks an 8 kHz range.
+        let ranked = rank_supported_input_configs(
+            [
+                candidate_range(1, 8_000, 8_000, cpal::SampleFormat::I16),
+                candidate_range(1, 44_100, 48_000, cpal::SampleFormat::I16),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(ranked[0].sample_rate(), cpal::SampleRate(48_000));
+        assert_eq!(ranked[1].sample_rate(), cpal::SampleRate(8_000));
+
+        // Zero-channel and inverted ranges are skipped entirely.
+        let ranked = rank_supported_input_configs(
+            [
+                candidate_range(0, 44_100, 48_000, cpal::SampleFormat::F32),
+                candidate_range(2, 48_000, 44_100, cpal::SampleFormat::F32),
+            ]
+            .into_iter(),
+        );
+        assert!(ranked.is_empty());
+
+        // Deterministic: the same input ranks identically, every time.
+        let input = || {
+            [
+                candidate_range(2, 44_100, 48_000, cpal::SampleFormat::I16),
+                candidate_range(2, 44_100, 48_000, cpal::SampleFormat::F32),
+                candidate_range(1, 16_000, 16_000, cpal::SampleFormat::I32),
+            ]
+            .into_iter()
+        };
+        let first = rank_supported_input_configs(input());
+        let second = rank_supported_input_configs(input());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn device_priority_puts_server_and_hardware_ahead_of_synthetic_plugins() {
+        // PipeWire/Pulse server devices outrank real hardware...
+        assert!(
+            input_device_priority("pipewire") < input_device_priority("sysdefault:CARD=Generic")
+        );
+        assert!(input_device_priority("pulse") < input_device_priority("front:CARD=Generic,DEV=0"));
+        // ...and real hardware outranks every synthetic ALSA plugin, so a dead
+        // or silent plugin never beats the real mic path.
+        for synthetic in [
+            "null",
+            "lavrate:CARD=Generic",
+            "speexrate:CARD=Generic",
+            "samplerate:CARD=Generic",
+            "upmix:CARD=Generic,DEV=0",
+            "vdownmix:CARD=Generic",
+            "oss",
+            "surround40:CARD=Generic,DEV=0",
+            "surround51:CARD=Generic,DEV=0",
+            "surround71:CARD=Generic,DEV=0",
+            "dmix",
+            "dsnoop:CARD=Generic",
+        ] {
+            assert_eq!(
+                input_device_priority(synthetic),
+                3,
+                "{synthetic} must rank as a synthetic plugin"
+            );
+            assert!(
+                input_device_priority("sysdefault:CARD=Generic") < input_device_priority(synthetic),
+                "{synthetic} must never outrank real hardware"
+            );
+        }
+        // Real hardware capture devices (including raw ALSA nodes).
+        for hardware in [
+            "sysdefault:CARD=Generic",
+            "front:CARD=Generic,DEV=0",
+            "hw:0,0",
+            "plughw:1,0",
+        ] {
+            assert_eq!(
+                input_device_priority(hardware),
+                2,
+                "{hardware} must be real hardware"
+            );
+        }
+        assert_eq!(input_device_priority("pipewire"), 1);
+        assert_eq!(input_device_priority("pulse"), 1);
+    }
+
+    #[test]
+    fn failed_streaming_start_leaves_no_stray_draft() {
+        let dir = std::env::temp_dir().join(format!("essencia-nostray-{}", std::process::id()));
+        let dest = dir.join("nested").join("draft.wav");
+        // Every candidate fails at build: the draft (and only the draft) must
+        // be gone afterwards — no orphaned 44-byte placeholder WAV.
+        let result = start_streaming_capture(&dest, |_device, _config, _sink| {
+            Err(AudioError::StreamBuild(
+                "simulated candidate failure".to_owned(),
+            ))
+        });
+        assert!(
+            result.is_err(),
+            "every candidate failed, so startup must fail"
+        );
+        assert!(
+            !dest.exists(),
+            "a failed start must not leak the 44-byte placeholder WAV"
+        );
+        // The draft's parent directory is created up front (the streaming
+        // worker relies on it existing before `StreamingWavFile::create`).
+        assert!(dir.join("nested").is_dir(), "parent directory is created");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

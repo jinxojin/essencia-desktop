@@ -42,6 +42,12 @@ and publishes archives for all three platforms with a unified `SHA256SUMS`.
     and GNOME config snippets calling `essencia --trigger capture|voice|search`
     over the single-instance Unix socket. On Niri, applying the managed KDL
     block is opt-in and writes a `.bak` backup first.
+- **Audio input (PipeWire hosts):** recording validates ALSA candidates by
+  actually building and playing the stream instead of trusting a reported
+  config — plugin devices (`default`/`pipewire`/`pulse`) that enumerate but
+  fail `snd_pcm_hw_params` are skipped for real hardware. A zero-sample
+  take fails loudly (`NoSamples`) instead of queueing silent audio into
+  Whisper, and failed starts clean up the draft WAV.
 - **Secrets:** `keyring 4.2` uses Secret Service over D-Bus. Desktops without a
   daemon need `gnome-keyring` or `kwallet`; headless hosts fall back to an
   in-memory store so boot still succeeds.

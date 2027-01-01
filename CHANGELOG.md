@@ -21,6 +21,48 @@ All notable changes to Essencia Desktop are documented in this file.
   Map-Reduce meeting notes, clickable `[MM:SS]` seek chips, live AI stage
   progress badge, two-step Discard confirm for takes past 5 s, and the
   `Add marker` button with muted idle/paused status pills.
+- **Voice ID & on-device speaker separation (ADR-0011):** enroll "Your
+  voice" from Settings → Tape and keep `Saved voices` profiles with
+  inline rename/forget; the pinned Pyannote 3.0 + WeSpeaker ONNX pair
+  (unified picker naming, `Manage model files` storage row) turns
+  diarization turns into speaker-attributed transcript segments with a
+  micro-cluster consolidation pass, and a resurfacing bench measures
+  saved-profile matches against positive/negative audio controls.
+- **Tape Ask:** fully offline Q&A over a saved take — pinned question bar,
+  streaming assistant answers with a `Thinking…` pulse, and an edge-faded
+  horizontal citation rail whose chips seek the memo audio back to the
+  cited moment; no separate Ask Vault surface on Desktop.
+- **Settings & Library polish:** Local Models five-card hierarchy with
+  honest preset statuses and a single `Local Models` jump from the Tape
+  page; Library `Tape` filter pill with toggle-off selection and the
+  pre-v0.8.0 11×11 brain/sync icon set.
+
+### Fixes
+
+- **PipeWire/ALSA input device fallback (recording on CachyOS-class
+  hosts):** device selection accepted the first ALSA plugin that reported
+  an `Ok` config, then died at `snd_pcm_hw_params` on PipeWire hosts where
+  `default`/`pipewire`/`pulse` report configs but cannot build a stream.
+  A shared `open_input_stream_with_fallback` now validates candidates by
+  actually building and playing the stream, walking devices as host
+  default → PipeWire/Pulse compat → real hardware → synthetic ALSA plugins
+  last, and ranking configs F32→I16→I32 with the rate closest to the
+  target (≤8 candidates per device to bound startup). A zero-sample guard
+  deletes the draft and surfaces `AudioError::NoSamples` instead of
+  queueing a silent WAV into Whisper, and failed starts remove the
+  44-byte draft header so no orphaned files remain.
+
+### Security
+
+- **Store hardening:** HLC drift bound on sync payloads, a schema downgrade
+  guard that refuses newer database files, and atomic bounded backups with
+  merge-import idempotency.
+
+### Refactors
+
+- **Safe file & asset identity renames:** engine, tape, and local-model
+  artifacts move to identity-stable names with read-compat for legacy
+  spellings; no migrations added.
 
 ### Documentation
 
