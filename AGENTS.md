@@ -52,10 +52,19 @@ otherwise record it as unknown and stop.
     the exact follow-up in `../essencia-mobile/docs/DESIGN_SYNC.md` and
     `TASKS.md` before closing the task. Never let shared contracts drift
     silently.
-12. **Release tags carry a changelog.** Always create release tags as annotated
-    tags (`git tag -a vX.Y.Z`) whose message contains a concise structured
-    changelog since the previous release tag (Features, Fixes, Refactors,
-    CI/Docs) rather than a bare one-line release summary.
+12. **Release tags are two-tier: public "What's New" + technical CHANGELOG.**
+    Annotated tags (`git tag -a vX.Y.Z`, ideally `-F` from a draft saved
+    under `docs/releases/vX.Y.Z-whats-new.md`) carry the public "What's
+    New": an energized ASD-STE100 opener (2–3 sentences), outcome-led bold
+    bullets, zero commit SHAs / file paths / ADR numbers / class names;
+    exclamations stay in the title/opener of major releases only.
+    `CHANGELOG.md` stays the full technical contributor log (SHAs, ADRs,
+    refactors) and is exempt from STE100. Before drafting either, run
+    `git log <prev-tag>..HEAD --oneline` and review parity rows dated since
+    the previous tag — every user-facing feature must appear (Custom
+    Endpoint and Vault Key were missed once). The mobile repo's
+    `scripts/check-ste100-docs.py --file <path>` is the mechanical gate for
+    the tag text.
 13. **Unconditional doc, skill, and screenshot sync.** Before finishing or
     pushing any change (regardless of execution mode — direct, executor, swarm,
     or worker), update every affected doc, skill, and screenshot strictly from
