@@ -115,7 +115,7 @@ async fn keep_image_false_with_a_missing_file_is_still_discarded() {
 }
 
 #[tokio::test]
-async fn unreachable_local_ai_falls_back_and_keeps_the_screenshot() {
+async fn unreachable_local_models_falls_back_and_keeps_the_screenshot() {
     let dir = std::env::temp_dir();
     let tag = std::process::id();
     let png = dir.join(format!("essencia-ai-offline-{tag}.png"));
@@ -1968,7 +1968,7 @@ async fn tape_classifier_failure_fails_open_to_general_and_long_transcripts_auto
         })
         .to_string(),
     );
-    // Over MEETING_SINGLE_PASS_CHARS: routes to Map-Reduce without the
+    // Over TAPE_SINGLE_PASS_CHARS: routes to Map-Reduce without the
     // shell's is_meeting flag.
     let transcript = "The release shipped today. ".repeat(120);
     let whisper_url = spawn_mock_endpoint(Arc::new(move |_request: String| {

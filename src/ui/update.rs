@@ -399,28 +399,27 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
             // it), so telemetry only refreshes values: a paused take
             // zeroes the meter, and the marker pulse window expires on
             // wall time. A runtime miss keeps the last known values.
-            if shell.app.meeting.recording_active()
+            if shell.app.tape.recording_active()
                 && let Some((rms, elapsed_ms, _runtime_paused)) =
                     shell.ai_runtime.live_meeting_telemetry()
             {
-                shell.app.meeting.rms =
-                    if shell.app.meeting.phase == crate::app::MeetingPhase::Paused {
-                        0.0
-                    } else {
-                        rms
-                    };
-                shell.app.meeting.elapsed_ms = elapsed_ms;
-                if shell.app.meeting.marker_pulse_started.is_some_and(|start| {
-                    start.elapsed().as_millis() >= crate::app::tape::MEETING_MARKER_PULSE_MS as u128
+                shell.app.tape.rms = if shell.app.tape.phase == crate::app::TapePhase::Paused {
+                    0.0
+                } else {
+                    rms
+                };
+                shell.app.tape.elapsed_ms = elapsed_ms;
+                if shell.app.tape.marker_pulse_started.is_some_and(|start| {
+                    start.elapsed().as_millis() >= crate::app::tape::TAPE_MARKER_PULSE_MS as u128
                 }) {
-                    shell.app.meeting.marker_pulse_started = None;
+                    shell.app.tape.marker_pulse_started = None;
                 }
             }
             // Reel inertia ticks only while the Tape overlay is open AND the
             // deck needs animation frames (spin-up, coast-to-stop, or the
             // marker-glow window) — `is_active_pulse` gates the frame stream,
             // so a settled overlay releases the tick with the frames (0% CPU).
-            if shell.app.meeting.open && shell.app.meeting.needs_animation_frame() {
+            if shell.app.tape.open && shell.app.tape.needs_animation_frame() {
                 motion::tick_meeting_reels(&mut shell.app, now);
             }
             // Mirror the in-flight Local AI stage progress into the state
@@ -631,7 +630,7 @@ pub fn update_shell(shell: &mut ShellState, message: UiMessage) -> Task<UiMessag
                 if let Some(tab) = shell.cli.settings_tab {
                     shell.app.view = WorkspaceView::Settings;
                     shell.app.settings_tab = Some(tab);
-                    if tab == SettingsTab::LocalAi
+                    if tab == SettingsTab::LocalModels
                         && shell.app.managed_ai.managed_ai_status.is_none()
                     {
                         deferred_tasks.push(dispatch_app(

@@ -19,8 +19,8 @@ pub use crate::integrations::ai::{AiConfig, AiHealthStatus};
 use crate::integrations::ai::{AiError, ExtractedTaskCandidate, LlmExtraction, llm, whisper};
 use crate::services::ServiceTaskStatus;
 use crate::services::ai_tape::{
-    DEFAULT_CTX_SIZE, MEETING_SINGLE_PASS_CHARS, MeetingMapNotes, TAPE_TAG, TapeKind,
-    assemble_meeting_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
+    DEFAULT_CTX_SIZE, MeetingMapNotes, TAPE_SINGLE_PASS_CHARS, TAPE_TAG, TapeKind,
+    assemble_tape_summary, chunk_excerpt_fallback, classifier_transcript_excerpt,
     dedupe_highlights, first_transcript_sentence, format_chunk_with_markers, format_timestamp_ms,
     is_body_marker_line, map_chunk_char_budget, markers_for_chunks, meeting_reduce_user_text,
     merge_map_notes, normalize_tape_title, parse_map_notes, parse_reduce_notes, parse_tape_kind,
@@ -980,7 +980,7 @@ pub struct CapturePipelineInput {
     /// the classifier + chunked Map-Reduce pipeline even for a short
     /// transcript. Set by the shell from a capture tagged `tape`
     /// (canonical) or `meeting` (legacy spelling); transcripts longer than
-    /// [`MEETING_SINGLE_PASS_CHARS`] route there automatically.
+    /// [`TAPE_SINGLE_PASS_CHARS`] route there automatically.
     pub is_meeting: bool,
     /// Transcript stored on the capture from a previous run (re-process):
     /// when non-blank the pipeline reuses it verbatim instead of paying for
@@ -1263,7 +1263,7 @@ impl CaptureProcessor for LocalAiProcessor {
         let meeting = input.is_meeting
             || transcript
                 .as_deref()
-                .is_some_and(|text| text.chars().count() > MEETING_SINGLE_PASS_CHARS);
+                .is_some_and(|text| text.chars().count() > TAPE_SINGLE_PASS_CHARS);
         if meeting {
             if cancelled(&input) {
                 return meeting_fallback(&input, transcript, tape_segments, now);
@@ -1695,7 +1695,7 @@ async fn run_meeting_map_reduce_measured(
     };
     // Highlights stay clean prose: no raw marker prepending.
     let highlights = dedupe_highlights(&reduce.highlights);
-    let summary = assemble_meeting_summary(
+    let summary = assemble_tape_summary(
         kind,
         &reduce.overview,
         &reduce.key_points,

@@ -1044,7 +1044,9 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
     // Toggling each section flips only itself and emits no effects.
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::TextPicker,
+        )),
     );
     assert!(fx.is_empty());
     assert!(state.managed_ai.text_picker_expanded);
@@ -1054,8 +1056,8 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
 
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::SpeechPicker,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::SpeechPicker,
         )),
     );
     assert!(fx.is_empty());
@@ -1066,8 +1068,8 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
 
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::DiagnosticsDetails,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::DiagnosticsDetails,
         )),
     );
     assert!(fx.is_empty());
@@ -1078,7 +1080,9 @@ fn local_ai_sections_toggle_independently_and_preset_change_collapses_text_picke
 
     let fx = update_with_effects(
         &mut state,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::ManageFiles,
+        )),
     );
     assert!(fx.is_empty());
     assert!(state.managed_ai.text_picker_expanded);

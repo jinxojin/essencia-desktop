@@ -174,7 +174,7 @@ impl LaunchOptions {
     pub fn parse_settings_tab(value: &str) -> Option<SettingsTab> {
         match value {
             "appearance" => Some(SettingsTab::Appearance),
-            "local-ai" | "local-models" => Some(SettingsTab::LocalAi),
+            "local-ai" | "local-models" => Some(SettingsTab::LocalModels),
             "hotkeys" => Some(SettingsTab::Hotkeys),
             "storage" => Some(SettingsTab::Storage),
             "peer-sync" | "sync" => Some(SettingsTab::PeerSync),

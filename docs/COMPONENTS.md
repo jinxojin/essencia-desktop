@@ -381,11 +381,11 @@ parity, zero new crates) is one per-frame `svg::Handle::from_memory` —
 pack-aware 48px twin reels (a strictly 3-primitive Minimal Ring for Classic:
 outer circle + one radial stripe + center dot; a 14+3+1 Dot Matrix ring for
 Dot Matrix) spinning on state-driven reel inertia
-(`MeetingState::step_tape_reels`: 26 RPM supply / 1.12x take-up, 180ms
+(`TapeState::step_tape_reels`: 26 RPM supply / 1.12x take-up, 180ms
 spin-up / 250ms coast-to-stop), the Essential Yellow cue bridge spanning the
 reel inner edges (1.0px resting hairline + 1.35px end pins, decoupled
 `MarkerGlowEnvelope` — 50ms cubic attack, 750ms exit with a slower width
-decay — on wall-clock `MeetingState::marker_pulse_started` stamped on every
+decay — on wall-clock `TapeState::marker_pulse_started` stamped on every
 marker drop) with yellow glow overlays on both reels while the envelope is
 hot, and the top-anchored `[Play/Pause]` Ghost icon button + `MONO_FONT`
 `MM:SS` transport column above the bridge (96px deck, 5.0px meter squares on
@@ -402,7 +402,7 @@ a failed Save surfaces an error toast with the reason. The middle Pause /
 Add-marker row is retired (pause lives in the deck transport, markers in
 the card). Discard stays Ghost with the inline
 two-step confirm for takes older than 5 s (Cancel Ghost + Confirm discard
-Destructive) — `MeetingState::confirm_discard`, cleared by Save, Resume,
+Destructive) — `TapeState::confirm_discard`, cleared by Save, Resume,
 Cancel, and every reset. All styling from `theme::styles`; zero inline
 closures or literals.
 

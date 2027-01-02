@@ -51,7 +51,9 @@ pub(super) fn tape_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                         mode,
                         ButtonVariant::Ghost,
                         "Local Models",
-                        Some(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi))),
+                        Some(AppMessage::SelectSettingsTab(Some(
+                            SettingsTab::LocalModels,
+                        ))),
                     )
                     .into(),
                 ])

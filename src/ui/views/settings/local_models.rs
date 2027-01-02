@@ -8,8 +8,8 @@
 
 use crate::app::{
     AiConfigData, AiCustomPathField, AiMessage, AiRuntimeMode, AppMessage, AppState, ComputeTarget,
-    DIARIZATION_TOTAL_BYTES, DiarizationModelMode, EngineRunState, GgufKindData, LocalAiSection,
-    ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
+    DIARIZATION_TOTAL_BYTES, DiarizationModelMode, EngineRunState, GgufKindData,
+    LocalModelsSection, ManagedAiConfigData, ModelPreset, PresetStatusSummary, ThemeMode,
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
@@ -645,7 +645,9 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         Some(active_trailing.into()),
         expanded,
         adw::RowCorners::Top,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::TextPicker,
+        )),
         nested,
     );
     if extras.is_empty() {
@@ -723,8 +725,8 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let bundled_on_press = if is_custom {
         AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(bundled_next)))
     } else {
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::SpeechPicker,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::SpeechPicker,
         ))
     };
 
@@ -741,8 +743,8 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mut custom_next = managed.clone();
     custom_next.preset = ModelPreset::Custom;
     let custom_on_press = if is_custom {
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::SpeechPicker,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::SpeechPicker,
         ))
     } else {
         AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next)))
@@ -803,8 +805,8 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         trailing.or(Some(title.into())),
         expanded,
         speech_expander_corners,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::SpeechPicker,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::SpeechPicker,
         )),
         nested,
     );
@@ -1282,8 +1284,8 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
         Some(details_trailing.into()),
         expanded,
         adw::RowCorners::Top,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::DiagnosticsDetails,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::DiagnosticsDetails,
         )),
         vec![
             container(diagnostics_details_body(state))
@@ -1692,8 +1694,8 @@ fn speaker_models_card<'a>(
         Some(trailing.into()),
         expanded,
         corners,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-            LocalAiSection::SpeakerPicker,
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::SpeakerPicker,
         )),
         nested,
     );
@@ -1920,14 +1922,16 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
         Some(total_size_label.into()),
         expanded,
         corners,
-        AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+        AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+            LocalModelsSection::ManageFiles,
+        )),
         nested,
     )
 }
 
 /// Settings → Local Models tab: `Engine` group is anchored first in both
 /// `Built-in` and `External` modes so switching never shifts the mode toggle.
-pub(super) fn local_ai_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
+pub(super) fn local_models_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let mode = state.theme;
     if state.managed_ai.config.mode == AiRuntimeMode::External {
         let models_group = adw::preferences_group(

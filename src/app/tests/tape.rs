@@ -10,11 +10,11 @@ use crate::services::ai_tape::TAPE_TAG;
 /// A session with a live recording `elapsed_ms` deep.
 fn recording_state(elapsed_ms: u64) -> AppState {
     let mut state = boot();
-    state.meeting.open = true;
-    state.meeting.phase = MeetingPhase::Recording;
-    state.meeting.elapsed_ms = elapsed_ms;
-    state.meeting.rms = 0.4;
-    state.meeting.body = "[00:12] kickoff\n".to_owned();
+    state.tape.open = true;
+    state.tape.phase = TapePhase::Recording;
+    state.tape.elapsed_ms = elapsed_ms;
+    state.tape.rms = 0.4;
+    state.tape.body = "[00:12] kickoff\n".to_owned();
     state
 }
 
@@ -25,7 +25,7 @@ fn open_starts_the_streaming_recorder_and_mounts_the_overlay() {
         &mut state,
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
-    assert!(state.meeting.open);
+    assert!(state.tape.open);
     assert_eq!(fx.len(), 1);
     assert!(matches!(
         &fx[0],
@@ -36,7 +36,7 @@ fn open_starts_the_streaming_recorder_and_mounts_the_overlay() {
         &mut state,
         AppMessage::Capture(CaptureMessage::MeetingRecordingStarted(Ok(()))),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
+    assert_eq!(state.tape.phase, TapePhase::Recording);
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn start_failure_resets_the_session_honestly() {
             "no input device".to_owned(),
         ))),
     );
-    assert_eq!(state.meeting, MeetingState::default());
+    assert_eq!(state.tape, TapeState::default());
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn pause_toggle_maps_to_pause_and_resume_effects() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleMeetingPause),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Paused);
+    assert_eq!(state.tape.phase, TapePhase::Paused);
     assert_eq!(
         fx,
         vec![AppEffect::Capture(CaptureEffect::MediaMeetingPause)]
@@ -67,7 +67,7 @@ fn pause_toggle_maps_to_pause_and_resume_effects() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleMeetingPause),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
+    assert_eq!(state.tape.phase, TapePhase::Recording);
     assert_eq!(
         fx,
         vec![AppEffect::Capture(CaptureEffect::MediaMeetingResume)]
@@ -81,10 +81,7 @@ fn markers_only_land_while_a_recording_is_active() {
         &mut idle,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert!(
-        idle.meeting.body.is_empty(),
-        "idle session drops the marker"
-    );
+    assert!(idle.tape.body.is_empty(), "idle session drops the marker");
 
     let mut state = recording_state(65_000);
     update_with_effects(
@@ -93,7 +90,7 @@ fn markers_only_land_while_a_recording_is_active() {
     );
     // Tape Mode slice 3: the new marker is a bare `[MM:SS]` line — no
     // trailing space, no label; the legacy seeded line survives verbatim.
-    assert_eq!(state.meeting.body, "[00:12] kickoff\n[01:05]");
+    assert_eq!(state.tape.body, "[00:12] kickoff\n[01:05]");
 }
 
 #[test]
@@ -101,8 +98,8 @@ fn esc_never_silently_discards_a_take_older_than_five_seconds() {
     let mut state = recording_state(5_001);
     let fx = update_with_effects(&mut state, AppMessage::CloseOverlay);
     assert!(fx.is_empty(), "the guarded close emits nothing");
-    assert!(state.meeting.open, "the overlay stays up");
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
+    assert!(state.tape.open, "the overlay stays up");
+    assert_eq!(state.tape.phase, TapePhase::Recording);
 
     // A shorter accidental take may be dropped by the close.
     let mut short = recording_state(4_999);
@@ -113,8 +110,8 @@ fn esc_never_silently_discards_a_take_older_than_five_seconds() {
             discard: true
         })]
     );
-    assert!(!short.meeting.open);
-    assert_eq!(short.meeting, MeetingState::default());
+    assert!(!short.tape.open);
+    assert_eq!(short.tape, TapeState::default());
 }
 
 #[test]
@@ -137,7 +134,7 @@ fn save_queues_the_meeting_capture_for_map_reduce_processing() {
         })]
     );
     // The overlay stays up (`Stopping`) until the commit lands.
-    assert_eq!(state.meeting.phase, MeetingPhase::Stopping);
+    assert_eq!(state.tape.phase, TapePhase::Stopping);
 
     // The kept draft becomes a canonical `tape`-tagged capture in
     // processing (Tape Mode slice 1: the legacy `meeting` spelling is
@@ -158,7 +155,7 @@ fn save_queues_the_meeting_capture_for_map_reduce_processing() {
     assert_eq!(capture.tags, vec![TAPE_TAG.to_owned()]);
     assert_eq!(capture.ai_status, AI_STATUS_PROCESSING);
     assert_eq!(capture.audio_path.as_deref(), Some("/tmp/meeting.wav"));
-    assert_eq!(state.meeting, MeetingState::default());
+    assert_eq!(state.tape, TapeState::default());
     assert!(
         fx.iter().any(|effect| matches!(
             effect,
@@ -181,7 +178,7 @@ fn discard_drops_the_draft_and_closes_the_overlay() {
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
     );
     assert!(fx.is_empty(), "arming the confirm emits nothing");
-    assert!(state.meeting.confirm_discard);
+    assert!(state.tape.confirm_discard);
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
@@ -194,7 +191,7 @@ fn discard_drops_the_draft_and_closes_the_overlay() {
         }),
     );
     assert!(fx.is_empty());
-    assert_eq!(state.meeting, MeetingState::default());
+    assert_eq!(state.tape, TapeState::default());
     assert!(
         !state
             .captures
@@ -289,8 +286,8 @@ fn short_takes_discard_immediately_without_confirmation() {
             discard: true
         })]
     );
-    assert!(!state.meeting.confirm_discard);
-    assert_eq!(state.meeting.phase, MeetingPhase::Stopping);
+    assert!(!state.tape.confirm_discard);
+    assert_eq!(state.tape.phase, TapePhase::Stopping);
 }
 
 #[test]
@@ -301,12 +298,8 @@ fn takes_past_five_seconds_arm_a_two_step_discard_confirmation() {
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
     );
     assert!(fx.is_empty(), "the first press only arms the confirm");
-    assert!(state.meeting.confirm_discard);
-    assert_eq!(
-        state.meeting.phase,
-        MeetingPhase::Recording,
-        "take keeps running"
-    );
+    assert!(state.tape.confirm_discard);
+    assert_eq!(state.tape.phase, TapePhase::Recording, "take keeps running");
 
     // The second press executes the drop and clears the armed flag.
     let fx = update_with_effects(
@@ -319,8 +312,8 @@ fn takes_past_five_seconds_arm_a_two_step_discard_confirmation() {
             discard: true
         })]
     );
-    assert!(!state.meeting.confirm_discard);
-    assert_eq!(state.meeting.phase, MeetingPhase::Stopping);
+    assert!(!state.tape.confirm_discard);
+    assert_eq!(state.tape.phase, TapePhase::Stopping);
 }
 
 #[test]
@@ -330,15 +323,15 @@ fn cancel_disarms_the_discard_confirmation_without_touching_the_take() {
         &mut state,
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
     );
-    assert!(state.meeting.confirm_discard);
+    assert!(state.tape.confirm_discard);
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::CancelMeetingDiscard),
     );
     assert!(fx.is_empty(), "cancel emits no media effect");
-    assert!(!state.meeting.confirm_discard);
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
-    assert_eq!(state.meeting.elapsed_ms, 30_000);
+    assert!(!state.tape.confirm_discard);
+    assert_eq!(state.tape.phase, TapePhase::Recording);
+    assert_eq!(state.tape.elapsed_ms, 30_000);
 }
 
 #[test]
@@ -349,27 +342,27 @@ fn save_and_resume_clear_an_armed_discard_confirmation() {
         &mut state,
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
     );
-    assert!(state.meeting.confirm_discard);
+    assert!(state.tape.confirm_discard);
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
     );
-    assert!(!state.meeting.confirm_discard);
+    assert!(!state.tape.confirm_discard);
 
     // Resume disarms: pausing then resuming cancels the pending confirm.
     let mut state = recording_state(30_000);
-    state.meeting.phase = MeetingPhase::Paused;
+    state.tape.phase = TapePhase::Paused;
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::DiscardMeetingRecording),
     );
-    assert!(state.meeting.confirm_discard);
+    assert!(state.tape.confirm_discard);
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleMeetingPause),
     );
-    assert!(!state.meeting.confirm_discard);
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
+    assert!(!state.tape.confirm_discard);
+    assert_eq!(state.tape.phase, TapePhase::Recording);
 }
 
 #[test]
@@ -377,12 +370,12 @@ fn marker_drops_arm_the_deck_pulse_and_every_reset_clears_it() {
     // A landed marker stamps the wall-clock pulse start (the deck's
     // 50ms-attack / 750ms-exit marker glow envelope).
     let mut state = recording_state(10_000);
-    assert!(state.meeting.marker_pulse_started.is_none());
+    assert!(state.tape.marker_pulse_started.is_none());
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert!(state.meeting.marker_pulse_started.is_some());
+    assert!(state.tape.marker_pulse_started.is_some());
 
     // An idle session drops the marker AND never arms the pulse.
     let mut idle = boot();
@@ -390,7 +383,7 @@ fn marker_drops_arm_the_deck_pulse_and_every_reset_clears_it() {
         &mut idle,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert!(idle.meeting.marker_pulse_started.is_none());
+    assert!(idle.tape.marker_pulse_started.is_none());
 
     // The save hand-off resets the session, clearing the pulse.
     let mut saving = recording_state(30_000);
@@ -398,7 +391,7 @@ fn marker_drops_arm_the_deck_pulse_and_every_reset_clears_it() {
         &mut saving,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert!(saving.meeting.marker_pulse_started.is_some());
+    assert!(saving.tape.marker_pulse_started.is_some());
     update_with_effects(
         &mut saving,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
@@ -413,7 +406,7 @@ fn marker_drops_arm_the_deck_pulse_and_every_reset_clears_it() {
             discard: false,
         }),
     );
-    assert!(saving.meeting.marker_pulse_started.is_none());
+    assert!(saving.tape.marker_pulse_started.is_none());
 }
 
 #[test]
@@ -530,13 +523,13 @@ fn reel_physics_spin_up_is_26_rpm_with_asymmetric_takeup() {
     let mut state = recording_state(0);
     // Spin-up: 30 frames of 6ms = the 180ms ramp → velocity lands exactly 1.
     for _ in 0..30 {
-        state.meeting.step_tape_reels(0.006, true);
+        state.tape.step_tape_reels(0.006, true);
     }
-    assert!((state.meeting.reel_velocity - 1.0).abs() < 1e-6);
-    assert!(state.meeting.needs_animation_frame());
+    assert!((state.tape.reel_velocity - 1.0).abs() < 1e-6);
+    assert!(state.tape.needs_animation_frame());
     // The take-up reel spins exactly 1.12x the supply: both start at 0 and
     // every step adds 1.12x the supply step (no wrap inside 180ms).
-    let ratio = state.meeting.right_angle_deg / state.meeting.left_angle_deg;
+    let ratio = state.tape.right_angle_deg / state.tape.left_angle_deg;
     assert!((ratio - 1.12).abs() < 1e-3, "take-up ratio {ratio}");
 }
 
@@ -544,7 +537,7 @@ fn reel_physics_spin_up_is_26_rpm_with_asymmetric_takeup() {
 fn pause_coasts_the_reels_to_rest_and_releases_the_frame_gate() {
     let mut state = recording_state(0);
     for _ in 0..30 {
-        state.meeting.step_tape_reels(0.006, true);
+        state.tape.step_tape_reels(0.006, true);
     }
     // Pause via the handler: the phase flips and the ramp re-anchors from
     // the live velocity (the coast starts where the spin-up left off).
@@ -552,23 +545,23 @@ fn pause_coasts_the_reels_to_rest_and_releases_the_frame_gate() {
         &mut state,
         AppMessage::Capture(CaptureMessage::ToggleMeetingPause),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Paused);
+    assert_eq!(state.tape.phase, TapePhase::Paused);
     assert!(
-        state.meeting.needs_animation_frame(),
+        state.tape.needs_animation_frame(),
         "coasting still animates"
     );
     // Coast-to-stop: the 250ms ramp lands the velocity exactly at 0.
     for _ in 0..50 {
-        state.meeting.step_tape_reels(0.006, false);
+        state.tape.step_tape_reels(0.006, false);
     }
-    assert_eq!(state.meeting.reel_velocity, 0.0);
-    assert!(!state.meeting.needs_animation_frame());
+    assert_eq!(state.tape.reel_velocity, 0.0);
+    assert!(!state.tape.needs_animation_frame());
     // At rest the reels freeze: further stepping never moves the angles.
-    let (left, right) = (state.meeting.left_angle_deg, state.meeting.right_angle_deg);
-    state.meeting.step_tape_reels(0.006, false);
-    assert_eq!(state.meeting.left_angle_deg, left);
-    assert_eq!(state.meeting.right_angle_deg, right);
-    assert!(!state.meeting.needs_animation_frame());
+    let (left, right) = (state.tape.left_angle_deg, state.tape.right_angle_deg);
+    state.tape.step_tape_reels(0.006, false);
+    assert_eq!(state.tape.left_angle_deg, left);
+    assert_eq!(state.tape.right_angle_deg, right);
+    assert!(!state.tape.needs_animation_frame());
 }
 
 #[test]
@@ -576,19 +569,19 @@ fn an_interrupted_ramp_eases_from_the_live_velocity_never_a_snap() {
     let mut state = recording_state(0);
     // Spin up for only 60ms of the 180ms ramp — velocity is mid-ramp.
     for _ in 0..10 {
-        state.meeting.step_tape_reels(0.006, true);
+        state.tape.step_tape_reels(0.006, true);
     }
-    let mid = state.meeting.reel_velocity;
+    let mid = state.tape.reel_velocity;
     assert!(mid > 0.0 && mid < 1.0);
     // A re-anchor holds the velocity on the first frame (dt 0), then eases.
-    state.meeting.reanchor_reel_ramp();
-    state.meeting.step_tape_reels(0.0, false);
-    assert!((state.meeting.reel_velocity - mid).abs() < 1e-6);
+    state.tape.reanchor_reel_ramp();
+    state.tape.step_tape_reels(0.0, false);
+    assert!((state.tape.reel_velocity - mid).abs() < 1e-6);
 }
 
 #[test]
 fn reanchor_clears_the_frame_stamp_so_a_resumed_ramp_never_jumps() {
-    let mut state = MeetingState::default();
+    let mut state = TapeState::default();
     state.step_tape_reels(0.016, true);
     assert!(state.last_anim_frame.is_some());
     state.reanchor_reel_ramp();
@@ -609,9 +602,9 @@ fn close_past_the_threshold_arms_the_confirm_instead_of_ignoring() {
         AppMessage::Capture(CaptureMessage::CloseMeetingRecorder),
     );
     assert!(fx.is_empty(), "arming the confirm emits nothing");
-    assert!(state.meeting.confirm_discard);
-    assert!(state.meeting.open, "the overlay stays up");
-    assert_eq!(state.meeting.phase, MeetingPhase::Recording);
+    assert!(state.tape.confirm_discard);
+    assert!(state.tape.open, "the overlay stays up");
+    assert_eq!(state.tape.phase, TapePhase::Recording);
     // Confirm discard then executes the drop.
     let fx = update_with_effects(
         &mut state,
@@ -635,8 +628,8 @@ fn close_past_the_threshold_arms_the_confirm_instead_of_ignoring() {
             discard: true
         })]
     );
-    assert!(!state.meeting.confirm_discard);
-    assert!(!state.meeting.open);
+    assert!(!state.tape.confirm_discard);
+    assert!(!state.tape.open);
 }
 
 #[test]
@@ -658,7 +651,7 @@ fn a_failed_save_toasts_the_reason_and_marker_only_summaries_stay_clean() {
     // The pre-AI placeholder summary strips bare marker lines; a
     // marker-only take falls back to the title.
     let mut state = recording_state(30_000);
-    state.meeting.body = "[00:12]\n[01:05]\n".to_owned();
+    state.tape.body = "[00:12]\n[01:05]\n".to_owned();
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
@@ -680,22 +673,22 @@ fn a_failed_save_toasts_the_reason_and_marker_only_summaries_stay_clean() {
 #[test]
 fn the_marker_pulse_window_keeps_frames_alive_and_expires_at_800ms() {
     let mut state = recording_state(10_000);
-    state.meeting.phase = MeetingPhase::Paused;
-    assert!(!state.meeting.needs_animation_frame());
+    state.tape.phase = TapePhase::Paused;
+    assert!(!state.tape.needs_animation_frame());
     // A landed marker arms the wall-clock pulse: the frame gate stays alive
     // (the envelope renders) even while the take is paused.
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert!(state.meeting.needs_animation_frame());
+    assert!(state.tape.needs_animation_frame());
     // Past the 800ms window the gate releases (settled → 0% idle CPU).
-    state.meeting.marker_pulse_started = Some(
+    state.tape.marker_pulse_started = Some(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(900))
             .expect("the monotonic clock is older than 900ms"),
     );
-    assert!(!state.meeting.needs_animation_frame());
+    assert!(!state.tape.needs_animation_frame());
 }
 
 #[test]
@@ -709,8 +702,8 @@ fn ctrl_m_hotkey_opens_tape_mode_when_closed() {
         &mut state,
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
-    assert!(state.meeting.open);
-    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
+    assert!(state.tape.open);
+    assert_eq!(state.tape.phase, TapePhase::Starting);
     assert!(
         !state.quick_capture_open,
         "the idle Quick Capture modal closes"
@@ -733,8 +726,8 @@ fn ctrl_m_hotkey_drops_a_marker_while_recording_and_spares_live_voice_capture() 
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
     assert!(fx.is_empty());
-    assert_eq!(state.meeting.body, "[00:12] kickoff\n[01:05]");
-    assert!(state.meeting.marker_pulse_started.is_some());
+    assert_eq!(state.tape.body, "[00:12] kickoff\n[01:05]");
+    assert!(state.tape.marker_pulse_started.is_some());
 
     // A hold-recording Quick Capture overlay is never dismissed behind
     // the deck: the hotkey still opens Tape, the voice overlay survives.
@@ -745,7 +738,7 @@ fn ctrl_m_hotkey_drops_a_marker_while_recording_and_spares_live_voice_capture() 
         &mut voice,
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
-    assert!(voice.meeting.open);
+    assert!(voice.tape.open);
     assert!(
         voice.quick_capture_open,
         "the hold recording overlay survives"
@@ -761,16 +754,16 @@ fn open_while_starting_or_recording_is_a_noop() {
         &mut state,
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
-    state.meeting.body = "[00:03] intro\n".to_owned();
-    state.meeting.elapsed_ms = 3_000;
+    state.tape.body = "[00:03] intro\n".to_owned();
+    state.tape.elapsed_ms = 3_000;
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
     assert!(fx.is_empty(), "the second open emits nothing");
-    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
-    assert_eq!(state.meeting.elapsed_ms, 3_000);
-    assert_eq!(state.meeting.body, "[00:03] intro\n");
+    assert_eq!(state.tape.phase, TapePhase::Starting);
+    assert_eq!(state.tape.elapsed_ms, 3_000);
+    assert_eq!(state.tape.body, "[00:03] intro\n");
 
     // Live recording: the same guard keeps the take intact — phase, clock,
     // and body are preserved untouched.
@@ -780,9 +773,9 @@ fn open_while_starting_or_recording_is_a_noop() {
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
     assert!(fx.is_empty());
-    assert_eq!(live.meeting.phase, MeetingPhase::Recording);
-    assert_eq!(live.meeting.elapsed_ms, 65_000);
-    assert_eq!(live.meeting.body, "[00:12] kickoff\n");
+    assert_eq!(live.tape.phase, TapePhase::Recording);
+    assert_eq!(live.tape.elapsed_ms, 65_000);
+    assert_eq!(live.tape.body, "[00:12] kickoff\n");
 }
 
 #[test]
@@ -797,8 +790,8 @@ fn ctrl_m_during_hotkey_rebind_captures_combo_instead_of_opening_tape() {
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
     assert!(fx.is_empty(), "the hotkey is swallowed by the rebind row");
-    assert!(!state.meeting.open);
-    assert_eq!(state.meeting.phase, MeetingPhase::Idle);
+    assert!(!state.tape.open);
+    assert_eq!(state.tape.phase, TapePhase::Idle);
     assert_eq!(
         state.hotkey_rebind.rebinding_hotkey,
         Some(HotkeyAction::Search),
@@ -813,7 +806,7 @@ fn ctrl_m_during_hotkey_rebind_captures_combo_instead_of_opening_tape() {
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
     assert!(fx.is_empty());
-    assert!(!global.meeting.open);
+    assert!(!global.tape.open);
     assert_eq!(
         global.hotkey_rebind.rebinding_global_hotkey,
         Some(GlobalHotkeyAction::Capture)
@@ -827,13 +820,13 @@ fn closing_during_start_defers_the_discard_until_the_start_confirms() {
         &mut state,
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
+    assert_eq!(state.tape.phase, TapePhase::Starting);
     // Close mid-start: no stop may race the handshake, so the discard is
     // deferred and the overlay unmounts immediately.
     let fx = update_with_effects(&mut state, AppMessage::CloseOverlay);
     assert!(fx.is_empty(), "the deferred close emits nothing yet");
-    assert!(!state.meeting.open);
-    assert!(state.meeting.pending_discard_on_start);
+    assert!(!state.tape.open);
+    assert!(state.tape.pending_discard_on_start);
     // The start confirmation lands on the closed overlay: the deferred
     // discard fires now and the flag is consumed.
     let fx = update_with_effects(
@@ -846,7 +839,7 @@ fn closing_during_start_defers_the_discard_until_the_start_confirms() {
             discard: true
         })]
     );
-    assert!(!state.meeting.pending_discard_on_start);
+    assert!(!state.tape.pending_discard_on_start);
 }
 
 #[test]
@@ -859,8 +852,8 @@ fn handshakes_never_look_live_to_the_save_discard_marker_gates() {
         &mut state,
         AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
-    state.meeting.body = "[00:02] keep\n".to_owned();
+    assert_eq!(state.tape.phase, TapePhase::Starting);
+    state.tape.body = "[00:02] keep\n".to_owned();
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
@@ -884,8 +877,8 @@ fn handshakes_never_look_live_to_the_save_discard_marker_gates() {
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
     assert!(fx.is_empty());
-    assert_eq!(state.meeting.phase, MeetingPhase::Starting);
-    assert_eq!(state.meeting.body, "[00:02] keep\n");
+    assert_eq!(state.tape.phase, TapePhase::Starting);
+    assert_eq!(state.tape.body, "[00:02] keep\n");
 
     // Stopping: the stop is already in flight — nothing re-fires a stop,
     // arms a discard, or drops a stray marker until the commit lands.
@@ -894,7 +887,7 @@ fn handshakes_never_look_live_to_the_save_discard_marker_gates() {
         &mut stopping,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
     );
-    assert_eq!(stopping.meeting.phase, MeetingPhase::Stopping);
+    assert_eq!(stopping.tape.phase, TapePhase::Stopping);
     let fx = update_with_effects(
         &mut stopping,
         AppMessage::Capture(CaptureMessage::SaveMeetingRecording),
@@ -915,7 +908,7 @@ fn handshakes_never_look_live_to_the_save_discard_marker_gates() {
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
     assert!(fx.is_empty());
-    assert_eq!(stopping.meeting.phase, MeetingPhase::Stopping);
+    assert_eq!(stopping.tape.phase, TapePhase::Stopping);
 }
 
 #[test]
@@ -935,19 +928,19 @@ fn stopping_makes_the_close_paths_no_ops_until_the_commit() {
             discard: false
         })]
     );
-    assert_eq!(state.meeting.phase, MeetingPhase::Stopping);
+    assert_eq!(state.tape.phase, TapePhase::Stopping);
     // Esc and the header × are no-ops while the stop is in flight: the
     // markers/title survive until `MeetingRecordingStopped` commits.
     let fx = update_with_effects(&mut state, AppMessage::CloseOverlay);
     assert!(fx.is_empty(), "Esc during stopping is a no-op");
-    assert!(state.meeting.open);
+    assert!(state.tape.open);
     let fx = update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::CloseMeetingRecorder),
     );
     assert!(fx.is_empty(), "the header close during stopping is a no-op");
-    assert_eq!(state.meeting.title, "Standup");
-    assert_eq!(state.meeting.body, "[00:12] kickoff\n");
+    assert_eq!(state.tape.title, "Standup");
+    assert_eq!(state.tape.body, "[00:12] kickoff\n");
     // The commit closes the overlay for real and creates the tape capture.
     update_with_effects(
         &mut state,
@@ -959,8 +952,8 @@ fn stopping_makes_the_close_paths_no_ops_until_the_commit() {
             discard: false,
         }),
     );
-    assert!(!state.meeting.open);
-    assert_eq!(state.meeting, MeetingState::default());
+    assert!(!state.tape.open);
+    assert_eq!(state.tape, TapeState::default());
     let capture = state.captures.last().expect("tape capture created");
     assert_eq!(capture.title, "Standup");
 }
@@ -978,7 +971,7 @@ fn start_failure_pins_an_error_toast_and_resets_the_session() {
             "no input device".to_owned(),
         ))),
     );
-    assert_eq!(state.meeting, MeetingState::default());
+    assert_eq!(state.tape, TapeState::default());
     let toast = state.toast.expect("the start failure pins an error toast");
     assert_eq!(toast.text, "Tape recording failed: no input device");
     assert_eq!(toast.tone, ToastTone::Error);
@@ -988,20 +981,20 @@ fn start_failure_pins_an_error_toast_and_resets_the_session() {
 #[test]
 fn duplicate_marker_while_paused_is_ignored() {
     let mut state = boot();
-    state.meeting.open = true;
-    state.meeting.phase = MeetingPhase::Paused;
-    state.meeting.elapsed_ms = 9_000;
-    state.meeting.body.clear();
+    state.tape.open = true;
+    state.tape.phase = TapePhase::Paused;
+    state.tape.elapsed_ms = 9_000;
+    state.tape.body.clear();
 
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
     );
-    assert_eq!(state.meeting.body, "[00:09]");
-    assert!(state.meeting.marker_pulse_started.is_some());
+    assert_eq!(state.tape.body, "[00:09]");
+    assert!(state.tape.marker_pulse_started.is_some());
 
     let earlier_pulse = std::time::Instant::now() - std::time::Duration::from_millis(250);
-    state.meeting.marker_pulse_started = Some(earlier_pulse);
+    state.tape.marker_pulse_started = Some(earlier_pulse);
 
     update_with_effects(
         &mut state,
@@ -1011,7 +1004,7 @@ fn duplicate_marker_while_paused_is_ignored() {
         &mut state,
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
-    state.meeting.elapsed_ms = 9_400;
+    state.tape.elapsed_ms = 9_400;
     update_with_effects(
         &mut state,
         AppMessage::Capture(CaptureMessage::AddMeetingMarker),
@@ -1021,6 +1014,6 @@ fn duplicate_marker_while_paused_is_ignored() {
         AppMessage::Capture(CaptureMessage::TapeModeHotkey),
     );
 
-    assert_eq!(state.meeting.body, "[00:09]");
-    assert_eq!(state.meeting.marker_pulse_started, Some(earlier_pulse));
+    assert_eq!(state.tape.body, "[00:09]");
+    assert_eq!(state.tape.marker_pulse_started, Some(earlier_pulse));
 }

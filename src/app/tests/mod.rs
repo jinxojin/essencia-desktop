@@ -589,7 +589,7 @@ fn navigate_back_and_forward_walk_views_settings_and_captures() {
     update(&mut state, AppMessage::SelectNav(WorkspaceView::Settings));
     update(
         &mut state,
-        AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi)),
+        AppMessage::SelectSettingsTab(Some(SettingsTab::LocalModels)),
     );
 
     // Back -> Settings root
@@ -624,7 +624,7 @@ fn navigate_back_and_forward_walk_views_settings_and_captures() {
     assert_eq!(state.view, WorkspaceView::Settings);
     assert_eq!(state.settings_tab, None);
     let fx = update_with_effects(&mut state, AppMessage::NavigateForward);
-    assert_eq!(state.settings_tab, Some(SettingsTab::LocalAi));
+    assert_eq!(state.settings_tab, Some(SettingsTab::LocalModels));
     assert!(fx.iter().any(|effect| matches!(
         effect,
         AppEffect::Ai(AiEffect::AiRefreshManagedStatus { .. })

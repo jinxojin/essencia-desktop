@@ -72,7 +72,7 @@ fn on_enter_settings_tab(
     tab: Option<SettingsTab>,
     effects: &mut Vec<AppEffect>,
 ) {
-    if tab == Some(SettingsTab::LocalAi) && state.managed_ai.managed_ai_status.is_none() {
+    if tab == Some(SettingsTab::LocalModels) && state.managed_ai.managed_ai_status.is_none() {
         effects.push(AppEffect::Ai(AiEffect::AiRefreshManagedStatus {
             config: Box::new(state.managed_ai.config.clone()),
         }));
@@ -174,7 +174,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
     let mut effects = Vec::new();
     match message {
         AppMessage::Capture(message) => {
-            if tape::is_meeting_message(&message) {
+            if tape::is_tape_message(&message) {
                 return tape::update(state, message);
             }
             return captures::update(state, message);
@@ -840,7 +840,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
             }
             state.search_overlay.search_selected_index = 0;
             state.quick_capture_field = QuickCaptureField::Title;
-            if state.meeting.open {
+            if state.tape.open {
                 // Top Esc tier: the Meeting overlay floats above every
                 // other overlay. A start or stop handshake is never raced
                 // by the close: `Starting` defers the discard until
@@ -849,18 +849,18 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 // recording past the 5 s threshold is never silently
                 // discarded — the close is ignored and the user must Save
                 // or Discard explicitly.
-                if state.meeting.phase == MeetingPhase::Starting {
-                    state.meeting.reset();
-                    state.meeting.pending_discard_on_start = true;
+                if state.tape.phase == TapePhase::Starting {
+                    state.tape.reset();
+                    state.tape.pending_discard_on_start = true;
                     debug!("Esc during start deferred the discard");
                     return effects;
                 }
-                if state.meeting.phase == MeetingPhase::Stopping {
+                if state.tape.phase == TapePhase::Stopping {
                     debug!("Esc ignored while stopping");
                     return effects;
                 }
-                if state.meeting.recording_active() {
-                    if state.meeting.elapsed_ms > tape::MEETING_ESC_DISCARD_THRESHOLD_MS {
+                if state.tape.recording_active() {
+                    if state.tape.elapsed_ms > tape::TAPE_ESC_DISCARD_THRESHOLD_MS {
                         debug!("meeting close ignored: active recording protected");
                         return effects;
                     }
@@ -868,7 +868,7 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                         discard: true,
                     }));
                 }
-                state.meeting.reset();
+                state.tape.reset();
                 debug!("meeting overlay closed via Esc");
             } else if state.context_menu.is_some() {
                 // Top Esc tier: a right-click context menu floats above every

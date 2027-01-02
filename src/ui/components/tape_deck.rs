@@ -6,7 +6,7 @@
 //! Twin pack-aware 48px reels (a strictly 3-primitive Minimal Ring for
 //! Classic, a 14+3+1 Dot Matrix ring for Dot Matrix) turn at 26 RPM supply
 //! / 1.12x take-up — the angles are state-driven reel inertia from
-//! [`crate::app::MeetingState::step_tape_reels`], so a pause coasts them to
+//! [`crate::app::TapeState::step_tape_reels`], so a pause coasts them to
 //! rest and a resume spins back up from the live velocity. The centered
 //! `[Play/Pause]` + tabular-mono `MM:SS` transport and the 12-square RMS
 //! meter sit above the Essential Yellow cue bridge linking the reel inner

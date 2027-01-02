@@ -86,7 +86,7 @@ pub use export::{
 };
 pub use media::{
     AudioPlaybackTelemetry, AudioPlayerHandle, ClipboardMediaPayload, ClipboardProbePayload,
-    CustomPathFilter, MeetingRecorderHandle, RecordedVoiceData, VoiceRecorderHandle,
+    CustomPathFilter, RecordedVoiceData, TapeRecorderHandle, VoiceRecorderHandle,
     capture_screen_file, open_external_url, open_voice_player, open_voice_player_at,
     pick_backup_file, pick_custom_path_file, pick_recovery_key_file, pick_recovery_save_file,
     probe_clipboard, probe_clipboard_text, read_clipboard_media,

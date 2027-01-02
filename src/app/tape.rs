@@ -24,11 +24,11 @@ pub const TAPE_VELOCITY_EPSILON: f32 = 0.001;
 /// Wall-clock window of the marker glow envelope (ms): the deck keeps
 /// animation frames alive while a marker pulse is inside it (50ms attack
 /// + 750ms exit — [`crate::ui::components::tape_deck`] mirrors the curve).
-pub const MEETING_MARKER_PULSE_MS: u64 = 800;
+pub const TAPE_MARKER_PULSE_MS: u64 = 800;
 
 /// Recorder phase of a Tape Mode session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MeetingPhase {
+pub enum TapePhase {
     /// Overlay idle: nothing is recording.
     #[default]
     Idle,
@@ -49,11 +49,11 @@ pub enum MeetingPhase {
 
 /// Full Tape Mode overlay session state (lives on [`super::AppState`]).
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct MeetingState {
+pub struct TapeState {
     /// Overlay is mounted above the workspace.
     pub open: bool,
     /// Recorder phase (drives the meter, buttons, and Esc guard).
-    pub phase: MeetingPhase,
+    pub phase: TapePhase,
     /// Sample-counted elapsed duration in ms, polled from the runtime.
     pub elapsed_ms: u64,
     /// Live input RMS level `0.0..=1.0` for the meter, polled per frame.
@@ -77,7 +77,7 @@ pub struct MeetingState {
     /// persists across sessions.
     pub confirm_discard: bool,
     /// A close landed while the recorder start handshake was in flight
-    /// ([`MeetingPhase::Starting`]): the draft discard is deferred until
+    /// ([`TapePhase::Starting`]): the draft discard is deferred until
     /// `MeetingRecordingStarted(Ok(()))` arrives, because a stop emitted
     /// now would race the start. Consumed by the Started handler; cleared
     /// by `reset()`.
@@ -87,10 +87,10 @@ pub struct MeetingState {
     /// 750ms-exit Essential Yellow envelope runs on wall time even while
     /// the take is paused (the elapsed clock freezes). Cleared by every
     /// `reset()`; the frame gate keeps rendering while the pulse is
-    /// inside its [`MEETING_MARKER_PULSE_MS`] window.
+    /// inside its [`TAPE_MARKER_PULSE_MS`] window.
     pub marker_pulse_started: Option<std::time::Instant>,
     /// Supply-reel rotation in degrees (clockwise), advanced per frame by
-    /// [`MeetingState::step_tape_reels`] — wraps at 360, freezes at rest.
+    /// [`TapeState::step_tape_reels`] — wraps at 360, freezes at rest.
     pub left_angle_deg: f32,
     /// Take-up-reel rotation in degrees: every step adds exactly
     /// [`TAPE_TAKEUP_MULTIPLIER`] times the supply step (asymmetric lock).
@@ -111,14 +111,14 @@ pub struct MeetingState {
     pub reel_ramp_from: f32,
 }
 
-impl MeetingState {
+impl TapeState {
     /// `true` while a take is live (recording or paused) — the Esc guard
     /// and the marker hotkeys gate on this. The start/stop handshakes
     /// (`Starting`/`Stopping`) are NOT live: no marker may land and no
     /// stop may be emitted while a stream is still being built or torn
     /// down.
     pub fn recording_active(&self) -> bool {
-        matches!(self.phase, MeetingPhase::Recording | MeetingPhase::Paused)
+        matches!(self.phase, TapePhase::Recording | TapePhase::Paused)
     }
 
     /// Reset to a fresh idle session (close/discard paths).
@@ -128,8 +128,8 @@ impl MeetingState {
 
     /// Re-anchor the reel inertia ramp from the live velocity (the mobile
     /// `LaunchedEffect(recording, ...)` restart): the next
-    /// [`MeetingState::step_tape_reels`] call captures the current
-    /// [`MeetingState::reel_velocity`] as the ramp start, so an interrupted
+    /// [`TapeState::step_tape_reels`] call captures the current
+    /// [`TapeState::reel_velocity`] as the ramp start, so an interrupted
     /// spin-up/coast eases on instead of snapping. The frame stamp is
     /// dropped with it — a ramp resumed after the overlay idled (frames
     /// released, stamp stale) computes a zero dt on its first frame
@@ -174,15 +174,15 @@ impl MeetingState {
     /// `true` exactly while the deck needs animation frames: a recording
     /// is live (spin-up + meter), the reels are still coasting above
     /// [`TAPE_VELOCITY_EPSILON`], or a marker glow pulse is inside its
-    /// [`MEETING_MARKER_PULSE_MS`] window (the pulse outlives a pause —
+    /// [`TAPE_MARKER_PULSE_MS`] window (the pulse outlives a pause —
     /// it runs on wall time). The shell gates `frames()` and the reel
     /// tick on this, so a settled overlay releases the frame stream.
     pub fn needs_animation_frame(&self) -> bool {
-        self.phase == MeetingPhase::Recording
+        self.phase == TapePhase::Recording
             || self.reel_velocity > TAPE_VELOCITY_EPSILON
             || self
                 .marker_pulse_started
-                .is_some_and(|start| start.elapsed().as_millis() < MEETING_MARKER_PULSE_MS as u128)
+                .is_some_and(|start| start.elapsed().as_millis() < TAPE_MARKER_PULSE_MS as u128)
     }
 }
 
@@ -335,20 +335,20 @@ mod tests {
 
     #[test]
     fn recording_active_gates_the_escalation_and_hotkeys() {
-        let mut state = MeetingState::default();
+        let mut state = TapeState::default();
         assert!(!state.recording_active());
-        state.phase = MeetingPhase::Recording;
+        state.phase = TapePhase::Recording;
         assert!(state.recording_active());
-        state.phase = MeetingPhase::Paused;
+        state.phase = TapePhase::Paused;
         assert!(state.recording_active());
         // The start/stop handshakes are never "live": no marker, stop, or
         // escalation may fire while a stream is being built or torn down.
-        state.phase = MeetingPhase::Starting;
+        state.phase = TapePhase::Starting;
         assert!(!state.recording_active());
-        state.phase = MeetingPhase::Stopping;
+        state.phase = TapePhase::Stopping;
         assert!(!state.recording_active());
         state.reset();
         assert!(!state.recording_active());
-        assert_eq!(state, MeetingState::default());
+        assert_eq!(state, TapeState::default());
     }
 }

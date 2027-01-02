@@ -517,13 +517,13 @@ pub fn should_request_frames(shell: &ShellState) -> bool {
 /// while live telemetry stays honest (ADR-0111 parity).
 pub fn should_poll_live_timer(shell: &ShellState) -> bool {
     shell.app.reduced_motion
-        && (shell.app.meeting.recording_active() || shell.app.live_ai_progress.is_some())
+        && (shell.app.tape.recording_active() || shell.app.live_ai_progress.is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::MeetingPhase;
+    use crate::app::TapePhase;
     use crate::ui::LaunchOptions;
 
     /// Reduced motion + no live telemetry → the slow 200 ms timer stays
@@ -536,7 +536,7 @@ mod tests {
 
         // Full motion: the frame stream drives telemetry instead.
         let mut full = ShellState::new(LaunchOptions::default().boot());
-        full.app.meeting.phase = MeetingPhase::Recording;
+        full.app.tape.phase = TapePhase::Recording;
         assert!(!should_poll_live_timer(&full));
     }
 
@@ -547,15 +547,15 @@ mod tests {
         let mut shell = ShellState::new(LaunchOptions::default().boot());
         shell.app.reduced_motion = true;
 
-        shell.app.meeting.phase = MeetingPhase::Recording;
+        shell.app.tape.phase = TapePhase::Recording;
         assert!(should_poll_live_timer(&shell));
 
         // Paused sessions still gate the Esc guard as active, so the slow
         // timer stays armed (the pill shows frozen telemetry).
-        shell.app.meeting.phase = MeetingPhase::Paused;
+        shell.app.tape.phase = TapePhase::Paused;
         assert!(should_poll_live_timer(&shell));
 
-        shell.app.meeting.phase = MeetingPhase::Idle;
+        shell.app.tape.phase = TapePhase::Idle;
         assert!(!should_poll_live_timer(&shell));
 
         shell.app.live_ai_progress = Some(("map".to_owned(), 2, 5));

@@ -115,11 +115,11 @@ pub async fn capture_screen_file(stem: &str) -> Result<String, String> {
 /// [`Self::rms_level`] / [`Self::elapsed_ms`] for the live meter, then
 /// finish with [`Self::stop`] (keep + final header flush) or
 /// [`Self::discard`] (delete the draft).
-pub struct MeetingRecorderHandle {
+pub struct TapeRecorderHandle {
     recorder: audio::StreamingAudioRecorder,
 }
 
-impl MeetingRecorderHandle {
+impl TapeRecorderHandle {
     /// Open the default input device; the WAV draft is written to
     /// `<media dir>/{stem}.wav` immediately (header sizes flush every 5 s).
     pub fn start(stem: &str) -> Result<Self, String> {

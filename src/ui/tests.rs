@@ -1832,8 +1832,8 @@ fn overlay_close_predicate_follows_both_modal_dialogs() {
 fn settings_tab_flag_parses_all_tabs_and_selects_settings_view() {
     let cases = [
         ("appearance", SettingsTab::Appearance),
-        ("local-ai", SettingsTab::LocalAi),
-        ("local-models", SettingsTab::LocalAi),
+        ("local-ai", SettingsTab::LocalModels),
+        ("local-models", SettingsTab::LocalModels),
         ("hotkeys", SettingsTab::Hotkeys),
         ("storage", SettingsTab::Storage),
         ("peer-sync", SettingsTab::PeerSync),

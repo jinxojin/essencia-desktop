@@ -488,7 +488,7 @@ mod tests {
             shell.app.hotkey_rebind.rebinding_hotkey, None,
             "a save exits capture mode"
         );
-        assert!(!shell.app.meeting.open, "the tape deck never opened");
+        assert!(!shell.app.tape.open, "the tape deck never opened");
 
         // Global rebind capture outranks live dispatch: Ctrl+M routes
         // through CommitGlobalHotkeyRebind and is rejected (Ctrl-bearing),
@@ -514,7 +514,7 @@ mod tests {
                 .is_some(),
             "the rejection copy pins on the row"
         );
-        assert!(!global.app.meeting.open, "the tape deck never opened");
+        assert!(!global.app.tape.open, "the tape deck never opened");
 
         // Unbound Ctrl+M outside any rebind: the candidate routes through
         // the shell, which dispatches the tape hotkey — the deck opens.
@@ -532,8 +532,8 @@ mod tests {
             )
             .expect("Ctrl+M candidate"),
         );
-        assert!(shell.app.meeting.open);
-        assert_eq!(shell.app.meeting.phase, crate::app::MeetingPhase::Starting);
+        assert!(shell.app.tape.open);
+        assert_eq!(shell.app.tape.phase, crate::app::TapePhase::Starting);
     }
 
     #[test]

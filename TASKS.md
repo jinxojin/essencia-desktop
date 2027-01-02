@@ -320,11 +320,11 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
 - [x] Clickable `Add marker` Secondary button beside the muted `M` /
   `Ctrl+M` hint in `src/ui/views/meeting_recorder.rs` (inert while no take
   is live; dispatches `AddMeetingMarker`).
-- [x] Signal Red pill restricted strictly to `MeetingPhase::Recording`;
+- [x] Signal Red pill restricted strictly to `TapePhase::Recording`;
   idle READY / PAUSED render the new `styles::muted_pill_style`
   (`surface_elevated` fill + `text_secondary` ink).
 - [x] Two-step inline Discard confirm for takes > 5 s
-  (`MeetingState::confirm_discard` + `CancelMeetingDiscard`; armed confirm
+  (`TapeState::confirm_discard` + `CancelMeetingDiscard`; armed confirm
   cleared by Save, Resume, Cancel, and every reset) + unit tests in
   `src/app/tests/meeting.rs`.
 - [x] Mobile parity follow-up — recorded in
@@ -381,7 +381,7 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `svg::Handle::from_memory` — zero new crates, no `iced/canvas`), the
   always-visible MARKERS card (count + slot-0 `[+]` + read-only pills),
   and the retired middle row leaving Save (Execute) + guarded Discard
-  (Ghost). `MeetingState::cue_pulse_started` stamps the wall-clock pulse;
+  (Ghost). `TapeState::cue_pulse_started` stamps the wall-clock pulse;
   `is_active_pulse` arms the frame stream for live tape sessions.
 - [x] Slice 1 parity nit-picks (2026-12-29, mirrors the mobile
   `docs/DESIGN_SYNC.md` Tape Mode row update + the mobile `TASKS.md`
@@ -434,24 +434,46 @@ Shared-contract status against the sibling checkout, per `AGENTS.md` rule 11:
   `docs/assets/screen-inspector.png` shows an image capture whose layout
   is unchanged, so no retake needed.
 
-## v0.8.1 — Deferred symbol identity cleanup (files renamed 2026-12-31)
+## v0.8.1 — Symbol identity cleanup (files renamed 2026-12-31; symbols cleaned up)
 
 The Safe File & Asset Identity Rename handout renamed files/modules and icons
 with zero behavioral change: `brain` → `engine` (icon SVGs + `UiIcon::Engine`),
 `services::ai_meeting` → `ai_tape`, `app::meeting` / `app::handlers::meeting` /
 `app::tests::meeting` → `tape`, `views::meeting_recorder` → `tape_recorder`,
 `settings::local_ai` → `local_models` (tests follow as `local_models_tests`).
-Symbol-level identity cleanup is deferred to v0.8.1 and intentionally NOT
-renamed here: `MEETING_TAG`, `MEETING_SINGLE_PASS_CHARS`,
-`MEETING_ESC_DISCARD_THRESHOLD_MS`, `MEETING_MARKER_PULSE_MS`,
-`is_meeting_message`, `assemble_meeting_summary`, `MeetingState`,
-`MeetingPhase`, `TapeKind::Meeting`, `EntityKind::SpaceEvent`,
-`SettingsTab::LocalAi`, `LocalAiSection`, `local_ai_section()`, the
-`AppState.meeting` / `meeting_recorder` fields, `MeetingRecorderHandle`, the
-`meeting_ami_*` bench fixtures, the `local_ai_stamp` /
-`unreachable_local_ai_*` / `smoke_local_ai_*` test names, and the stale
-`crate::services::ai_meeting` doc reference in the pinned
-`src/integrations/ai/llm.rs` (zero-diff file).
+
+Symbol-level identity cleanup (zero behavior change) renamed:
+- `MEETING_TAG` → `LEGACY_MEETING_TAG` (keeping `= "meeting"` read-compat)
+- `MEETING_SINGLE_PASS_CHARS` → `TAPE_SINGLE_PASS_CHARS`,
+  `MEETING_CHUNK_OVERLAP_CHARS` → `TAPE_CHUNK_OVERLAP_CHARS`,
+  `MEETING_ESC_DISCARD_THRESHOLD_MS` → `TAPE_ESC_DISCARD_THRESHOLD_MS`,
+  `MEETING_MARKER_PULSE_MS` → `TAPE_MARKER_PULSE_MS`
+- `is_meeting_message` → `is_tape_message`,
+  `assemble_meeting_summary` → `assemble_tape_summary`
+- `MeetingState` → `TapeState`, `MeetingPhase` → `TapePhase`,
+  `MeetingRecorderHandle` → `TapeRecorderHandle`
+- `AppState.meeting` → `AppState.tape`,
+  `AiRuntime.meeting_recorder` → `AiRuntime.tape_recorder`
+- `SettingsTab::LocalAi` → `SettingsTab::LocalModels`,
+  `LocalAiSection` → `LocalModelsSection`,
+  `AiMessage::ToggleLocalAiSection` → `AiMessage::ToggleLocalModelsSection`,
+  `local_ai_section()` → `local_models_section()`
+- Test names:
+  `unreachable_local_ai_falls_back_and_keeps_the_screenshot` →
+  `unreachable_local_models_falls_back_and_keeps_the_screenshot`,
+  `smoke_local_ai_quality_4b_preset_custom_spaces_and_reasoning_persistence` →
+  `smoke_local_models_quality_4b_preset_custom_spaces_and_reasoning_persistence`
+
+Intentionally left untouched:
+- `src/integrations/ai/llm.rs` frozen prompts and its stale
+  `crate::services::ai_meeting` doc reference (zero-diff file)
+- `local_ai_stamp` local-peer stamp helper (`src/services/peer_sync.rs`) and
+  `stale_ai_enrichment_never_clobbers_newer_local_ai` test (means local peer's
+  AI stamp, not "Local AI")
+- `meeting_ami_es2004a` / `meeting_ami_es2004c` (`TapeKind::Meeting` corpus IDs)
+- `TapeKind::Meeting` and `EntityKind::SpaceEvent`
+- CLI `--settings-tab local-ai` alias (`"local-ai" | "local-models" =>
+  Some(SettingsTab::LocalModels)` in `src/ui/launch.rs`)
 
 ### v0.8.1 — Pre-existing observation: diarized non-speech speaker labels (2027-01-02)
 

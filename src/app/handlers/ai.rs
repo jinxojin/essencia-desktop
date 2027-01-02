@@ -164,7 +164,7 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             // A Tape that fell back keeps its transcript + markers, but the
             // user deserves a calm, honest heads-up instead of a silent
             // status change. Only tape/meeting-tagged captures or long
-            // (> MEETING_SINGLE_PASS_CHARS) transcripts raise the Tape
+            // (> TAPE_SINGLE_PASS_CHARS) transcripts raise the Tape
             // fallback toast so short Quick Capture voice memos stay quiet.
             let is_tape = capture
                 .tags
@@ -173,7 +173,7 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             let tape_fallback = capture.ai_status == "fallback"
                 && (is_tape
                     || capture.transcript.as_deref().is_some_and(|text| {
-                        text.chars().count() > crate::services::ai_tape::MEETING_SINGLE_PASS_CHARS
+                        text.chars().count() > crate::services::ai_tape::TAPE_SINGLE_PASS_CHARS
                     }));
             // One guarded transaction commits the enriched capture AND its
             // tasks together; a deleted/trashed row rejects the whole write.
@@ -401,25 +401,25 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             // configuration or dispatch an effect.
             state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
         }
-        AiMessage::ToggleLocalAiSection(section) => {
+        AiMessage::ToggleLocalModelsSection(section) => {
             // View-only disclosure: flipping one section must never affect
             // sibling sections, the managed configuration, or dispatch an effect.
             match section {
-                LocalAiSection::TextPicker => {
+                LocalModelsSection::TextPicker => {
                     state.managed_ai.text_picker_expanded = !state.managed_ai.text_picker_expanded;
                 }
-                LocalAiSection::SpeechPicker => {
+                LocalModelsSection::SpeechPicker => {
                     state.managed_ai.speech_picker_expanded =
                         !state.managed_ai.speech_picker_expanded;
                 }
-                LocalAiSection::SpeakerPicker => {
+                LocalModelsSection::SpeakerPicker => {
                     state.managed_ai.speaker_picker_expanded =
                         !state.managed_ai.speaker_picker_expanded;
                 }
-                LocalAiSection::DiagnosticsDetails => {
+                LocalModelsSection::DiagnosticsDetails => {
                     state.managed_ai.ai_advanced_expanded = !state.managed_ai.ai_advanced_expanded;
                 }
-                LocalAiSection::ManageFiles => {
+                LocalModelsSection::ManageFiles => {
                     state.managed_ai.manage_files_expanded =
                         !state.managed_ai.manage_files_expanded;
                 }

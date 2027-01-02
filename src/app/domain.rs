@@ -51,7 +51,7 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     /// Hardware probe, curated local model presets, and compute offload.
-    LocalAi,
+    LocalModels,
     /// Desktop Essential Key and workspace shortcut reference.
     Hotkeys,
     /// Default tape type override and live saved voice profiles (ADR-0011).
@@ -91,7 +91,7 @@ impl SettingsTab {
     /// Ordered list of all Settings sub-menu tabs.
     pub const ALL: [Self; 7] = [
         Self::Appearance,
-        Self::LocalAi,
+        Self::LocalModels,
         Self::Hotkeys,
         Self::Tape,
         Self::Storage,
@@ -103,7 +103,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::LocalAi => "Local Models",
+            Self::LocalModels => "Local Models",
             Self::Hotkeys => "Capture",
             Self::Tape => "Tape",
             Self::Storage => "Storage",

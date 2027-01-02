@@ -41,7 +41,7 @@ platform (cross-cutting, imported by services only)
    mirror `design/TOKENS.toml`. **Never imports `database` or
    `integrations`** — UI != DB is the core boundary rule. Additions:
    - **Mobile drill-down Settings** — seven sub-menu tabs
-     (`SettingsTab::ALL`: Appearance, LocalAi, Hotkeys, Tape, Storage,
+     (`SettingsTab::ALL`: Appearance, LocalModels, Hotkeys, Tape, Storage,
      PeerSync, About) rendered one panel at a time with a back header,
      mirroring the mobile settings drill-down.
    - **Copyable error banners** — `copyable_error_banner` +

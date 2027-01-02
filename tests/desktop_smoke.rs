@@ -203,7 +203,7 @@ fn smoke_boot_renders_all_views_settings_tabs_and_themes() {
     ];
     let tabs = [
         SettingsTab::Appearance,
-        SettingsTab::LocalAi,
+        SettingsTab::LocalModels,
         SettingsTab::Hotkeys,
         SettingsTab::Storage,
         SettingsTab::PeerSync,
@@ -364,12 +364,14 @@ fn smoke_capture_lifecycle_tasks_collections_fts_and_reopen_persistence() {
 }
 
 #[test]
-fn smoke_local_ai_quality_4b_preset_custom_spaces_and_reasoning_persistence() {
+fn smoke_local_models_quality_4b_preset_custom_spaces_and_reasoning_persistence() {
     let ws = TempWorkspace::new("local_ai");
     let mut h = DesktopHarness::open(&ws.db_path());
 
     h.dispatch(AppMessage::SelectNav(WorkspaceView::Settings));
-    h.dispatch(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi)));
+    h.dispatch(AppMessage::SelectSettingsTab(Some(
+        SettingsTab::LocalModels,
+    )));
     h.dispatch(AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded));
     assert!(h.app.managed_ai.ai_advanced_expanded);
 
@@ -786,7 +788,9 @@ fn smoke_danger_confirmations_empty_trash_clear_workspace_and_preset_delete() {
     assert!(h.app.tasks.is_empty());
 
     // Preset delete confirmation can be requested and cancelled safely.
-    h.dispatch(AppMessage::SelectSettingsTab(Some(SettingsTab::LocalAi)));
+    h.dispatch(AppMessage::SelectSettingsTab(Some(
+        SettingsTab::LocalModels,
+    )));
     h.dispatch(AppMessage::Ai(AiMessage::AiDeletePresetRequested(
         ModelPreset::Lite,
     )));

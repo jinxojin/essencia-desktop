@@ -12,7 +12,7 @@
 //! and reports [`MotionState::is_animating`] so the shell can request
 //! `iced::window::frames()` only while something is moving (0% CPU settled).
 
-use crate::app::{AppState, MeetingPhase, SidebarMode, VoiceCaptureMode};
+use crate::app::{AppState, SidebarMode, TapePhase, VoiceCaptureMode};
 use crate::ui::theme::SpringToken;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -45,7 +45,7 @@ pub const PRESS_SCALE: f32 = 0.97;
 /// spring animation: a live voice recording (so `AiRuntime::live_voice_telemetry`
 /// polls RMS/elapsed per frame), an open Tape Mode overlay whose deck needs
 /// animation frames (recording spin-up, coast-to-stop inertia, or the
-/// marker-glow pulse window — [`crate::app::MeetingState::needs_animation_frame`],
+/// marker-glow pulse window — [`crate::app::TapeState::needs_animation_frame`],
 /// so the recorder polls `AiRuntime::live_meeting_telemetry` and the deck's
 /// reels, envelope, and level meter advance), an active inline voice
 /// memo playback (so `AiRuntime::live_audio_telemetry` advances the Detail
@@ -58,7 +58,7 @@ pub const PRESS_SCALE: f32 = 0.97;
 /// the frame subscription self-releases back to 0% idle CPU.
 pub fn is_active_pulse(state: &AppState) -> bool {
     state.quick_capture.voice_mode != VoiceCaptureMode::Idle
-        || (state.meeting.open && state.meeting.needs_animation_frame())
+        || (state.tape.open && state.tape.needs_animation_frame())
         || state.audio_playback.is_playing()
         || state.tape_ask.busy
         || state.managed_ai.ai_download_active.is_some()
@@ -70,20 +70,20 @@ pub fn is_active_pulse(state: &AppState) -> bool {
 }
 
 /// Advance the tape deck reel inertia one frame (v5 physics lock): the dt
-/// is the wall time since [`crate::app::MeetingState::last_anim_frame`],
+/// is the wall time since [`crate::app::TapeState::last_anim_frame`],
 /// clamped to [`MAX_FRAME_SECS`] like the spring solver, and the recording
 /// flag mirrors the phase. The shell only calls this while the frame stream
 /// is alive ([`is_active_pulse`] gates it on `needs_animation_frame`), so
 /// the reels spin up, coast to rest, and the tick exits cleanly at rest.
 pub fn tick_meeting_reels(state: &mut AppState, now: Instant) {
     let dt_s = state
-        .meeting
+        .tape
         .last_anim_frame
         .and_then(|last| now.checked_duration_since(last))
         .map(|dt| dt.as_secs_f32().min(MAX_FRAME_SECS))
         .unwrap_or(0.0);
-    let recording = state.meeting.phase == MeetingPhase::Recording;
-    state.meeting.step_tape_reels(dt_s, recording);
+    let recording = state.tape.phase == TapePhase::Recording;
+    state.tape.step_tape_reels(dt_s, recording);
 }
 
 /// Numerical integration substep (seconds). Semi-implicit Euler is stable for
@@ -1026,23 +1026,23 @@ mod tests {
         let mut state = crate::app::boot();
         // A closed overlay never pulses the frame stream.
         assert!(!is_active_pulse(&state));
-        state.meeting.open = true;
-        state.meeting.phase = MeetingPhase::Recording;
+        state.tape.open = true;
+        state.tape.phase = TapePhase::Recording;
         assert!(is_active_pulse(&state));
         let now = Instant::now();
         // First tick: no prior frame stamp → dt 0, the ramp anchors from rest.
         tick_meeting_reels(&mut state, now);
-        assert_eq!(state.meeting.left_angle_deg, 0.0);
+        assert_eq!(state.tape.left_angle_deg, 0.0);
         // A later tick steps both reels forward (the take-up faster).
         let later = now
             .checked_add(std::time::Duration::from_millis(16))
             .expect("monotonic clock has 16ms of headroom");
         tick_meeting_reels(&mut state, later);
-        assert!(state.meeting.left_angle_deg > 0.0);
-        assert!(state.meeting.right_angle_deg > state.meeting.left_angle_deg);
+        assert!(state.tape.left_angle_deg > 0.0);
+        assert!(state.tape.right_angle_deg > state.tape.left_angle_deg);
         // Paused at rest with no pulse: the gate releases (0% idle CPU).
-        state.meeting.phase = MeetingPhase::Paused;
-        state.meeting.reel_velocity = 0.0;
+        state.tape.phase = TapePhase::Paused;
+        state.tape.reel_velocity = 0.0;
         assert!(!is_active_pulse(&state));
     }
 

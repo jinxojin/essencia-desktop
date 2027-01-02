@@ -73,7 +73,7 @@ pub use reminders::{
 };
 pub use store_runtime::StoreRuntime;
 
-pub use tape::{MeetingPhase, MeetingState};
+pub use tape::{TapePhase, TapeState};
 // Managed-AI vocabulary re-exported for Layer 2: the Settings Hardware &
 // Model Manager (Milestone C3) dispatches preset/download messages whose
 // payloads are these service enums, without importing `crate::services`.
@@ -519,7 +519,7 @@ pub enum CaptureMessage {
     SaveMeetingRecording,
     /// Stop the tape recording and delete the draft (nothing is kept).
     /// Takes longer than 5 s arm a two-step confirmation first: the first
-    /// press only sets `MeetingState::confirm_discard`; a second press
+    /// press only sets `TapeState::confirm_discard`; a second press
     /// (Confirm discard) executes the drop.
     DiscardMeetingRecording,
     /// Cancel the armed two-step discard confirmation (inline Cancel next
@@ -623,7 +623,7 @@ pub enum AiMessage {
     ToggleAiAdvancedExpanded,
     /// Expand or collapse one independent section inside Settings → Local Models.
     /// Pure view state — no sibling change, no effect, nothing is persisted.
-    ToggleLocalAiSection(LocalAiSection),
+    ToggleLocalModelsSection(LocalModelsSection),
     /// User typed into one custom-AI path field: buffer the raw text as-is
     /// (spaces included) in the session-only draft map. View-only — never
     /// persists, never probes disk, emits no effects per keystroke.
@@ -2098,7 +2098,7 @@ pub struct HotkeyRebindState {
 
 /// Independent collapsible sections inside Settings → Local Models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalAiSection {
+pub enum LocalModelsSection {
     /// Text model preset picker dropdown.
     TextPicker,
     /// Speech model picker dropdown.
@@ -2465,7 +2465,7 @@ pub struct AppState {
     /// every other overlay and dismissed by Esc/backdrop/`×`.
     pub image_lightbox: Option<ImageLightboxState>,
     /// Tape Mode overlay session (mobile ADR-0111 parity).
-    pub meeting: MeetingState,
+    pub tape: TapeState,
     /// Live Local AI stage progress `(stage, completed, total)` mirrored
     /// from [`AiRuntime`] per frame while a job runs (inspector
     /// telemetry strip).
@@ -2668,7 +2668,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         backup: BackupState::default(),
         audio_playback: AudioPlaybackState::default(),
         image_lightbox: None,
-        meeting: MeetingState::default(),
+        tape: TapeState::default(),
         live_ai_progress: None,
         trashed_captures: Vec::new(),
         confirming_empty_trash: false,

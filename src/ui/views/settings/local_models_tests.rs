@@ -99,7 +99,7 @@ fn managed_snapshot_fixture() -> crate::app::ManagedAiSnapshot {
 fn settings_managed_mode_renders_hardware_download_progress_and_presets() {
     for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(theme);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         state.managed_ai.config = ManagedAiConfigData {
             mode: AiRuntimeMode::Managed,
             preset: ModelPreset::Balanced,
@@ -113,14 +113,14 @@ fn settings_managed_mode_renders_hardware_download_progress_and_presets() {
         state.managed_ai.ai_download_active = Some(("Qwen3.5-4B-Q4_K_M.gguf".to_owned(), 0.42));
         let _ = settings(&state);
         for section in [
-            LocalAiSection::TextPicker,
-            LocalAiSection::SpeechPicker,
-            LocalAiSection::DiagnosticsDetails,
-            LocalAiSection::ManageFiles,
+            LocalModelsSection::TextPicker,
+            LocalModelsSection::SpeechPicker,
+            LocalModelsSection::DiagnosticsDetails,
+            LocalModelsSection::ManageFiles,
         ] {
             update(
                 &mut state,
-                AppMessage::Ai(AiMessage::ToggleLocalAiSection(section)),
+                AppMessage::Ai(AiMessage::ToggleLocalModelsSection(section)),
             );
         }
         let _ = settings(&state);
@@ -211,7 +211,7 @@ fn settings_managed_mode_renders_hardware_download_progress_and_presets() {
 fn settings_external_mode_renders_endpoints_health_and_test_action() {
     for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(theme);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         let base = state.managed_ai.config.clone();
         update(
             &mut state,
@@ -269,7 +269,7 @@ fn preset_recommendation_badge_marks_only_the_probed_tier() {
 fn local_ai_sections_toggle_independently() {
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         assert!(!state.managed_ai.text_picker_expanded);
         assert!(!state.managed_ai.speech_picker_expanded);
         assert!(!state.managed_ai.ai_advanced_expanded);
@@ -277,7 +277,9 @@ fn local_ai_sections_toggle_independently() {
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::TextPicker,
+            )),
         );
         assert!(state.managed_ai.text_picker_expanded);
         assert!(!state.managed_ai.speech_picker_expanded);
@@ -286,14 +288,16 @@ fn local_ai_sections_toggle_independently() {
         let _ = settings(&state);
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::TextPicker)),
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::TextPicker,
+            )),
         );
         assert!(!state.managed_ai.text_picker_expanded);
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeechPicker,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::SpeechPicker,
             )),
         );
         assert!(!state.managed_ai.text_picker_expanded);
@@ -303,16 +307,16 @@ fn local_ai_sections_toggle_independently() {
         let _ = settings(&state);
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeechPicker,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::SpeechPicker,
             )),
         );
         assert!(!state.managed_ai.speech_picker_expanded);
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::DiagnosticsDetails,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::DiagnosticsDetails,
             )),
         );
         assert!(!state.managed_ai.text_picker_expanded);
@@ -322,15 +326,17 @@ fn local_ai_sections_toggle_independently() {
         let _ = settings(&state);
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::DiagnosticsDetails,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::DiagnosticsDetails,
             )),
         );
         assert!(!state.managed_ai.ai_advanced_expanded);
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::ManageFiles,
+            )),
         );
         assert!(!state.managed_ai.text_picker_expanded);
         assert!(!state.managed_ai.speech_picker_expanded);
@@ -339,7 +345,9 @@ fn local_ai_sections_toggle_independently() {
         let _ = settings(&state);
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::ManageFiles,
+            )),
         );
         assert!(!state.managed_ai.manage_files_expanded);
     }
@@ -349,15 +357,15 @@ fn local_ai_sections_toggle_independently() {
 fn engine_configuration_card_starts_collapsed_and_toggles_in_place() {
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         assert!(!state.managed_ai.ai_advanced_expanded);
         let config = state.managed_ai.config.clone();
         let _ = settings(&state);
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::DiagnosticsDetails,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::DiagnosticsDetails,
             )),
         );
         assert!(state.managed_ai.ai_advanced_expanded);
@@ -369,8 +377,8 @@ fn engine_configuration_card_starts_collapsed_and_toggles_in_place() {
 
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::DiagnosticsDetails,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::DiagnosticsDetails,
             )),
         );
         assert!(!state.managed_ai.ai_advanced_expanded);
@@ -427,7 +435,7 @@ fn reasoning_is_read_only_for_lite_and_editable_for_every_other_pack() {
 
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         update(
             &mut state,
             AppMessage::Ai(AiMessage::ToggleAiAdvancedExpanded),
@@ -603,8 +611,8 @@ fn manage_files_builtin_row_and_slot_copy_name_the_concrete_models() {
         .find("fn manage_files_card")
         .expect("manage_files_card present")
         ..source
-            .find("fn local_ai_section")
-            .expect("local_ai_section follows manage_files_card")];
+            .find("fn local_models_section")
+            .expect("local_models_section follows manage_files_card")];
     // The built-in speaker row is named after the concrete models, with the
     // SPEAKER · <size> · ONNX · license subtitle and matching delete banner.
     assert!(card.contains("\"Pyannote 3.0 + WeSpeaker\""));
@@ -654,7 +662,7 @@ fn settings_speaker_models_renders_custom_download_and_external_states() {
 
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
             snapshot: managed_snapshot_fixture(),
         });
@@ -665,8 +673,8 @@ fn settings_speaker_models_renders_custom_download_and_external_states() {
         state.diarization_download_active = Some(("Speaker models".to_owned(), 0.42));
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(
-                LocalAiSection::SpeakerPicker,
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::SpeakerPicker,
             )),
         );
         let _ = settings(&state);
@@ -707,7 +715,9 @@ fn settings_speaker_models_renders_custom_download_and_external_states() {
         let _ = settings(&state);
         update(
             &mut state,
-            AppMessage::Ai(AiMessage::ToggleLocalAiSection(LocalAiSection::ManageFiles)),
+            AppMessage::Ai(AiMessage::ToggleLocalModelsSection(
+                LocalModelsSection::ManageFiles,
+            )),
         );
         let _ = settings(&state);
 
@@ -787,8 +797,8 @@ fn manage_files_totals_and_external_group() {
     // Bottom corners) and External mode (own `Model files` group, Both).
     let source = include_str!("local_models.rs");
     let section = &source[source
-        .find("fn local_ai_section")
-        .expect("local_ai_section present")
+        .find("fn local_models_section")
+        .expect("local_models_section present")
         ..source.rfind("#[cfg(test)]").expect("test module anchor")];
     assert!(section.contains("\"Model files\""));
     assert!(section.contains("manage_files_card(state, adw::RowCorners::Both)"));
@@ -897,7 +907,7 @@ fn custom_model_paths_present_requires_model_and_optional_mmproj() {
 fn settings_custom_preset_renders_model_fields_and_status() {
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         let base = state.managed_ai.config.clone();
         update(
             &mut state,
@@ -972,7 +982,7 @@ fn settings_custom_path_drafts_type_spaces_and_apply_persists_once() {
     use crate::app::{AiEffect, AppEffect, update_with_effects};
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let mut state = boot_with_theme(mode);
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         update(
             &mut state,
             AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
@@ -1047,7 +1057,7 @@ fn settings_external_whisper_cli_path_buffers_draft_while_typing_and_applies_on_
                 },
             ))),
         );
-        state.settings_tab = Some(SettingsTab::LocalAi);
+        state.settings_tab = Some(SettingsTab::LocalModels);
         assert!(
             !state.managed_ai.ai_advanced_expanded,
             "External mode renders Whisper CLI path directly in Card 3 without expanding Details"

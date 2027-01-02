@@ -348,7 +348,7 @@ pub fn root_main_window_with_mascot<'a>(
     // Meeting Mode (ADR-0111 parity): the recorder overlay floats above
     // the modal layer while open. Its scrim never closes on backdrop
     // click — only Save, Discard, or the guarded Esc path ends a take.
-    let top: Element<'_, AppMessage> = if state.meeting.open {
+    let top: Element<'_, AppMessage> = if state.tape.open {
         stack![modal_layer, tape_recorder::meeting_overlay(state)].into()
     } else {
         modal_layer

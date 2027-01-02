@@ -32,10 +32,10 @@ use crate::services::ai::{is_capture_meta_task, normalize_capture_tags};
 
 /// Above this transcript length a capture is processed with Map-Reduce
 /// instead of one Stage 2 pass: a single prompt cannot hold a meeting.
-pub const MEETING_SINGLE_PASS_CHARS: usize = 2400;
+pub const TAPE_SINGLE_PASS_CHARS: usize = 2400;
 /// Characters of overlap carried between transcript chunks so a sentence
 /// cut at a chunk edge is still summarized with its context.
-pub const MEETING_CHUNK_OVERLAP_CHARS: usize = 300;
+pub const TAPE_CHUNK_OVERLAP_CHARS: usize = 300;
 /// Default local engine context window (tokens) when the config does not
 /// state one: `llama.cpp`'s usual default. 8192 → 9000-char Map budget.
 pub const DEFAULT_CTX_SIZE: u32 = 8192;
@@ -46,7 +46,7 @@ pub const TAPE_TAG: &str = "tape";
 /// Legacy spelling of the Tape Mode invariant tag (Phase 1 shipped
 /// `meeting`). Kept exported for read-compat helpers and tests: new
 /// captures always carry [`TAPE_TAG`]; [`is_tape_tag`] matches both.
-pub const MEETING_TAG: &str = "meeting";
+pub const LEGACY_MEETING_TAG: &str = "meeting";
 /// Total character budget for the classifier excerpt (trimmed, marker-
 /// agnostic); above it the excerpt is head + ellipsis + midpoint tail.
 const CLASSIFIER_EXCERPT_CHARS: usize = 1800;
@@ -71,7 +71,7 @@ const STITCH_MIN_WORDS_FUZZY: usize = 4;
 /// case-insensitive match on the canonical `tape` or the legacy `meeting`
 /// spelling (Tape Mode slice 1 read-compat).
 pub fn is_tape_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case(TAPE_TAG) || tag.eq_ignore_ascii_case(MEETING_TAG)
+    tag.eq_ignore_ascii_case(TAPE_TAG) || tag.eq_ignore_ascii_case(LEGACY_MEETING_TAG)
 }
 
 /// Parses one classifier `kind` value: case-insensitive match on the four
@@ -242,7 +242,7 @@ pub fn map_chunk_char_budget(n_ctx: u32) -> usize {
 /// Splits a transcript into chunks of at most `budget` characters, breaking
 /// at the finest boundary that fits: paragraph, then line, then sentence,
 /// then word, then character. Consecutive chunks carry
-/// [`MEETING_CHUNK_OVERLAP_CHARS`] characters of tail so the Map stage sees
+/// [`TAPE_CHUNK_OVERLAP_CHARS`] characters of tail so the Map stage sees
 /// the sentence it continues.
 pub fn split_transcript_chunks(text: &str, budget: usize) -> Vec<String> {
     let text = text.trim();
@@ -254,7 +254,7 @@ pub fn split_transcript_chunks(text: &str, budget: usize) -> Vec<String> {
     }
     // The carried tail is capped to the budget so a chunk — carry included
     // — never exceeds it.
-    let carry_chars = MEETING_CHUNK_OVERLAP_CHARS.min(budget);
+    let carry_chars = TAPE_CHUNK_OVERLAP_CHARS.min(budget);
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_chars = 0usize;
@@ -585,7 +585,7 @@ pub struct MeetingReduceNotes {
 pub fn tape_tags(model_tags: &[String]) -> Vec<String> {
     let mut tags = normalize_capture_tags(model_tags);
     tags.retain(|tag| {
-        !tag.eq_ignore_ascii_case(MEETING_TAG) && !tag.eq_ignore_ascii_case("meetings")
+        !tag.eq_ignore_ascii_case(LEGACY_MEETING_TAG) && !tag.eq_ignore_ascii_case("meetings")
     });
     match tags
         .iter()
@@ -612,7 +612,7 @@ pub fn meeting_tags(model_tags: &[String]) -> Vec<String> {
 
 /// Hard cap on Tape Mode extracted tasks after sanitization and dedup.
 pub const MAX_TAPE_TASKS: usize = 8;
-/// Per-section bullet caps inside [`assemble_meeting_summary`].
+/// Per-section bullet caps inside [`assemble_tape_summary`].
 const MAX_SUMMARY_KEY_POINTS: usize = 8;
 const MAX_SUMMARY_OPEN_ITEMS: usize = 5;
 const MAX_SUMMARY_HIGHLIGHTS: usize = 5;
@@ -829,7 +829,7 @@ pub fn normalize_tape_title(raw: &str) -> String {
     }
 }
 
-pub fn assemble_meeting_summary(
+pub fn assemble_tape_summary(
     kind: TapeKind,
     overview: &str,
     key_points: &[String],
@@ -1836,7 +1836,7 @@ mod tests {
     #[test]
     fn summary_omits_empty_sections() {
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Meeting,
                 "Overview.",
                 &["Ship Friday".to_owned()],
@@ -1846,7 +1846,7 @@ mod tests {
             "Overview.\n\nKey decisions:\n- Ship Friday"
         );
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Lecture,
                 "",
                 &["Photosynthesis".to_owned()],
@@ -1856,7 +1856,7 @@ mod tests {
             "Key concepts:\n- Photosynthesis"
         );
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Interview,
                 "",
                 &["Always ship".to_owned()],
@@ -1866,7 +1866,7 @@ mod tests {
             "Key answers:\n- Always ship"
         );
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::General,
                 "",
                 &["Mixed topics".to_owned()],
@@ -1876,15 +1876,15 @@ mod tests {
             "Key points:\n- Mixed topics"
         );
         assert_eq!(
-            assemble_meeting_summary(TapeKind::Meeting, "", &[], &[], &[]),
+            assemble_tape_summary(TapeKind::Meeting, "", &[], &[], &[]),
             ""
         );
         assert_eq!(
-            assemble_meeting_summary(TapeKind::Meeting, "", &[], &["Ask legal".to_owned()], &[]),
+            assemble_tape_summary(TapeKind::Meeting, "", &[], &["Ask legal".to_owned()], &[]),
             "Open items:\n- Ask legal"
         );
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Meeting,
                 "",
                 &[],
@@ -1901,7 +1901,7 @@ mod tests {
         // highlight is a punctuation/case variant): the repeats drop and
         // the Open items header vanishes entirely — no empty section.
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Meeting,
                 "Overview.",
                 &["Budget approved".to_owned()],
@@ -1913,7 +1913,7 @@ mod tests {
         // A section whose bullets are ALL duplicates of an earlier section
         // is omitted; a partially-deduped section keeps only its new bullet.
         assert_eq!(
-            assemble_meeting_summary(
+            assemble_tape_summary(
                 TapeKind::Lecture,
                 "",
                 &["Light drives the light reactions".to_owned()],
@@ -1929,7 +1929,7 @@ mod tests {
 
     #[test]
     fn summary_scrubs_marked_moments_and_inline_timestamps() {
-        let out = assemble_meeting_summary(
+        let out = assemble_tape_summary(
             TapeKind::Meeting,
             "Marked moments: [00:18], [00:54]. Budget passed ([00:50]).",
             &[
@@ -1971,7 +1971,7 @@ mod tests {
             "Highlight epsilon5".to_owned(),
             "Highlight epsilon6".to_owned(),
         ];
-        let out = assemble_meeting_summary(TapeKind::Meeting, "", &many_kp, &open, &highlights);
+        let out = assemble_tape_summary(TapeKind::Meeting, "", &many_kp, &open, &highlights);
         assert!(out.contains("Confirm warehouse lease renewal terms"));
         assert!(!out.contains("Finalize the budget allocation"));
         assert!(!out.contains("Finalize budget allocation with the finance team"));
@@ -1984,7 +1984,7 @@ mod tests {
 
     #[test]
     fn summary_strips_leaked_overview_field_labels() {
-        let out = assemble_meeting_summary(
+        let out = assemble_tape_summary(
             TapeKind::General,
             "Short summary of the call. Tags: phone, lease Tasks: call back",
             &["Replace kitchen faucet".to_owned()],
@@ -2397,7 +2397,7 @@ mod tests {
         let text = meeting_reduce_user_text("overview", &merged);
         assert!(text.contains("Tasks: Submit lab report (due: Thursday); Read chapter 3"));
 
-        let summary = assemble_meeting_summary(
+        let summary = assemble_tape_summary(
             TapeKind::Meeting,
             "Overview line.",
             &["Ship checkout config".to_owned()],

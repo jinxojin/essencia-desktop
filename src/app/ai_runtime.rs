@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 use crate::services::{
     AiConfig, AudioPlaybackTelemetry, AudioPlayerHandle, CapturePipeline, CapturePipelineInput,
     CaptureProcessor, ClipboardProbePayload, CustomPathFilter, LocalAiProcessor, ManagedAiConfig,
-    MeetingRecorderHandle, VoiceRecorderHandle, capture_screen_file, check_ai_health,
+    TapeRecorderHandle, VoiceRecorderHandle, capture_screen_file, check_ai_health,
     extract_cluster_voiceprint, extract_voiceprint, open_external_url, open_voice_player,
     open_voice_player_at, pick_backup_file, pick_custom_path_file, pick_recovery_key_file,
     pick_recovery_save_file, probe_clipboard, read_clipboard_media, wav_duration_secs,
@@ -46,7 +46,7 @@ pub struct AiRuntime {
     recorder: Arc<Mutex<Option<VoiceRecorderHandle>>>,
     /// Streaming Meeting Mode recorder (mobile ADR-0111 parity): one draft
     /// at a time, polled synchronously by [`AiRuntime::live_meeting_telemetry`].
-    meeting_recorder: Arc<Mutex<Option<MeetingRecorderHandle>>>,
+    tape_recorder: Arc<Mutex<Option<TapeRecorderHandle>>>,
     player: Arc<Mutex<Option<AudioPlayerHandle>>>,
     supervisor: crate::services::AiSupervisor,
     /// Cooperative-cancellation registry for in-flight Local AI jobs, keyed
@@ -99,7 +99,7 @@ impl AiRuntime {
     pub fn new() -> Self {
         Self {
             recorder: Arc::new(Mutex::new(None)),
-            meeting_recorder: Arc::new(Mutex::new(None)),
+            tape_recorder: Arc::new(Mutex::new(None)),
             player: Arc::new(Mutex::new(None)),
             supervisor: crate::services::AiSupervisor::new(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -112,7 +112,7 @@ impl AiRuntime {
     /// for the recorder overlay's meter/clock polling; `None` while nothing
     /// is recording or the slot lock is momentarily held.
     pub fn live_meeting_telemetry(&self) -> Option<(f32, u64, bool)> {
-        let guard = self.meeting_recorder.try_lock().ok()?;
+        let guard = self.tape_recorder.try_lock().ok()?;
         let handle = guard.as_ref()?;
         Some((handle.rms_level(), handle.elapsed_ms(), handle.is_paused()))
     }
@@ -387,7 +387,7 @@ impl AiRuntime {
                 None
             }
             CaptureEffect::MediaMeetingStart { stem } => {
-                let mut slot = self.meeting_recorder.lock().await;
+                let mut slot = self.tape_recorder.lock().await;
                 if slot.is_some() {
                     return Some(AppMessage::Capture(
                         CaptureMessage::MeetingRecordingStarted(Err(
@@ -396,7 +396,7 @@ impl AiRuntime {
                     ));
                 }
                 let started =
-                    tokio::task::spawn_blocking(move || MeetingRecorderHandle::start(&stem)).await;
+                    tokio::task::spawn_blocking(move || TapeRecorderHandle::start(&stem)).await;
                 match started {
                     Ok(Ok(handle)) => {
                         *slot = Some(handle);
@@ -416,19 +416,19 @@ impl AiRuntime {
                 }
             }
             CaptureEffect::MediaMeetingPause => {
-                if let Some(handle) = self.meeting_recorder.lock().await.as_ref() {
+                if let Some(handle) = self.tape_recorder.lock().await.as_ref() {
                     handle.pause();
                 }
                 None
             }
             CaptureEffect::MediaMeetingResume => {
-                if let Some(handle) = self.meeting_recorder.lock().await.as_ref() {
+                if let Some(handle) = self.tape_recorder.lock().await.as_ref() {
                     handle.resume();
                 }
                 None
             }
             CaptureEffect::MediaMeetingStop { discard } => {
-                let handle = self.meeting_recorder.lock().await.take();
+                let handle = self.tape_recorder.lock().await.take();
                 let Some(handle) = handle else {
                     return Some(AppMessage::Capture(
                         CaptureMessage::MeetingRecordingStopped {
