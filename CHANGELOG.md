@@ -4,6 +4,8 @@ All notable changes to Essencia Desktop are documented in this file.
 
 ## [Unreleased]
 
+## [v0.2.1] — 2027-01-02
+
 ### Features
 
 - **Inspector Reprocess split button & one-time override panel:** completed captures show calm monochrome `Secondary` **Reprocess** while incomplete or fallback captures keep **Process**; clicking `▾` toggles an inline override panel (Built-in vs External engine when configured, conditional re-transcribe audio, conditional Tape type) without mutating saved `ManagedAiConfig` (`59f75b3`).
