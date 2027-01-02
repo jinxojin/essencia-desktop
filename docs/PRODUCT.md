@@ -190,8 +190,8 @@ byte-compatible.
   screen discard and local AI processing.
 - **Tape Mode** (mobile ADR-0111 §9 parity) — the Library `Tape` filter
   pill (superscript count matches the canonical `tape` tag and the legacy
-  `meeting` read-compat spelling) and the `Record tape` chip — the latter
-  opens the recorder overlay: a single-line "Tape" header with the live
+  `meeting` read-compat spelling) and the trailing `New tape` header
+  action — the latter opens the recorder overlay: a single-line "Tape" header with the live
   Signal Red / muted status dot and compact ×, the EssenciaTapeDeck
   telemetry card (pack-aware 48px twin reels spinning on asymmetric reel
   inertia — 26 RPM supply / 1.12x take-up with 180ms spin-up and 250ms

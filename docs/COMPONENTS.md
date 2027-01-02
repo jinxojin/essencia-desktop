@@ -67,7 +67,9 @@ through to Spotlight Search prefilled with the tag; empty tag lists render
 nothing, not an empty panel. The Library kind-filter is a **horizontal
 scrollable pill strip**: the chip `Row` rides inside
 `scrollable(...).direction(Horizontal)` so pills stay single-line and never
-wrap or clip when the Inspector narrows the viewport.
+wrap or clip when the Inspector narrows the viewport. The strip holds filter
+pills only (`Note`, `Voice`, `Image`, `Web`, `Tape`); the `New tape` action
+lives in the trailing slot of the Library header bar.
 
 ## ToggleSwitch
 

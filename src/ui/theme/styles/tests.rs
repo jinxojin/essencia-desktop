@@ -613,6 +613,25 @@ fn execute_button_is_essential_yellow_across_all_modes() {
 }
 
 #[test]
+fn audio_seek_rail_uses_elapsed_yellow_and_remaining_surface_raised() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let theme = theme_for(mode);
+        let tokens = tokens_for(mode);
+        let style = audio_seek_style(mode)(&theme, iced::widget::slider::Status::Active);
+        assert_eq!(
+            style.rail.backgrounds.0,
+            Background::Color(hex(tokens.essential_yellow)),
+            "elapsed rail fill must be essential_yellow"
+        );
+        assert_eq!(
+            style.rail.backgrounds.1,
+            Background::Color(hex(tokens.surface_raised)),
+            "remaining rail fill must be surface_raised"
+        );
+    }
+}
+
+#[test]
 fn ai_badge_and_dot_styles_use_the_essential_yellow_tiers() {
     for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
         let theme = theme_for(mode);

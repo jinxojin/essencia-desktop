@@ -30,9 +30,9 @@ pub use controls::{
     chip, chip_appearance, clickable_chip, clickable_pill_with_count, compact_close_icon_button,
     edit_icon_button_pack, edit_icon_pack, expand_collapse_button, expand_collapse_button_pack,
     expand_collapse_glyph, expand_collapse_glyph_pack, icon_button, icon_label_button,
-    label_for_input, labeled_input, labeled_input_advanced, modal_close_control,
-    modal_close_control_pack, model_selector_box, pill_toggle_switch, quiet_text_button,
-    search_icon, search_icon_button, search_icon_button_pack, search_icon_pack,
+    icon_label_button_fill, label_for_input, labeled_input, labeled_input_advanced,
+    modal_close_control, modal_close_control_pack, model_selector_box, pill_toggle_switch,
+    quiet_text_button, search_icon, search_icon_button, search_icon_button_pack, search_icon_pack,
     sidebar_dock_button, sidebar_dock_icon, sidebar_icon_button, sidebar_panel_icon, svg_icon,
     svg_icon_button, toggle_appearance, toggle_switch, trash_icon_button_pack, trash_icon_pack,
 };

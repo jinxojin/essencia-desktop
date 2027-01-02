@@ -10,8 +10,8 @@ use crate::app::{
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, action_button, button_with_tooltip, checkbox_glyph_animated_pack,
-    clickable_chip, icon_label_button, labeled_input, modal_close_control_pack, quiet_text_button,
-    search_icon_pack, svg_icon, svg_icon_button,
+    clickable_chip, icon_label_button_fill, labeled_input, modal_close_control_pack,
+    quiet_text_button, search_icon_pack, svg_icon, svg_icon_button,
 };
 use crate::ui::components::feedback::empty_state_with_mascot;
 use crate::ui::components::surfaces::{adw_media_frame, divider_subtle};
@@ -436,7 +436,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             .into(),
         );
         toolbar_children.push(
-            icon_label_button(
+            icon_label_button_fill(
                 mode,
                 pack,
                 UiIcon::Microphone,
@@ -464,7 +464,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
                 Some(AppMessage::CloseOverlay),
             )
             .into(),
-            icon_label_button(
+            icon_label_button_fill(
                 mode,
                 pack,
                 UiIcon::ArrowForward,
@@ -563,7 +563,7 @@ pub fn quick_capture_panel(state: &AppState) -> Element<'_, AppMessage> {
             )
             .into(),
             Space::new().width(Length::Fill).into(),
-            icon_label_button(
+            icon_label_button_fill(
                 mode,
                 pack,
                 UiIcon::ArrowForward,

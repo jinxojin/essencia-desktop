@@ -37,7 +37,7 @@ use crate::ui::motion::MotionState;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
-use super::{AI_PROCESSING_STATUS, kind_title, meta_row, owned_row};
+use super::{AI_PROCESSING_STATUS, is_tape_capture, kind_title, meta_row, owned_row};
 
 /// Sentence-case title fallback for untitled captures.
 fn display_capture_title(title: &str) -> String {
@@ -695,19 +695,6 @@ fn render_summary_blocks(mode: ThemeMode, blocks: &[SummaryBlock]) -> Column<'st
     column
 }
 
-/// Tape badge gate (mobile `isTapeCapture` parity): a voice capture tagged
-/// with the canonical `tape` tag (legacy `meeting` spelling stays
-/// read-compatible; trimmed, case-insensitive) badges `TAPE` in the
-/// Original group header. Typed captures never badge as tape whatever
-/// their tags.
-fn is_tape_capture(capture: &Capture) -> bool {
-    capture.kind == CaptureKind::Voice
-        && capture.tags.iter().any(|tag| {
-            let trimmed = tag.trim();
-            trimmed.eq_ignore_ascii_case("tape") || trimmed.eq_ignore_ascii_case("meeting")
-        })
-}
-
 /// Unique `(cluster_id, label)` pairs in cluster-id order, labels taken from
 /// each cluster's first segment (mobile `tapeClusters` parity).
 fn tape_clusters(segments: &[crate::app::TapeSegmentData]) -> Vec<(u32, String)> {
@@ -1217,12 +1204,19 @@ fn capsule_segment(
     on_press: AppMessage,
 ) -> Element<'static, AppMessage> {
     button(
-        text(label)
-            .font(UI_FONT_SEMIBOLD)
-            .size(typography::SMALL)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
+        container(
+            text(label)
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
+    .width(Length::FillPortion(1))
     .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
     .padding([0.0, spacing::SMD])
     .style(styles::segmented_capsule_item_style(mode, selected))
@@ -1499,6 +1493,9 @@ pub fn inspector_with_motion<'a>(
             .into();
         let mut original_body: Column<'a, AppMessage> =
             Column::new().spacing(spacing::SM).width(Length::Fill);
+        // Tracks whether any content has already been pushed so the speaker
+        // strip and transcript toggle never render an orphan top divider.
+        let mut has_original_content = false;
 
         let body_text = capture.body.trim();
         if !body_text.is_empty() {
@@ -1538,6 +1535,7 @@ pub fn inspector_with_motion<'a>(
                 original_body =
                     original_body.push(plain_body_lines(mode, body_text, typography::BODY));
             }
+            has_original_content = true;
         }
         if capture.ai_discarded_image {
             original_body = original_body.push(
@@ -1547,6 +1545,7 @@ pub fn inspector_with_motion<'a>(
                     .color(parse_hex(tokens.text_muted))
                     .width(Length::Fill),
             );
+            has_original_content = true;
         }
         // Speaker chip strip (ADR-0011 Slice 3, mobile `CaptureInspector.kt`
         // parity): one chip per unique cluster on this tape; tapping opens
@@ -1558,13 +1557,19 @@ pub fn inspector_with_motion<'a>(
                 .get(&capture.id)
                 .is_some_and(|segments| !segments.is_empty())
         {
-            original_body = original_body.push(divider_subtle(mode));
+            if has_original_content {
+                original_body = original_body.push(divider_subtle(mode));
+            }
             original_body = original_body.push(speaker_chip_strip(mode, state, capture));
+            has_original_content = true;
         }
         if let Some(transcript) = capture.transcript.as_deref()
             && !transcript.trim().is_empty()
         {
-            original_body = original_body.push(divider_subtle(mode));
+            if has_original_content {
+                original_body = original_body.push(divider_subtle(mode));
+            }
+            has_original_content = true;
             // Collapsible transcript (mobile parity): collapsed by default,
             // toggled by the disclosure row; the flag resets whenever the
             // selected capture changes. Marker lines render only expanded.
@@ -1615,6 +1620,9 @@ pub fn inspector_with_motion<'a>(
                 ));
             }
         }
+        // The transcript toggle is the last divided section; keep the
+        // content flag live after its assignment.
+        let _ = has_original_content;
         // One honest audio caption (pure gate above): dropped entirely while
         // the pinned player holds playable audio; otherwise the duration cue
         // with an unavailable suffix, or the bare missing-file line when no
@@ -1891,8 +1899,16 @@ pub fn inspector_with_motion<'a>(
                 button(
                     container(
                         Column::with_children(vec![
-                            meta_row(mode, kind_title(other.kind), other.created_label.clone())
-                                .into(),
+                            meta_row(
+                                mode,
+                                if is_tape_capture(other) {
+                                    "Tape"
+                                } else {
+                                    kind_title(other.kind)
+                                },
+                                other.created_label.clone(),
+                            )
+                            .into(),
                             text(display_capture_title(&other.title))
                                 .font(UI_FONT_SEMIBOLD)
                                 .size(typography::SMALL)
@@ -2057,9 +2073,11 @@ pub fn inspector_with_motion<'a>(
                             ),
                         ])
                         .spacing(spacing::XS)
-                        .align_y(Alignment::Center),
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
                     )
                     .padding(spacing::XS)
+                    .width(Length::Fill)
                     .style(styles::segmented_capsule_track_style(mode)),
                 )
                 .padding([spacing::XS, spacing::MD])

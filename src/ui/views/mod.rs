@@ -557,6 +557,19 @@ pub fn capture_line(mode: ThemeMode, capture: &Capture) -> Row<'static, AppMessa
     )
 }
 
+/// Tape capture gate (mobile `isTapeCapture` parity): a voice capture tagged
+/// with the canonical `tape` tag (legacy `meeting` spelling stays
+/// read-compatible; trimmed, case-insensitive) reads `Tape` in Library cards,
+/// Related rows, and the Original group header. Typed captures never count as
+/// tape whatever their tags.
+pub fn is_tape_capture(capture: &Capture) -> bool {
+    capture.kind == CaptureKind::Voice
+        && capture.tags.iter().any(|tag| {
+            let trimmed = tag.trim();
+            trimmed.eq_ignore_ascii_case("tape") || trimmed.eq_ignore_ascii_case("meeting")
+        })
+}
+
 /// Display name for a capture kind — kept short so Library filter chips stay
 /// single-line even with the Detail Inspector open.
 pub fn kind_title(kind: CaptureKind) -> &'static str {

@@ -273,11 +273,57 @@ pub fn icon_label_button<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
     let btn = iced::widget::button(
         container(content)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+    .padding([0.0, spacing::MD])
+    .style(variant.style_fn(mode));
+    match on_press {
+        Some(message) => btn.on_press(message),
+        None => btn,
+    }
+}
+
+/// Full-width variant of [`icon_label_button`] whose icon + label row centers
+/// horizontally and vertically across the stretched width (e.g. sidebar
+/// `Quick capture` or fixed-width modal jobs).
+pub fn icon_label_button_fill<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    label: impl Into<Cow<'a, str>>,
+    variant: ButtonVariant,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    let base_ink = variant_icon_ink(mode, variant);
+    let ink = if on_press.is_none() {
+        Color {
+            a: base_ink.a * 0.5,
+            ..base_ink
+        }
+    } else {
+        base_ink
+    };
+    let content = row![
+        svg_icon(pack, icon, false, 16.0, ink),
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    let btn = iced::widget::button(
+        container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
+    .width(Length::Fill)
     .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
     .padding([0.0, spacing::MD])
     .style(variant.style_fn(mode));

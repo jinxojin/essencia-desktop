@@ -17,7 +17,7 @@ use iced::{Alignment, Element, Length};
 use crate::app::{AppMessage, AppState, CaptureMessage, SidebarMode, ThemeMode, WorkspaceView};
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, icon_label_button, search_icon_button_pack, sidebar_dock_button,
+    ButtonVariant, icon_label_button_fill, search_icon_button_pack, sidebar_dock_button,
 };
 use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::icons::UiIcon;
@@ -93,8 +93,8 @@ pub fn sidebar(state: &AppState) -> Column<'static, AppMessage> {
         .spacing(spacing::SM)
         .align_y(Alignment::Center);
 
-    // The single Execute fill of the shell, built with `icon_label_button`.
-    let capture_button = icon_label_button(
+    // The single Execute fill of the shell, built with `icon_label_button_fill`.
+    let capture_button = icon_label_button_fill(
         mode,
         pack,
         UiIcon::Capture,

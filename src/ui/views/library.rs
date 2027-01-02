@@ -13,7 +13,7 @@ use crate::app::{
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
-    ButtonVariant, action_button, chip, clickable_chip, clickable_pill_with_count, svg_icon,
+    ButtonVariant, action_button, chip, clickable_pill_with_count, icon_label_button, svg_icon,
 };
 use crate::ui::components::surfaces::{
     adw_media_frame, filter_rail_scroll_edges, horizontal_edge_faded_rail,
@@ -24,10 +24,80 @@ use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 
 use super::for_you::humanize_date_label;
-use super::{LIBRARY_MAX_WIDTH, capture_preview, kind_title, media, wrap_capture_right_press};
+use super::{
+    LIBRARY_MAX_WIDTH, capture_preview, is_tape_capture, kind_title, media,
+    wrap_capture_right_press,
+};
 
 /// Maximum number of tag pills rendered directly on a library capture card.
 const MAX_CARD_TAGS: usize = 3;
+
+/// Maximum character count for a Library card preview line.
+const CARD_PREVIEW_MAX_CHARS: usize = 180;
+
+/// Structured Tape Mode section headings (mobile `TAPE_SUMMARY_HEADINGS`
+/// parity). A card preview stops before these when a lead paragraph precedes
+/// them so the card never shows half a bullet list.
+const TAPE_CARD_PREVIEW_HEADINGS: [&str; 6] = [
+    "key decisions:",
+    "key concepts:",
+    "key answers:",
+    "key points:",
+    "open items:",
+    "highlights:",
+];
+
+/// Pure, testable Library card preview clamp:
+/// - when a structured Tape heading (`Key decisions:` …) follows a lead
+///   summary paragraph, keep only the lead;
+/// - collapse newlines, blank lines, and repeated whitespace to single spaces;
+/// - truncate on a word boundary with `…` when longer than `max_chars`.
+pub fn truncate_card_preview(preview: &str, max_chars: usize) -> String {
+    let mut lead: Vec<&str> = Vec::new();
+    let mut cut_before_heading = false;
+    for line in preview.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_heading = TAPE_CARD_PREVIEW_HEADINGS.iter().any(|heading| {
+            trimmed
+                .get(..heading.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(heading))
+        });
+        if is_heading {
+            // Only drop the heading when lead prose already precedes it: a
+            // summary that starts with a heading keeps its full structure.
+            cut_before_heading = !lead.is_empty();
+            break;
+        }
+        lead.push(trimmed);
+    }
+    let base = if cut_before_heading {
+        lead.join(" ")
+    } else {
+        preview.to_owned()
+    };
+    let normalized = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    let budget = max_chars - 1;
+    let mut cut = budget;
+    while cut > 0 && !chars[cut].is_whitespace() {
+        cut -= 1;
+    }
+    if cut == 0 {
+        cut = budget;
+    }
+    let mut out: String = chars[..cut].iter().collect();
+    out.push('…');
+    out
+}
 
 /// Approximate rendered card height used only to balance the two masonry
 /// columns: base text card + optional media/placeholder frame + metadata row +
@@ -40,7 +110,8 @@ pub fn capture_height_proxy(capture: &Capture) -> f32 {
         height += 112.0;
     }
     if let Some(preview) = capture_preview(capture) {
-        height += (preview.chars().count().min(240) / 50) as f32 * 18.0 + 18.0;
+        let preview = truncate_card_preview(preview, CARD_PREVIEW_MAX_CHARS);
+        height += (preview.chars().count() / 50) as f32 * 18.0 + 18.0;
     }
     if capture.tags.iter().any(|t| !t.trim().is_empty()) {
         height += 28.0;
@@ -145,6 +216,11 @@ pub(super) fn enriched_capture_card(
         card = card.push(adw_media_frame(mode, placeholder).width(Length::Fill));
     }
 
+    let badge_label = if is_tape_capture(capture) {
+        "Tape"
+    } else {
+        kind_title(capture.kind)
+    };
     let mut meta = Row::new()
         .spacing(spacing::XS)
         .align_y(Alignment::Center)
@@ -152,7 +228,7 @@ pub(super) fn enriched_capture_card(
             mode,
             pack,
             Some(kind_icon(capture.kind)),
-            kind_title(capture.kind).to_owned(),
+            badge_label.to_owned(),
             false,
         ));
     if let Some(duration) = capture
@@ -186,7 +262,7 @@ pub(super) fn enriched_capture_card(
 
     if let Some(preview) = capture_preview(capture) {
         card = card.push(
-            text(preview.to_owned())
+            text(truncate_card_preview(preview, CARD_PREVIEW_MAX_CHARS))
                 .font(UI_FONT)
                 .size(typography::SMALL)
                 .color(parse_hex(tokens.text_secondary))
@@ -310,13 +386,6 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
                 state.library_tape_filter,
                 AppMessage::Capture(CaptureMessage::ToggleLibraryTapeFilter),
             )))
-            // Record tape entry (ADR-0111 parity): opens the recorder overlay.
-            .chain(std::iter::once(clickable_chip(
-                mode,
-                "Record tape",
-                false,
-                AppMessage::Capture(CaptureMessage::OpenMeetingRecorder),
-            )))
             .collect::<Vec<Element<AppMessage>>>(),
     )
     .align_y(Alignment::Center)
@@ -367,11 +436,11 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
         let (title, hint, cta) = if state.library_tape_filter {
             (
                 "No tape captures",
-                "Record a tape and mark moments as you go.",
+                "Start a Tape and mark moments as you go.",
                 action_button(
                     mode,
                     ButtonVariant::Secondary,
-                    "Record tape",
+                    "New tape",
                     Some(AppMessage::Capture(CaptureMessage::OpenMeetingRecorder)),
                 )
                 .into(),
@@ -448,8 +517,17 @@ pub fn library_with_mascot(state: &AppState, mascot_frame: u8) -> Element<'stati
         );
     }
 
+    let new_tape: Element<'static, AppMessage> = icon_label_button(
+        mode,
+        icon_pack,
+        UiIcon::Microphone,
+        "New tape",
+        ButtonVariant::Secondary,
+        Some(AppMessage::Capture(CaptureMessage::OpenMeetingRecorder)),
+    )
+    .into();
     column![
-        adw::header_bar(mode, "Library", None, None),
+        adw::header_bar(mode, "Library", None, Some(new_tape)),
         pinned_pills,
         adw::clamp_scroll(mode, LIBRARY_MAX_WIDTH, column(body).spacing(spacing::MD)),
     ]
@@ -548,6 +626,66 @@ mod tests {
     }
 
     #[test]
+    fn truncate_card_preview_stops_before_tape_sections_after_a_lead() {
+        let summary = "A tape of the review.\n\nKey decisions:\n- Ship the beta\n- Freeze scope\n\nHighlights:\n• Zero regressions";
+        assert_eq!(truncate_card_preview(summary, 180), "A tape of the review.");
+        // Every canonical heading stops after lead prose.
+        for heading in [
+            "Key decisions:",
+            "Key concepts:",
+            "Key answers:",
+            "Key points:",
+            "Open items:",
+            "Highlights:",
+        ] {
+            let preview = format!("Lead summary.\n\n{heading}\n- Detail");
+            assert_eq!(
+                truncate_card_preview(&preview, 180),
+                "Lead summary.",
+                "heading {heading}"
+            );
+        }
+        // Heading-first summaries have no lead to keep, so structure stays.
+        assert_eq!(
+            truncate_card_preview("Key points:\n- Ship Friday\n- Call legal", 180),
+            "Key points: - Ship Friday - Call legal"
+        );
+    }
+
+    #[test]
+    fn truncate_card_preview_keeps_short_previews_and_collapses_newlines() {
+        assert_eq!(
+            truncate_card_preview("Milk, eggs, oat bread", 180),
+            "Milk, eggs, oat bread"
+        );
+        assert_eq!(
+            truncate_card_preview("First line.\n\nSecond line.", 180),
+            "First line. Second line."
+        );
+    }
+
+    #[test]
+    fn truncate_card_preview_truncates_on_word_boundary_with_ellipsis() {
+        let out = truncate_card_preview("one two three four five six seven", 20);
+        assert_eq!(out, "one two three four…");
+        assert!(out.chars().count() <= 20);
+        assert!(out.ends_with('…'));
+        assert!(!out.trim_end_matches('…').ends_with(' '));
+    }
+
+    #[test]
+    fn truncate_card_preview_is_multibyte_utf8_safe() {
+        assert_eq!(
+            truncate_card_preview("Café ☕ meeting notes and follow ups", 12),
+            "Café ☕…"
+        );
+        assert_eq!(truncate_card_preview("Café ☕", 180), "Café ☕");
+        let out = truncate_card_preview("日本語のメモ 次の行 さらに続く", 8);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 8);
+    }
+
+    #[test]
     fn library_uses_mobile_image_label_and_capture_preview_suppression() {
         assert_eq!(kind_title(CaptureKind::Screenshot), "Image");
         let mut state = boot_state(ThemeMode::Dark);
@@ -589,8 +727,15 @@ mod tests {
             voice.kind = CaptureKind::Voice;
             voice.image_asset = None;
             voice.audio_duration = Some("1:42".to_owned());
+            // Tape-tagged voice captures read Tape in the card badge.
+            let mut tape = voice.clone();
+            tape.id = "cap-tape-card".to_owned();
+            tape.tags = vec!["tape".to_owned()];
+            assert!(is_tape_capture(&tape));
+            assert!(!is_tape_capture(&voice));
             state.captures.push(missing);
             state.captures.push(voice);
+            state.captures.push(tape);
             let _lib = library_with_mascot(&state, 1);
         }
     }

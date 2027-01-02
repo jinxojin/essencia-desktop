@@ -154,7 +154,7 @@ pub fn audio_seek_style(
     let rail_fill = parse_hex(tokens.surface_raised);
     move |_theme, status| SliderStyle {
         rail: SliderRail {
-            backgrounds: (Background::Color(rail_fill), Background::Color(fill)),
+            backgrounds: (Background::Color(fill), Background::Color(rail_fill)),
             width: 4.0,
             border: Border {
                 color: parse_hex(tokens.divider_subtle),
