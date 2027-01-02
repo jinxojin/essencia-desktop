@@ -458,11 +458,13 @@ mod tests {
     #[test]
     fn ctrl_m_rebind_captures_the_combo_and_unbound_ctrl_m_opens_tape() {
         let window = iced::window::Id::unique();
-        let ctrl_m_event = || {
+        // `COMMAND` is Ctrl off macOS and Cmd on macOS — the only modifier
+        // that becomes a hotkey candidate on every platform.
+        let command_m_event = || {
             keyboard_event_to_message(
                 key_press_event(
                     Key::Character("m".to_owned().into()),
-                    Modifiers::CTRL,
+                    Modifiers::COMMAND,
                     false,
                 ),
                 iced::event::Status::Ignored,
@@ -480,7 +482,7 @@ mod tests {
                 HotkeyAction::Search,
             ))),
         );
-        let _ = update_shell(&mut shell, ctrl_m_event());
+        let _ = update_shell(&mut shell, command_m_event());
         assert_eq!(shell.app.hotkey_bindings.search.key, "m");
         assert_eq!(
             shell.app.hotkey_rebind.rebinding_hotkey, None,
@@ -498,7 +500,7 @@ mod tests {
                 GlobalHotkeyAction::Capture,
             ))),
         );
-        let _ = update_shell(&mut global, ctrl_m_event());
+        let _ = update_shell(&mut global, command_m_event());
         assert_eq!(
             global.app.hotkey_rebind.rebinding_global_hotkey,
             Some(GlobalHotkeyAction::Capture),
@@ -517,7 +519,19 @@ mod tests {
         // Unbound Ctrl+M outside any rebind: the candidate routes through
         // the shell, which dispatches the tape hotkey — the deck opens.
         let mut shell = ShellState::new(LaunchOptions::default().boot());
-        let _ = update_shell(&mut shell, ctrl_m_event());
+        let _ = update_shell(
+            &mut shell,
+            keyboard_event_to_message(
+                key_press_event(
+                    Key::Character("m".to_owned().into()),
+                    Modifiers::CTRL,
+                    false,
+                ),
+                iced::event::Status::Ignored,
+                window,
+            )
+            .expect("Ctrl+M candidate"),
+        );
         assert!(shell.app.meeting.open);
         assert_eq!(shell.app.meeting.phase, crate::app::MeetingPhase::Starting);
     }
