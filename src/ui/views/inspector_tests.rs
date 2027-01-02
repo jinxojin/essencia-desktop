@@ -430,6 +430,57 @@ fn inspector_ai_action_button_gates_stop_and_process() {
     let _element: Element<'_, AppMessage> = inspector(&idle, idle_capture);
 }
 
+#[test]
+fn inspector_process_label_variant_and_override_panel_construct() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::ExtraDark] {
+        let mut state = with_selection(mode, "0192f1a2-3b4c-4d5e-8f90-1234567890ab");
+        {
+            let cap = state
+                .captures
+                .iter_mut()
+                .find(|c| c.id == "0192f1a2-3b4c-4d5e-8f90-1234567890ab")
+                .unwrap();
+            cap.ai_status = "idle".to_owned();
+            assert_eq!(inspector_process_label(cap), "Process");
+            assert_eq!(inspector_process_variant(cap), ButtonVariant::Execute);
+
+            cap.ai_status = "fallback".to_owned();
+            assert_eq!(inspector_process_label(cap), "Process");
+            assert_eq!(inspector_process_variant(cap), ButtonVariant::Execute);
+
+            cap.ai_status = "completed".to_owned();
+            assert_eq!(inspector_process_label(cap), "Reprocess");
+            assert_eq!(inspector_process_variant(cap), ButtonVariant::Secondary);
+        }
+
+        // Open override panel for note, voice (with transcript), and tape captures,
+        // including unconfigured external endpoint.
+        state.inspector_process_menu.open = true;
+        state.managed_ai.ai_config.llm_base_url.clear();
+        {
+            let note = app::selected_capture(&state).unwrap();
+            let _note_el: Element<'_, AppMessage> = inspector(&state, note);
+        }
+
+        state.selected_capture = Some("cap-voice-1".to_owned());
+        state.managed_ai.ai_config.llm_base_url = "http://127.0.0.1:18080/v1".to_owned();
+        if let Some(voice) = state.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+            voice.transcript = Some("Existing transcript".to_owned());
+            voice.tags.clear();
+        }
+        {
+            let voice = app::selected_capture(&state).unwrap();
+            let _voice_el: Element<'_, AppMessage> = inspector(&state, voice);
+        }
+
+        if let Some(tape) = state.captures.iter_mut().find(|c| c.id == "cap-voice-1") {
+            tape.tags = vec!["tape".to_owned()];
+        }
+        let tape = app::selected_capture(&state).unwrap();
+        let _tape_el: Element<'_, AppMessage> = inspector(&state, tape);
+    }
+}
+
 /// Seeded voice capture with a local memo attached, for marker-pill tests.
 fn memo_capture() -> Capture {
     let mut capture = boot_with_theme(ThemeMode::Light)

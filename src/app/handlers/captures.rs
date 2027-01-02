@@ -2,6 +2,84 @@
 
 use super::super::*;
 
+fn enqueue_capture_process(
+    state: &mut AppState,
+    effects: &mut Vec<AppEffect>,
+    id: String,
+    options: ProcessCaptureOverride,
+) {
+    let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) else {
+        return;
+    };
+    // Never reprocess a trashed capture or double-start an active job.
+    if capture.deleted_at.is_some() || capture.ai_status == AI_STATUS_PROCESSING {
+        return;
+    }
+    state
+        .prior_ai_status
+        .insert(id.clone(), capture.ai_status.clone());
+    state.inspector_process_menu.open = false;
+    // Tape captures keep the Map-Reduce contract: the bare `[MM:SS]`
+    // body markers ARE the user text (the title is never stacked on
+    // top), the tape tag forces the chunked pipeline, and a stored
+    // transcript is reused unless `retranscribe_audio` opts into
+    // re-running Whisper.
+    let is_meeting = capture
+        .tags
+        .iter()
+        .any(|tag| crate::services::ai_tape::is_tape_tag(tag));
+    let title = capture.title.trim().to_owned();
+    let body = capture.body.trim().to_owned();
+    let text = if is_meeting {
+        body
+    } else {
+        // Mirror the Quick Capture submit text rule: title + body
+        // stacked when both exist, whichever exists otherwise.
+        match (title.is_empty(), body.is_empty()) {
+            (false, false) => format!("{title}\n{body}"),
+            (false, true) => title,
+            (true, false) => body,
+            (true, true) => String::new(),
+        }
+    };
+    let existing_transcript = if options.retranscribe_audio {
+        state.retranscribe_capture_ids.insert(id.clone());
+        None
+    } else {
+        state.retranscribe_capture_ids.remove(&id);
+        capture.transcript.clone()
+    };
+    let image_path = capture.image_asset.clone();
+    let audio_path = capture.audio_path.clone();
+    let config = state.managed_ai.ai_config.clone();
+    let mut managed = state.managed_ai.config.clone();
+    if let Some(mode) = options.engine_mode {
+        managed.mode = mode;
+    }
+    let tape_kind_default = options
+        .tape_kind_override
+        .unwrap_or(state.tape_kind_default);
+    // A fresh run supersedes any earlier stop for the same capture.
+    state.ai_cancelled_jobs.remove(&id);
+    capture.ai_status = AI_STATUS_PROCESSING.to_owned();
+    effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
+        capture: Box::new(capture.clone()),
+    }));
+    effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
+        capture_id: id.clone(),
+        text,
+        image_path,
+        audio_path,
+        config: Box::new(config),
+        managed: Box::new(managed),
+        is_meeting,
+        existing_transcript,
+        tape_kind_default,
+        tape_diarization_enabled: state.tape_diarization_enabled,
+    }));
+    debug!(capture_id = %id, "capture re-queued for local AI processing");
+}
+
 pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     match message {
@@ -718,60 +796,38 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             debug!("capture restored from trash");
         }
         CaptureMessage::ProcessCaptureRequested(id) => {
-            let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) else {
-                return effects;
-            };
-            // Never reprocess a trashed capture or double-start an active job.
-            if capture.deleted_at.is_some() || capture.ai_status == AI_STATUS_PROCESSING {
-                return effects;
-            }
-            // Tape captures keep the Map-Reduce contract: the bare `[MM:SS]`
-            // body markers ARE the user text (the title is never stacked on
-            // top), the tape tag forces the chunked pipeline, and a stored
-            // transcript is reused instead of re-running Whisper — the audio
-            // file never changes between runs.
-            let is_meeting = capture
-                .tags
-                .iter()
-                .any(|tag| crate::services::ai_tape::is_tape_tag(tag));
-            let title = capture.title.trim().to_owned();
-            let body = capture.body.trim().to_owned();
-            let text = if is_meeting {
-                body
+            enqueue_capture_process(state, &mut effects, id, ProcessCaptureOverride::default());
+        }
+        CaptureMessage::ProcessCaptureWithOptions {
+            capture_id,
+            options,
+        } => {
+            enqueue_capture_process(state, &mut effects, capture_id, options);
+        }
+        CaptureMessage::ToggleInspectorProcessMenu => {
+            if state.inspector_process_menu.open {
+                state.inspector_process_menu.open = false;
             } else {
-                // Mirror the Quick Capture submit text rule: title + body
-                // stacked when both exist, whichever exists otherwise.
-                match (title.is_empty(), body.is_empty()) {
-                    (false, false) => format!("{title}\n{body}"),
-                    (false, true) => title,
-                    (true, false) => body,
-                    (true, true) => String::new(),
-                }
-            };
-            let existing_transcript = capture.transcript.clone();
-            let image_path = capture.image_asset.clone();
-            let audio_path = capture.audio_path.clone();
-            let config = state.managed_ai.ai_config.clone();
-            let managed = state.managed_ai.config.clone();
-            // A fresh run supersedes any earlier stop for the same capture.
-            state.ai_cancelled_jobs.remove(&id);
-            capture.ai_status = AI_STATUS_PROCESSING.to_owned();
-            effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
-                capture: Box::new(capture.clone()),
-            }));
-            effects.push(AppEffect::Ai(AiEffect::AiProcessCapture {
-                capture_id: id.clone(),
-                text,
-                image_path,
-                audio_path,
-                config: Box::new(config),
-                managed: Box::new(managed),
-                is_meeting,
-                existing_transcript,
-                tape_kind_default: state.tape_kind_default,
-                tape_diarization_enabled: state.tape_diarization_enabled,
-            }));
-            debug!(capture_id = %id, "capture re-queued for local AI processing");
+                state.inspector_process_menu = InspectorProcessMenuState {
+                    open: true,
+                    engine_mode: state.managed_ai.config.mode,
+                    retranscribe_audio: false,
+                    tape_kind: state.tape_kind_default,
+                };
+            }
+        }
+        CaptureMessage::CloseInspectorProcessMenu => {
+            state.inspector_process_menu.open = false;
+        }
+        CaptureMessage::SetInspectorProcessEngine(mode) => {
+            state.inspector_process_menu.engine_mode = mode;
+        }
+        CaptureMessage::ToggleInspectorRetranscribe => {
+            state.inspector_process_menu.retranscribe_audio =
+                !state.inspector_process_menu.retranscribe_audio;
+        }
+        CaptureMessage::SetInspectorProcessTapeKind(kind) => {
+            state.inspector_process_menu.tape_kind = kind;
         }
         CaptureMessage::StopAiProcessing(id) => {
             let Some(capture) = state.captures.iter_mut().find(|c| c.id == id) else {
@@ -780,11 +836,15 @@ pub(super) fn update(state: &mut AppState, message: CaptureMessage) -> Vec<AppEf
             if capture.ai_status != AI_STATUS_PROCESSING {
                 return effects;
             }
-            // Immediate honest reset: the idle status persists (the store tick
-            // bumps the HLC revision and seals the sync event), the worker is
-            // cancelled cooperatively, and the cancelled-job guard drops any
-            // late pipeline output instead of committing it.
-            capture.ai_status = AI_STATUS_IDLE.to_owned();
+            // Restore the status recorded before this job started (preserving
+            // `"completed"` when stopping a reprocess), cancel the worker
+            // cooperatively, and mark the job so late output is discarded.
+            capture.ai_status = state
+                .prior_ai_status
+                .remove(&id)
+                .filter(|status| status != AI_STATUS_PROCESSING)
+                .unwrap_or_else(|| AI_STATUS_IDLE.to_owned());
+            state.retranscribe_capture_ids.remove(&id);
             state.ai_cancelled_jobs.insert(id.clone());
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveCapture {
                 capture: Box::new(capture.clone()),

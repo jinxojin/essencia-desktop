@@ -693,6 +693,45 @@ pub(super) fn pick_list_style(
     }
 }
 
+/// Outer 1px frame wrapping a [`crate::ui::components::controls::split_action_button`]
+/// so the left action, 1px vertical divider, and right chevron share one crisp
+/// border at `radius::SMALL` with zero double-borders or shadows.
+pub fn split_button_frame_style(
+    fill: Option<Color>,
+    border_color: Color,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| flat_container(None, fill, border_color, 1.0, radius::SMALL)
+}
+
+/// 1px vertical divider separating the primary and chevron segments of a
+/// [`crate::ui::components::controls::split_action_button`].
+pub fn split_button_divider_style(
+    color: Color,
+) -> impl Fn(&Theme) -> container::Style + Copy + 'static {
+    move |_| flat_container(None, Some(color), color, 0.0, radius::NONE)
+}
+
+/// Borderless inner segment wrapper for a split button that inherits its
+/// variant's active/hover/pressed/disabled fills while rounding only its outer
+/// corners concentrically inside [`split_button_frame_style`].
+pub fn split_button_segment_style(
+    base: impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static,
+    is_left: bool,
+) -> impl Fn(&Theme, ButtonStatus) -> button::Style + Copy + 'static {
+    let inner_radius = (radius::SMALL - 1.0).max(0.0);
+    move |theme, status| {
+        let mut style = base(theme, status);
+        style.border.width = 0.0;
+        style.border.radius = if is_left {
+            iced::border::left(inner_radius)
+        } else {
+            iced::border::right(inner_radius)
+        };
+        style.shadow = no_shadow();
+        style
+    }
+}
+
 /// Dropdown menu of a [`pick_list_style`] field: flat `surface` panel with a
 /// 1px `divider_strong` hairline, `text_secondary` option copy, and the
 /// selected option marked by a `surface_raised` fill with `text_primary`

@@ -426,7 +426,7 @@ fn your_voice_section<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 text(error.clone())
                     .font(UI_FONT)
                     .size(typography::SMALL)
-                    .color(parse_hex(tokens.accent_ink))
+                    .color(parse_hex(tokens.error))
                     .width(Length::Fill),
             );
         }
@@ -513,6 +513,9 @@ mod tests {
         assert!(production.contains("No other saved voices yet."));
         // Rename/Forget parity runs through one shared inline-control helper.
         assert!(production.contains("fn speaker_profile_inline_row"));
+        // Voice sample errors render with the error signal token, never accent_ink.
+        assert!(production.contains("parse_hex(tokens.error)"));
+        assert!(!production.contains("tokens.accent_ink"));
         assert!(
             !production.contains("download_progress_bar"),
             "speaker download progress lives in Local Models now"

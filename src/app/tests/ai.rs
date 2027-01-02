@@ -1693,3 +1693,338 @@ fn synced_unprocessed_captures_are_never_auto_reprocessed() {
     let capture = state.captures.iter().find(|c| c.id == "cap-db-1").unwrap();
     assert_eq!(capture.ai_status, crate::services::DEFAULT_AI_STATUS);
 }
+
+#[test]
+fn reprocess_dedupes_tasks_preserves_completed_and_replaces_obsolete_open() {
+    let mut state = boot();
+    let mut target = capture("cap-dedupe", "Sync");
+    target.ai_status = "completed".to_owned();
+    state.captures.push(target);
+    state.tasks.push(SpaceTask {
+        id: "task-open-keep".to_owned(),
+        title: "Send slides".to_owned(),
+        due_label: "today".to_owned(),
+        status: TaskStatus::Upcoming,
+        capture_id: Some("cap-dedupe".to_owned()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    });
+    state.tasks.push(SpaceTask {
+        id: "task-open-drop".to_owned(),
+        title: "Old follow-up".to_owned(),
+        due_label: "tomorrow".to_owned(),
+        status: TaskStatus::Upcoming,
+        capture_id: Some("cap-dedupe".to_owned()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    });
+    state.tasks.push(SpaceTask {
+        id: "task-done-keep".to_owned(),
+        title: "Book room".to_owned(),
+        due_label: "today".to_owned(),
+        status: TaskStatus::Completed,
+        capture_id: Some("cap-dedupe".to_owned()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    });
+
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-dedupe".to_owned(),
+        )),
+    );
+    let processed = AiProcessedCapture {
+        capture_id: "cap-dedupe".to_owned(),
+        title: "Sync".to_owned(),
+        summary: "Summary.".to_owned(),
+        body: "Body".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: vec![
+            AiExtractedTask {
+                title: "  send slides ".to_owned(),
+                due_label: "Friday".to_owned(),
+                due_at: Some("2027-01-08T09:00:00".to_owned()),
+                status: TaskStatus::Upcoming,
+            },
+            AiExtractedTask {
+                title: "Send Slides".to_owned(),
+                due_label: "duplicate".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            },
+            AiExtractedTask {
+                title: "book room".to_owned(),
+                due_label: "tomorrow".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            },
+            AiExtractedTask {
+                title: "Draft notes".to_owned(),
+                due_label: "Monday".to_owned(),
+                due_at: None,
+                status: TaskStatus::Upcoming,
+            },
+        ],
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(processed))),
+    );
+
+    let linked: Vec<&SpaceTask> = state
+        .tasks
+        .iter()
+        .filter(|t| t.capture_id.as_deref() == Some("cap-dedupe"))
+        .collect();
+    assert_eq!(linked.len(), 3, "open updated + completed kept + 1 new");
+    let kept_open = linked.iter().find(|t| t.id == "task-open-keep").unwrap();
+    assert_eq!(kept_open.due_label, "Friday");
+    assert!(
+        linked
+            .iter()
+            .any(|t| t.id == "task-done-keep" && t.status == TaskStatus::Completed)
+    );
+    assert!(linked.iter().all(|t| t.id != "task-open-drop"));
+    assert!(linked.iter().any(|t| t.title == "Draft notes"));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { replaced_task_ids, .. })
+            if replaced_task_ids == &vec!["task-open-drop".to_owned()]
+    )));
+}
+
+#[test]
+fn reprocess_fallback_keeps_prior_tasks_and_initial_capture_keeps_user_task() {
+    let mut state = boot();
+    let mut completed = capture("cap-fb", "Completed");
+    completed.ai_status = "completed".to_owned();
+    state.captures.push(completed);
+    state.tasks.push(SpaceTask {
+        id: "task-prior".to_owned(),
+        title: "Keep me".to_owned(),
+        due_label: "today".to_owned(),
+        status: TaskStatus::Upcoming,
+        capture_id: Some("cap-fb".to_owned()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    });
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested("cap-fb".to_owned())),
+    );
+    let fallback = AiProcessedCapture {
+        capture_id: "cap-fb".to_owned(),
+        title: "Completed".to_owned(),
+        summary: "Fallback.".to_owned(),
+        body: "Body".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(fallback))),
+    );
+    assert!(state.tasks.iter().any(|t| t.id == "task-prior"));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { replaced_task_ids, .. })
+            if replaced_task_ids.is_empty()
+    )));
+
+    let mut initial = capture("cap-init", "Quick");
+    initial.ai_status = "idle".to_owned();
+    state.captures.push(initial);
+    state.tasks.push(SpaceTask {
+        id: "task-user".to_owned(),
+        title: "User task".to_owned(),
+        due_label: "today".to_owned(),
+        status: TaskStatus::Upcoming,
+        capture_id: Some("cap-init".to_owned()),
+        priority: None,
+        updated_at: None,
+        due_at: None,
+    });
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(
+            "cap-init".to_owned(),
+        )),
+    );
+    let first_done = AiProcessedCapture {
+        capture_id: "cap-init".to_owned(),
+        title: "Quick".to_owned(),
+        summary: "Done.".to_owned(),
+        body: "Body".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(first_done))),
+    );
+    assert!(state.tasks.iter().any(|t| t.id == "task-user"));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult { replaced_task_ids, .. })
+            if replaced_task_ids.is_empty()
+    )));
+}
+
+#[test]
+fn stop_reprocess_restores_completed_status_and_overrides_never_mutate_defaults() {
+    let mut state = boot();
+    state.managed_ai.config.mode = AiRuntimeMode::Managed;
+    state.tape_kind_default = TapeKindPreference::Auto;
+    let mut tape = capture("cap-reproc", "Tape");
+    tape.tags = vec![crate::services::ai_tape::TAPE_TAG.to_owned()];
+    tape.transcript = Some("Hello world".to_owned());
+    tape.ai_status = "completed".to_owned();
+    state.captures.push(tape);
+    state.tape_segments.insert(
+        "cap-reproc".to_owned(),
+        vec![TapeSegmentData {
+            seq: 0,
+            start_ms: 0,
+            end_ms: 1000,
+            cluster_id: 0,
+            speaker_profile_id: None,
+            speaker_label: "Speaker 1".to_owned(),
+            text: "Hello world".to_owned(),
+        }],
+    );
+
+    // Menu opens seeded from defaults, Esc closes it before deselecting.
+    state.selected_capture = Some("cap-reproc".to_owned());
+    update(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ToggleInspectorProcessMenu),
+    );
+    assert!(state.inspector_process_menu.open);
+    assert_eq!(
+        state.inspector_process_menu.engine_mode,
+        AiRuntimeMode::Managed
+    );
+    assert_eq!(
+        state.inspector_process_menu.tape_kind,
+        TapeKindPreference::Auto
+    );
+    update(&mut state, AppMessage::CloseOverlay);
+    assert!(!state.inspector_process_menu.open);
+    assert_eq!(state.selected_capture.as_deref(), Some("cap-reproc"));
+
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureWithOptions {
+            capture_id: "cap-reproc".to_owned(),
+            options: ProcessCaptureOverride {
+                engine_mode: Some(AiRuntimeMode::External),
+                retranscribe_audio: true,
+                tape_kind_override: Some(TapeKindPreference::Interview),
+            },
+        }),
+    );
+    assert_eq!(state.managed_ai.config.mode, AiRuntimeMode::Managed);
+    assert_eq!(state.tape_kind_default, TapeKindPreference::Auto);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Ai(AiEffect::AiProcessCapture {
+            managed,
+            existing_transcript,
+            tape_kind_default,
+            ..
+        }) if managed.mode == AiRuntimeMode::External
+            && existing_transcript.is_none()
+            && *tape_kind_default == TapeKindPreference::Interview
+    )));
+
+    // Stopping restores `"completed"` and late output is discarded.
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::StopAiProcessing("cap-reproc".to_owned())),
+    );
+    assert_eq!(
+        state
+            .captures
+            .iter()
+            .find(|c| c.id == "cap-reproc")
+            .unwrap()
+            .ai_status,
+        "completed"
+    );
+    let late = AiProcessedCapture {
+        capture_id: "cap-reproc".to_owned(),
+        title: "Stale".to_owned(),
+        summary: "Stale".to_owned(),
+        body: "Stale".to_owned(),
+        transcript: None,
+        image_asset: None,
+        ai_status: "fallback".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: Vec::new(),
+        tape_segments: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(late))),
+    );
+    assert!(fx.is_empty());
+    assert!(state.tape_segments.contains_key("cap-reproc"));
+
+    // A completed re-transcribe returning empty segments clears stale segments.
+    update_with_effects(
+        &mut state,
+        AppMessage::Capture(CaptureMessage::ProcessCaptureWithOptions {
+            capture_id: "cap-reproc".to_owned(),
+            options: ProcessCaptureOverride {
+                retranscribe_audio: true,
+                ..ProcessCaptureOverride::default()
+            },
+        }),
+    );
+    let empty_segs = AiProcessedCapture {
+        capture_id: "cap-reproc".to_owned(),
+        title: "Tape".to_owned(),
+        summary: "Done.".to_owned(),
+        body: "Body".to_owned(),
+        transcript: Some("Updated".to_owned()),
+        image_asset: None,
+        ai_status: "completed".to_owned(),
+        ai_discarded_image: false,
+        extracted_tasks: Vec::new(),
+        tags: vec![crate::services::ai_tape::TAPE_TAG.to_owned()],
+        tape_segments: Vec::new(),
+    };
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::Ai(AiMessage::AiCaptureProcessed(Box::new(empty_segs))),
+    );
+    assert!(!state.tape_segments.contains_key("cap-reproc"));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
+            clear_tape_segments: true,
+            ..
+        })
+    )));
+}

@@ -145,6 +145,7 @@ pub(super) fn reset_inspector_disclosure(state: &mut AppState, effects: &mut Vec
     }
     state.inspector_transcript_expanded = false;
     state.inspector_tab = InspectorTab::default();
+    state.inspector_process_menu.open = false;
     state.marker_edit = MarkerEditState::default();
     state.speaker_chip = None;
     state.speaker_rename_draft.clear();
@@ -877,6 +878,10 @@ pub fn update_with_effects(state: &mut AppState, message: AppMessage) -> Vec<App
                 // Second Esc tier: the image lightbox floats above every
                 // remaining overlay, so Esc closes only the lightbox.
                 state.image_lightbox = None;
+            } else if state.inspector_process_menu.open {
+                // Third Esc tier: dismiss the inspector process override panel
+                // before inline edit or deselecting the capture.
+                state.inspector_process_menu.open = false;
             } else if state.inline_edit.editing_capture_id.is_some() {
                 // Third Esc tier: inline capture editing is an in-place
                 // overlay above the modal/sidebar tiers — Esc discards the

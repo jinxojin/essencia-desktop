@@ -281,6 +281,23 @@ pub enum CaptureMessage {
     /// queues [`AiEffect::AiProcessCapture`]. Ignored when unknown, trashed
     /// (`deleted_at` set), or already processing.
     ProcessCaptureRequested(String),
+    /// Re-run Local AI with one-time per-run overrides (never mutating saved
+    /// engine mode or default tape kind settings).
+    ProcessCaptureWithOptions {
+        capture_id: String,
+        options: ProcessCaptureOverride,
+    },
+    /// Toggle the inspector split-button override panel (seeds from current
+    /// saved defaults whenever opening).
+    ToggleInspectorProcessMenu,
+    /// Close the inspector split-button override panel without queueing a run.
+    CloseInspectorProcessMenu,
+    /// Pick the one-time engine override inside the inspector process panel.
+    SetInspectorProcessEngine(AiRuntimeMode),
+    /// Flip the one-time re-transcribe audio toggle inside the process panel.
+    ToggleInspectorRetranscribe,
+    /// Pick the one-time tape kind override inside the inspector process panel.
+    SetInspectorProcessTapeKind(TapeKindPreference),
     /// Stop Local AI processing for one capture (Capture Inspector action
     /// bar): immediately resets `ai_status` to idle (persisted with a fresh
     /// HLC + sealed sync event), cancels the in-flight worker
@@ -1154,6 +1171,10 @@ pub enum CaptureEffect {
         tasks: Vec<Box<SpaceTask>>,
         /// Optional speaker-attributed Tape segments from diarization.
         tape_segments: Vec<TapeSegmentData>,
+        /// Open linked task ids replaced by a completed→completed reprocess.
+        replaced_task_ids: Vec<String>,
+        /// Clear stored diarization segments (e.g. re-transcribe / no-speech).
+        clear_tape_segments: bool,
     },
     /// Persist a task completion toggle.
     StoreToggleTask {
@@ -2137,6 +2158,42 @@ pub struct ManagedAiState {
     pub browsing_custom_path: Option<AiCustomPathField>,
 }
 
+/// Per-run override options for reprocessing a capture from the inspector.
+/// Never mutates persisted settings (`managed_ai.config`, `tape_kind_default`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessCaptureOverride {
+    /// One-time engine runtime mode override (`None` uses saved default).
+    pub engine_mode: Option<AiRuntimeMode>,
+    /// When `true`, ignore stored transcript and re-run Whisper on audio.
+    pub retranscribe_audio: bool,
+    /// One-time tape kind override (`None` uses saved default).
+    pub tape_kind_override: Option<TapeKindPreference>,
+}
+
+/// Transient state for the inspector split-button override panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorProcessMenuState {
+    /// Whether the inline override panel is currently open under `action_bar`.
+    pub open: bool,
+    /// Draft one-time engine selection.
+    pub engine_mode: AiRuntimeMode,
+    /// Draft one-time re-transcribe toggle.
+    pub retranscribe_audio: bool,
+    /// Draft one-time tape kind selection.
+    pub tape_kind: TapeKindPreference,
+}
+
+impl Default for InspectorProcessMenuState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            engine_mode: AiRuntimeMode::Managed,
+            retranscribe_audio: false,
+            tape_kind: TapeKindPreference::Auto,
+        }
+    }
+}
+
 /// Inspector content tab (ADR-0012 Slice 2 Option A): Overview shows the
 /// standard capture sections; Ask shows the grounded tape Q&A. Resets to
 /// Overview whenever the selected capture changes.
@@ -2297,6 +2354,8 @@ pub struct AppState {
     /// shows the standard sections, Ask the grounded tape conversation.
     /// Resets to Overview whenever the selected capture changes.
     pub inspector_tab: InspectorTab,
+    /// Transient state for the inspector split-button override panel.
+    pub inspector_process_menu: InspectorProcessMenuState,
     /// Inline marker-label editor state (ADR-0111 Invariant 1 relabel):
     /// which marker line is armed and its draft text. Resets whenever the
     /// selected capture changes.
@@ -2391,6 +2450,13 @@ pub struct AppState {
     /// never reaches the store) and the entry is cleared on discard or on
     /// the next processing run for the same capture.
     pub ai_cancelled_jobs: BTreeSet<String>,
+    /// Capture `ai_status` recorded immediately before queueing a job so Stop
+    /// restores prior state (e.g. `"completed"`) and reprocess dedupe knows
+    /// whether the run started from `"completed"`.
+    pub prior_ai_status: BTreeMap<String, String>,
+    /// Capture ids queued with `retranscribe_audio = true` so empty diarization
+    /// output clears stale `tape_segments`.
+    pub retranscribe_capture_ids: BTreeSet<String>,
     /// Grouped BackupState state.
     pub backup: BackupState,
     /// Inline Detail Inspector voice memo player state.
@@ -2554,6 +2620,7 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         selected_capture: None,
         inspector_transcript_expanded: false,
         inspector_tab: InspectorTab::default(),
+        inspector_process_menu: InspectorProcessMenuState::default(),
         marker_edit: MarkerEditState::default(),
         tape_ask: TapeAskState::default(),
         tasks: service.tasks().into_iter().map(SpaceTask::from).collect(),
@@ -2596,6 +2663,8 @@ pub fn boot_with_theme(theme: ThemeMode) -> AppState {
         managed_ai: ManagedAiState::default(),
         media_request_seq: 0,
         ai_cancelled_jobs: BTreeSet::new(),
+        prior_ai_status: BTreeMap::new(),
+        retranscribe_capture_ids: BTreeSet::new(),
         backup: BackupState::default(),
         audio_playback: AudioPlaybackState::default(),
         image_lightbox: None,

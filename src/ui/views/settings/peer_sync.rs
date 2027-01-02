@@ -58,11 +58,13 @@ fn detail_row<'a>(mode: ThemeMode, label: &'static str, value: String) -> Elemen
 fn format_last_sync_summary(last: &PeerSyncLastSync) -> String {
     let updates = last.applied.saturating_add(last.sent);
     let files = last.blobs_sent.saturating_add(last.blobs_received);
+    let updates_label = if updates == 1 { "update" } else { "updates" };
+    let files_label = if files == 1 { "file" } else { "files" };
     match (updates, files) {
         (0, 0) => "Up to date".to_owned(),
-        (n, 0) => format!("Synced · {n} updates"),
-        (0, m) => format!("Synced · {m} files"),
-        (n, m) => format!("Synced · {n} updates, {m} files"),
+        (n, 0) => format!("Synced · {n} {updates_label}"),
+        (0, m) => format!("Synced · {m} {files_label}"),
+        (n, m) => format!("Synced · {n} {updates_label}, {m} {files_label}"),
     }
 }
 
@@ -1395,8 +1397,31 @@ mod tests {
         assert_eq!(format_last_sync_summary(&last), "Up to date");
         assert_eq!(format_last_sync_stamp(&last.at), "2026-12-13 10:00");
 
+        last.applied = 1;
+        last.sent = 0;
+        assert_eq!(format_last_sync_summary(&last), "Synced · 1 update");
+
+        last.applied = 0;
+        last.blobs_sent = 1;
+        assert_eq!(format_last_sync_summary(&last), "Synced · 1 file");
+
+        last.applied = 1;
+        last.blobs_sent = 1;
+        assert_eq!(format_last_sync_summary(&last), "Synced · 1 update, 1 file");
+
+        last.applied = 1;
+        last.sent = 1;
+        last.blobs_sent = 2;
+        last.blobs_received = 1;
+        assert_eq!(
+            format_last_sync_summary(&last),
+            "Synced · 2 updates, 3 files"
+        );
+
         last.applied = 2;
         last.sent = 3;
+        last.blobs_sent = 0;
+        last.blobs_received = 0;
         assert_eq!(format_last_sync_summary(&last), "Synced · 5 updates");
 
         last.blobs_sent = 1;

@@ -14,19 +14,20 @@ use std::path::Path;
 use iced::ContentFit;
 use iced::widget::scrollable::Direction as ScrollDirection;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, scrollable, slider, text, text_input,
+    Column, Row, Space, button, column, container, image, row, scrollable, slider, text, text_input,
 };
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    self, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack, InspectorTab,
-    ShareFormat, TaskStatus, ThemeMode, format_mm_ss,
+    self, AiRuntimeMode, AppMessage, AppState, Capture, CaptureKind, CaptureMessage, IconPack,
+    InspectorTab, ProcessCaptureOverride, ShareFormat, TapeKindPreference, TaskStatus, ThemeMode,
+    format_mm_ss,
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
     ButtonVariant, COMPACT_BUTTON_HEIGHT, action_button, button_with_tooltip,
-    checkbox_glyph_animated_pack, clickable_chip, icon_label_button, labeled_input, svg_icon,
-    svg_icon_button,
+    checkbox_glyph_animated_pack, clickable_chip, labeled_input, pill_toggle_switch,
+    split_action_button, svg_icon, svg_icon_button,
 };
 use crate::ui::components::feedback::{inspector_processing_display, processing_telemetry_card};
 use crate::ui::components::surfaces::{
@@ -73,6 +74,209 @@ pub fn inspector_ai_action(capture: &Capture) -> AppMessage {
     } else {
         AppMessage::Capture(CaptureMessage::ProcessCaptureRequested(capture.id.clone()))
     }
+}
+
+/// Primary action label for the inspector split button: `"Reprocess"` for
+/// completed captures, `"Process"` for idle, pending, or fallback captures.
+pub fn inspector_process_label(capture: &Capture) -> &'static str {
+    if capture.ai_status == "completed" {
+        "Reprocess"
+    } else {
+        "Process"
+    }
+}
+
+/// Button variant for the inspector split button: Essential Yellow (`Execute`)
+/// for incomplete/fallback captures, calm monochrome (`Secondary`) for
+/// completed captures.
+pub fn inspector_process_variant(capture: &Capture) -> ButtonVariant {
+    if capture.ai_status == "completed" {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Execute
+    }
+}
+
+fn override_chip<'a>(
+    mode: ThemeMode,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    selected: bool,
+    on_press: Option<AppMessage>,
+) -> Element<'a, AppMessage> {
+    let btn = button(
+        container(
+            text(label.into())
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(COMPACT_BUTTON_HEIGHT))
+    .padding([0.0, spacing::SMD])
+    .style(styles::pill_button_style(mode, selected));
+    match on_press {
+        Some(message) => btn.on_press(message).into(),
+        None => btn.into(),
+    }
+}
+
+/// Inline one-time override panel rendered beneath `action_bar` while the
+/// split-button chevron menu is open. Never mutates persisted AI or Tape
+/// defaults.
+fn inspector_process_override_panel(
+    state: &AppState,
+    capture: &Capture,
+) -> Element<'static, AppMessage> {
+    let mode = state.theme;
+    let tokens = tokens_for(mode);
+    let menu = &state.inspector_process_menu;
+    let is_tape = is_tape_capture(capture);
+    let has_retranscribe = (capture.kind == CaptureKind::Voice || is_tape)
+        && capture
+            .transcript
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+    let external_configured = !state.managed_ai.ai_config.llm_base_url.trim().is_empty();
+
+    let mut engine_chips: Vec<Element<'static, AppMessage>> = vec![
+        override_chip(
+            mode,
+            "Built-in",
+            menu.engine_mode == AiRuntimeMode::Managed,
+            Some(AppMessage::Capture(
+                CaptureMessage::SetInspectorProcessEngine(AiRuntimeMode::Managed),
+            )),
+        ),
+        override_chip(
+            mode,
+            "External endpoint",
+            external_configured && menu.engine_mode == AiRuntimeMode::External,
+            external_configured.then_some(AppMessage::Capture(
+                CaptureMessage::SetInspectorProcessEngine(AiRuntimeMode::External),
+            )),
+        ),
+    ];
+    if !external_configured {
+        engine_chips.push(
+            text("Not configured")
+                .font(UI_FONT)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_muted))
+                .into(),
+        );
+    }
+
+    let mut body = Column::new().spacing(spacing::SM).push(
+        column![
+            text("Engine")
+                .font(UI_FONT_SEMIBOLD)
+                .size(typography::SMALL)
+                .color(parse_hex(tokens.text_secondary)),
+            Row::with_children(engine_chips)
+                .spacing(spacing::XS)
+                .align_y(Alignment::Center)
+                .wrap(),
+        ]
+        .spacing(spacing::XS),
+    );
+
+    if has_retranscribe {
+        body = body.push(
+            row![
+                text("Re-transcribe audio")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+                pill_toggle_switch(mode, menu.retranscribe_audio, |_| {
+                    AppMessage::Capture(CaptureMessage::ToggleInspectorRetranscribe)
+                }),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(spacing::SM),
+        );
+    }
+
+    if is_tape {
+        let tape_chips: Vec<Element<'static, AppMessage>> = TapeKindPreference::ALL
+            .into_iter()
+            .map(|pref| {
+                override_chip(
+                    mode,
+                    pref.label(),
+                    menu.tape_kind == pref,
+                    Some(AppMessage::Capture(
+                        CaptureMessage::SetInspectorProcessTapeKind(pref),
+                    )),
+                )
+            })
+            .collect();
+        body = body.push(
+            column![
+                text("Tape type")
+                    .font(UI_FONT_SEMIBOLD)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary)),
+                Row::with_children(tape_chips)
+                    .spacing(spacing::XS)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+            ]
+            .spacing(spacing::XS),
+        );
+    }
+
+    let submit_variant = if capture.ai_status == "completed" {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Primary
+    };
+    let submit_enabled = external_configured || menu.engine_mode != AiRuntimeMode::External;
+    let submit_msg = submit_enabled.then(|| {
+        AppMessage::Capture(CaptureMessage::ProcessCaptureWithOptions {
+            capture_id: capture.id.clone(),
+            options: ProcessCaptureOverride {
+                engine_mode: Some(menu.engine_mode),
+                retranscribe_audio: has_retranscribe && menu.retranscribe_audio,
+                tape_kind_override: is_tape.then_some(menu.tape_kind),
+            },
+        })
+    });
+    body = body.push(divider_subtle(mode)).push(
+        row![
+            Space::new().width(Length::Fill),
+            action_button(
+                mode,
+                ButtonVariant::Ghost,
+                "Cancel",
+                Some(AppMessage::Capture(
+                    CaptureMessage::CloseInspectorProcessMenu,
+                )),
+            ),
+            action_button(
+                mode,
+                submit_variant,
+                inspector_process_label(capture),
+                submit_msg,
+            ),
+        ]
+        .spacing(spacing::XS)
+        .align_y(Alignment::Center),
+    );
+
+    container(
+        container(body)
+            .padding(spacing::MD)
+            .width(Length::Fill)
+            .style(styles::adw_floating_panel_style(mode)),
+    )
+    .padding([spacing::XS, spacing::MD])
+    .width(Length::Fill)
+    .into()
 }
 
 /// The inspector body for a selected capture. Settled-form delegation of
@@ -1304,17 +1508,18 @@ pub fn inspector_with_motion<'a>(
     // grammar `owned_row` requires) — no explicit `'a` annotation.
     let mut action_children = Vec::new();
     if !processing {
-        action_children.push(
-            icon_label_button(
-                mode,
-                pack,
-                UiIcon::Engine,
-                "Process",
-                ButtonVariant::Secondary,
-                Some(inspector_ai_action(capture)),
-            )
-            .into(),
-        );
+        action_children.push(split_action_button(
+            mode,
+            pack,
+            UiIcon::Engine,
+            inspector_process_label(capture),
+            inspector_process_variant(capture),
+            state.inspector_process_menu.open,
+            Some(inspector_ai_action(capture)),
+            Some(AppMessage::Capture(
+                CaptureMessage::ToggleInspectorProcessMenu,
+            )),
+        ));
     }
     action_children.push(button_with_tooltip(
         mode,
@@ -2024,6 +2229,9 @@ pub fn inspector_with_motion<'a>(
     let mut shell = column![header].spacing(0.0);
     if !editing {
         shell = shell.push(action_bar).push(divider_subtle(mode));
+        if !processing && state.inspector_process_menu.open {
+            shell = shell.push(inspector_process_override_panel(state, capture));
+        }
         if processing {
             // Telemetry strip card (2027-01-01 mobile parity): the one
             // honest processing surface — stage label, counter, hairline,

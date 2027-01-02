@@ -23,7 +23,7 @@ use crate::ui::components::surfaces::divider_subtle;
 use crate::ui::icons::UiIcon;
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
-use crate::ui::views::meta_pair;
+use crate::ui::views::{meta_pair, section_label};
 use iced::widget::{Column, Row, Space, button, column, container, row, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use std::path::Path;
@@ -99,7 +99,7 @@ fn picker_option_row<'a>(
     detail_line: String,
     selected: bool,
     corners: adw::RowCorners,
-    on_press: AppMessage,
+    on_press: Option<AppMessage>,
 ) -> Element<'a, AppMessage> {
     let tokens = tokens_for(mode);
     let mut title_row = Row::new()
@@ -138,7 +138,7 @@ fn picker_option_row<'a>(
     .width(Length::Fill)
     .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
     .style(styles::adw_nested_row_button_style(mode, selected, corners))
-    .on_press(on_press)
+    .on_press_maybe(on_press)
     .into()
 }
 
@@ -445,6 +445,7 @@ fn preset_action<'a>(
     entry: Option<&PresetStatusSummary>,
     llama_bin_found: bool,
     whisper_bin_found: bool,
+    download_busy: bool,
 ) -> Option<Element<'a, AppMessage>> {
     let entry = entry?;
     if preset_row_needs_download(entry.ready, llama_bin_found, whisper_bin_found) {
@@ -453,7 +454,8 @@ fn preset_action<'a>(
                 mode,
                 ButtonVariant::Execute,
                 "Download",
-                Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(preset))),
+                (!download_busy)
+                    .then_some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(preset))),
             )
             .into(),
         )
@@ -549,7 +551,9 @@ fn text_vision_model_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             detail_line,
             selected,
             adw::RowCorners::None,
-            AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(next))),
+            Some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(
+                next,
+            )))),
         ));
     }
 
@@ -751,6 +755,8 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let speech_expander_corners = adw::RowCorners::None;
     let custom_whisper_corners = adw::RowCorners::None;
 
+    let download_busy = state.diarization_download_active.is_some()
+        || state.managed_ai.ai_download_active.is_some();
     let mut nested: Vec<Element<'a, AppMessage>> = vec![
         picker_option_row(
             mode,
@@ -760,7 +766,7 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             bundled_detail,
             !is_custom,
             adw::RowCorners::None,
-            bundled_on_press,
+            Some(bundled_on_press),
         ),
         picker_option_row(
             mode,
@@ -770,7 +776,7 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
             custom_detail,
             is_custom,
             custom_whisper_corners,
-            custom_on_press,
+            Some(custom_on_press),
         ),
     ];
     if speech_download_shown {
@@ -779,7 +785,7 @@ fn speech_recognition_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
                 mode,
                 ButtonVariant::Execute,
                 "Download",
-                Some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
+                (!download_busy).then_some(AppMessage::Ai(AiMessage::AiDownloadPresetRequested(
                     managed.preset,
                 ))),
             ))
@@ -1288,15 +1294,14 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     )
 }
 
-/// Status line for one custom speaker ONNX slot (Pass 1.7): shows the
-/// configured file name and size, an honest missing/wrong-extension verdict,
-/// `Built-in (<slot_default>)` when blank and the built-in pack resolves, or
-/// `Not set — install built-in or choose .onnx` when neither exists.
-fn speaker_custom_slot_status(
-    path: Option<&str>,
-    builtin_installed: bool,
-    slot_default: &str,
-) -> String {
+enum CustomOnnxSlot<'a> {
+    Empty,
+    Valid { name: &'a str, path: &'a Path },
+    Missing { name: &'a str },
+    NotOnnx { name: &'a str },
+}
+
+fn classify_custom_onnx_slot(path: Option<&str>) -> CustomOnnxSlot<'_> {
     match path.map(str::trim).filter(|value| !value.is_empty()) {
         Some(raw) => {
             let path = Path::new(raw);
@@ -1308,24 +1313,111 @@ fn speaker_custom_slot_status(
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
             {
-                format!("{name} · not an .onnx file")
+                CustomOnnxSlot::NotOnnx { name }
             } else if !path.is_file() {
-                format!("{name} · missing")
+                CustomOnnxSlot::Missing { name }
             } else {
-                let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                format!("{name} · {}", format_bytes(bytes))
+                CustomOnnxSlot::Valid { name, path }
             }
         }
-        None if builtin_installed => format!("Built-in ({slot_default})"),
-        None => "Not set — install built-in or choose .onnx".to_owned(),
+        None => CustomOnnxSlot::Empty,
+    }
+}
+
+fn speaker_custom_ready(
+    seg_path: Option<&str>,
+    emb_path: Option<&str>,
+    builtin_installed: bool,
+) -> bool {
+    let seg = classify_custom_onnx_slot(seg_path);
+    let emb = classify_custom_onnx_slot(emb_path);
+    let has_custom = !matches!(seg, CustomOnnxSlot::Empty) || !matches!(emb, CustomOnnxSlot::Empty);
+    if !has_custom {
+        return false;
+    }
+    let seg_ok = matches!(seg, CustomOnnxSlot::Valid { .. })
+        || (matches!(seg, CustomOnnxSlot::Empty) && builtin_installed);
+    let emb_ok = matches!(emb, CustomOnnxSlot::Valid { .. })
+        || (matches!(emb, CustomOnnxSlot::Empty) && builtin_installed);
+    seg_ok && emb_ok
+}
+
+/// Pure summary line for custom speaker ONNX slots (mirrors Mobile's
+/// `speakerCustomSummary`): names concrete configured basenames plus honest
+/// missing / non-`.onnx` / built-in fallback / blank status so blank Custom
+/// mode never reports `"Custom ONNX · Ready"`.
+fn speaker_custom_summary(
+    seg_path: Option<&str>,
+    emb_path: Option<&str>,
+    builtin_installed: bool,
+) -> String {
+    let seg = classify_custom_onnx_slot(seg_path);
+    let emb = classify_custom_onnx_slot(emb_path);
+    match (seg, emb) {
+        (CustomOnnxSlot::Empty, CustomOnnxSlot::Empty) if builtin_installed => {
+            "no custom models set · fallback to Pyannote 3.0 + WeSpeaker".to_owned()
+        }
+        (CustomOnnxSlot::Empty, CustomOnnxSlot::Empty) => "no custom models set".to_owned(),
+        (CustomOnnxSlot::Valid { name: seg, .. }, CustomOnnxSlot::Valid { name: emb, .. }) => {
+            format!("{seg} + {emb} · Ready")
+        }
+        (CustomOnnxSlot::Valid { name: seg, .. }, CustomOnnxSlot::Empty) if builtin_installed => {
+            format!("{seg} · fallback to WeSpeaker · Ready")
+        }
+        (CustomOnnxSlot::Valid { name: seg, .. }, CustomOnnxSlot::Empty) => {
+            format!("{seg} · embedding not set")
+        }
+        (CustomOnnxSlot::Empty, CustomOnnxSlot::Valid { name: emb, .. }) if builtin_installed => {
+            format!("{emb} · fallback to Pyannote 3.0 · Ready")
+        }
+        (CustomOnnxSlot::Empty, CustomOnnxSlot::Valid { name: emb, .. }) => {
+            format!("{emb} · segmentation not set")
+        }
+        (seg, emb) => {
+            let slot_text =
+                |slot: CustomOnnxSlot<'_>, default: &str, missing_label: &str| match slot {
+                    CustomOnnxSlot::Valid { name, .. } => name.to_owned(),
+                    CustomOnnxSlot::Missing { name } => format!("{name} · missing"),
+                    CustomOnnxSlot::NotOnnx { name } => format!("{name} · not an .onnx file"),
+                    CustomOnnxSlot::Empty if builtin_installed => format!("fallback to {default}"),
+                    CustomOnnxSlot::Empty => missing_label.to_owned(),
+                };
+            format!(
+                "{} · {}",
+                slot_text(seg, "Pyannote 3.0", "segmentation not set"),
+                slot_text(emb, "WeSpeaker", "embedding not set")
+            )
+        }
+    }
+}
+
+/// Status line for one custom speaker ONNX slot (Pass 1.7): shows the
+/// configured file name and size, an honest missing/wrong-extension verdict,
+/// `Built-in (<slot_default>)` when blank and the built-in pack resolves, or
+/// `Not set — install built-in or choose .onnx` when neither exists.
+fn speaker_custom_slot_status(
+    path: Option<&str>,
+    builtin_installed: bool,
+    slot_default: &str,
+) -> String {
+    match classify_custom_onnx_slot(path) {
+        CustomOnnxSlot::NotOnnx { name } => format!("{name} · not an .onnx file"),
+        CustomOnnxSlot::Missing { name } => format!("{name} · missing"),
+        CustomOnnxSlot::Valid { name, path } => {
+            let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            format!("{name} · {}", format_bytes(bytes))
+        }
+        CustomOnnxSlot::Empty if builtin_installed => format!("Built-in ({slot_default})"),
+        CustomOnnxSlot::Empty => "Not set — install built-in or choose .onnx".to_owned(),
     }
 }
 
 /// Row 3 inside `Models` (visible in Built-in and External modes): unified
-/// `adw::expander_row` for speaker diarization models. Built-in downloads
-/// the pinned Pyannote 3.0 + WeSpeaker pair and reports Ready / Not installed
-/// on its detail line — pickers never delete; Custom swaps either `.onnx`
-/// slot with per-slot built-in fallback (Pass 1.7).
+/// `adw::expander_row` for speaker diarization models. Expanded options are
+/// grouped into **Installed** and **Available to download** — pure selection
+/// only (zero Delete/Remove buttons; deletion lives exclusively in
+/// `Manage model files`). Competing picker/download triggers are gated while
+/// a download is active.
 fn speaker_models_card<'a>(
     state: &'a AppState,
     corners: adw::RowCorners,
@@ -1343,6 +1435,14 @@ fn speaker_models_card<'a>(
     let builtin_installed = snapshot.is_some_and(|status| status.diarization_builtin_installed);
     let resolved_installed = state.diarization_models_installed;
     let active_mode = managed.custom_diarization_mode;
+    let seg_path = managed.custom_diarization_seg_model.as_deref();
+    let emb_path = managed.custom_diarization_emb_model.as_deref();
+    let custom_configured = !matches!(classify_custom_onnx_slot(seg_path), CustomOnnxSlot::Empty)
+        || !matches!(classify_custom_onnx_slot(emb_path), CustomOnnxSlot::Empty);
+    let custom_summary = speaker_custom_summary(seg_path, emb_path, builtin_installed);
+    let custom_ready = speaker_custom_ready(seg_path, emb_path, builtin_installed);
+    let busy = state.diarization_download_active.is_some()
+        || state.managed_ai.ai_download_active.is_some();
 
     let (subtitle, trailing) = match active_mode {
         DiarizationModelMode::BuiltIn => {
@@ -1361,95 +1461,163 @@ fn speaker_models_card<'a>(
             (subtitle, trailing.to_owned())
         }
         DiarizationModelMode::Custom => {
-            let subtitle = if resolved_installed {
-                "Custom ONNX · Ready".to_owned()
+            let subtitle = if let Some((_, fraction)) = &state.diarization_download_active {
+                format!("Downloading {}%", (fraction * 100.0).round() as u32)
             } else {
-                "Custom (missing model)".to_owned()
+                custom_summary.clone()
             };
-            (subtitle, "Custom".to_owned())
+            let trailing = if custom_ready {
+                "Custom"
+            } else if custom_configured {
+                "Missing"
+            } else if builtin_installed {
+                "Fallback"
+            } else {
+                "Off"
+            };
+            (subtitle, trailing.to_owned())
         }
+    };
+
+    let section_header = |label: &'static str| -> Element<'a, AppMessage> {
+        container(section_label(mode, label))
+            .padding(Padding {
+                top: adw::ROW_PAD_Y,
+                right: adw::ROW_PAD_X,
+                bottom: spacing::XS,
+                left: adw::ROW_PAD_X,
+            })
+            .width(Length::Fill)
+            .into()
+    };
+
+    let mut builtin_next = managed.clone();
+    builtin_next.custom_diarization_mode = DiarizationModelMode::BuiltIn;
+    let builtin_on_press = (!busy).then_some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(
+        Box::new(builtin_next),
+    )));
+
+    let mut custom_next = managed.clone();
+    custom_next.custom_diarization_mode = DiarizationModelMode::Custom;
+    let custom_on_press = (!busy).then_some(AppMessage::Ai(AiMessage::AiManagedConfigChanged(
+        Box::new(custom_next),
+    )));
+
+    let show_custom_in_installed = custom_configured || active_mode == DiarizationModelMode::Custom;
+    let show_installed_section = builtin_installed || show_custom_in_installed;
+
+    let make_download_progress = |label: &'a str, fraction: f32| -> Element<'a, AppMessage> {
+        container(
+            column![
+                ai_processing_badge(mode, "DOWNLOADING"),
+                text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
+                    .font(MONO_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_primary))
+                    .width(Length::Fill),
+                download_progress_bar(mode, fraction),
+                action_button(
+                    mode,
+                    ButtonVariant::Ghost,
+                    "Cancel",
+                    Some(AppMessage::CancelDiarizationDownloadRequested),
+                ),
+            ]
+            .spacing(spacing::SM),
+        )
+        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+        .width(Length::Fill)
+        .into()
     };
 
     let mut nested: Vec<Element<'a, AppMessage>> = Vec::new();
 
-    let mut builtin_next = managed.clone();
-    builtin_next.custom_diarization_mode = DiarizationModelMode::BuiltIn;
-    // Pickers never delete: the Built-in detail line reports honest install
-    // state; Delete lives in `Manage model files` only.
-    let builtin_detail = if builtin_installed {
-        format!(
-            "Pyannote 3.0 + WeSpeaker · {} · Ready",
-            format_bytes(DIARIZATION_TOTAL_BYTES)
-        )
-    } else {
-        format!(
-            "Pyannote 3.0 + WeSpeaker · {} · Not installed",
-            format_bytes(DIARIZATION_TOTAL_BYTES)
-        )
-    };
-    nested.push(picker_option_row(
-        mode,
-        pack,
-        "Built-in",
-        None,
-        builtin_detail,
-        active_mode == DiarizationModelMode::BuiltIn,
-        adw::RowCorners::None,
-        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(builtin_next))),
-    ));
+    if show_installed_section {
+        nested.push(section_header("Installed"));
+        if builtin_installed {
+            nested.push(picker_option_row(
+                mode,
+                pack,
+                "Built-in",
+                None,
+                format!(
+                    "Pyannote 3.0 + WeSpeaker · {} · Ready",
+                    format_bytes(DIARIZATION_TOTAL_BYTES)
+                ),
+                active_mode == DiarizationModelMode::BuiltIn,
+                adw::RowCorners::None,
+                builtin_on_press.clone(),
+            ));
+            if let Some((label, fraction)) = &state.diarization_download_active {
+                nested.push(make_download_progress(label, *fraction));
+            }
+        }
+        if show_custom_in_installed {
+            nested.push(picker_option_row(
+                mode,
+                pack,
+                "Custom ONNX",
+                None,
+                custom_summary,
+                active_mode == DiarizationModelMode::Custom,
+                adw::RowCorners::None,
+                custom_on_press.clone(),
+            ));
+        }
+    }
 
-    if let Some((label, fraction)) = &state.diarization_download_active {
+    if !builtin_installed {
+        nested.push(section_header("Available to download"));
+        nested.push(picker_option_row(
+            mode,
+            pack,
+            "Built-in",
+            None,
+            format!(
+                "Pyannote 3.0 + WeSpeaker · {} · Not installed",
+                format_bytes(DIARIZATION_TOTAL_BYTES)
+            ),
+            active_mode == DiarizationModelMode::BuiltIn,
+            adw::RowCorners::None,
+            builtin_on_press,
+        ));
+        if let Some((label, fraction)) = &state.diarization_download_active {
+            nested.push(make_download_progress(label, *fraction));
+        } else {
+            // Pickers never delete: only the Download action stays here while
+            // the built-in pack is absent; deletion lives in Manage model files.
+            nested.push(
+                container(action_button(
+                    mode,
+                    ButtonVariant::Secondary,
+                    "Download",
+                    (!busy).then_some(AppMessage::DownloadDiarizationModelsRequested),
+                ))
+                .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+    }
+
+    if !show_custom_in_installed {
+        nested.push(divider_subtle(mode).into());
         nested.push(
             container(
                 column![
-                    ai_processing_badge(mode, "DOWNLOADING"),
-                    text(format!("{label} · {}%", (fraction * 100.0).round() as u32))
-                        .font(MONO_FONT)
-                        .size(typography::SMALL)
-                        .color(parse_hex(tokens.text_primary))
-                        .width(Length::Fill),
-                    download_progress_bar(mode, *fraction),
-                    action_button(
+                    action_button(mode, ButtonVariant::Ghost, "Custom ONNX", custom_on_press,),
+                    mono_line(
+                        "Swap segmentation or embedding · 256-dim float32".to_owned(),
                         mode,
-                        ButtonVariant::Ghost,
-                        "Cancel",
-                        Some(AppMessage::CancelDiarizationDownloadRequested),
                     ),
                 ]
-                .spacing(spacing::SM),
+                .spacing(spacing::XS),
             )
             .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
             .width(Length::Fill)
             .into(),
         );
-    } else if !builtin_installed {
-        // Pickers never delete: only the Download action stays here while the
-        // built-in pack is absent; Delete lives in `Manage model files`.
-        nested.push(
-            container(action_button(
-                mode,
-                ButtonVariant::Secondary,
-                "Download",
-                Some(AppMessage::DownloadDiarizationModelsRequested),
-            ))
-            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-            .width(Length::Fill)
-            .into(),
-        );
     }
-
-    let mut custom_next = managed.clone();
-    custom_next.custom_diarization_mode = DiarizationModelMode::Custom;
-    nested.push(picker_option_row(
-        mode,
-        pack,
-        "Custom ONNX",
-        None,
-        "Swap segmentation or embedding · 256-dim float32".to_owned(),
-        active_mode == DiarizationModelMode::Custom,
-        adw::RowCorners::None,
-        AppMessage::Ai(AiMessage::AiManagedConfigChanged(Box::new(custom_next))),
-    ));
 
     if active_mode == DiarizationModelMode::Custom {
         let mut fields: Vec<Element<'a, AppMessage>> = vec![
@@ -1560,6 +1728,8 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
     let whisper_bin_found = snapshot.is_some_and(|status| status.whisper_bin_found);
     let builtin_speaker_installed =
         snapshot.is_some_and(|status| status.diarization_builtin_installed);
+    let download_busy = state.diarization_download_active.is_some()
+        || state.managed_ai.ai_download_active.is_some();
 
     // Honest total: installed preset bytes plus the built-in speaker pack
     // whenever it resolves (mirrors the rows listed below).
@@ -1593,7 +1763,14 @@ fn manage_files_card<'a>(state: &'a AppState, corners: adw::RowCorners) -> Eleme
         let action = if confirming_delete {
             None
         } else {
-            preset_action(mode, preset, summary, llama_bin_found, whisper_bin_found)
+            preset_action(
+                mode,
+                preset,
+                summary,
+                llama_bin_found,
+                whisper_bin_found,
+                download_busy,
+            )
         };
         let row = adw::action_row(mode, preset.label(), Some(status_line.into()), None, action);
         if confirming_delete {

@@ -2393,7 +2393,7 @@ async fn guarded_ai_result_commits_capture_and_tasks_atomically() {
         due_at: None,
     };
     let committed = store
-        .save_ai_result(LOCAL_SOURCE_ID, &enriched, std::slice::from_ref(&task))
+        .save_ai_result(LOCAL_SOURCE_ID, &enriched, std::slice::from_ref(&task), &[])
         .await
         .unwrap();
     assert!(committed, "a live capture accepts the guarded AI write");
@@ -2452,6 +2452,7 @@ async fn guarded_ai_result_rejects_trashed_tombstoned_and_missing_captures() {
             LOCAL_SOURCE_ID,
             &enriched,
             std::slice::from_ref(&trashed_task),
+            &[],
         )
         .await
         .unwrap();
@@ -2489,7 +2490,7 @@ async fn guarded_ai_result_rejects_trashed_tombstoned_and_missing_captures() {
     let mut resurrect = doomed.clone();
     resurrect.title = "Resurrected".to_owned();
     let committed = store
-        .save_ai_result(LOCAL_SOURCE_ID, &resurrect, &[])
+        .save_ai_result(LOCAL_SOURCE_ID, &resurrect, &[], &[])
         .await
         .unwrap();
     assert!(!committed, "a tombstoned capture rejects late AI output");
@@ -2504,10 +2505,94 @@ async fn guarded_ai_result_rejects_trashed_tombstoned_and_missing_captures() {
     // Missing row: nothing to write onto.
     let missing = sample_capture(EntityId::new().as_str(), ServiceCaptureKind::Note, "Ghost");
     let committed = store
-        .save_ai_result(LOCAL_SOURCE_ID, &missing, &[])
+        .save_ai_result(LOCAL_SOURCE_ID, &missing, &[], &[])
         .await
         .unwrap();
     assert!(!committed, "a missing capture rejects the write");
+}
+
+#[tokio::test]
+async fn save_ai_result_replaces_open_tasks_without_touching_completed() {
+    let store = mem_store().await;
+    let capture_id = EntityId::new().as_str().to_owned();
+    let mut record = sample_capture(&capture_id, ServiceCaptureKind::Note, "Original");
+    record.ai_status = "processing".to_owned();
+    store.save_capture(LOCAL_SOURCE_ID, &record).await.unwrap();
+
+    let uuid_open_id = EntityId::new().as_str().to_owned();
+    let legacy_open_id = "legacy-open-task".to_owned();
+    let completed_id = EntityId::new().as_str().to_owned();
+    for task in [
+        TaskRecord {
+            id: uuid_open_id.clone(),
+            title: "Open UUID".to_owned(),
+            due_label: "today".to_owned(),
+            status: ServiceTaskStatus::Upcoming,
+            capture_id: Some(capture_id.clone()),
+            priority: None,
+            updated_at: None,
+            due_at: None,
+        },
+        TaskRecord {
+            id: legacy_open_id.clone(),
+            title: "Open Legacy".to_owned(),
+            due_label: "today".to_owned(),
+            status: ServiceTaskStatus::Upcoming,
+            capture_id: Some(capture_id.clone()),
+            priority: None,
+            updated_at: None,
+            due_at: None,
+        },
+        TaskRecord {
+            id: completed_id.clone(),
+            title: "Already Done".to_owned(),
+            due_label: "today".to_owned(),
+            status: ServiceTaskStatus::Completed,
+            capture_id: Some(capture_id.clone()),
+            priority: None,
+            updated_at: None,
+            due_at: None,
+        },
+    ] {
+        store.save_task(LOCAL_SOURCE_ID, &task).await.unwrap();
+    }
+
+    let mut enriched = record.clone();
+    enriched.ai_status = "completed".to_owned();
+    let replaced = vec![
+        uuid_open_id.clone(),
+        legacy_open_id.clone(),
+        completed_id.clone(),
+    ];
+    let committed = store
+        .save_ai_result(LOCAL_SOURCE_ID, &enriched, &[], &replaced)
+        .await
+        .unwrap();
+    assert!(committed);
+
+    let uuid_stamp = store
+        .database()
+        .get_entity_stamp("task", LOCAL_SOURCE_ID, &uuid_open_id)
+        .await
+        .unwrap()
+        .expect("uuid task stamp");
+    assert!(uuid_stamp.deleted, "open UUID replaced task is tombstoned");
+    assert!(
+        store
+            .database()
+            .get_task(LOCAL_SOURCE_ID, &legacy_open_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "open legacy replaced task is deleted"
+    );
+    let done = store
+        .database()
+        .get_task(LOCAL_SOURCE_ID, &completed_id)
+        .await
+        .unwrap()
+        .expect("completed task survives");
+    assert_eq!(done.status, "completed");
 }
 
 #[tokio::test]

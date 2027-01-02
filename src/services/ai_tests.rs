@@ -2363,3 +2363,77 @@ async fn tape_kind_override_skips_classifier_and_routes_directly() {
         output.summary
     );
 }
+
+#[test]
+fn bracket_only_non_speech_handles_timestamp_speaker_lines_strictly() {
+    assert!(is_bracket_only_non_speech(
+        "[00:00] Speaker 1: [Music]\n[00:12] Speaker 2: [Coughing]"
+    ));
+    assert!(is_bracket_only_non_speech("[1:02:03] Alice: [BLANK_AUDIO]"));
+    assert!(!is_bracket_only_non_speech(
+        "[00:00] Speaker 1: [Music] Let's start the meeting."
+    ));
+    assert!(!is_bracket_only_non_speech("Note: [draft]"));
+    assert!(!is_bracket_only_non_speech("[00:00] Speaker 1:"));
+    assert!(!is_bracket_only_non_speech("[[Music]]"));
+    assert!(!is_bracket_only_non_speech("[Music]]"));
+}
+
+#[tokio::test]
+async fn diarized_tape_bracket_only_transcript_skips_diarization_and_llm() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_url = counting_mock_endpoint(Arc::clone(&llm_calls));
+    let whisper_url = spawn_mock_endpoint(Arc::new(|_request: String| {
+        serde_json::json!({
+            "text": "[Music] [Coughing]",
+            "segments": [
+                { "start": 0.0, "end": 1.2, "text": "[Music]" },
+                { "start": 1.2, "end": 2.4, "text": "[Coughing]" }
+            ]
+        })
+        .to_string()
+    }));
+    let audio = write_tape_wav("diarized-non-speech");
+    let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let progress_stages = Arc::clone(&stages);
+    let progress: Arc<dyn Fn(&'static str, u64, u64) + Send + Sync> =
+        Arc::new(move |stage, _, _| {
+            progress_stages
+                .lock()
+                .expect("progress stages")
+                .push(stage.to_owned());
+        });
+    let output = tape_processor(llm_url, whisper_url)
+        .process(CapturePipelineInput {
+            capture_id: "cap-tape-diarized-non-speech".to_owned(),
+            text: String::new(),
+            image_path: None,
+            audio_path: Some(audio.to_str().expect("utf-8").to_owned()),
+            cancellation: None,
+            is_meeting: true,
+            existing_transcript: None,
+            progress: Some(progress),
+            tape_kind_override: None,
+            tape_diarization_enabled: true,
+            diarization_model_paths: Some((
+                std::path::PathBuf::from("/nonexistent/seg.onnx"),
+                std::path::PathBuf::from("/nonexistent/emb.onnx"),
+            )),
+            speaker_profiles: Vec::new(),
+        })
+        .await;
+    let _ = std::fs::remove_file(&audio);
+
+    assert_eq!(output.ai_status, AI_STATUS_FALLBACK);
+    assert!(output.transcript.is_none());
+    assert!(output.tape_segments.is_empty());
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !stages
+            .lock()
+            .expect("stages")
+            .iter()
+            .any(|s| s == "diarize"),
+        "diarization must not start for bracket-only non-speech"
+    );
+}

@@ -529,6 +529,8 @@ impl StoreRuntime {
                 capture,
                 tasks,
                 tape_segments,
+                replaced_task_ids,
+                clear_tape_segments,
             }) => {
                 let task_records: Vec<TaskRecord> =
                     tasks.iter().map(|task| TaskRecord::from(&**task)).collect();
@@ -537,6 +539,7 @@ impl StoreRuntime {
                         LOCAL_SOURCE_ID,
                         &CaptureRecord::from(&*capture),
                         &task_records,
+                        &replaced_task_ids,
                     )
                     .await;
                 let final_res = match res {
@@ -559,6 +562,10 @@ impl StoreRuntime {
                             .await
                             .map_err(|err| err.to_string())
                     }
+                    Ok(true) if clear_tape_segments => store
+                        .replace_tape_segments(&capture.id, &[])
+                        .await
+                        .map_err(|err| err.to_string()),
                     Ok(_) => Ok(()),
                     Err(err) => Err(err.to_string()),
                 };

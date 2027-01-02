@@ -477,11 +477,24 @@ width inside surface panels), so no single-row multi-column cramping:
   local space) without echoing
   `sync_status.mode_label` (DESIGN_SYSTEM rule 8). Edit + Move to Trash
   stay neutral icon buttons — never red.
-- The top action bar leads with the Local AI **Process** button
-  (Secondary, `Engine` icon) at rest, then Edit · Copy · Share · Trash.
-  While the capture processes, the job button omits itself: the pinned
-  telemetry strip below the action bar is the one Stop affordance
-  (2027-01-01 mobile parity).
+- The top action bar leads with the Local AI **`split_action_button`**
+  (`components/controls.rs`, backed by `split_button_*` styles in
+  `theme/styles/controls.rs`): **`[ Process | ▾ ]`** (`Execute`
+  Essential Yellow) for incomplete/fallback captures or calm monochrome
+  `Secondary` **`[ Reprocess | ▾ ]`** for completed captures, followed
+  by Edit · Copy · Share as Markdown · Trash. Tapping `▾` toggles the
+  inline one-time override panel (`adw_floating_panel_style`) below the
+  action bar: Engine (`Built-in` vs `External endpoint`), conditional
+  **Re-transcribe audio** switch (voice/Tape captures with an existing
+  transcript), and conditional **Tape type** chips (`Auto` / `Meeting` /
+  `Lecture` / `Interview` / `General`), without mutating saved
+  `ManagedAiConfig` or `tape_kind_default`. While the capture processes,
+  the job button omits itself: the pinned telemetry strip below the
+  action bar is the one Stop affordance (2027-01-01 mobile parity). Stop
+  restores the prior `ai_status` (keeping completed captures marked
+  completed), and completed-to-completed reprocess atomically replaces
+  obsolete open AI tasks while preserving completed tasks inside
+  `save_ai_result`.
 - **Processing telemetry strip** (`processing_telemetry_card`,
   `components/feedback.rs`; mobile `EssenciaProcessingCard`): a flat
   `surface` card with a 1px `essential_yellow` @ 0.25 hairline at

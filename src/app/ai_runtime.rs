@@ -541,12 +541,16 @@ impl AiRuntime {
                 // pipeline runs; any failure (missing binaries or models)
                 // falls back gracefully to the base endpoints, which then
                 // hit the pipeline's offline chrono fallback.
+                let needs_audio = audio_path.is_some()
+                    && existing_transcript
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty());
                 let effective = match self
                     .supervisor
                     .ensure_engines_for_capture(
                         &ManagedAiConfig::from(&*managed),
                         &base,
-                        audio_path.is_some(),
+                        needs_audio,
                     )
                     .await
                 {

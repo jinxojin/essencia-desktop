@@ -503,6 +503,100 @@ fn speaker_custom_slot_status_is_honest_about_files_and_builtin_fallback() {
 }
 
 #[test]
+fn speaker_custom_summary_covers_all_slot_and_fallback_states() {
+    let dir = std::env::temp_dir().join(format!(
+        "essencia-speaker-summary-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let seg = dir.join("seg.onnx");
+    let emb = dir.join("emb.onnx");
+    let bad = dir.join("seg.bin");
+    std::fs::write(&seg, b"onnx-seg").expect("write seg");
+    std::fs::write(&emb, b"onnx-emb").expect("write emb");
+    std::fs::write(&bad, b"bin").expect("write bad ext");
+    let seg_str = seg.to_string_lossy();
+    let emb_str = emb.to_string_lossy();
+    let bad_str = bad.to_string_lossy();
+    let gone = dir.join("gone.onnx");
+    let gone_str = gone.to_string_lossy();
+
+    // Both blank: never reports "Custom ONNX · Ready".
+    assert_eq!(
+        speaker_custom_summary(None, None, false),
+        "no custom models set"
+    );
+    assert_eq!(
+        speaker_custom_summary(Some("  "), Some(""), false),
+        "no custom models set"
+    );
+    assert_eq!(
+        speaker_custom_summary(None, None, true),
+        "no custom models set · fallback to Pyannote 3.0 + WeSpeaker"
+    );
+    assert!(!speaker_custom_ready(None, None, true));
+
+    // Both custom valid.
+    assert_eq!(
+        speaker_custom_summary(Some(&seg_str), Some(&emb_str), false),
+        "seg.onnx + emb.onnx · Ready"
+    );
+    assert!(speaker_custom_ready(Some(&seg_str), Some(&emb_str), false));
+
+    // Seg-only + built-in fallback / no built-in.
+    assert_eq!(
+        speaker_custom_summary(Some(&seg_str), None, true),
+        "seg.onnx · fallback to WeSpeaker · Ready"
+    );
+    assert!(speaker_custom_ready(Some(&seg_str), None, true));
+    assert_eq!(
+        speaker_custom_summary(Some(&seg_str), None, false),
+        "seg.onnx · embedding not set"
+    );
+    assert!(!speaker_custom_ready(Some(&seg_str), None, false));
+
+    // Emb-only + built-in fallback / no built-in.
+    assert_eq!(
+        speaker_custom_summary(None, Some(&emb_str), true),
+        "emb.onnx · fallback to Pyannote 3.0 · Ready"
+    );
+    assert!(speaker_custom_ready(None, Some(&emb_str), true));
+    assert_eq!(
+        speaker_custom_summary(None, Some(&emb_str), false),
+        "emb.onnx · segmentation not set"
+    );
+    assert!(!speaker_custom_ready(None, Some(&emb_str), false));
+
+    // Missing .onnx.
+    assert_eq!(
+        speaker_custom_summary(Some(&gone_str), Some(&emb_str), false),
+        "gone.onnx · missing · emb.onnx"
+    );
+    assert_eq!(
+        speaker_custom_summary(Some(&gone_str), None, true),
+        "gone.onnx · missing · fallback to WeSpeaker"
+    );
+    assert!(!speaker_custom_ready(Some(&gone_str), None, true));
+
+    // Non-.onnx extension.
+    assert_eq!(
+        speaker_custom_summary(Some(&bad_str), None, true),
+        "seg.bin · not an .onnx file · fallback to WeSpeaker"
+    );
+    assert_eq!(
+        speaker_custom_summary(None, Some(&bad_str), false),
+        "segmentation not set · seg.bin · not an .onnx file"
+    );
+    assert!(!speaker_custom_ready(Some(&bad_str), None, true));
+
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
 fn manage_files_builtin_row_and_slot_copy_name_the_concrete_models() {
     let source = include_str!("local_models.rs");
     let card = &source[source
@@ -652,9 +746,15 @@ fn speaker_models_picker_never_deletes() {
     assert!(!picker.contains("confirming_delete_diarization_models"));
     assert!(!picker.contains("RequestDeleteDiarizationModels"));
     // Delete lives in Manage model files only (exactly one site each).
+    assert!(!picker.contains("\"Remove\""));
     assert_eq!(source.matches("RequestDeleteDiarizationModels").count(), 1);
     assert_eq!(source.matches("ConfirmDeleteDiarizationModels").count(), 1);
     assert_eq!(source.matches("CancelDeleteDiarizationModels").count(), 1);
+    // Expanded picker groups options into Installed and Available to download.
+    assert!(picker.contains("\"Installed\""));
+    assert!(picker.contains("\"Available to download\""));
+    assert!(picker.contains("speaker_custom_summary("));
+    assert!(picker.contains("diarization_download_active.is_some()"));
     // The Built-in detail line reports honest install state.
     assert!(picker.contains("· Ready"));
     assert!(picker.contains("· Not installed"));

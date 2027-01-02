@@ -1944,6 +1944,7 @@ impl SpaceStore {
         source_id: &str,
         record: &CaptureRecord,
         tasks: &[TaskRecord],
+        replaced_task_ids: &[String],
     ) -> Result<bool, DbError> {
         let sync_state = mutation_sync_state(source_id);
         let dual = dual_sync_target(source_id, &record.id);
@@ -1982,6 +1983,22 @@ impl SpaceStore {
                 String::new()
             };
             task_plan.push((task, exists, task_hlc));
+        }
+        // Pre-read + HLC ticks for every replaced open task BEFORE `begin()`
+        // (single-connection SQLite pool deadlock rule).
+        let mut replaced_plan = Vec::with_capacity(replaced_task_ids.len());
+        for task_id in replaced_task_ids {
+            let existing_task = self.db.get_task(source_id, task_id).await?;
+            let replace_hlc = if existing_task
+                .as_ref()
+                .is_some_and(|row| row.status != TASK_STATUS_COMPLETED)
+                && dual_sync_target(source_id, task_id)
+            {
+                self.tick_sync_hlc()
+            } else {
+                String::new()
+            };
+            replaced_plan.push((task_id, existing_task, replace_hlc));
         }
 
         let mut tx = self.db.pool().begin().await?;
@@ -2131,6 +2148,67 @@ impl SpaceStore {
                 )?;
                 let event = self.seal_task_event(&payload)?;
                 self.log_sync_event_tx(&mut tx, task_hlc, &event).await?;
+            }
+        }
+        // Obsolete open tasks replaced during a completed -> completed
+        // reprocess are tombstoned (synced UUID rows) or deleted (legacy rows)
+        // in the same transaction; completed tasks are never touched.
+        for (task_id, existing_task, replace_hlc) in &replaced_plan {
+            let live_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM tasks WHERE source_id = ? AND task_id = ?")
+                    .bind(source_id)
+                    .bind(task_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(live_status) = live_status else {
+                continue;
+            };
+            if live_status == TASK_STATUS_COMPLETED {
+                continue;
+            }
+            if dual_sync_target(source_id, task_id.as_str()) {
+                let Some(row) = existing_task.as_ref() else {
+                    continue;
+                };
+                if replace_hlc.is_empty() {
+                    continue;
+                }
+                let marked = self
+                    .db
+                    .mark_tombstone_tx(
+                        &mut tx,
+                        "task",
+                        source_id,
+                        task_id.as_str(),
+                        replace_hlc,
+                        &device,
+                    )
+                    .await?;
+                if !marked {
+                    continue;
+                }
+                let mut payload = self.task_payload(
+                    TaskPayload {
+                        task_id: row.task_id.as_str(),
+                        title: row.title.as_str(),
+                        due_at: row.due_at.as_deref(),
+                        due_label: row.due_label.as_str(),
+                        status: live_status.as_str(),
+                        capture_id: row.capture_id.as_deref(),
+                    },
+                    replace_hlc,
+                )?;
+                payload.stamp.deleted = true;
+                let event = self.seal_task_event(&payload)?;
+                self.log_sync_event_tx(&mut tx, replace_hlc, &event).await?;
+            } else {
+                sqlx::query(
+                    "DELETE FROM tasks WHERE source_id = ? AND task_id = ? AND status != 'completed'",
+                )
+                .bind(source_id)
+                .bind(task_id.as_str())
+                .execute(&mut *tx)
+                .await?;
             }
         }
         tx.commit().await?;

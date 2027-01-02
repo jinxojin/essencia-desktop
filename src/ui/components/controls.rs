@@ -286,6 +286,125 @@ pub fn icon_label_button<'a, Message: Clone + 'a>(
     }
 }
 
+/// A two-segment split action button: `[icon, label]` on the left, a 1px
+/// vertical divider, and a `UiIcon::ChevronDown` menu trigger on the right,
+/// all wrapped in one crisp `radius::SMALL` frame with zero double-borders or
+/// shadows.
+#[allow(clippy::too_many_arguments)]
+pub fn split_action_button<'a, Message: Clone + 'a>(
+    mode: ThemeMode,
+    pack: IconPack,
+    icon: UiIcon,
+    label: impl Into<Cow<'a, str>>,
+    variant: ButtonVariant,
+    menu_open: bool,
+    on_primary: Option<Message>,
+    on_toggle_menu: Option<Message>,
+) -> Element<'a, Message> {
+    let tokens = tokens_for(mode);
+    let base_ink = variant_icon_ink(mode, variant);
+    let primary_ink = if on_primary.is_none() {
+        Color {
+            a: base_ink.a * 0.5,
+            ..base_ink
+        }
+    } else {
+        base_ink
+    };
+    let chevron_ink = if on_toggle_menu.is_none() {
+        Color {
+            a: base_ink.a * 0.5,
+            ..base_ink
+        }
+    } else {
+        base_ink
+    };
+    let (frame_fill, frame_border, divider_color) = match variant {
+        ButtonVariant::Execute => {
+            let fill = parse_hex(tokens.essential_yellow);
+            let ink = parse_hex(tokens.essential_yellow_ink);
+            (Some(fill), fill, Color { a: 0.25, ..ink })
+        }
+        ButtonVariant::Primary => {
+            let fill = parse_hex(tokens.text_primary);
+            let ink = parse_hex(tokens.background);
+            (Some(fill), fill, Color { a: 0.25, ..ink })
+        }
+        ButtonVariant::Destructive => {
+            let fill = parse_hex(tokens.error);
+            let ink = parse_hex(tokens.accent_ink);
+            (Some(fill), fill, Color { a: 0.25, ..ink })
+        }
+        ButtonVariant::Secondary => {
+            let border = if menu_open {
+                parse_hex(tokens.text_primary)
+            } else {
+                parse_hex(tokens.divider_strong)
+            };
+            (None, border, parse_hex(tokens.divider_strong))
+        }
+        ButtonVariant::Ghost => (None, Color::TRANSPARENT, parse_hex(tokens.divider_subtle)),
+    };
+    let inner_height = (ACTION_BUTTON_HEIGHT - 2.0).max(0.0);
+    let base_style = variant.style_fn(mode);
+    let primary_content = row![
+        svg_icon(pack, icon, false, 16.0, primary_ink),
+        text(label.into())
+            .font(UI_FONT_SEMIBOLD)
+            .size(typography::BODY)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    let primary_btn = iced::widget::button(
+        container(primary_content)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(inner_height))
+    .padding([0.0, spacing::MD])
+    .style(styles::split_button_segment_style(base_style, true));
+    let primary_btn = match on_primary {
+        Some(message) => primary_btn.on_press(message),
+        None => primary_btn,
+    };
+
+    let divider = container(Space::new().width(1.0).height(Length::Fill))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(inner_height))
+        .style(styles::split_button_divider_style(divider_color));
+
+    let chevron_btn = iced::widget::button(
+        container(svg_icon(
+            pack,
+            UiIcon::ChevronDown,
+            menu_open,
+            14.0,
+            chevron_ink,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(inner_height))
+    .padding(0)
+    .style(styles::split_button_segment_style(base_style, false));
+    let chevron_btn = match on_toggle_menu {
+        Some(message) => chevron_btn.on_press(message),
+        None => chevron_btn,
+    };
+
+    container(row![primary_btn, divider, chevron_btn].align_y(Alignment::Center))
+        .height(Length::Fixed(ACTION_BUTTON_HEIGHT))
+        .padding(1)
+        .style(styles::split_button_frame_style(frame_fill, frame_border))
+        .into()
+}
+
 /// Full-width variant of [`icon_label_button`] whose icon + label row centers
 /// horizontally and vertically across the stretched width (e.g. sidebar
 /// `Quick capture` or fixed-width modal jobs).

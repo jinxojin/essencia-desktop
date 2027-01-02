@@ -52,9 +52,13 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             // discarded here (and again inside the runtime before it is ever
             // emitted), so cancelled results never reach the store.
             if state.ai_cancelled_jobs.remove(&processed.capture_id) {
+                state.prior_ai_status.remove(&processed.capture_id);
+                state.retranscribe_capture_ids.remove(&processed.capture_id);
                 debug!(capture_id = %processed.capture_id, "cancelled AI output discarded");
                 return effects;
             }
+            let prior_status = state.prior_ai_status.remove(&processed.capture_id);
+            let was_retranscribe = state.retranscribe_capture_ids.remove(&processed.capture_id);
             // Rank auto-links before taking the mutable borrow of captures.
             let auto_related =
                 auto_related_captures(&state.captures, &processed.capture_id, &processed.tags);
@@ -90,32 +94,84 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
                     capture.related_ids.push(related_id);
                 }
             }
-            // Appending mirrors the store's rowid order (see C-parity rule).
-            let tasks: Vec<SpaceTask> = processed
-                .extracted_tasks
+            // Dedupe incoming extracted tasks by normalized title against
+            // existing tasks linked to this capture. Completed tasks are never
+            // duplicated or deleted; matching open tasks update in place; only
+            // a completed -> completed reprocess removes obsolete open tasks.
+            let mut completed_titles: BTreeSet<String> = BTreeSet::new();
+            let mut open_existing: Vec<(String, String)> = Vec::new();
+            for existing in state
+                .tasks
                 .iter()
-                .map(|extracted| SpaceTask {
-                    id: new_local_id(),
-                    title: extracted.title.clone(),
-                    due_label: extracted.due_label.clone(),
-                    status: extracted.status,
-                    capture_id: Some(processed.capture_id.clone()),
-                    priority: None,
-                    updated_at: None,
-                    due_at: extracted.due_at.clone(),
-                })
-                .collect();
-            state.tasks.extend(tasks.iter().cloned());
+                .filter(|t| t.capture_id.as_deref() == Some(processed.capture_id.as_str()))
+            {
+                let key = existing.title.trim().to_lowercase();
+                if existing.status == TaskStatus::Completed {
+                    completed_titles.insert(key);
+                } else {
+                    open_existing.push((existing.id.clone(), key));
+                }
+            }
+            let mut seen_titles: BTreeSet<String> = BTreeSet::new();
+            let mut matched_open_ids: BTreeSet<String> = BTreeSet::new();
+            let mut tasks_to_save: Vec<SpaceTask> = Vec::new();
+            for extracted in &processed.extracted_tasks {
+                let key = extracted.title.trim().to_lowercase();
+                if completed_titles.contains(&key) || !seen_titles.insert(key.clone()) {
+                    continue;
+                }
+                if let Some((existing_id, _)) = open_existing.iter().find(|(id, existing_key)| {
+                    existing_key == &key && !matched_open_ids.contains(id)
+                }) {
+                    matched_open_ids.insert(existing_id.clone());
+                    if let Some(slot) = state.tasks.iter_mut().find(|t| t.id == *existing_id) {
+                        slot.title = extracted.title.clone();
+                        slot.due_label = extracted.due_label.clone();
+                        slot.status = extracted.status;
+                        slot.due_at = extracted.due_at.clone();
+                        tasks_to_save.push(slot.clone());
+                    }
+                } else {
+                    let task = SpaceTask {
+                        id: new_local_id(),
+                        title: extracted.title.clone(),
+                        due_label: extracted.due_label.clone(),
+                        status: extracted.status,
+                        capture_id: Some(processed.capture_id.clone()),
+                        priority: None,
+                        updated_at: None,
+                        due_at: extracted.due_at.clone(),
+                    };
+                    state.tasks.push(task.clone());
+                    tasks_to_save.push(task);
+                }
+            }
+            let replaced_task_ids: Vec<String> = if prior_status.as_deref() == Some("completed")
+                && capture.ai_status == "completed"
+            {
+                open_existing
+                    .into_iter()
+                    .filter_map(|(id, _)| (!matched_open_ids.contains(&id)).then_some(id))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !replaced_task_ids.is_empty() {
+                let remove_set: BTreeSet<&str> =
+                    replaced_task_ids.iter().map(String::as_str).collect();
+                state.tasks.retain(|t| !remove_set.contains(t.id.as_str()));
+            }
             // A Tape that fell back keeps its transcript + markers, but the
             // user deserves a calm, honest heads-up instead of a silent
             // status change. Only tape/meeting-tagged captures or long
             // (> MEETING_SINGLE_PASS_CHARS) transcripts raise the Tape
             // fallback toast so short Quick Capture voice memos stay quiet.
+            let is_tape = capture
+                .tags
+                .iter()
+                .any(|tag| crate::services::ai_tape::is_tape_tag(tag));
             let tape_fallback = capture.ai_status == "fallback"
-                && (capture
-                    .tags
-                    .iter()
-                    .any(|tag| crate::services::ai_tape::is_tape_tag(tag))
+                && (is_tape
                     || capture.transcript.as_deref().is_some_and(|text| {
                         text.chars().count() > crate::services::ai_tape::MEETING_SINGLE_PASS_CHARS
                     }));
@@ -123,16 +179,22 @@ pub(super) fn update(state: &mut AppState, message: AiMessage) -> Vec<AppEffect>
             // tasks together; a deleted/trashed row rejects the whole write.
             // The inspector's speaker chip strip reads segments from state,
             // so freshly diarized tape output lands here too (Slice 3).
+            let mut clear_tape_segments = false;
             if !processed.tape_segments.is_empty() {
                 state.tape_segments.insert(
                     processed.capture_id.clone(),
                     processed.tape_segments.clone(),
                 );
+            } else if was_retranscribe || (is_tape && capture.transcript.is_none()) {
+                state.tape_segments.remove(&processed.capture_id);
+                clear_tape_segments = true;
             }
             effects.push(AppEffect::Capture(CaptureEffect::StoreSaveAiResult {
                 capture: Box::new(capture.clone()),
-                tasks: tasks.into_iter().map(Box::new).collect(),
+                tasks: tasks_to_save.into_iter().map(Box::new).collect(),
                 tape_segments: processed.tape_segments,
+                replaced_task_ids,
+                clear_tape_segments,
             }));
             debug!(capture_id = %processed.capture_id, "AI capture processed");
             if tape_fallback {

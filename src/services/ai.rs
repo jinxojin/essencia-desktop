@@ -458,32 +458,87 @@ fn capitalize_first(word: &str) -> String {
     }
 }
 
-/// `true` when the text contains only bracketed non-speech markers
-/// (`[Music]`, `[BLANK_AUDIO]`, `[silence]`, `[music playing]`, ...) and
-/// whitespace. Codes and words outside brackets are normal text, never
-/// non-speech.
-pub fn is_bracket_only_non_speech(text: &str) -> bool {
-    let mut rest = String::new();
-    let mut saw_bracket = false;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '[' {
-            saw_bracket = true;
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == ']' {
-                    closed = true;
-                    break;
-                }
-            }
-            if !closed {
-                return false;
-            }
-        } else {
-            rest.push(c);
+/// Validates a leading `[MM:SS]` or `[H:MM:SS]` timestamp bracket on a trimmed
+/// line and returns the remainder after stripping the timestamp and an optional
+/// following `<SpeakerLabel>:` prefix. Returns `None` when the line does not
+/// begin with a valid timestamp bracket.
+fn strip_leading_timestamp_and_speaker(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let stamp = &rest[..close];
+    let mut parts = stamp.split(':');
+    let valid_stamp = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(mins), Some(secs), None, None) => {
+            mins.len() >= 2
+                && mins.chars().all(|c| c.is_ascii_digit())
+                && secs.len() == 2
+                && secs.chars().all(|c| c.is_ascii_digit())
+        }
+        (Some(hours), Some(mins), Some(secs), None) => {
+            !hours.is_empty()
+                && hours.chars().all(|c| c.is_ascii_digit())
+                && mins.len() == 2
+                && mins.chars().all(|c| c.is_ascii_digit())
+                && secs.len() == 2
+                && secs.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !valid_stamp {
+        return None;
+    }
+    let after_ts = &rest[close + 1..];
+    let trimmed_after = after_ts.trim_start();
+    if trimmed_after.len() < after_ts.len()
+        && let Some(colon) = trimmed_after.find(':')
+    {
+        let label = &trimmed_after[..colon];
+        if !label.is_empty() && !label.contains(['[', ']', '\n', '\r']) {
+            return Some(&trimmed_after[colon + 1..]);
         }
     }
-    saw_bracket && rest.chars().all(char::is_whitespace)
+    Some(after_ts)
+}
+
+/// `true` when the text contains only bracketed non-speech markers
+/// (`[Music]`, `[BLANK_AUDIO]`, `[silence]`, `[music playing]`, ...) and
+/// whitespace — optionally preceded per line by a valid `[MM:SS]` or
+/// `[H:MM:SS]` timestamp and `<SpeakerLabel>:` attribution. Plain `<Label>:`
+/// prefixes without a leading timestamp bracket are normal text, never
+/// non-speech.
+pub fn is_bracket_only_non_speech(text: &str) -> bool {
+    let mut saw_non_blank_line = false;
+    let mut saw_bracket = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_non_blank_line = true;
+        let body = strip_leading_timestamp_and_speaker(line).unwrap_or(line);
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c == '[' {
+                saw_bracket = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '[' {
+                        return false;
+                    }
+                    if inner == ']' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            } else if !c.is_whitespace() {
+                return false;
+            }
+        }
+    }
+    saw_non_blank_line && saw_bracket
 }
 
 /// Deterministic extraction returned by the pre-LLM non-speech gate.
@@ -1083,61 +1138,71 @@ impl CaptureProcessor for LocalAiProcessor {
                             Ok(timed_segments)
                                 if !timed_segments.is_empty() && !cancelled(&input) =>
                             {
-                                report_progress(&input, "diarize", 0, 1);
-                                let wav_buf = std::path::PathBuf::from(path);
-                                let diarize_res = tokio::task::spawn_blocking(move || {
-                                    crate::integrations::ai::diarization::diarize_wav(
-                                        &seg_path, &emb_path, &wav_buf, 4,
-                                    )
-                                })
-                                .await;
-                                report_progress(&input, "diarize", 1, 1);
-                                match diarize_res {
-                                    Ok(Ok(out)) if !out.turns.is_empty() => {
-                                        let matches =
-                                            essencia_core::diarization::match_clusters_to_profiles(
-                                                &out.clusters,
-                                                &input.speaker_profiles,
-                                                essencia_core::diarization::DEFAULT_VOICE_MATCH_THRESHOLD,
+                                let joined = timed_segments
+                                    .iter()
+                                    .map(|s| s.text.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                if is_bracket_only_non_speech(&joined) {
+                                    Some(joined)
+                                } else {
+                                    report_progress(&input, "diarize", 0, 1);
+                                    let wav_buf = std::path::PathBuf::from(path);
+                                    let diarize_res = tokio::task::spawn_blocking(move || {
+                                        crate::integrations::ai::diarization::diarize_wav(
+                                            &seg_path, &emb_path, &wav_buf, 4,
+                                        )
+                                    })
+                                    .await;
+                                    report_progress(&input, "diarize", 1, 1);
+                                    match diarize_res {
+                                        Ok(Ok(out)) if !out.turns.is_empty() => {
+                                            let matches =
+                                                essencia_core::diarization::match_clusters_to_profiles(
+                                                    &out.clusters,
+                                                    &input.speaker_profiles,
+                                                    essencia_core::diarization::DEFAULT_VOICE_MATCH_THRESHOLD,
+                                                );
+                                            let attributed =
+                                                essencia_core::diarization::align_transcript_with_turns(
+                                                    &timed_segments,
+                                                    &out.turns,
+                                                    &matches,
+                                                );
+                                            let formatted =
+                                                essencia_core::diarization::format_attributed_transcript(
+                                                    &attributed,
+                                                );
+                                            tape_segments = attributed;
+                                            Some(formatted)
+                                        }
+                                        Ok(Ok(_)) => {
+                                            tracing::warn!(
+                                                "ai: speaker diarization returned 0 turns — falling back to plain transcript"
                                             );
-                                        let attributed =
-                                            essencia_core::diarization::align_transcript_with_turns(
+                                            let marker_ms = user_marker_timestamps_ms(&input.text);
+                                            Some(whisper::format_plain_timed_segments_with_markers(
                                                 &timed_segments,
-                                                &out.turns,
-                                                &matches,
-                                            );
-                                        let formatted =
-                                            essencia_core::diarization::format_attributed_transcript(
-                                                &attributed,
-                                            );
-                                        tape_segments = attributed;
-                                        Some(formatted)
-                                    }
-                                    Ok(Ok(_)) => {
-                                        tracing::warn!(
-                                            "ai: speaker diarization returned 0 turns — falling back to plain transcript"
-                                        );
-                                        let marker_ms = user_marker_timestamps_ms(&input.text);
-                                        Some(whisper::format_plain_timed_segments_with_markers(
-                                            &timed_segments,
-                                            &marker_ms,
-                                        ))
-                                    }
-                                    Ok(Err(err)) => {
-                                        tracing::warn!(%err, "ai: speaker diarization failed — falling back to plain transcript");
-                                        let marker_ms = user_marker_timestamps_ms(&input.text);
-                                        Some(whisper::format_plain_timed_segments_with_markers(
-                                            &timed_segments,
-                                            &marker_ms,
-                                        ))
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(%err, "ai: speaker diarization task panicked — falling back to plain transcript");
-                                        let marker_ms = user_marker_timestamps_ms(&input.text);
-                                        Some(whisper::format_plain_timed_segments_with_markers(
-                                            &timed_segments,
-                                            &marker_ms,
-                                        ))
+                                                &marker_ms,
+                                            ))
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(%err, "ai: speaker diarization failed — falling back to plain transcript");
+                                            let marker_ms = user_marker_timestamps_ms(&input.text);
+                                            Some(whisper::format_plain_timed_segments_with_markers(
+                                                &timed_segments,
+                                                &marker_ms,
+                                            ))
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(%err, "ai: speaker diarization task panicked — falling back to plain transcript");
+                                            let marker_ms = user_marker_timestamps_ms(&input.text);
+                                            Some(whisper::format_plain_timed_segments_with_markers(
+                                                &timed_segments,
+                                                &marker_ms,
+                                            ))
+                                        }
                                     }
                                 }
                             }
