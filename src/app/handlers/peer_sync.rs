@@ -941,6 +941,13 @@ pub(super) fn update(state: &mut AppState, message: PeerSyncMessage) -> Vec<AppE
             state.peer_sync.status = "Rotating the vault key…".to_owned();
             effects.push(AppEffect::PeerSync(PeerSyncEffect::StoreRotateVaultKey));
         }
+        PeerSyncMessage::PeerSyncRecoveryRotateCancelled => {
+            if state.peer_sync.recovery_rotate_in_progress {
+                return effects;
+            }
+            state.peer_sync.recovery_rotate_armed = false;
+            state.peer_sync.error = None;
+        }
         PeerSyncMessage::PeerSyncRecoveryRotated(result) => {
             state.peer_sync.recovery_rotate_in_progress = false;
             match result {

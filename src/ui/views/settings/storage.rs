@@ -39,11 +39,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     } else {
         state.db_location.clone()
     };
-    let storage_mode = if state.store_backed {
-        "SQLite (local)"
-    } else {
-        "In-memory session"
-    };
+    let storage_chip = (!state.store_backed).then(|| chip(mode, "In-memory session", false));
 
     // Group 1 — On this device: compact 4-stat strip + copyable DB path.
     let stats_row = container(
@@ -91,13 +87,8 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
             .into(),
         );
     }
-    let device_group = adw::preferences_group(
-        mode,
-        "On this device",
-        None,
-        Some(chip(mode, storage_mode, false)),
-        device_rows,
-    );
+    let device_group =
+        adw::preferences_group(mode, "On this device", None, storage_chip, device_rows);
 
     // Group 2 — Backup: media switch + primary export / secondary import row.
     let backup_status_chip: Option<Element<'a, AppMessage>> = if state.backup.export_in_progress {
@@ -117,8 +108,8 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
 
     let mut backup_rows: Vec<Element<'a, AppMessage>> = vec![adw::switch_row(
         mode,
-        "Include images and voice",
-        Some("Bundle media/ sidecar.".into()),
+        "Include images and audio",
+        Some("Save photos, voice notes, and Tapes in the backup.".into()),
         state.backup.backup_include_media,
         None,
         true,
@@ -246,7 +237,7 @@ pub(super) fn local_storage_section<'a>(state: &'a AppState) -> Element<'a, AppM
     let backup_group = adw::preferences_group(
         mode,
         "Backup",
-        Some("Export or import backup.json. Imports merge with local data.".into()),
+        Some("Export or import a vault backup. Imports merge with existing data.".into()),
         backup_status_chip,
         backup_rows,
     );

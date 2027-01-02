@@ -112,7 +112,7 @@ byte-compatible.
 - **Pairing:** this desktop shows a copyable `ESSA2:` compact pairing code
   (shared-core v2 payload, ADR-0091; pasted `ESSA1:` v1 codes still decode)
   plus a 200px scannable QR beside it. A phone can scan it, or paste the
-  code into `Pair a device`. Inbound `essencia-pair/v1` requests that pass
+  code into `Pair device`. Inbound `essencia-pair/v1` requests that pass
   vault authentication and node-id verification appear as a global
   Accept/Decline banner on any tab.
 - **Vault conflicts (ADR-0090):** pairing two workspaces that both hold data
@@ -121,16 +121,16 @@ byte-compatible.
   & pair** (two-step destructive confirm: wipe this desktop first, then pair
   under the peer vault). A pristine desktop still adopts the peer vault
   silently.
-- **Vault-key recovery (mobile ADR-0110 parity):** a **Vault-key recovery**
-  group exports this device's vault key as one passphrase-sealed
-  `.essencia-key` file (ESSAKEY1: Argon2id KDF + XChaCha20-Poly1305, shared
-  golden vectors with Mobile; ≥12-character / ≥60-bit passphrase floor with a
-  live entropy meter), restores it from a file (direct adopt on a pristine
-  workspace; Merge & re-seal vs two-step Erase & adopt when local data
-  exists), and rotates the key behind a two-step honest caveat (fresh
-  32-byte key, atomic log re-seal, keyring persistence, `paired_devices`
-  cleared for re-pairing). Key material never joins `backup.json` and is
-  never logged or copied.
+- **Vault key (mobile ADR-0110 parity):** a **Vault key** group offers three
+  calm action rows — **Export key** (one passphrase-sealed `.essencia-key`
+  file; ESSAKEY1: Argon2id KDF + XChaCha20-Poly1305, shared golden vectors
+  with Mobile; ≥12-character / ≥60-bit passphrase floor with a live entropy
+  meter; not included in regular backups), **Restore key** (direct adopt on a
+  pristine workspace; Merge & re-seal vs two-step Erase & adopt when local
+  data exists), and **Rotate key** (two-step honest caveat: fresh 32-byte
+  key, atomic log re-seal, keyring persistence, `paired_devices` cleared for
+  re-pairing). Key material never joins `backup.json` and is never logged or
+  copied.
 - **Transport:** `iroh` QUIC on ALPN `essencia-sync/v1` over LAN, with
   `_essencia-sync._tcp.local.` mDNS discovery. **LAN-only by default**;
   `Allow relay (VPN & 5G)` is an explicit opt-in that binds the iroh `N0`
@@ -259,7 +259,7 @@ byte-compatible.
   (in-app keys + trigger CLI + copyable Niri bind), **Tape** (Identify
   speakers with Local Models jump, default tape type, Your voice enrollment,
   saved voices), **Storage** (database
-  location, reset/clear, **Export backup** with an `Include media files`
+  location, reset/clear, **Export backup** with an `Include images and audio`
   toggle, and **Import backup** merge), **Peer Sync** (pairing code + QR,
   paste-to-pair, vault conflict, Sync now, LAN listener, media sync,
   firewall helper, paired devices), and **About**
@@ -276,7 +276,7 @@ byte-compatible.
 `<data dir>/exports/` containing a lossless `backup.json`, `TASKS.md`,
 `COLLECTIONS.md`, and one Markdown file per capture (`captures/<slug>.md`
 with YAML frontmatter: id, kind, title, created_at, tags — plus summary,
-body, transcript, links, and linked tasks). With `Include media files` on
+body, transcript, links, and linked tasks). With `Include images and audio` on
 (the default, ADR-0096) it also copies every referenced image/audio blob into
 a `media/<hash>` sidecar, named by its verified BLAKE3 content address.
 

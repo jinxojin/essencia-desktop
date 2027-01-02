@@ -789,7 +789,7 @@ fn peer_sync_auto_listen_sync_prefs_and_silent_auto_sync_transitions() {
     );
     assert!(!state.peer_sync.lan_listening);
 
-    // Sync pictures toggle persists the full prefs pair.
+    // Sync audio toggle persists the full prefs pair.
     let fx = update_with_effects(
         &mut state,
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(false)),
@@ -1558,6 +1558,20 @@ fn peer_sync_recovery_rotate_two_step_and_pair_clear() {
         AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateRequested),
     );
     assert!(fx.is_empty());
+    assert!(state.peer_sync.recovery_rotate_armed);
+    // Cancelling the confirmation disarms without rotating or clearing peers.
+    let fx = update_with_effects(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateCancelled),
+    );
+    assert!(fx.is_empty());
+    assert!(!state.peer_sync.recovery_rotate_armed);
+    assert_eq!(state.peer_sync.paired_devices.len(), 1);
+    // Re-arm, then the second click rotates.
+    update(
+        &mut state,
+        AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateRequested),
+    );
     assert!(state.peer_sync.recovery_rotate_armed);
     // Second click rotates.
     let fx = update_with_effects(

@@ -788,6 +788,8 @@ pub enum PeerSyncMessage {
     /// caveat is shown before), second click generates a fresh key, re-seals
     /// the log, persists it, and clears paired devices (invariant 3).
     PeerSyncRecoveryRotateRequested,
+    /// Cancel the armed rotate confirmation (nothing rotated or cleared).
+    PeerSyncRecoveryRotateCancelled,
     /// Rotation reply: resealed event count, or the failure reason. A success
     /// clears the paired list and reloads the panel (new pairing code).
     PeerSyncRecoveryRotated(Result<usize, String>),
@@ -856,7 +858,7 @@ pub enum BackupMessage {
     /// transcripts, links, and tasks), tasks, collections, and events to
     /// portable Markdown files plus a lossless `backup.json` inside a
     /// timestamped folder in the exports directory. The
-    /// "Include media files" toggle (`backup_include_media`, default ON)
+    /// "Include images and audio" toggle (`backup_include_media`, default ON)
     /// also copies the verified `media/<hash>` sidecar (ADR-0096).
     ExportBackupRequested,
     /// Toggle the media sidecar on backup export (ADR-0096).
@@ -2027,7 +2029,7 @@ pub struct BackupState {
     /// Last backup export outcome: the exported folder + media counts,
     /// or the failure reason (`None` until the first export).
     pub last_export_result: Option<Result<BackupExportOutcome, String>>,
-    /// "Include media files" export toggle (ADR-0096), default ON.
+    /// "Include images and audio" export toggle (ADR-0096), default ON.
     pub backup_include_media: bool,
     /// Backup import path draft (folder or `backup.json` file path).
     pub backup_import_path: String,

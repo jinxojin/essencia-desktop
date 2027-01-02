@@ -552,7 +552,7 @@ and never `sync_status.mode_label`.
   modules, >=2.5px/module for phone cameras — never re-tinted) and a
   Secondary `Copy pairing code`; copied feedback reminds the user to compare
   fingerprints. `ESSA1:` codes stay decodable for pasted v1 payloads.
-- `PAIR A DEVICE`: MONO paste input (`ESSA2:…` placeholder, Enter submits) +
+- `PAIR DEVICE`: MONO paste input (`ESSA2:…` placeholder, Enter submits) +
   the screen's single `Execute` `Pair device` fill.
 - `VAULT CONFLICT` (ADR-0090, only when pairing hits differing vault keys
   with local data): peer fingerprint, plain-language merge/erase explainer,
@@ -561,26 +561,34 @@ and never `sync_status.mode_label`.
   (two-step: first click arms an explicit warning line, second confirms),
   Ghost `Cancel`. At most one Execute fill: `Pair device` demotes to
   Secondary while the conflict block is open.
-- `VAULT-KEY RECOVERY` (mobile ADR-0110 parity): progressive-disclosure rows
-  — Export (native save dialog first, then a masked passphrase + confirm
-  sheet with a live estimated-bits meter under the shared ≥60-bit floor and
-  `Execute` `Seal & save`), Restore (native open dialog → masked passphrase →
-  `Execute` `Restore`; when local data exists an inset choice panel offers
-  `Execute` `Merge & adopt`, two-step `Destructive` `Erase & adopt`, and
-  Ghost `Cancel`), and Rotate (honest-caveat SMALL copy + two-step
-  `Rotate vault key` → `Destructive` `Rotate & re-seal — confirm`). Success
+- `VAULT KEY` (mobile ADR-0110 parity): three calm action rows — **Export
+  key** / `Save an encrypted key file offline.` (Secondary `Export` /
+  `Sealing…`; native save dialog first, then a masked passphrase + confirm
+  inset sheet with the single note `Not included in regular backups. Store
+  the file offline.` and a live estimated-bits meter under the shared ≥60-bit
+  floor), **Restore key** / `Load a saved key file.` (Secondary `Restore` /
+  `Opening…`; native open dialog → masked passphrase → inline sheet, and when
+  local data exists an inset choice panel offers `Execute` `Merge & adopt`,
+  two-step `Destructive` `Erase & adopt`, and Ghost `Cancel`), and **Rotate
+  key** / `Create a new key and unpair other devices.` (Secondary `Rotate` /
+  `Rotating…`; arming swaps the row for an inline `confirmation_banner` with
+  the honest caveat `Creates a fresh vault key, re-seals this device's sync
+  log, and unpairs other devices. Earlier sync events remain readable under
+  the old key.` plus `Destructive` `Rotate key` and Ghost `Cancel`). Success
   summaries land as a dismissible notice row; passphrases are never echoed.
-- `SYNC NOW`: SMALL explainer, Secondary `Sync now` (disabled with zero
-  paired devices), `Listen on LAN` toggle + listener status line, and
-  `Allow relay (VPN & 5G)` toggle (off = LAN-only; flipping restarts the
-  listener).
-- `MEDIA SYNC`: `Sync pictures` / `Sync voice memos` toggles bound to the
-  vault-synced `SyncPrefs` singleton (changes converge to paired devices and
-  schedule a debounced silent auto-sync), plus the last session summary
-  (`PeerSyncLastSync`: applied/sent/blob counts): the `Last sync` row is
-  one status row — the summary in SMALL body (`text_secondary`) with the
-  wall-clock label in muted MONO SMALL on the same line, and it swaps
-  with the busy line while loading/syncing (2026-12-28).
+- `SYNC OPTIONS`: `Listen on LAN` subtitle `Sync automatically on your local
+  network while open.` + listener status line, `Sync images`, `Sync audio`
+  subtitle `Voice notes and Tapes.`, and `Allow relay (VPN & 5G)` subtitle
+  `Encrypted relay for VPN or mobile data.` (off = LAN-only; flipping
+  restarts the listener). Toggles are bound to the vault-synced `SyncPrefs`
+  singleton (changes converge to paired devices and schedule a debounced
+  silent auto-sync).
+- `LAST SYNC`: the Paired devices group keeps one status row — calm copy
+  from the session counts (`Up to date` when every count is zero, otherwise
+  `Synced · N updates` / `Synced · N updates, M files`) in SMALL body
+  (`text_secondary`) with the `YYYY-MM-DD HH:MM` wall clock in muted MONO
+  SMALL on the same line; it swaps with the busy line while loading/syncing.
+  Cards run Paired devices → Sync options → Vault key → Pairing & network.
 - `LAN FIREWALL (LINUX)`: detected backend (UFW / firewalld) + LAN subnet
   `meta_pair`s, the exact `pkexec` command preview in MONO, a Secondary
   `Allow LAN sync in firewall` action (direct-argv `pkexec` on
@@ -589,21 +597,25 @@ and never `sync_status.mode_label`.
   feedback line on success, cancel (exit 126), or "no supported firewall".
 - `PAIRED DEVICES`: rows carrying the device label (body 14 semibold),
   MONO caption device id, optional `node_id` / `server_url` MONO lines, and a
-  Destructive `Unpair`; the empty state is a quiet "No paired devices ·
-  pair your phone to sync notes." line, never a hollow header. The panel
-  closes with the honest peer-sync status line.
+  Secondary `Unpair` (the confirmation banner keeps the Destructive
+  confirm); the empty state is a quiet `No paired devices` row with
+  `Pair a device to sync encrypted notes.` and a Primary `Pair device`,
+  never a hollow header. When paired, the actions are Primary `Sync now`
+  then Secondary `Pair device`. The panel closes with the honest
+  peer-sync status line.
 
 ## BackupPanel (Settings → Storage)
 
-Two stacked sections in one panel: `BACKUP` (SMALL explainer,
-`Include media files` toggle defaulting on — copies verified blobs to the
-`media/<hash>` sidecar — Primary `Export backup`, then the resulting folder
-path in MONO + `compact_copy_button` and a `media: N of M exported (K
-skipped)` line) and `IMPORT BACKUP` (SMALL explainer stating merge-by-id
-semantics, MONO path input for a folder or `backup.json`, Secondary
-`Import backup`, and a merge summary line). Failures render
-`copyable_error_banner`; in-flight states use `EXPORTING` / `IMPORTING`
-badges. Import never replaces the workspace — see
+Two stacked sections in one panel: `ON THIS DEVICE` (no header chip on the
+normal SQLite path; an `In-memory session` chip appears only in memory mode)
+and `BACKUP` (group description `Export or import a vault backup. Imports
+merge with existing data.`, `Include images and audio` toggle defaulting on
+with subtitle `Save photos, voice notes, and Tapes in the backup.` — copies
+verified blobs to the `media/<hash>` sidecar — Primary `Export backup` then
+Secondary `Import backup`, the resulting folder path in MONO +
+`compact_copy_button`, and a `media: N of M exported (K skipped)` line).
+Failures render `copyable_error_banner`; in-flight states use `EXPORTING` /
+`IMPORTING` badges. Import never replaces the workspace — see
 docs/ARCHITECTURE.md §Backup.
 
 ## Composition notes

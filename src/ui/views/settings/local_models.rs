@@ -64,25 +64,29 @@ fn engine_state_label(engine: &EngineRunState) -> String {
 
 /// Calm sentence-case pill label for the engine status badge.
 /// Returns `None` when External mode has not been probed yet so the header
-/// does not repeat the already-selected `External` toggle option.
+/// does not repeat the already-selected `External` toggle option, or when
+/// the built-in engine is resting (`Idle`) so the header stays quiet on the
+/// happy path.
 fn engine_status_pill_label(state: &AppState) -> Option<&'static str> {
     if state.managed_ai.config.mode == AiRuntimeMode::External {
         return match &state.managed_ai.ai_health {
-            Some(health) if health.llm_ok && health.whisper_ok => Some("Ready"),
+            Some(health) if health.llm_ok && health.whisper_ok => Some("Running"),
             Some(health) if health.llm_ok || health.whisper_ok => Some("Partial"),
             Some(_) => Some("Off"),
             None => None,
         };
     }
-    Some(match state.managed_ai.managed_ai_status.as_ref() {
+    match state.managed_ai.managed_ai_status.as_ref() {
         Some(status) => match (&status.snapshot.llm_state, &status.snapshot.whisper_state) {
-            (EngineRunState::Error(_), _) | (_, EngineRunState::Error(_)) => "Error",
-            (EngineRunState::Running { .. }, _) | (_, EngineRunState::Running { .. }) => "Ready",
-            (EngineRunState::Starting, _) | (_, EngineRunState::Starting) => "Starting",
-            _ => "Idle",
+            (EngineRunState::Error(_), _) | (_, EngineRunState::Error(_)) => Some("Error"),
+            (EngineRunState::Running { .. }, _) | (_, EngineRunState::Running { .. }) => {
+                Some("Loaded")
+            }
+            (EngineRunState::Starting, _) | (_, EngineRunState::Starting) => Some("Starting"),
+            _ => None,
         },
-        None => "Off",
-    })
+        None => Some("Off"),
+    }
 }
 
 /// Clickable picker option card shared by Text / Vision and Speech recognition.
@@ -1016,7 +1020,7 @@ fn diagnostics_details_body<'a>(state: &'a AppState) -> Element<'a, AppMessage> 
     lines.push(divider_subtle(mode).into());
     lines.push(
         text(if engine_config_is_customised(state) {
-            "Engine binary overrides · Customised"
+            "Engine binary overrides · Customized"
         } else {
             "Engine binary overrides"
         })
@@ -1259,7 +1263,7 @@ fn diagnostics_card<'a>(state: &'a AppState) -> Element<'a, AppMessage> {
     let expanded = state.managed_ai.ai_advanced_expanded;
 
     let details_trailing = if engine_config_is_customised(state) {
-        "Customised"
+        "Customized"
     } else {
         "Advanced"
     };

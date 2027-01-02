@@ -1,15 +1,14 @@
 //! Settings → Sync tab organized into calm, progressively disclosed cards:
 //! 1. Paired devices (top status card with mascot empty state + primary CTA)
-//! 2. Pair a device (shown only when opened via the Pair a device button or conflict)
-//! 3. Sync options (LAN listener, media sync, and opt-in relay switches)
-//! 4. Device & network details (collapsible identity + Linux firewall helper)
-//! 5. Vault-key recovery (ADR-0110 parity: export / restore / rotate —
-//!    progressive disclosure: native file dialog first, then the passphrase
-//!    sheet; nothing sensitive is shown until the user picks a file)
+//! 2. Sync options (LAN listener, media sync, and opt-in relay switches)
+//! 3. Vault key (ADR-0110 parity: export / restore / rotate as calm action
+//!    rows — progressive disclosure: native file dialog first, then the
+//!    passphrase sheet; nothing sensitive is shown until the user picks a file)
+//! 4. Pairing & network (collapsible Pair device + device & network details)
 
 use crate::app::{
-    AppMessage, AppState, MIN_ENTROPY_BITS, MIN_PASSPHRASE_CHARS, PeerSyncMessage, PeerSyncSection,
-    ThemeMode, estimate_passphrase_entropy_bits,
+    AppMessage, AppState, MIN_ENTROPY_BITS, MIN_PASSPHRASE_CHARS, PeerSyncLastSync,
+    PeerSyncMessage, PeerSyncSection, ThemeMode, estimate_passphrase_entropy_bits,
 };
 use crate::ui::components::adw;
 use crate::ui::components::controls::{
@@ -22,6 +21,7 @@ use crate::ui::icons::{PicaPose, UiIcon};
 use crate::ui::theme::fonts::{MONO_FONT, UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui::theme::{parse_hex, spacing, styles, tokens_for, typography};
 use crate::ui::views::{meta_pair, section_label};
+use chrono::NaiveDateTime;
 use iced::widget::{Column, Row, column, container, svg, svg::Handle as SvgHandle, text};
 use iced::{Alignment, Element, Length, Padding};
 
@@ -51,6 +51,35 @@ fn sync_toggle_row<'a>(
 /// Aligned label/mono-value property row for `Device & network details`.
 fn detail_row<'a>(mode: ThemeMode, label: &'static str, value: String) -> Element<'a, AppMessage> {
     adw::property_row(mode, label, value, true, None, None)
+}
+
+/// Calm last-sync summary from the recorded session counts: quiet
+/// `Up to date` when nothing moved, otherwise updates and/or files.
+fn format_last_sync_summary(last: &PeerSyncLastSync) -> String {
+    let updates = last.applied.saturating_add(last.sent);
+    let files = last.blobs_sent.saturating_add(last.blobs_received);
+    match (updates, files) {
+        (0, 0) => "Up to date".to_owned(),
+        (n, 0) => format!("Synced · {n} updates"),
+        (0, m) => format!("Synced · {m} files"),
+        (n, m) => format!("Synced · {n} updates, {m} files"),
+    }
+}
+
+/// Render the session wall clock as `YYYY-MM-DD HH:MM`.
+fn format_last_sync_stamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(stamp) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return stamp.format("%Y-%m-%d %H:%M").to_string();
+        }
+    }
+    trimmed.to_owned()
 }
 
 /// Settings → Sync with animated Pica mascot frame for the empty paired
@@ -153,7 +182,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                     Some(
                         action_button(
                             mode,
-                            ButtonVariant::Destructive,
+                            ButtonVariant::Secondary,
                             if unpairing { "Unpairing…" } else { "Unpair" },
                             if unpairing {
                                 None
@@ -172,39 +201,53 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         }
     }
 
+    let mut paired_actions: Vec<Element<'a, AppMessage>> = Vec::new();
+    if peer.paired_devices.is_empty() {
+        paired_actions.push(
+            action_button(
+                mode,
+                ButtonVariant::Primary,
+                "Pair device",
+                Some(AppMessage::PeerSync(PeerSyncMessage::ToggleSection(
+                    PeerSyncSection::PairDevice,
+                ))),
+            )
+            .into(),
+        );
+    } else {
+        paired_actions.push(
+            action_button(
+                mode,
+                ButtonVariant::Primary,
+                "Sync now",
+                if peer.syncing {
+                    None
+                } else {
+                    Some(AppMessage::PeerSync(
+                        PeerSyncMessage::PeerSyncSyncNowRequested,
+                    ))
+                },
+            )
+            .into(),
+        );
+        paired_actions.push(
+            action_button(
+                mode,
+                ButtonVariant::Secondary,
+                "Pair device",
+                Some(AppMessage::PeerSync(PeerSyncMessage::ToggleSection(
+                    PeerSyncSection::PairDevice,
+                ))),
+            )
+            .into(),
+        );
+    }
     paired_rows.push(
         container(
-            Row::with_children(vec![
-                action_button(
-                    mode,
-                    if peer.paired_devices.is_empty() {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    "Pair a device",
-                    Some(AppMessage::PeerSync(PeerSyncMessage::ToggleSection(
-                        PeerSyncSection::PairDevice,
-                    ))),
-                )
-                .into(),
-                action_button(
-                    mode,
-                    ButtonVariant::Secondary,
-                    "Sync now",
-                    if peer.syncing || peer.paired_devices.is_empty() {
-                        None
-                    } else {
-                        Some(AppMessage::PeerSync(
-                            PeerSyncMessage::PeerSyncSyncNowRequested,
-                        ))
-                    },
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(spacing::SM)
-            .wrap(),
+            Row::with_children(paired_actions)
+                .align_y(Alignment::Center)
+                .spacing(spacing::SM)
+                .wrap(),
         )
         .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
         .width(Length::Fill)
@@ -233,13 +276,13 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         paired_rows.push(
             container(
                 Row::with_children(vec![
-                    text(last.summary.clone())
+                    text(format_last_sync_summary(last))
                         .font(UI_FONT)
                         .size(typography::SMALL)
                         .color(parse_hex(tokens.text_secondary))
                         .width(Length::Fill)
                         .into(),
-                    text(last.at.clone())
+                    text(format_last_sync_stamp(&last.at))
                         .font(MONO_FONT)
                         .size(typography::SMALL)
                         .color(parse_hex(tokens.text_muted))
@@ -257,7 +300,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     let paired_group =
         adw::preferences_group(mode, "Paired devices", None, status_chip, paired_rows);
 
-    // Group 2 — Pairing & network (expanders for Pair a device + Details).
+    // Group 4 — Pairing & network (expanders for Pair device + Details).
     let pair_expanded = peer.pair_section_expanded || peer.vault_conflict.is_some();
     let mut pair_nested: Vec<Element<'a, AppMessage>> = vec![
         container(
@@ -473,11 +516,11 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         );
     }
 
-    // Group 3 — Sync options.
+    // Group 2 — Sync options.
     let mut options_rows: Vec<Element<'a, AppMessage>> = vec![sync_toggle_row(
         mode,
         "Listen on LAN",
-        Some("Sync automatically on LAN while open."),
+        Some("Sync automatically on your local network while open."),
         peer.lan_listening,
         |_on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncListenToggleRequested),
     )];
@@ -491,15 +534,15 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     }
     options_rows.push(sync_toggle_row(
         mode,
-        "Sync pictures",
+        "Sync images",
         None,
         peer.sync_images,
         |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncImagesToggled(on)),
     ));
     options_rows.push(sync_toggle_row(
         mode,
-        "Sync voice memos",
-        None,
+        "Sync audio",
+        Some("Voice notes and Tapes."),
         peer.sync_audio,
         |on| AppMessage::PeerSync(PeerSyncMessage::PeerSyncSyncAudioToggled(on)),
     ));
@@ -512,7 +555,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     ));
     let options_group = adw::preferences_group(mode, "Sync options", None, None, options_rows);
 
-    // Group 4 — Pairing & network (expanders for Pair a device + Device & network details).
+    // Group 4 — Pairing & network (expanders for Pair device + Device & network details).
     let details_expanded =
         peer.details_expanded || peer.lan_firewall_applying || peer.lan_firewall_feedback.is_some();
     let details_trailing = if !peer.device_id.is_empty() {
@@ -715,7 +758,7 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         network_rows.push(adw::expander_row(
             mode,
             pack,
-            "Pair a device",
+            "Pair device",
             Some("QR code or ESSA2 pairing code".into()),
             None,
             pair_expanded,
@@ -740,30 +783,15 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     ));
     let network_group = adw::preferences_group(mode, "Pairing & network", None, None, network_rows);
 
-    // Group 5 — Vault-key recovery (ADR-0110 parity): export / restore /
-    // rotate. Progressive disclosure — each flow shows its next step only
-    // after the previous one completes; the passphrase sheet appears only
-    // after the user picks a file location.
+    // Group 3 — Vault key (ADR-0110 parity): export / restore / rotate as
+    // calm action rows. Progressive disclosure — each flow shows its next
+    // step only after the previous one completes; the passphrase sheet
+    // appears only after the user picks a file location.
     let recovery_busy = peer.recovery_export_in_progress
         || peer.recovery_restore_in_progress
         || peer.recovery_choice_in_progress
         || peer.recovery_rotate_in_progress;
-    let mut recovery_rows: Vec<Element<'a, AppMessage>> = vec![
-        container(
-            text(
-                "Export seals this device's vault key under a passphrase into one \
-                 `.essencia-key` file. It never joins `backup.json`, and this app \
-                 never keeps a copy — store the file offline.",
-            )
-            .font(UI_FONT)
-            .size(typography::SMALL)
-            .color(parse_hex(tokens.text_secondary))
-            .width(Length::Fill),
-        )
-        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-        .width(Length::Fill)
-        .into(),
-    ];
+    let mut recovery_rows: Vec<Element<'a, AppMessage>> = Vec::new();
     if let Some(notice) = &peer.recovery_notice {
         recovery_rows.push(
             container(
@@ -793,39 +821,46 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         );
     }
 
-    // Export: native save dialog first, then the passphrase sheet.
-    if peer.recovery_export_path.is_none() {
-        recovery_rows.push(
-            container(action_button(
+    // Export: native save dialog first, then the passphrase sheet inline
+    // beneath the row.
+    let export_open = peer.recovery_export_path.is_some();
+    recovery_rows.push(adw::action_row(
+        mode,
+        "Export key",
+        Some("Save an encrypted key file offline.".into()),
+        None,
+        Some(
+            action_button(
                 mode,
-                ButtonVariant::Execute,
+                ButtonVariant::Secondary,
                 if peer.recovery_export_in_progress {
                     "Sealing…"
                 } else {
-                    "Export recovery key"
+                    "Export"
                 },
-                if recovery_busy {
+                if recovery_busy || export_open {
                     None
                 } else {
                     Some(AppMessage::PeerSync(
                         PeerSyncMessage::PeerSyncRecoveryExportPickRequested,
                     ))
                 },
-            ))
-            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            )
+            .into(),
+        ),
+    ));
+    if let Some(export_path) = &peer.recovery_export_path {
+        let mut export_sheet: Vec<Element<'a, AppMessage>> = vec![
+            container(
+                text("Not included in regular backups. Store the file offline.")
+                    .font(UI_FONT)
+                    .size(typography::SMALL)
+                    .color(parse_hex(tokens.text_secondary))
+                    .width(Length::Fill),
+            )
             .width(Length::Fill)
             .into(),
-        );
-    } else {
-        let mut export_sheet: Vec<Element<'a, AppMessage>> = vec![
-            adw::property_row(
-                mode,
-                "Save to",
-                peer.recovery_export_path.clone().unwrap_or_default(),
-                true,
-                None,
-                None,
-            ),
+            adw::property_row(mode, "Save to", export_path.clone(), true, None, None),
             labeled_input_advanced(
                 mode,
                 "Passphrase",
@@ -940,29 +975,34 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
 
     // Restore: native open dialog → passphrase → (choice when this desktop
     // holds local data; ADR-0110 invariant 5 — never a silent overwrite).
-    if peer.recovery_restore_path.is_none() && peer.recovery_restore_choice.is_none() {
-        recovery_rows.push(
-            container(action_button(
+    let restore_open =
+        peer.recovery_restore_path.is_some() || peer.recovery_restore_choice.is_some();
+    recovery_rows.push(adw::action_row(
+        mode,
+        "Restore key",
+        Some("Load a saved key file.".into()),
+        None,
+        Some(
+            action_button(
                 mode,
                 ButtonVariant::Secondary,
                 if peer.recovery_restore_in_progress {
                     "Opening…"
                 } else {
-                    "Restore recovery key"
+                    "Restore"
                 },
-                if recovery_busy {
+                if recovery_busy || restore_open {
                     None
                 } else {
                     Some(AppMessage::PeerSync(
                         PeerSyncMessage::PeerSyncRecoveryRestorePickRequested,
                     ))
                 },
-            ))
-            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-            .width(Length::Fill)
+            )
             .into(),
-        );
-    } else if peer.recovery_restore_choice.is_none() {
+        ),
+    ));
+    if peer.recovery_restore_choice.is_none() && peer.recovery_restore_path.is_some() {
         let mut restore_sheet: Vec<Element<'a, AppMessage>> = vec![
             adw::property_row(
                 mode,
@@ -1143,33 +1183,34 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
     }
 
     // Rotate: two-step confirm with the honest caveat (ADR-0110 invariant 3).
-    recovery_rows.push(
-        container(
-            column![
-                text(
-                    "Rotation issues a fresh 32-byte vault key and re-seals this \
-                     device's sync log. Events sealed earlier remain readable under \
-                     the old key — rotation limits future exposure, it does not \
-                     retroactively protect old events. Paired devices are cleared \
-                     and must re-pair."
-                )
-                .font(UI_FONT)
-                .size(typography::SMALL)
-                .color(parse_hex(tokens.text_secondary))
-                .width(Length::Fill),
+    if peer.recovery_rotate_armed && !peer.recovery_rotate_in_progress {
+        recovery_rows.push(
+            container(confirmation_banner(
+                mode,
+                "Rotate key?",
+                "Creates a fresh vault key, re-seals this device's sync log, and unpairs other devices. Earlier sync events remain readable under the old key.",
+                "Rotate key",
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateRequested),
+                AppMessage::PeerSync(PeerSyncMessage::PeerSyncRecoveryRotateCancelled),
+            ))
+            .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
+            .width(Length::Fill)
+            .into(),
+        );
+    } else {
+        recovery_rows.push(adw::action_row(
+            mode,
+            "Rotate key",
+            Some("Create a new key and unpair other devices.".into()),
+            None,
+            Some(
                 action_button(
                     mode,
-                    if peer.recovery_rotate_armed {
-                        ButtonVariant::Destructive
-                    } else {
-                        ButtonVariant::Secondary
-                    },
+                    ButtonVariant::Secondary,
                     if peer.recovery_rotate_in_progress {
                         "Rotating…"
-                    } else if peer.recovery_rotate_armed {
-                        "Rotate & re-seal — confirm"
                     } else {
-                        "Rotate vault key"
+                        "Rotate"
                     },
                     if recovery_busy {
                         None
@@ -1178,14 +1219,11 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
                             PeerSyncMessage::PeerSyncRecoveryRotateRequested,
                         ))
                     },
-                ),
-            ]
-            .spacing(spacing::SM),
-        )
-        .padding([adw::ROW_PAD_Y, adw::ROW_PAD_X])
-        .width(Length::Fill)
-        .into(),
-    );
+                )
+                .into(),
+            ),
+        ));
+    }
     if peer.recovery_rotate_in_progress {
         recovery_rows.push(
             container(busy_line(mode, "Rotating the vault key…"))
@@ -1195,11 +1233,10 @@ pub(super) fn peer_sync_section_with_mascot<'a>(
         );
     }
 
-    let recovery_group =
-        adw::preferences_group(mode, "Vault-key recovery", None, None, recovery_rows);
+    let recovery_group = adw::preferences_group(mode, "Vault key", None, None, recovery_rows);
 
     let cards: Vec<Element<'a, AppMessage>> =
-        vec![paired_group, network_group, options_group, recovery_group];
+        vec![paired_group, options_group, recovery_group, network_group];
 
     Column::with_children(cards)
         .spacing(spacing::LG)
@@ -1342,5 +1379,41 @@ mod tests {
         assert_eq!(state.settings_tab, Some(SettingsTab::PeerSync));
         assert!(state.peer_sync.loading);
         assert!(!state.sync_status.connected);
+    }
+
+    #[test]
+    fn last_sync_copy_formats_calm_summary_and_stamp() {
+        let mut last = PeerSyncLastSync {
+            summary: "LAN listener session: 0 sent · 0 applied · 0 blob(s) sent · 0 received"
+                .to_owned(),
+            applied: 0,
+            sent: 0,
+            blobs_sent: 0,
+            blobs_received: 0,
+            at: "2026-12-13T10:00:00".to_owned(),
+        };
+        assert_eq!(format_last_sync_summary(&last), "Up to date");
+        assert_eq!(format_last_sync_stamp(&last.at), "2026-12-13 10:00");
+
+        last.applied = 2;
+        last.sent = 3;
+        assert_eq!(format_last_sync_summary(&last), "Synced · 5 updates");
+
+        last.blobs_sent = 1;
+        last.blobs_received = 1;
+        assert_eq!(
+            format_last_sync_summary(&last),
+            "Synced · 5 updates, 2 files"
+        );
+
+        last.applied = 0;
+        last.sent = 0;
+        last.blobs_sent = 3;
+        last.blobs_received = 1;
+        assert_eq!(format_last_sync_summary(&last), "Synced · 4 files");
+        assert_eq!(
+            format_last_sync_stamp("2026-12-13 10:00:00"),
+            "2026-12-13 10:00"
+        );
     }
 }

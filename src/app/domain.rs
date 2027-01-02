@@ -1504,7 +1504,7 @@ pub struct PeerSyncState {
     pub vault_erase_armed: bool,
     /// `true` while a merge/erase resolution is in flight.
     pub vault_resolving: bool,
-    /// `true` while the collapsible Pair a device card is expanded.
+    /// `true` while the collapsible Pair device card is expanded.
     pub pair_section_expanded: bool,
     /// `true` while the collapsible Device & network details card is expanded.
     pub details_expanded: bool,

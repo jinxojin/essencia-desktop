@@ -1042,12 +1042,16 @@ fn engine_status_pill_omits_redundant_external_label_until_probed() {
         whisper_ok: true,
         whisper_detail: "ok".to_owned(),
     });
-    assert_eq!(engine_status_pill_label(&state), Some("Ready"));
+    assert_eq!(engine_status_pill_label(&state), Some("Running"));
 
     state.managed_ai.config.mode = AiRuntimeMode::Managed;
     let mut snap = managed_snapshot_fixture();
+    state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData {
+        snapshot: snap.clone(),
+    });
+    assert_eq!(engine_status_pill_label(&state), Some("Loaded"));
     snap.llm_state = EngineRunState::Idle;
     snap.whisper_state = EngineRunState::Idle;
     state.managed_ai.managed_ai_status = Some(crate::app::ManagedAiStatusData { snapshot: snap });
-    assert_eq!(engine_status_pill_label(&state), Some("Idle"));
+    assert_eq!(engine_status_pill_label(&state), None);
 }
