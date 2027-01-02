@@ -888,3 +888,88 @@ async fn pair_wrong_vault_and_spoofed_node_are_silently_rejected() {
         "unauthenticated requests never persist"
     );
 }
+
+#[tokio::test]
+async fn session_handshake_times_out_when_peer_never_sends_hello() {
+    let backend_a = FakeBackend::default();
+    let backend_b = FakeBackend::default();
+    let (endpoint_a, endpoint_b, _lookup) = bind_pair(&backend_a, &backend_b).await;
+    let desktop_id = endpoint_a.id();
+    let (served, _) = tokio::join!(
+        async {
+            let incoming = endpoint_a.accept().await.unwrap();
+            let conn = incoming.accept().unwrap().await.unwrap();
+            run_session_timed(conn, &backend_a, std::time::Duration::from_millis(100)).await
+        },
+        async {
+            let conn = endpoint_b.connect(desktop_id, ALPN).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            drop(conn);
+        }
+    );
+    let error = served.expect_err("stalled Hello must time out");
+    assert_eq!(error.0, "peer handshake timed out");
+}
+
+#[tokio::test]
+async fn session_handshake_rejects_too_many_pre_auth_frames() {
+    let backend_a = FakeBackend::default();
+    let backend_b = FakeBackend::default();
+    let (endpoint_a, endpoint_b, _lookup) = bind_pair(&backend_a, &backend_b).await;
+    let desktop_id = endpoint_a.id();
+    let flood = {
+        let mut bytes = Vec::new();
+        for _ in 0..=MAX_PRE_AUTH_PENDING {
+            bytes.extend(encode_frame(&Message::BatchesDone).unwrap());
+        }
+        bytes
+    };
+    let (served, _) = tokio::join!(
+        async {
+            let incoming = endpoint_a.accept().await.unwrap();
+            let conn = incoming.accept().unwrap().await.unwrap();
+            run_session_timed(conn, &backend_a, std::time::Duration::from_secs(2)).await
+        },
+        async {
+            let conn = endpoint_b.connect(desktop_id, ALPN).await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&flood).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            drop(conn);
+        }
+    );
+    let error = served.expect_err("flood before Hello must be rejected");
+    assert_eq!(error.0, "too many frames before peer Hello");
+}
+
+#[tokio::test]
+async fn pair_handshake_times_out_when_peer_never_opens_stream() {
+    use std::sync::Arc;
+    let desktop = Arc::new(FakeBackend::default());
+    let handler = TestPairHandler::new(true, Arc::clone(&desktop));
+    let phone = FakeBackend::default();
+    let (endpoint_a, endpoint_b, _lookup) = bind_pair(&desktop, &phone).await;
+    let desktop_id = endpoint_a.id();
+    let vault = VaultKey::generate();
+    let (served, _) = tokio::join!(
+        async {
+            let incoming = endpoint_a.accept().await.unwrap();
+            let conn = incoming.accept().unwrap().await.unwrap();
+            handle_pair_connection_timed(
+                conn,
+                &vault,
+                &handler,
+                false,
+                std::time::Duration::from_millis(100),
+            )
+            .await
+        },
+        async {
+            let conn = endpoint_b.connect(desktop_id, PAIR_ALPN).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            drop(conn);
+        }
+    );
+    assert_eq!(served, (None, false));
+    assert!(handler.prompts.lock().unwrap().is_empty());
+}

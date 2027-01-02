@@ -28,6 +28,8 @@ essencia-transport = { path = "../essencia-mobile/crates/essencia-transport", de
 
 Desktop implements its async SQLx-backed `iroh` QUIC session driver and mDNS LAN discovery loop in Layer 4 (`src/integrations/peer_transport.rs`) driving Layer-5 `PeerSyncService` + `BlobStore`, guaranteeing 100% wire compatibility with mobile without duplicate codec logic and without pulling `rusqlite`.
 
+Desktop mirrors mobile ADR-0002's bounded handshake: QUIC connection setup, stream accept, and the peer `Hello` share a ~10 s `HANDSHAKE_TIMEOUT`, and at most `MAX_PRE_AUTH_PENDING = 64` decoded frames may queue before `Hello`.
+
 ### 2. Layer-isolated transport and QR dependencies
 
 | Crate | Version / Features | License | Layer / Justification |

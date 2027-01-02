@@ -64,6 +64,14 @@ pub const ALPN: &[u8] = b"essencia-sync/v1";
 /// mobile Slice 1). Frozen wire value, identical to
 /// `essencia_transport::PAIR_ALPN`.
 pub const PAIR_ALPN: &[u8] = b"essencia-pair/v1";
+/// Deadline for the pre-authentication half of a connection: the QUIC
+/// connecting wait plus accepting the peer's stream and receiving its
+/// `Hello`. A stalled or hostile peer cannot hold a listener open forever.
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Cap on decoded frames buffered while waiting for the peer's `Hello`.
+/// Legitimate peers send `Hello` first; anything else queued behind is
+/// bounded so a hostile peer cannot exhaust memory with tiny frames.
+pub const MAX_PRE_AUTH_PENDING: usize = 64;
 /// How long the serving side waits for the user's Accept/Decline
 /// decision (and for the request frame itself) before replying
 /// `accepted: false`.
@@ -522,6 +530,18 @@ pub async fn dial_and_sync<B: PeerSyncBackend>(
     run_session(conn, backend).await
 }
 
+/// Accepts one inbound connection, bounding the QUIC connecting wait.
+async fn accept_connecting(
+    incoming: iroh::endpoint::Incoming,
+    timeout: std::time::Duration,
+) -> Result<Connection, String> {
+    let connecting = incoming.accept().map_err(|error| error.to_string())?;
+    match tokio::time::timeout(timeout, connecting).await {
+        Ok(conn) => conn.map_err(|error| error.to_string()),
+        Err(_) => Err("incoming handshake timed out".to_string()),
+    }
+}
+
 /// Waits for one inbound peer connection and runs a full symmetric
 /// sync + blob session on it. Pair connections are refused here —
 /// dual-ALPN listeners use [`accept_next`].
@@ -538,17 +558,10 @@ pub async fn accept_and_sync<B: PeerSyncBackend>(
             .accept()
             .await
             .ok_or_else(|| err("no incoming connection"))?;
-        let connecting = match incoming.accept() {
-            Ok(connecting) => connecting,
-            Err(error) => {
-                tracing::warn!(%error, "ignoring refused incoming LAN connection");
-                continue;
-            }
-        };
-        match connecting.await {
+        match accept_connecting(incoming, HANDSHAKE_TIMEOUT).await {
             Ok(conn) => break conn,
             Err(error) => {
-                tracing::warn!(%error, "ignoring aborted incoming LAN handshake");
+                tracing::warn!(%error, "ignoring failed incoming LAN handshake");
                 continue;
             }
         }
@@ -580,17 +593,10 @@ pub async fn accept_next<B: PeerSyncBackend, H: PairRequestHandler>(
             .accept()
             .await
             .ok_or_else(|| err("no incoming connection"))?;
-        let connecting = match incoming.accept() {
-            Ok(connecting) => connecting,
-            Err(error) => {
-                tracing::warn!(%error, "ignoring refused incoming LAN connection");
-                continue;
-            }
-        };
-        match connecting.await {
+        match accept_connecting(incoming, HANDSHAKE_TIMEOUT).await {
             Ok(conn) => break conn,
             Err(error) => {
-                tracing::warn!(%error, "ignoring aborted incoming LAN handshake");
+                tracing::warn!(%error, "ignoring failed incoming LAN handshake");
                 continue;
             }
         }
@@ -684,13 +690,23 @@ pub async fn handle_pair_connection<H: PairRequestHandler>(
     handler: &H,
     notify_os: bool,
 ) -> (Option<IncomingPairRequest>, bool) {
+    handle_pair_connection_timed(conn, vault, handler, notify_os, HANDSHAKE_TIMEOUT).await
+}
+
+async fn handle_pair_connection_timed<H: PairRequestHandler>(
+    conn: Connection,
+    vault: &VaultKey,
+    handler: &H,
+    notify_os: bool,
+    accept_timeout: std::time::Duration,
+) -> (Option<IncomingPairRequest>, bool) {
     if conn.alpn() != PAIR_ALPN {
         return (None, false);
     }
     let remote = conn.remote_id();
-    let (mut send, mut recv) = match conn.accept_bi().await {
-        Ok(pair) => pair,
-        Err(_) => return (None, false),
+    let (mut send, mut recv) = match tokio::time::timeout(accept_timeout, conn.accept_bi()).await {
+        Ok(Ok(pair)) => pair,
+        _ => return (None, false),
     };
     let message =
         match tokio::time::timeout(PAIR_DECISION_TIMEOUT, read_one_pair_message(&mut recv)).await {
@@ -816,6 +832,14 @@ pub async fn run_session<B: PeerSyncBackend>(
     conn: Connection,
     backend: &B,
 ) -> Result<SessionStats, PeerTransportError> {
+    run_session_timed(conn, backend, HANDSHAKE_TIMEOUT).await
+}
+
+async fn run_session_timed<B: PeerSyncBackend>(
+    conn: Connection,
+    backend: &B,
+    handshake_timeout: std::time::Duration,
+) -> Result<SessionStats, PeerTransportError> {
     let mut stats = SessionStats::default();
     // Stream we opened: our outbound + the Ack stream returning to us.
     let (mut send, ack_recv) = conn
@@ -833,34 +857,48 @@ pub async fn run_session<B: PeerSyncBackend>(
     )
     .await
     .map_err(|e| err(format!("stream write failed: {e}")))?;
-    // Stream the peer opened: its inbound + our Ack write-back.
-    let (mut ack_send, mut inbound) = conn
-        .accept_bi()
-        .await
-        .map_err(|e| err(format!("stream accept failed: {e}")))?;
 
-    let mut inbound_decoder = Decoder::default();
-    let mut inbound_buf = vec![0u8; 64 * 1024];
+    let handshake = async {
+        // Stream the peer opened: its inbound + our Ack write-back.
+        let (ack_send, mut inbound) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| err(format!("stream accept failed: {e}")))?;
 
-    // The peer's first frame must be its Hello (names the cursor key).
-    let mut pending: Vec<Message> = Vec::new();
-    let peer_device: DeviceId = loop {
-        let (messages, eof) =
-            read_more(&mut inbound_decoder, &mut inbound, &mut inbound_buf).await?;
-        if eof {
-            return Err(err("peer closed before its Hello"));
-        }
-        let mut hello: Option<DeviceId> = None;
-        for message in messages {
-            match message {
-                Message::Hello { device } if hello.is_none() => hello = Some(device),
-                other => pending.push(other),
+        let mut inbound_decoder = Decoder::default();
+        let mut inbound_buf = vec![0u8; 64 * 1024];
+
+        // The peer's first frame must be its Hello (names the cursor key).
+        let mut pending: Vec<Message> = Vec::new();
+        let peer_device: DeviceId = loop {
+            let (messages, eof) =
+                read_more(&mut inbound_decoder, &mut inbound, &mut inbound_buf).await?;
+            if eof {
+                return Err(err("peer closed before its Hello"));
             }
-        }
-        if let Some(device) = hello {
-            break device;
-        }
+            let mut hello: Option<DeviceId> = None;
+            for message in messages {
+                match message {
+                    Message::Hello { device } if hello.is_none() => hello = Some(device),
+                    other => {
+                        if pending.len() >= MAX_PRE_AUTH_PENDING {
+                            return Err(err("too many frames before peer Hello"));
+                        }
+                        pending.push(other);
+                    }
+                }
+            }
+            if let Some(device) = hello {
+                break device;
+            }
+        };
+        Ok::<_, PeerTransportError>((ack_send, inbound, inbound_decoder, pending, peer_device))
     };
+    let (mut ack_send, inbound, inbound_decoder, mut pending, peer_device) =
+        match tokio::time::timeout(handshake_timeout, handshake).await {
+            Ok(result) => result?,
+            Err(_) => return Err(err("peer handshake timed out")),
+        };
 
     // Authenticate before a single batch is applied (ADR-0003).
     let expected = backend.paired_node_id(&peer_device).await;
@@ -869,8 +907,8 @@ pub async fn run_session<B: PeerSyncBackend>(
     // Reader tasks own the recv streams from here on; awaiting a
     // channel is cancellation-safe and never drops a pulled chunk.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StreamItem, PeerTransportError>>(64);
-    tokio::spawn(forward_stream(inbound, tx.clone(), true));
-    tokio::spawn(forward_stream(ack_recv, tx, false));
+    tokio::spawn(forward_stream(inbound, tx.clone(), true, inbound_decoder));
+    tokio::spawn(forward_stream(ack_recv, tx, false, Decoder::default()));
 
     let mut outbound_done = false;
     let mut awaiting_ack = false;
@@ -1168,8 +1206,8 @@ async fn forward_stream(
     mut recv: RecvStream,
     tx: tokio::sync::mpsc::Sender<Result<StreamItem, PeerTransportError>>,
     is_inbound: bool,
+    mut decoder: Decoder,
 ) {
-    let mut decoder = Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match read_more(&mut decoder, &mut recv, &mut buf).await {
