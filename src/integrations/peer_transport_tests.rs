@@ -439,6 +439,116 @@ fn parse_resolved_rejects_malformed_announcements() {
     );
 }
 
+#[test]
+fn parse_filters_txt_addrs_before_capping() {
+    let resolved_with = |entries: &[(&str, &str)], port: u16| -> mdns_sd::ResolvedService {
+        ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            "x",
+            "essencia-x.local.",
+            &[] as &[IpAddr],
+            port,
+            entries,
+        )
+        .unwrap()
+        .as_resolved_service()
+    };
+    let node = SecretKey::generate().public().to_string();
+    let device = DeviceId::generate();
+    // Junk entries ahead of the cap must not starve valid addresses.
+    let junk = vec!["x"; MAX_ADDRS].join(",");
+    let txt = format!("{junk},192.0.2.10:4000");
+    let (_, addrs) = parse_resolved(&resolved_with(
+        &[
+            ("device", device.as_str()),
+            ("node", &node),
+            ("addrs", &txt),
+        ],
+        9,
+    ))
+    .unwrap();
+    assert_eq!(addrs.len(), 1);
+    assert!(addrs.contains(&"192.0.2.10:4000".parse().unwrap()));
+
+    // The cap still bounds the surviving set.
+    let valid: Vec<String> = (0..MAX_ADDRS + 1)
+        .map(|i| format!("10.0.0.{}:1", i + 1))
+        .collect();
+    let txt = format!("{junk},{}", valid.join(","));
+    let (_, addrs) = parse_resolved(&resolved_with(
+        &[
+            ("device", device.as_str()),
+            ("node", &node),
+            ("addrs", &txt),
+        ],
+        9,
+    ))
+    .unwrap();
+    assert_eq!(addrs.len(), MAX_ADDRS);
+}
+
+#[test]
+fn parse_rejects_port_zero_addresses() {
+    let resolved_with = |entries: &[(&str, &str)],
+                         addresses: HashSet<mdns_sd::ScopedIp>,
+                         port: u16|
+     -> mdns_sd::ResolvedService {
+        let mut resolved = ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            "x",
+            "essencia-x.local.",
+            &[] as &[IpAddr],
+            port,
+            entries,
+        )
+        .unwrap()
+        .as_resolved_service();
+        resolved.addresses = addresses;
+        resolved.port = port;
+        resolved
+    };
+    let node = SecretKey::generate().public().to_string();
+    let device = DeviceId::generate();
+    let (_, addrs) = parse_resolved(&resolved_with(
+        &[
+            ("device", device.as_str()),
+            ("node", &node),
+            ("addrs", "192.0.2.10:0,192.0.2.11:4000"),
+        ],
+        HashSet::new(),
+        9,
+    ))
+    .unwrap();
+    assert_eq!(addrs.len(), 1);
+    assert!(addrs.contains(&"192.0.2.11:4000".parse().unwrap()));
+
+    assert!(
+        parse_resolved(&resolved_with(
+            &[
+                ("device", device.as_str()),
+                ("node", &node),
+                ("addrs", "192.0.2.10:0"),
+            ],
+            HashSet::new(),
+            9,
+        ))
+        .is_none()
+    );
+
+    let mut addresses = HashSet::new();
+    addresses.insert(mdns_sd::ScopedIp::from(
+        "198.51.100.7".parse::<IpAddr>().unwrap(),
+    ));
+    assert!(
+        parse_resolved(&resolved_with(
+            &[("device", device.as_str()), ("node", &node), ("addrs", "")],
+            addresses,
+            0,
+        ))
+        .is_none()
+    );
+}
+
 fn good_parse(resolved: &mdns_sd::ResolvedService) {
     let (id, addrs) = parse_resolved(resolved).expect("well-formed parses");
     assert_eq!(addrs.len(), 1);

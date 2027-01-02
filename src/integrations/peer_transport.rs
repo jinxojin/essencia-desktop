@@ -461,17 +461,26 @@ fn parse_resolved(
 
     let mut addrs: BTreeSet<SocketAddr> = BTreeSet::new();
     if let Some(txt) = resolved.txt_properties.get_property_val_str("addrs") {
-        for part in txt.split(',').take(MAX_ADDRS) {
+        // Filter before capping: junk entries must not crowd valid
+        // addresses out of the cap. Stop once the cap is full so a
+        // bloated record still costs bounded work.
+        for part in txt.split(',') {
+            if addrs.len() >= MAX_ADDRS {
+                break;
+            }
             if let Ok(addr) = part.trim().parse::<SocketAddr>()
                 && !addr.ip().is_unspecified()
+                && addr.port() != 0
             {
                 addrs.insert(addr);
             }
         }
     }
-    for ip in resolved.addresses.iter().map(|scoped| scoped.to_ip_addr()) {
-        if !ip.is_unspecified() && addrs.len() < MAX_ADDRS {
-            addrs.insert(SocketAddr::new(ip, resolved.port));
+    if resolved.port != 0 {
+        for ip in resolved.addresses.iter().map(|scoped| scoped.to_ip_addr()) {
+            if !ip.is_unspecified() && addrs.len() < MAX_ADDRS {
+                addrs.insert(SocketAddr::new(ip, resolved.port));
+            }
         }
     }
     if addrs.is_empty() {
