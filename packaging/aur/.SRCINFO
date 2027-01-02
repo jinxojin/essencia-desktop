@@ -1,6 +1,6 @@
 pkgbase = essencia-desktop-bin
 	pkgdesc = Local-first notes, tasks, and capture workspace with on-device AI and encrypted P2P sync
-	pkgver = 0.1.1
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/jinxojin/essencia-desktop
 	arch = x86_64
@@ -22,7 +22,7 @@ pkgbase = essencia-desktop-bin
 	conflicts = essencia-desktop-git
 	options = !strip
 	options = !debug
-	source = essencia-desktop-bin-0.1.1.tar.gz::https://github.com/jinxojin/essencia-desktop/releases/download/v0.1.1/essencia-0.1.1-linux-x86_64.tar.gz
-	sha256sums = d6301179451ef38d6e5533fa9cac91cafb2cd8d8118872daab9e6f57c7519b0e
+	source = essencia-desktop-bin-0.2.0.tar.gz::https://github.com/jinxojin/essencia-desktop/releases/download/v0.2.0/essencia-0.2.0-linux-x86_64.tar.gz
+	sha256sums = 49e7c5ae9e2b346e71f941b845fd3f7030ff280955e92e78a0bf46f785b45cf0
 
 pkgname = essencia-desktop-bin
