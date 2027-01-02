@@ -931,7 +931,8 @@ pub struct CapturePipelineInput {
     /// when non-blank the pipeline reuses it verbatim instead of paying for
     /// Whisper again — the audio file never changes between runs.
     pub existing_transcript: Option<String>,
-    /// Live stage-progress observer (`"transcribe"`/`"map"`/`"reduce"`,
+    /// Live stage-progress observer
+    /// (`"transcribe"`/`"processing"`/`"classify"`/`"map"`/`"reduce"`,
     /// completed, total) — the runtime mirrors it into the inspector
     /// telemetry strip.
     pub progress: Option<AiProgressObserver>,
@@ -1234,6 +1235,10 @@ impl CaptureProcessor for LocalAiProcessor {
         let extraction_result = match pre_llm_non_speech_extraction(&stage2_utterance, had_image) {
             Some(extraction) => Ok(extraction),
             None => {
+                // Flip the telemetry strip from "Transcribing" to the
+                // generic "Processing" label once Whisper finishes and
+                // Stage 2 actually runs.
+                report_progress(&input, "processing", 0, 1);
                 llm::stage2_extraction(&self.config, &stage2_utterance, image, gate.as_ref()).await
             }
         };

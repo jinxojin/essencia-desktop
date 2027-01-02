@@ -452,3 +452,16 @@ renamed here: `MEETING_TAG`, `MEETING_SINGLE_PASS_CHARS`,
 `unreachable_local_ai_*` / `smoke_local_ai_*` test names, and the stale
 `crate::services::ai_meeting` doc reference in the pinned
 `src/integrations/ai/llm.rs` (zero-diff file).
+
+### v0.8.1 — Pre-existing observation: diarized non-speech speaker labels (2027-01-02)
+
+- **Diarized non-speech speaker-label gate:** when Whisper returns a
+  bracket-only marker (`[Music]` / `[Coughing]` / `[BLANK_AUDIO]`) on a
+  tape with the speaker-diarization toggle on, speaker labeling runs
+  before the bracket-only no-speech gate and emits
+  `[MM:SS] Speaker N: [Music]` lines, so `is_bracket_only_non_speech`
+  sees non-bracket text and misses. Gate the raw transcript before
+  speaker labeling (or ignore timestamp + speaker prefixes in the gate)
+  so non-speech tapes skip speaker labels and map-reduce. Mobile parity
+  (`pipeline.rs` `is_non_speech_transcript` + TapeSpeakerDiarizer)
+  shares the fix.

@@ -640,18 +640,23 @@ pub fn inspector_processing_display(
             progress: None,
         };
     };
-    let label: String = match stage.as_str() {
+    let normalized = stage.to_ascii_lowercase();
+    let label: String = match normalized.as_str() {
         "transcribe" => "Transcribing".to_owned(),
+        "processing" => "Processing".to_owned(),
         "diarize" => "Identifying speakers".to_owned(),
         "classify" => "Classifying".to_owned(),
         "map" => "Summarizing".to_owned(),
         "reduce" => "Finalizing summary".to_owned(),
-        other => capitalize_first(other),
+        _ => capitalize_first(stage),
     };
-    // Single-step stages (diarize, classify, reduce) never carry a
-    // counter; every other stage shows the real fraction only when the
-    // total is known (total > 1) — never a fabricated "1 / 1".
-    let single_step = matches!(stage.as_str(), "diarize" | "classify" | "reduce");
+    // Single-step stages (processing, diarize, classify, reduce) never
+    // carry a counter; every other stage shows the real fraction only
+    // when the total is known (total > 1) — never a fabricated "1 / 1".
+    let single_step = matches!(
+        normalized.as_str(),
+        "processing" | "diarize" | "classify" | "reduce"
+    );
     if !single_step && *total > 1 {
         let completed = (*completed).min(*total);
         InspectorProcessingDisplay {
@@ -727,10 +732,17 @@ fn processing_hairline<Message: Clone + 'static>(
             ])
         }
     };
-    container(bar)
+    let track = container(bar)
         .width(Length::Fill)
-        .height(Length::Fixed(TELEMETRY_BAR_HEIGHT))
-        .into()
+        .height(Length::Fixed(TELEMETRY_BAR_HEIGHT));
+    if progress.is_none() {
+        // The indeterminate segment rides on the continuous 2px
+        // surface_raised track (same track style the determinate
+        // remainder uses).
+        track.style(processing_telemetry_track_style(mode)).into()
+    } else {
+        track.into()
+    }
 }
 
 /// Inspector processing telemetry strip (mobile parity:
@@ -851,6 +863,30 @@ mod tests {
         assert_eq!(display.label, "Summarizing");
         assert_eq!(display.counter.as_deref(), Some("2 / 4"));
         assert_eq!(display.progress, Some(0.5));
+        // Generic processing stage (case-insensitive) maps to
+        // "Processing" with no counter and no fraction.
+        for stage in ["processing", "Processing", "PROCESSING"] {
+            let live: LiveAiProgress = (stage.to_owned(), 0, 1);
+            assert_eq!(
+                inspector_processing_display(Some(&live)),
+                InspectorProcessingDisplay {
+                    label: "Processing".to_owned(),
+                    counter: None,
+                    progress: None,
+                },
+                "processing stage {stage}"
+            );
+            let live: LiveAiProgress = (stage.to_owned(), 3, 9);
+            assert_eq!(
+                inspector_processing_display(Some(&live)),
+                InspectorProcessingDisplay {
+                    label: "Processing".to_owned(),
+                    counter: None,
+                    progress: None,
+                },
+                "processing stage {stage} stays indeterminate"
+            );
+        }
         // Single-step stages never carry a counter, even with a total.
         for (stage, label) in [
             ("diarize", "Identifying speakers"),

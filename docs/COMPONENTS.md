@@ -488,11 +488,13 @@ width inside surface panels), so no single-row multi-column cramping:
   optional tabular `MONO_FONT` counter (`3 / 12`, CAPTION) + a compact
   monochrome **Stop** (Secondary — never a second Execute yellow);
   below, a 2px honest hairline — Essential Yellow at the real fraction,
-  or a calm centered 28% segment while the fraction is unknown. Stage
-  copy and counter come from `inspector_processing_display`, the shared
-  stage table with mobile: determinate only when `total > 1`; single-
-  step stages (`diarize`/`classify`/`reduce`) and not-yet-polled jobs
-  stay indeterminate. Stop resets `ai_status` to idle immediately
+  or a calm centered 28% segment on the continuous `surface_raised`
+  track while the fraction is unknown. Stage copy and counter come from
+  `inspector_processing_display`, the shared stage table with mobile:
+  stage names match case-insensitively; determinate only when
+  `total > 1`; the generic `processing` tick (after Whisper, before
+  Stage 2) and single-step stages (`diarize`/`classify`/`reduce`) plus
+  not-yet-polled jobs stay indeterminate. Stop resets `ai_status` to idle immediately
   (persisted with a fresh HLC + sealed sync event), cooperatively
   cancels the worker, and the guarded AI commit discards late output
   for cancelled/trashed captures. The former all-caps `AI <stage> n/m`
