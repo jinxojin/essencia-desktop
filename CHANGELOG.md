@@ -4,6 +4,26 @@ All notable changes to Essencia Desktop are documented in this file.
 
 ## [Unreleased]
 
+### Features
+
+- **Inspector Reprocess split button & one-time override panel:** completed captures show calm monochrome `Secondary` **Reprocess** while incomplete or fallback captures keep **Process**; clicking `▾` toggles an inline override panel (Built-in vs External engine when configured, conditional re-transcribe audio, conditional Tape type) without mutating saved `ManagedAiConfig` (`59f75b3`).
+
+### Fixes
+
+- **Diarized non-speech speaker-label gate:** short-circuit bracket-only Whisper transcripts before spawning `diarize_wav`, and strip leading `[MM:SS] <SpeakerLabel>:` / `[H:MM:SS] <SpeakerLabel>:` prefixes in `is_bracket_only_non_speech` so diarized noise-only Tapes fall back with zero LLM calls and clear stale `tape_segments` (`59f75b3`).
+- **Reprocess cancel safety & atomic task dedup:** preserve `prior_ai_status` across Stop and atomically replace/deduplicate obsolete open AI-linked tasks on `completed → completed` reprocess while keeping user-completed tasks intact and pre-ticking sync HLCs before the SQLite transaction (`59f75b3`).
+- **LAN discovery filtering before cap (mobile PR #24 parity):** filter parseable, non-unspecified, non-zero-port TXT addresses before applying `MAX_ADDRS`, and drop port-0 resolved A/AAAA records (`bb32d18`).
+- **Settings polish & pluralization:** fix singular/plural `"1 update"` / `"1 file"` in `format_last_sync_summary`, switch `tape.rs` error tint to `tokens.error`, and align `local_models.rs` speaker-model picker copy, Installed/Available grouping, and download-busy gating (`59f75b3`).
+- **macOS keyboard test fix:** fix modifier expectation in `ctrl_m_rebind` test (`8b97b8f`).
+
+### Refactors
+
+- **Internal `local_ai` / `meeting` → `local_models` / `tape` renames:** rename `LEGACY_MEETING_TAG`, `TAPE_*` constants, `is_tape_message`, `assemble_tape_summary`, `TapeState` / `TapePhase` / `TapeRecorderHandle`, `AppState.tape`, `AiRuntime.tape_recorder`, `SettingsTab::LocalModels` (preserving CLI `"local-ai"` alias), and `LocalModelsSection` / `local_models_section` (`79af553`).
+
+### Documentation
+
+- Updated `docs/COMPONENTS.md`, `docs/ARCHITECTURE.md`, and `TASKS.md` for `Reprocess`, symbol renames, and `v0.2.0` AUR packaging (`3bea3e9`, `59f75b3`, `79af553`), and staged `docs/releases/v0.2.1-whats-new.md`.
+
 ## [v0.2.0] — 2027-01-01
 
 ### Features
